@@ -191,6 +191,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !closed && !self.backend.confirms_set_aside(&previous) {
             return false;
         }
+        // A window no observation ever listed is transient chrome such as a
+        // profile or account menu: it closes because the user picked an entry,
+        // and the focus that follows is theirs (#970).
+        if closed && !self.focus.was_listed(&previous) {
+            log_event!(
+                "focus follow: unobserved {:?} closed on workspace {}; following {:?}",
+                previous,
+                previous_workspace,
+                focused
+            );
+            return false;
+        }
         // A closed window comes back from no unhide, so only a set-aside one
         // marks its app for the unhide grace.
         if !closed {
@@ -241,6 +253,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         true
+    }
+
+    /// Notes whether `observation` lists the shown focus (and a guarded
+    /// departure) as a window. An app whose observation is incomplete proves
+    /// nothing, so its windows count as listed and stay guarded as before.
+    pub(in crate::app) fn note_listed_focus(&mut self, observation: &crate::NativeObservation) {
+        self.focus.note_listed_focus(|window| {
+            observation
+                .applications
+                .iter()
+                .find(|app| app.app_id() == &window.app)
+                .is_none_or(|app| match app {
+                    crate::AppObservation::Complete { windows, .. } => {
+                        windows.iter().any(|observed| observed.id == *window)
+                    }
+                    _ => true,
+                })
+        });
     }
 
     /// Records `window` as the live shown focus on the workspace currently

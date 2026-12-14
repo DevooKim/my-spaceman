@@ -122,6 +122,11 @@ pub(super) struct FocusTracker {
     /// Whether `shown_focus` is currently live (false while retained across a
     /// `focused = None` cycle for the set-aside sibling-focus guard).
     shown_focus_live: bool,
+    /// Of `shown_focus` and a guarded departure, those an observation has
+    /// listed as windows. A transient popup (an `AXUnknown` menu such as
+    /// Chrome's profile menu) is never listed, so its closing is the user
+    /// choosing something in it, not macOS handing focus on (#970).
+    listed_focus: Vec<PhysicalWindowId>,
     /// When focus (or an explicit workspace choice / consumed desktop click) was last
     /// established, so passive empty-desktop click detection only reacts to newer clicks.
     last_focus_at: Option<Instant>,
@@ -590,6 +595,29 @@ impl FocusTracker {
     pub(super) fn note_shown_focus(&mut self, window: PhysicalWindowId, workspace: WorkspaceId) {
         self.shown_focus = Some((window, workspace));
         self.shown_focus_live = true;
+    }
+
+    /// Records which of the shown focus and a guarded departure `listed`
+    /// reports as observed windows, forgetting any that is neither any more.
+    pub(super) fn note_listed_focus(&mut self, listed: impl Fn(&PhysicalWindowId) -> bool) {
+        let tracked: Vec<PhysicalWindowId> = self
+            .shown_focus
+            .iter()
+            .chain(self.guard().and_then(|guard| guard.departed.as_ref()))
+            .map(|(window, _)| window.clone())
+            .collect();
+        self.listed_focus.retain(|window| tracked.contains(window));
+        for window in tracked {
+            if !self.listed_focus.contains(&window) && listed(&window) {
+                self.listed_focus.push(window);
+            }
+        }
+    }
+
+    /// Whether an observation listed `window` while it was the shown focus or
+    /// a guarded departure.
+    pub(super) fn was_listed(&self, window: &PhysicalWindowId) -> bool {
+        self.listed_focus.contains(window)
     }
 
     pub(super) fn clear_live_shown_focus(&mut self) {

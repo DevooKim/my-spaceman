@@ -7,6 +7,7 @@ mod back_and_forth_pinned_focus;
 mod back_and_forth_stale_report;
 mod back_and_forth_visible_sibling;
 mod chrome_extension_popup;
+mod chrome_profile_menu;
 mod close_all_frontmost;
 mod closed_aux_window_sibling;
 mod closed_resident_float;

@@ -276,6 +276,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err("Recovery pending for observed unowned parked window(s)".into());
             }
         }
+        self.note_listed_focus(&observation);
         let mut window_owners = omission::WindowOwnersCache::new();
         let mut affinity_policy = self.freeze_window_affinities(
             &observation,

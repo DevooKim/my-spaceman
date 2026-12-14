@@ -54,7 +54,9 @@ switches workspaces; a closed window falls through to the next most recent live 
 Externally activating a window on a hidden workspace (via the Dock, notifications, or native
 `⌘Tab`) switches its display to that workspace; pinned windows never trigger a switch. Closing,
 minimizing, or hiding the focused window (tiled, floating, or ignored) keeps its workspace shown
-even when macOS hands focus to another window of the same app on a hidden workspace.
+even when macOS hands focus to another window of the same app on a hidden workspace. Picking an
+entry in an app's own popup menu (such as Chrome's profile menu) that focuses one of its windows on
+a hidden workspace still switches there.
 `Option+Shift+Tab` (`ctl move-workspace`) moves the focused workspace to another display, promotes
 the source display's previous workspace, parks the displaced target workspace, preserves Fullscreen
 Layout and focus, and persists the monitor assignment. When `per_display_workspaces = true`, it
