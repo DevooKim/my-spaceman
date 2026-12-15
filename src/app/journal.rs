@@ -138,6 +138,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Compare the model with the window server and journal what changed.
     pub(super) fn check_arrangement(&mut self, outputs: &macos::DisplayOutputs) {
+        // Behind the lock screen or while displays sleep, Accessibility cannot
+        // observe or re-park windows macOS nudges during wake transitions.
+        if self.backend.displays_asleep() || self.backend.screen_locked() {
+            self.journal.tracker.clear_pending();
+            return;
+        }
         if self.journal.last_check.is_some_and(|checked| {
             self.backend.now().saturating_duration_since(checked) < JOURNAL_CHECK_INTERVAL
         }) {
@@ -147,6 +153,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return;
         };
         let now = self.backend.now();
+        if self.journal.last_check.is_some_and(|checked| {
+            now.saturating_duration_since(checked) > crate::journal::ANOMALY_SETTLE
+        }) {
+            // An unchecked gap (such as sleep or a locked screen with no cycles)
+            // must not let a pre-gap transient fire immediately on the first wake check.
+            self.journal.tracker.clear_pending();
+        }
         self.journal.last_check = Some(now);
         let visible = self.visible_workspaces(outputs);
         let windows = self.arranged_windows(&server_frames);

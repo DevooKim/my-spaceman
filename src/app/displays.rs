@@ -259,6 +259,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// (the app is briefly inaccessible) stays due and is retried next time.
     pub(super) fn follow_displays(&mut self, outputs: &macos::DisplayOutputs) {
         self.note_outputs(outputs);
+        if self.backend.displays_asleep() || self.backend.screen_locked() {
+            return;
+        }
         let due: Vec<_> = self.parked.awaiting_display().cloned().collect();
         if due.is_empty() {
             return;

@@ -439,6 +439,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.parked.stayed_parked(window, now);
             return None;
         }
+        if self.backend.displays_asleep() || self.backend.screen_locked() {
+            return None;
+        }
         // A stale readback right after a park still shows where the window was when the
         // park was issued (not necessarily its recovery frame, which a cross-display park
         // moves). A window that turns up somewhere else while its first park settles (a
@@ -498,15 +501,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             context.screens,
             server,
         );
+        let outcome = self.backend.set_parked_position(window, target);
         log_event!(
-            "re-park: {:?} drifted back on-screen to {:?}",
+            "re-park: {:?} drifted back on-screen to {:?} ({:?})",
             window,
-            server
+            server,
+            outcome
         );
-        if matches!(
-            self.backend.set_parked_position(window, target),
-            macos::ApplyOutcome::Applied
-        ) {
+        if outcome == macos::ApplyOutcome::Applied {
             // Bulk or post-hide unhides (#787) re-park cleanly without counting
             // toward re-park escalation or a parking exemption.
             if unhide_return {
@@ -518,6 +520,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.parked.repark_applied(window, now);
             }
             self.omitted_windows.remove(window);
+        } else {
+            // Throttle retries of a failed re-park without incrementing `reparks`
+            // so a temporarily inaccessible or clamping app does not hammer AX
+            // and spam the log every cycle.
+            self.parked.park_issued(window, self.backend.now());
         }
         None
     }

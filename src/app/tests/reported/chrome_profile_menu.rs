@@ -67,7 +67,10 @@ fn closing_an_unobserved_popup_follows_the_focus_it_chose() {
         frames: [(work.clone(), frame(50)), (personal.clone(), parked)].into(),
         focused: Some(work.clone()),
         frontmost: Some(work.app.clone()),
-        observation: Some(observe(Some(&work), &[(&work, frame(50)), (&personal, parked)])),
+        observation: Some(observe(
+            Some(&work),
+            &[(&work, frame(50)), (&personal, parked)],
+        )),
         ..FakeBackend::default()
     };
     let mut rt = runtime_with_parked(backend, [(personal.clone(), frame(50))]);

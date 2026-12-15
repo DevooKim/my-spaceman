@@ -136,3 +136,112 @@ fn time_on_the_lock_screen_never_retires_a_listed_window() {
     assert_eq!(runtime.workspaces.workspace_of(&live), Some(workspace));
     assert!(runtime.inaccessible_since.is_empty());
 }
+
+#[test]
+fn locked_or_asleep_cycles_defer_repark_until_unlocked_and_throttle_failed_reparks() {
+    let active = window(10);
+    let parked = window(20);
+    let hidden_ws = WorkspaceId::new(2).unwrap();
+    let outputs = outputs();
+    let main = outputs.main().frame;
+    let drifted = crate::Rect {
+        x: main.x - main.width + 6,
+        y: main.y + main.height - 32,
+        width: main.width,
+        height: main.height,
+    };
+    let mut backend = FakeBackend {
+        observation: Some(observation(&active, main)),
+        screen_locked: true,
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(active.clone(), main);
+    backend.frames.insert(parked.clone(), drifted);
+    let mut runtime = runtime_with_parked(backend, [(parked.clone(), main)]);
+    bind(&mut runtime, WorkspaceId::ONE, &active);
+    bind(&mut runtime, hidden_ws, &parked);
+    runtime.note_outputs(&outputs);
+    let cancelled = AtomicBool::new(false);
+
+    // Locked screen: macOS nudged the parked window onto the edge, but AX cannot move it.
+    for _ in 0..5 {
+        runtime.cycle(outputs.clone(), &cancelled).unwrap();
+        runtime.backend.advance(Duration::from_secs(5));
+    }
+    assert!(
+        runtime.backend.parked_writes.is_empty(),
+        "must not attempt re-park writes while the screen is locked"
+    );
+    assert_eq!(runtime.parked.reparks(&parked), 0);
+
+    // Sleeping displays: still defer re-park without touching AX.
+    runtime.backend.screen_locked = false;
+    runtime.backend.displays_asleep = true;
+    for _ in 0..3 {
+        runtime.cycle(outputs.clone(), &cancelled).unwrap();
+        runtime.backend.advance(Duration::from_secs(5));
+    }
+    assert!(
+        runtime.backend.parked_writes.is_empty(),
+        "must not attempt re-park writes while displays are asleep"
+    );
+
+    // Unlocked + awake, but the app transiently refuses parking: throttle retries to the
+    // settle grace without incrementing `reparks`.
+    runtime.backend.displays_asleep = false;
+    runtime.backend.refuses_parking.insert(parked.clone());
+    for _ in 0..5 {
+        runtime.cycle(outputs.clone(), &cancelled).unwrap();
+        runtime.backend.advance(Duration::from_millis(100));
+    }
+    assert_eq!(runtime.backend.parked_writes.len(), 1);
+    assert_eq!(runtime.parked.reparks(&parked), 0);
+
+    // Once past settle grace and the app accepts parking, the next cycle re-parks it.
+    runtime.backend.refuses_parking.remove(&parked);
+    runtime.backend.advance(Duration::from_secs(3));
+    runtime.cycle(outputs.clone(), &cancelled).unwrap();
+    assert_eq!(runtime.backend.parked_writes.len(), 2);
+    assert!(!crate::geometry::shows_on(
+        runtime.backend.frames[&parked],
+        &outputs.frames().collect::<Vec<_>>()
+    ));
+}
+
+#[test]
+fn display_change_while_locked_defers_repark_until_unlocked() {
+    let parked = window(20);
+    let hidden_ws = WorkspaceId::new(2).unwrap();
+    let initial = outputs();
+    let changed = macos::DisplayOutputs::new(vec![macos::DisplayOutput {
+        id: "main".into(),
+        name: "Main".into(),
+        frame: crate::Rect {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+        },
+        is_main: true,
+    }])
+    .unwrap();
+    let mut backend = FakeBackend {
+        screen_locked: true,
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(parked.clone(), changed.main().frame);
+    let mut runtime = runtime_with_parked(backend, [(parked.clone(), initial.main().frame)]);
+    bind(&mut runtime, hidden_ws, &parked);
+    runtime.note_outputs(&initial);
+
+    // Display topology changes while locked: mark awaiting_display without calling AX.
+    runtime.follow_displays(&changed);
+    assert!(runtime.parked.awaits_display(&parked));
+    assert!(runtime.backend.parked_writes.is_empty());
+
+    // Unlock: follow_displays re-parks the window and clears awaiting_display.
+    runtime.backend.screen_locked = false;
+    runtime.follow_displays(&changed);
+    assert!(!runtime.parked.awaits_display(&parked));
+    assert_eq!(runtime.backend.parked_writes.len(), 1);
+}

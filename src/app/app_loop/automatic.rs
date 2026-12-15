@@ -186,7 +186,7 @@ impl MainThreadAgent {
                         activation_ready,
                     },
                     || {
-                        let asleep = macos::displays_asleep();
+                        let asleep = macos::displays_asleep() || macos::is_screen_locked();
                         if asleep {
                             cleared_for_sleep = true;
                         }

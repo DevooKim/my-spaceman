@@ -376,6 +376,12 @@ pub struct AnomalyTracker {
 }
 
 impl AnomalyTracker {
+    /// Drops unsettled pending anomalies so a brief transient before display sleep
+    /// or screen lock cannot bridge the lock period and fire immediately on unlock.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     pub fn update(&mut self, now: Instant, current: Vec<Anomaly>) -> Vec<JournalEvent> {
         let mut events = Vec::new();
         let mut present = BTreeMap::new();

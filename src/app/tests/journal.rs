@@ -279,3 +279,99 @@ fn visible_overflowing_window_whose_center_falls_in_display_gap_is_not_stranded(
         "visible overflowing window should not be reported as stranded: {anomalies:?}"
     );
 }
+
+#[test]
+fn check_arrangement_skips_anomalies_while_locked_or_asleep_and_clears_pending() {
+    let parked = window(20);
+    let outputs = outputs();
+    let main = outputs.main().frame;
+    let drifted = crate::Rect {
+        x: main.x - main.width + 6,
+        y: main.y + main.height - 32,
+        width: main.width,
+        height: main.height,
+    };
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(parked.clone(), drifted);
+    let mut runtime = runtime_with_parked(backend, [(parked.clone(), main)]);
+    bind(&mut runtime, WorkspaceId::new(2).unwrap(), &parked);
+
+    // 1. Brief transient starts while awake (still under ANOMALY_SETTLE).
+    runtime.check_arrangement(&outputs);
+    runtime.backend.advance(Duration::from_secs(1));
+
+    // 2. Screen locks for two hours: check_arrangement clears pending and records no anomaly.
+    runtime.backend.screen_locked = true;
+    runtime.check_arrangement(&outputs);
+    runtime.backend.advance(Duration::from_secs(2 * 3600));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "lock-screen drift must not record anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 3. Same while displays are asleep.
+    runtime.backend.screen_locked = false;
+    runtime.backend.displays_asleep = true;
+    runtime.backend.advance(Duration::from_secs(60));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "display-sleep drift must not record anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 4. Immediately after unlock, the earlier pre-lock pending timer was cleared so a
+    // single check does not fire an anomaly spanning the lock period.
+    runtime.backend.displays_asleep = false;
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "pre-lock pending anomaly must not bridge lock duration onto unlock: {:?}",
+        runtime.backend.journal
+    );
+
+    // 5. Even with zero cycles during an unchecked gap (e.g. sleep/lock where fallback
+    // refreshes were skipped), a pre-gap pending transient must not fire on the first wake check.
+    runtime.backend.advance(Duration::from_secs(600));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "unchecked sleep/lock gap must reset pending anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 6. If the window remains visibly parked across awake checks past ANOMALY_SETTLE, it still reports.
+    for _ in 0..3 {
+        runtime.backend.advance(Duration::from_secs(2));
+        runtime.check_arrangement(&outputs);
+    }
+    assert!(
+        runtime.backend.journal.iter().any(|event| matches!(
+            event,
+            JournalEvent::Anomaly {
+                anomaly,
+                ..
+            } if anomaly.kind == AnomalyKind::ParkedVisible && anomaly.window == parked.window_id
+        )),
+        "persistent unlocked drift must still report ParkedVisible: {:?}",
+        runtime.backend.journal
+    );
+}
