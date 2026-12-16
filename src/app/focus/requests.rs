@@ -193,8 +193,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // A window no observation ever listed is transient chrome such as a
         // profile or account menu: it closes because the user picked an entry,
-        // and the focus that follows is theirs (#970).
+        // and the focus that follows is theirs (#970). With no focused window
+        // there is no concrete destination yet, so stay put, quietly since this
+        // repeats every cycle, until a focused window is reported.
         if closed && !self.focus.was_listed(&previous) {
+            if focused.is_none() {
+                return true;
+            }
             log_event!(
                 "focus follow: unobserved {:?} closed on workspace {}; following {:?}",
                 previous,
