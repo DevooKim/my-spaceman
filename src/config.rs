@@ -297,17 +297,21 @@ pub fn same_bundle_id(left: &str, right: &str) -> bool {
 }
 
 /// Checks that `bundle_id` is a safe reverse-DNS macOS bundle identifier.
+///
+/// One trailing `/` is tolerated because macOS accepts it and shipping apps
+/// report it (PrusaSlicer is `com.prusa3d.slic3r/`, #979).
 pub fn validate_bundle_id(bundle_id: &str) -> Result<(), String> {
     if bundle_id.trim().is_empty() {
         return Err("cannot be empty".into());
     }
+    let core = bundle_id.strip_suffix('/').unwrap_or(bundle_id);
     let valid = bundle_id.len() <= 255
-        && bundle_id
+        && core
             .bytes()
             .next()
             .is_some_and(|first| first.is_ascii_alphanumeric())
-        && bundle_id.contains('.')
-        && bundle_id.split('.').all(|segment| {
+        && core.contains('.')
+        && core.split('.').all(|segment| {
             !segment.is_empty()
                 && segment
                     .bytes()

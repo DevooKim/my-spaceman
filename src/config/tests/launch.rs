@@ -67,6 +67,9 @@ fn workspace_launch_validates_bundle_identifiers_and_requires_monitor_or_launch(
         "com.apple.Safari;rm",
         "com.apple.Safari\nnext",
         "_invalid.start",
+        "com.prusa3d.slic3r//",
+        "com.prusa3d/slic3r",
+        "/",
     ] {
         let source = format!(
             "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = {}\n",
@@ -81,6 +84,15 @@ fn workspace_launch_validates_bundle_identifiers_and_requires_monitor_or_launch(
     let long = format!("com.{}", "a".repeat(252));
     assert!(validate_bundle_id(&long).is_err());
     assert!(validate_bundle_id("io.github.user_name.my-app2").is_ok());
+}
+
+#[test]
+fn bundle_id_with_one_trailing_slash_is_valid() {
+    // PrusaSlicer reports `com.prusa3d.slic3r/` (#979); a rule for it must not break config.
+    assert!(validate_bundle_id("com.prusa3d.slic3r/").is_ok());
+    let source =
+        "version = 1\n[[rules]]\nbundle_id = \"com.prusa3d.slic3r/\"\naction = \"float\"\n";
+    assert!(Config::parse(source).is_ok());
 }
 
 #[test]
