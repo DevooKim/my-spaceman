@@ -139,7 +139,26 @@ impl HotkeyPlan {
         let mut plan = PlanBuilder::new(layout, 18 + enabled.len() * 2 + shortcuts.bindings.len());
         // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same
         // chord quietly gives way instead of colliding.
+        let named = enabled
+            .iter()
+            .copied()
+            .filter(|workspace| workspace.letter().is_some())
+            .collect::<Vec<_>>();
         for binding in &shortcuts.bindings {
+            // `none` on a built-in chord unbinds that built-in shortcut by name. Reserving the
+            // physical key instead would also silence a different built-in on a layout that
+            // types the character with Shift: Nordic and German `ctrl+alt+/` is Control+Option
+            // +Shift+7, Move to workspace 7's chord (#974).
+            if binding.command.is_none()
+                && shortcuts.defaults
+                && shortcuts::is_built_in_chord(binding.chord, shortcuts.modifier, &named)
+            {
+                plan.unbound.push((
+                    logical_key(binding.chord.key),
+                    carbon_modifiers(binding.chord.modifiers),
+                ));
+                continue;
+            }
             plan.push_binding(binding, enabled);
         }
         if shortcuts.defaults {
@@ -364,6 +383,10 @@ fn logical_key(key: shortcuts::Key) -> LogicalKey {
     match key {
         shortcuts::Key::Character(character) => LogicalKey::Character(character),
         shortcuts::Key::Number(number) => LogicalKey::Semantic(SemanticKey::Workspace(number)),
+        // Tab and Space are the built-in shortcuts' own semantic keys (same virtual key codes),
+        // so a binding spelled `alt+tab` names the same key the built-in shortcut does.
+        shortcuts::Key::Code(0x30) => LogicalKey::Semantic(SemanticKey::Tab),
+        shortcuts::Key::Code(0x31) => LogicalKey::Semantic(SemanticKey::Space),
         shortcuts::Key::Code(code) => LogicalKey::Semantic(SemanticKey::KeyCode(code)),
     }
 }
@@ -390,6 +413,9 @@ struct PlanBuilder<'a> {
     occupied: BTreeMap<(u32, u32), String>,
     /// Chords a `[shortcuts]` binding claimed (or unbound); built-in shortcuts skip them quietly.
     user_chords: BTreeSet<(u32, u32)>,
+    /// Built-in shortcuts a `none` binding unbinds, as their key and Carbon modifiers before
+    /// the layout adds Shift.
+    unbound: Vec<(LogicalKey, u32)>,
     /// Shortcuts this layout could not map, kept for diagnosis instead of pausing the agent.
     warnings: Vec<String>,
 }
@@ -401,6 +427,7 @@ impl<'a> PlanBuilder<'a> {
             registrations: Vec::with_capacity(capacity),
             occupied: BTreeMap::new(),
             user_chords: BTreeSet::new(),
+            unbound: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -463,6 +490,9 @@ impl<'a> PlanBuilder<'a> {
         action: WorkerAction,
         description: impl Into<String>,
     ) {
+        if self.unbound.contains(&(key, modifiers)) {
+            return;
+        }
         let description = description.into();
         let candidates = match self.layout.candidates(key) {
             Ok(candidates) => candidates,
@@ -1203,6 +1233,74 @@ mod tests {
             |registration| registration.key_code == 60 && registration.modifiers == OPTION_KEY
         ));
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn unbinding_a_shifted_punctuation_shortcut_keeps_the_workspace_move_on_its_key() {
+        // German and Nordic type `/` with Shift+7 and `=` with Shift+0, so `ctrl+alt+/` and
+        // `ctrl+alt+=` press the same keys as Move to workspace 7 and 10 (#974).
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = crate::config::Config::parse(
+            r#"version = 1
+[shortcuts]
+modifier = "ctrl+alt"
+[shortcuts.bindings]
+"ctrl+alt+/" = "none"
+"ctrl+alt+=" = "none"
+"#,
+        )
+        .unwrap()
+        .shortcuts()
+        .clone();
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &german()).unwrap();
+        let moved = CONTROL_KEY | OPTION_KEY | SHIFT_KEY;
+        assert_eq!(chords(&plan, "move window to workspace 7"), [(26, moved)]);
+        assert_eq!(chords(&plan, "move window to workspace 10"), [(29, moved)]);
+        assert!(chords(&plan, "toggle layout").is_empty());
+        assert!(chords(&plan, "grow layout").is_empty());
+    }
+
+    #[test]
+    fn none_still_unbinds_the_tab_and_space_built_ins() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(
+            true,
+            r#"
+            "alt+tab" = "none"
+            "alt+shift+tab" = "none"
+            "alt+shift+space" = "none"
+            "#,
+        );
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &layout()).unwrap();
+        for description in [
+            "workspace back-and-forth",
+            "move workspace to next display",
+            "toggle floating window",
+        ] {
+            assert!(chords(&plan, description).is_empty(), "{description}");
+        }
+        for chord in [
+            (0x30, OPTION_KEY),
+            (0x30, OPTION_KEY | SHIFT_KEY),
+            (0x31, OPTION_KEY | SHIFT_KEY),
+        ] {
+            assert!(
+                !plan
+                    .registrations
+                    .iter()
+                    .any(|registration| (registration.key_code, registration.modifiers) == chord),
+                "{chord:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn none_on_a_built_in_letter_chord_still_removes_the_built_in() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(true, r#""alt+shift+h" = "none""#);
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &layout()).unwrap();
+        assert!(chords(&plan, "move window left").is_empty());
+        assert!(!chords(&plan, "focus left").is_empty());
     }
 
     #[test]
