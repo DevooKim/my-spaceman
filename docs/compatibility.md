@@ -69,6 +69,15 @@ its workspace without being hidden across switches. Use an `ignore` rule to opt 
 permanently. Windows an app keeps off-screen on its own are left untouched and never recorded in
 `parked-windows.json`.
 
+If an app leaves an on-screen window out of its Accessibility window list for more than ~2 seconds,
+Spaceman releases its tile (or forgets its float). When that same window comes back while another
+window of its app still holds a tile, it floats where the app put it, on the workspace showing it,
+instead of splitting that tile again. Once Spaceman has observed it again for ~2 seconds without
+another omission, it tiles on that workspace. A window you floated by hand floats again in place,
+still pinned if you pinned it. Your own choices still win: a `float` or `tile` rule, a route for
+every window, `float_new_windows`, and Toggle Float, Pin or a move on the waiting window apply at
+once.
+
 ## Native Tabs and Multiple Displays
 
 Native tabs in Safari, Finder, Terminal, Chrome, and other apps preserve their tile slot, order, and

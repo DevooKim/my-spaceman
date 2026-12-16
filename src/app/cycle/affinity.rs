@@ -89,6 +89,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let mut holds = super::tab_handoff::HandoffHolds::default();
         let mut deferred_default_floats = HashSet::new();
         let mut launch_candidates = Vec::new();
+        self.sweep_settled_omissions(observation, server_snapshot);
         if let Some(frames) = server_snapshot {
             let workspaces = &self.workspaces;
             self.released_set_aside_tiles.retain(|window| {
@@ -186,11 +187,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 } else {
                     rules.floats()
                 };
+                let revived_pin = self.revive_manual_float(&window.id);
                 let by_hand = self.workspaces.is_manual_float(&window.id)
+                    || revived_pin.is_some()
                     || (self.workspaces.residency(&window.id).is_none()
                         && !float_blocked
                         && (self.arranged_float(&window.id) || recalled_float));
-                let mut floating = patch.floats() || by_hand;
+                let mut floating = patch.floats()
+                    || by_hand
+                    || (rules.management.is_none()
+                        && self.keeps_relisted_float(&window.id, visible, &mut holds.recheck));
                 let recalled_tile = recalled
                     .as_ref()
                     .is_some_and(|placement| !placement.floating);
@@ -494,6 +500,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         &mut onscreen_frames,
                     ) {
                         holds.record(&window.id, deadline)
+                    } else if let Some(held) = self.float_relisted_in_place(
+                        window,
+                        rules.management.is_some(),
+                        app_owns_tiled,
+                        visible,
+                        &mut holds.recheck,
+                    ) {
+                        held
                     } else if let Some(empty_ws) = self.adopt_on_focused_empty(
                         empty_adoption.as_ref(),
                         on_managed_display,
@@ -522,6 +536,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 {
                     // Mid native-tab handoff on a non-routed app (#763).
                     holds.record(&window.id, deadline)
+                } else if let Some(held) = self.float_relisted_in_place(
+                    window,
+                    rules.management.is_some(),
+                    app_owns_tiled,
+                    visible,
+                    &mut holds.recheck,
+                ) {
+                    // Back after a settled omission: floats in place until steady (relist.rs).
+                    held
                 } else {
                     app_owns_window = true;
                     app_owns_tiled = true;
@@ -552,6 +575,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     self.workspaces.mark_former_tile(window.id.clone());
                 }
                 self.workspaces.set_rule_pinned(&window.id, patch.pins());
+                if revived_pin == Some(true) {
+                    self.workspaces.pin(window.id.clone());
+                }
                 let (claimed_affinity, expected_target) = match affinity {
                     FrozenWindowAffinity::ExplicitRoute(ws) => (true, Some(ws)),
                     FrozenWindowAffinity::DetachedTab(ws) => (false, Some(ws)),

@@ -420,6 +420,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 };
                 continue;
             }
+            let mut settled_on_screen = Vec::new();
             let settling = bound
                 .iter()
                 .filter(|window| window.app == app.id && !observed.contains(*window))
@@ -441,11 +442,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
                         true
                     } else {
+                        settled_on_screen.push((*window).clone());
                         false
                     }
                 })
                 .count();
             if settling == 0 {
+                for window in &settled_on_screen {
+                    self.note_settled_omission(window, false, false);
+                }
                 continue;
             }
             *app_observation = crate::AppObservation::Unavailable {

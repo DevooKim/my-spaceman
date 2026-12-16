@@ -154,7 +154,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 && !self.omitted_float_is_settling(&window, onscreen_frames, handoff_recheck)
             {
                 log_event!("forget floating {:?}: not observed and not parked", window);
+                let manual_on_screen = matches!(
+                    self.workspaces.residency(&window),
+                    Some(crate::workspace::Residency::Floating {
+                        cause: crate::workspace::FloatCause::Manual,
+                        ..
+                    })
+                ) && onscreen_frames
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|frames| frames.contains_key(&window.window_id));
+                let pinned = self.workspaces.is_pinned_by_hand(&window);
                 self.retire_floating_window(&window);
+                if manual_on_screen {
+                    self.note_settled_omission(&window, true, pinned);
+                }
             }
         }
     }

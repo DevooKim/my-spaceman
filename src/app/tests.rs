@@ -51,6 +51,7 @@ mod restart_recall;
 mod rules;
 mod scratchpad;
 mod settle_grace;
+mod settled_omission;
 mod shutdown_modal_rescue;
 mod space_transitions;
 mod spacing;

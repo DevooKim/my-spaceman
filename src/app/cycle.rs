@@ -7,6 +7,7 @@ mod hidden_tab;
 mod moved_tab;
 mod omission;
 mod readback;
+mod relist;
 mod routing;
 mod space_return;
 mod tab_handoff;
@@ -18,6 +19,7 @@ pub(super) use omission::Omission;
 #[cfg(test)]
 pub(super) use readback::ASYNC_BOUNCE_SETTLE;
 pub(super) use readback::{APPLY_ATTEMPT_LIMIT, AppliedFrame, record_apply_attempt};
+pub(super) use relist::SettledOmission;
 pub(super) use space_return::DepartedSpaces;
 #[cfg(test)]
 pub(super) use tab_handoff::TAB_HANDOFF_SETTLE;

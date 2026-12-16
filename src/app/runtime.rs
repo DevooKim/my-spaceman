@@ -58,9 +58,9 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// sibling of the same app remained visible or restoring), keyed to that parked parent so
     /// background modal rescue never yanks a parked window's departing child dialog (#894).
     pub(super) parked_app_dialogs: HashMap<u32, crate::PhysicalWindowId>,
-    /// Bound windows omitted from the AX snapshot but still listed by CG,
-    /// with their settling and close-recheck state.
+    /// Bound windows AX omits while CG still lists them, with settling and close-recheck state.
     pub(super) omitted_windows: HashMap<crate::PhysicalWindowId, cycle::Omission>,
+    pub(super) settled_omissions: HashMap<crate::PhysicalWindowId, cycle::SettledOmission>,
     /// Incoming native tabs held from a route mid-handoff, and since when (#706).
     pub(super) tab_handoffs: HashMap<crate::PhysicalWindowId, Instant>,
     /// Tiles just moved to another workspace, by the tab they took, and where they were (#759).
@@ -488,6 +488,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             recently_restored_apps: HashMap::new(),
             parked_app_dialogs: HashMap::new(),
             omitted_windows: HashMap::new(),
+            settled_omissions: HashMap::new(),
             tab_handoffs: HashMap::new(),
             departed_tiles: HashMap::new(),
             inaccessible_since: HashMap::new(),
