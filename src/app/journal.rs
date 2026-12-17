@@ -138,15 +138,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Compare the model with the window server and journal what changed.
     pub(super) fn check_arrangement(&mut self, outputs: &macos::DisplayOutputs) {
-        // Behind the lock screen or while displays sleep, Accessibility cannot
-        // observe or re-park windows macOS nudges during wake transitions.
-        if self.backend.displays_asleep() || self.backend.screen_locked() {
+        // Behind the lock screen, while displays sleep, or while Mission Control,
+        // App Exposé, or a macOS Space slide is active, WindowServer reports scaled
+        // thumbnails or transition frames that Spaceman intentionally holds off on.
+        if self.backend.displays_asleep()
+            || self.backend.screen_locked()
+            || self.space_transition_until().is_some()
+        {
             self.journal.tracker.clear_pending();
             return;
         }
         if self.journal.last_check.is_some_and(|checked| {
             self.backend.now().saturating_duration_since(checked) < JOURNAL_CHECK_INTERVAL
         }) {
+            return;
+        }
+        let mc_clear = self
+            .cycle_cues_cache
+            .as_ref()
+            .is_some_and(|cache| cache.mission_control_clear);
+        if !mc_clear && self.backend.mission_control_active(outputs) {
+            self.journal.tracker.clear_pending();
             return;
         }
         let Some(server_frames) = self.backend.window_server_frames() else {
