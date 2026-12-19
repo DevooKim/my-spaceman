@@ -700,7 +700,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
 
 impl PreparedAgent {
     /// Installs main-thread AppKit hooks (termination gate, status item, updater,
-    /// AX event monitor) once winit's `NSApplication` delegate is active.
+    /// AX event monitor) once the host's `NSApplication` delegate is active.
     /// `setup_tour_open` holds automatic tiling until the first-run setup tour
     /// finishes, so a new install is never retiled behind the setup window.
     pub fn start_main_thread(

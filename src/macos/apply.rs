@@ -488,7 +488,14 @@ fn apply_window(
     let accessory = application.activationPolicy() == NSApplicationActivationPolicy::Accessory;
     let bundle_id = application_bundle_id(&application);
     let app = application_element(id.app.pid);
-    let windows = attribute::<CFArray>(&app, "AXWindows").ok()?;
+    let Ok(windows) = attribute::<CFArray>(&app, "AXWindows") else {
+        return Some(ApplyResult {
+            window: id.clone(),
+            target,
+            actual: None,
+            outcome: ApplyOutcome::Unavailable,
+        });
+    };
     for window in cf_array_items::<AXUIElement>(&windows) {
         set_ax_timeout(window);
         if physical_window_id(&id.app, window).as_ref() != Some(id) {

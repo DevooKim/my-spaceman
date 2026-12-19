@@ -608,29 +608,28 @@ fn on_reopen(ui: &mut Ui, _has_visible_windows: bool, _tx: &mut Tx) -> bool {
 }
 
 fn spec() -> AppSpec<Ui> {
-    AppSpec {
-        title: "Spaceman",
-        size: controls::WINDOW.size,
-        min_size: Some(controls::WINDOW.min),
-        init: playground::blank_fixture,
-        view: view::view,
-        scenes: playground::scenes(),
-        fonts: rune_theme_opencode::FONTS,
-        families: rune_theme_opencode::FAMILIES,
-        setup: Some(setup),
-        poll: Some(poll),
-        on_key: Some(on_key),
-    }
+    let mut spec = AppSpec::new(
+        "Spaceman",
+        controls::WINDOW.size,
+        playground::blank_fixture,
+        view::view,
+    );
+    spec.min_size = Some(controls::WINDOW.min);
+    spec.scenes = playground::scenes();
+    spec.fonts = rune_theme_opencode::FONTS;
+    spec.families = rune_theme_opencode::FAMILIES;
+    spec.setup = Some(setup);
+    spec.poll = Some(poll);
+    spec.on_key = Some(on_key);
+    spec
 }
 
 /// Settings resizes freely, but never below `WINDOW.min`: a titlebar double click or a
 /// dragged edge can then make the window bigger, while every row keeps fitting.
 fn window_options() -> rune::WindowOptions {
-    rune::WindowOptions {
-        min_size: Some(controls::WINDOW.min),
-        resizable: true,
-        ..Default::default()
-    }
+    rune::WindowOptions::default()
+        .min_size(controls::WINDOW.min)
+        .resizable(true)
 }
 
 fn base_app() -> rune::App<Ui> {

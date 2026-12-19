@@ -306,17 +306,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     fn active_pending_launch(&self, bundle_id: &str) -> Option<&PendingLaunch> {
         let pending = self.pending_launches.get(&bundle_id.to_ascii_lowercase())?;
-        let now = self.backend.now();
-        if pending.satisfied
-            || now.saturating_duration_since(pending.launched_at) >= LAUNCH_ROUTE_TIMEOUT
-            || !self.workspaces.is_enabled(pending.workspace)
-            || !self
-                .scope
-                .manages_selector(self.workspaces.assignment(pending.workspace))
-        {
-            return None;
-        }
-        Some(pending)
+        self.is_pending_launch_active(pending, self.backend.now())
+            .then_some(pending)
     }
 
     /// The workspace a recent `launch` switch armed for `bundle_id`'s arriving initial window.

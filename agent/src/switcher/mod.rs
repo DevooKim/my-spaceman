@@ -212,30 +212,22 @@ pub fn install<S: 'static>(
     send: &CommandSink,
     shared_apps: apps::SharedCatalog,
 ) -> SwitcherDriver {
-    let spec = OverlaySpec {
-        name: "Spaceman Desk Switcher",
-        size: PANEL_SIZE,
-        edge: ScreenEdge::Top,
-        margin: 140.0,
-        align: Align::Center,
-        inset: 0.0,
-        interactive: false,
-        view: overlay_view,
-    }
-    .options(OverlayOptions {
-        input: OverlayInput::Regions,
-        keys: KeyPolicy::None,
-        level: OverlayLevel::AboveStatus,
-        prewarm,
-        ..Default::default()
-    })
-    // Blend in sRGB, as Core Animation does, so the frost over Liquid Glass reads as a CALayer's.
-    .srgb_blend(true)
-    // Every desk and float orb is its own NSGlassEffectView: lift Rune's default cap of 4, past
-    // which desks would silently fall back to flat fills.
-    .max_native_materials(MAX_GLASS)
-    .animate_reveal()
-    .poll(overlay_poll);
+    let spec = OverlaySpec::new("Spaceman Desk Switcher", PANEL_SIZE, overlay_view)
+        .margin(140.0)
+        .options(OverlayOptions {
+            input: OverlayInput::Regions,
+            keys: KeyPolicy::None,
+            level: OverlayLevel::AboveStatus,
+            prewarm,
+            ..Default::default()
+        })
+        // Blend in sRGB, as Core Animation does, so the frost over Liquid Glass reads as a CALayer's.
+        .srgb_blend(true)
+        // Every desk and float orb is its own NSGlassEffectView: lift Rune's default cap of 4, past
+        // which desks would silently fall back to flat fills.
+        .max_native_materials(MAX_GLASS)
+        .animate_reveal()
+        .poll(overlay_poll);
 
     let open = Arc::new(AtomicBool::new(false));
     let handle = app.overlay(

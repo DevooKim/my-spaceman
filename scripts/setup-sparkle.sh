@@ -19,7 +19,7 @@ if [ ! -f "$archive" ] || ! printf '%s  %s\n' "$sha256" "$archive" | shasum -a 2
   mv "$archive.partial" "$archive"
 fi
 if ! printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c - >&2; then
-  rm -f "$archive.partial"
+  rm -f "$archive"
   exit 1
 fi
 rm -rf "$destination" "$destination.partial"

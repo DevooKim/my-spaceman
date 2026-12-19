@@ -137,6 +137,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Phase 1: reveal and lay out the source display's replacement workspace
         // beneath moved_ws before moving anything off the source display.
         let mut restored_source = Vec::new();
+        let mut gone_source = Vec::new();
         for window in &source_incoming {
             if cancelled.load(Ordering::Acquire) {
                 self.rollback_move_workspace(MoveRollback {
@@ -162,6 +163,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     if let Some(replacement) = source_replacement {
                         self.forget_window(replacement, window);
                     }
+                    gone_source.push(window.clone());
                 }
                 outcome => {
                     restored_source.push(window.clone());
@@ -195,6 +197,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     ).into());
                 }
             }
+        }
+        if !gone_source.is_empty() {
+            source_incoming.retain(|window| !gone_source.contains(window));
         }
         if !self.wait_for_reveal(&source_incoming, &outputs, cancelled) {
             let pending: Vec<_> = restored_source

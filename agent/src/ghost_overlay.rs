@@ -35,8 +35,7 @@ use spaceman::{
     macos::GHOST_OVERLAY_LEVEL,
 };
 
-#[allow(unused_imports)]
-pub use card::{app_icon_el, ghost_display_el, ghost_slot_el};
+use card::ghost_display_el;
 pub use look::{ENTER, EXIT, HUE, Palette, RADIUS, REST_SCALE, TRAVEL};
 pub(crate) use stage::{GhostPreview, multi_scene, single_scene, stage};
 
@@ -54,18 +53,13 @@ pub enum GhostStatus {
     Launching,
     /// Single-app workspace `launch` slot (`[[workspaces]] launch = "<bundle_id>"`).
     LaunchingWorkspace,
-    /// Relaunch / arrangement slot waiting for the app's initial window.
-    #[allow(dead_code)]
-    Waiting,
 }
 
 impl GhostStatus {
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Launching | Self::LaunchingWorkspace => "Launching…",
-            Self::Waiting => "Waiting for window…",
-        }
+        let (Self::Launching | Self::LaunchingWorkspace) = self;
+        "Launching…"
     }
 
     pub(super) const fn is_hero_launch(self) -> bool {

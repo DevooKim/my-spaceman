@@ -36,7 +36,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// all against one window-server read and retire the confirmed records in
     /// one persist. Unconfirmed windows keep their records for the reveal wait.
     /// `done` lists every window whose restore was attempted, except those in
-    /// `unreachable`: a parked window Accessibility reports gone while the
+    /// `gone` or `unreachable`: a parked window Accessibility reports gone while the
     /// window server still lists it keeps its recovery frame (#328) and is not
     /// a reason to stop (#844). A float then no longer blocks its workspace and
     /// restores once it is reachable; a tile still fails the switch's layout.
@@ -71,11 +71,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 batch.unreachable.push(window.clone());
                 continue;
             }
-            batch.done.push(window.clone());
             match outcome {
-                macos::ApplyOutcome::Applied => {}
+                macos::ApplyOutcome::Applied => batch.done.push(window.clone()),
                 macos::ApplyOutcome::Gone => batch.gone.push(window.clone()),
                 outcome => {
+                    batch.done.push(window.clone());
                     batch.stopped = Some(BatchStop::Window(window.clone(), outcome));
                     break;
                 }

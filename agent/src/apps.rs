@@ -165,13 +165,6 @@ impl Catalog {
         }
         (icons, names)
     }
-
-    pub fn insert(&mut self, bundle_id: &str, app: App) {
-        if let Ok(mut guard) = self.shared.0.lock() {
-            guard.insert(bundle_id.to_owned(), app.clone());
-        }
-        self.apps.insert(bundle_id.to_owned(), app);
-    }
 }
 
 /// A running app with a Dock icon.

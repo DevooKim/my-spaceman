@@ -17,6 +17,7 @@ impl Ui {
         self.hud_preview = None;
         self.overlay_preview = None;
         self.switcher_preview = None;
+        self.ghost_preview = None;
         let pane = match target.pane {
             Some(deep_pane) => {
                 let pane = Pane::from_deep_link(deep_pane);

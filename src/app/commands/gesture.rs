@@ -325,6 +325,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let layout = self.layout_workspace(workspace, output, cancelled);
             return Ok(self.status(prev_failed + layout.failed, &outputs));
         }
+        let had_resize_preview = self.gesture.as_ref().is_some_and(|gesture| {
+            gesture.workspace == workspace && matches!(gesture.kind, OverlayKind::Resize)
+        });
         let prev_failed =
             self.take_and_restore_superseded_gesture(Some(workspace), preview, &outputs, cancelled);
         if preview {
@@ -354,10 +357,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &settings,
             &self.minimum_sizes,
         );
-        let failed = if changed {
-            self.space_transition
-                .departed_layouts
-                .forget_active_return(workspace);
+        let failed = if changed || had_resize_preview {
+            if changed {
+                self.space_transition
+                    .departed_layouts
+                    .forget_active_return(workspace);
+            }
             self.layout_workspace_during_drag(workspace, output, Some(&window), cancelled)
                 .failed
         } else {

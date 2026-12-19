@@ -203,7 +203,7 @@ impl Wiring {
             .cursor(Cursor::Pointer)
             .press(look::white(0.08))
             .press_scale(look::PRESS_SCALE)
-            .on_press_tx(move |state: &mut OverlayState, _| state.send(command.clone()))
+            .on_press(move |state: &mut OverlayState| state.send(command.clone()))
             .on_hover_change(move |state: &mut OverlayState, inside, tx| {
                 state.hover.control(&window, control, inside);
                 tx.color_motion(look::HOVER);

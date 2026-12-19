@@ -463,7 +463,7 @@ pub(super) fn wire_press(
         .on_hover_change(move |overlay: &mut SwitcherOverlay, inside, _| {
             overlay.on_hover(selection, inside);
         })
-        .on_press_tx(move |overlay: &mut SwitcherOverlay, _| {
+        .on_press(move |overlay: &mut SwitcherOverlay| {
             overlay.on_click(selection);
         })
 }

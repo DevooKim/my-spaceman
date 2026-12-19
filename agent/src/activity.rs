@@ -379,6 +379,7 @@ impl ActivityPane {
                 self.lines.clear();
                 self.skipped = 0;
                 self.live_offset = 0;
+                self.report = DoctorReport::from_lines(&[], now_ms, 0);
             }
         }
     }

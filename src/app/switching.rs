@@ -192,7 +192,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.forget_window(workspace, window);
         }
         let restored = reveal.done;
-        incoming.retain(|window| !reveal.unreachable.contains(window));
+        incoming
+            .retain(|window| !reveal.unreachable.contains(window) && !reveal.gone.contains(window));
         match reveal.stopped {
             None => {}
             Some(BatchStop::Cancelled) => {

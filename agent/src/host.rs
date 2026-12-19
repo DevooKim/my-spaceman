@@ -1,5 +1,5 @@
 //! Single-process macOS Rune host: runs Rune's AppKit event loop on the main
-//! thread alongside the native status item, updater, winit termination gate,
+//! thread alongside the native status item, updater, AppKit termination gate,
 //! a zero-polling `CFRunLoopSource` fast-path wake for global hotkeys, and a
 //! 25 ms `NSTimer` periodic pump in `NSRunLoopCommonModes`.
 

@@ -182,10 +182,18 @@ impl SettingsDoc {
 
     /// The spacing the file asks for, every unset key at its fallback.
     pub(crate) fn effective_spacing(&self) -> Spacing {
-        let mut doc = self.clone();
         let mut spacing = Spacing::NONE;
         for key in SpacingKey::ALL {
-            let value = match *doc.spacing_slot(key) {
+            let raw = match key {
+                SpacingKey::Inner => self.gaps.inner,
+                SpacingKey::Top => self.gaps.top,
+                SpacingKey::Bottom => self.gaps.bottom,
+                SpacingKey::Left => self.gaps.left,
+                SpacingKey::Right => self.gaps.right,
+                SpacingKey::SingleWindowMaxWidth => self.single_window_max_width,
+                SpacingKey::SingleWindowMaxHeight => self.single_window_max_height,
+            };
+            let value = match raw {
                 Some(value) => i32::try_from(value).unwrap_or(0),
                 None => key.fallback(self.outer()),
             };

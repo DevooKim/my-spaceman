@@ -70,7 +70,7 @@ pub(super) fn retain_root(
     }
 }
 
-pub(super) fn retain_node(
+fn retain_node(
     node: Node,
     retained: &HashSet<SlotId>,
     frame: Rect,
@@ -119,7 +119,7 @@ pub(super) fn retain_node(
     }
 }
 
-pub(super) fn retain_children(
+fn retain_children(
     children: Vec<Child>,
     retained: &HashSet<SlotId>,
     frame: Rect,
@@ -144,7 +144,7 @@ pub(super) fn retain_children(
         .collect()
 }
 
-pub(super) fn reorient_children(children: &mut [Child], frame: Rect, axis: Axis) {
+fn reorient_children(children: &mut [Child], frame: Rect, axis: Axis) {
     let child_frames = partition_children(frame, axis, children);
     for (child, child_frame) in children.iter_mut().zip(child_frames) {
         reorient_dwindle(&mut child.node, child_frame);
@@ -169,7 +169,7 @@ pub(super) fn reorient_dwindle(node: &mut Node, frame: Rect) {
     reorient_children(children, frame, *axis);
 }
 
-pub(super) fn collapse(axis: Axis, auto_axis: bool, mut children: Vec<Child>) -> Option<Node> {
+fn collapse(axis: Axis, auto_axis: bool, mut children: Vec<Child>) -> Option<Node> {
     match children.len() {
         0 => None,
         1 => Some(children.remove(0).node),

@@ -14,7 +14,7 @@ pub(in crate::app) struct DepartingDialog {
     pub(super) min_staying_dist: Option<i64>,
 }
 
-fn squared_center_dist(a: crate::Rect, b: crate::Rect) -> i64 {
+pub(super) fn squared_center_dist(a: crate::Rect, b: crate::Rect) -> i64 {
     let dx = i64::from(a.x) + i64::from(a.width) / 2 - (i64::from(b.x) + i64::from(b.width) / 2);
     let dy = i64::from(a.y) + i64::from(a.height) / 2 - (i64::from(b.y) + i64::from(b.height) / 2);
     dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))

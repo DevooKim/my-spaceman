@@ -79,11 +79,9 @@ fi
 
 # Only the Release workflow builds unsigned, and only its builds update themselves from
 # anoma.ly/release (src/updater.rs); every other build is a source build that never checks.
-if [ -n "$unsigned" ]; then
+if [ -n "$unsigned" ] && [ -n "$release_channel" ]; then
   export SPACEMAN_RELEASE_BUILD=1
-  if [ -n "$release_channel" ]; then
-    export SPACEMAN_RELEASE_CHANNEL="$release_channel" SPACEMAN_RELEASE_VERSION="$release_version"
-  fi
+  export SPACEMAN_RELEASE_CHANNEL="$release_channel" SPACEMAN_RELEASE_VERSION="$release_version"
 else
   unset SPACEMAN_RELEASE_BUILD SPACEMAN_RELEASE_CHANNEL SPACEMAN_RELEASE_VERSION
 fi

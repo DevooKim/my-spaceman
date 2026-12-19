@@ -176,7 +176,7 @@ fn screen(
             .on_hover_change(move |overlay: &mut super::HudOverlay, inside, _| {
                 overlay.set_hovered_workspace(workspace, inside);
             })
-            .on_press_tx(move |overlay: &mut super::HudOverlay, tx: &mut Tx| {
+            .on_press(move |overlay: &mut super::HudOverlay, tx: &mut Tx| {
                 overlay.switch_workspace(workspace, tx);
             });
     }

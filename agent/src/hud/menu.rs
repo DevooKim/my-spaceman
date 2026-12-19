@@ -169,7 +169,7 @@ pub fn resolve_app_menu_pick(
 
 /// Ensures right-clicks (and Control+clicks) on any HUD overlay panel reach `HudOverlay`.
 ///
-/// Rune's macOS overlay host forwards left clicks through winit but drops `MouseButton::Right`.
+/// Rune's macOS overlay host forwards left clicks but drops `MouseButton::Right`.
 /// Installing a process-local AppKit monitor scoped strictly to our HUD panels' window numbers
 /// keeps normal windows (like Settings) untouched while opening the native `NSMenu` right at the
 /// pointer without activating Spaceman.

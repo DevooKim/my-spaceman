@@ -115,7 +115,7 @@ fn nav_slot(p: Paint, pane: Pane, on: bool) -> El {
                 ui.switch_pane(pane, tx);
             }
         })
-        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
         .child(nav_item(p, pane, on))
 }
 
@@ -131,7 +131,7 @@ fn nav_item(p: Paint, pane: Pane, on: bool) -> El {
         .center_y()
         .radius(p.k.radius.sm)
         .press(c.pressed)
-        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.switch_pane(pane, tx))
         .child(
             el().key("hover")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

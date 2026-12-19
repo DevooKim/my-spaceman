@@ -53,9 +53,7 @@ impl MainThreadAgent {
     }
 
     pub(super) fn is_shortcuts_not_applied_error(&self) -> bool {
-        self.last_error
-            .as_deref()
-            .is_some_and(|error| error.starts_with(NOT_APPLIED))
+        super::status_text::is_shortcuts_not_applied_error(self.last_error.as_deref())
     }
 
     pub(super) fn shortcuts_not_applied(&mut self, error: &str) {

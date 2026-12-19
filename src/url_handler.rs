@@ -1,4 +1,4 @@
-//! Main-thread AppKit `application:openURLs:` handler attached to winit's
+//! Main-thread AppKit `application:openURLs:` handler attached to Rune's
 //! `NSApplicationDelegate`, complementing Rune's `kAEGetURL` handler.
 //!
 //! Incoming `spaceman://` URLs are strictly validated by [`crate::deep_link::parse_url`]
@@ -29,7 +29,7 @@ thread_local! {
 pub(crate) fn install(actions: Sender<Action>) -> Result<(), String> {
     let marker = MainThreadMarker::new().ok_or("URL handler requires the main thread")?;
     let app = NSApplication::sharedApplication(marker);
-    // SAFETY: `delegate` returns AppKit's unretained pointer to winit's installed delegate.
+    // SAFETY: `delegate` returns AppKit's unretained pointer to the host's installed delegate.
     let delegate: *mut AnyObject = unsafe { msg_send![&app, delegate] };
     // SAFETY: Checked for null; the event loop owns the delegate on the main thread.
     let delegate = unsafe { delegate.as_ref() }.ok_or("application delegate is unavailable")?;
@@ -69,7 +69,7 @@ pub(crate) fn install(actions: Sender<Action>) -> Result<(), String> {
             return Err("could not install application URL handler".into());
         }
         HOOKED.with(|slot| slot.set(class));
-        // Refresh AppKit's optional-selector cache, retaining the exact winit delegate.
+        // Refresh AppKit's optional-selector cache, retaining the exact host delegate.
         // SAFETY: Re-assigns the currently installed delegate on the main thread.
         unsafe {
             let _: () = msg_send![&app, setDelegate: delegate];

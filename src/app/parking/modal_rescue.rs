@@ -496,8 +496,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         modal_frame: crate::Rect,
         server_snapshot: Option<&HashMap<u32, crate::Rect>>,
     ) -> Option<WorkspaceId> {
-        let modal_cx = i64::from(modal_frame.x) + i64::from(modal_frame.width) / 2;
-        let modal_cy = i64::from(modal_frame.y) + i64::from(modal_frame.height) / 2;
         self.parked
             .keys()
             .filter(|parked| &parked.app == app && !self.stays_on_screen(parked))
@@ -512,9 +510,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     Some(frames) => frames.get(&parked.window_id).copied()?,
                     None => self.parked.get(parked).copied()?,
                 };
-                let dx = i64::from(parked_frame.x) + i64::from(parked_frame.width) / 2 - modal_cx;
-                let dy = i64::from(parked_frame.y) + i64::from(parked_frame.height) / 2 - modal_cy;
-                let dist = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                let dist = departing::squared_center_dist(parked_frame, modal_frame);
                 Some((dist, ws.canonical(), ws, parked.window_id))
             })
             .min()

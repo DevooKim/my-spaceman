@@ -6,7 +6,7 @@
 //! Workspace HUD, Window Overlay, and Desk Switcher; skipped by Focus follows mouse):
 //! - A crisp rounded focus ring over the active window on its display (`Spaceman Focus Border`).
 //! - A subtle dark veil over each inactive display when multiple displays are connected
-//!   (`Spaceman Focus Dim 1..4`).
+//!   (`Spaceman Focus Dim 1..8`).
 
 use std::{
     collections::HashMap,

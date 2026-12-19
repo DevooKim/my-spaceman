@@ -35,7 +35,6 @@ pub(in crate::app) fn apply_cross_display_drop(
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_cross_display_drop(
         &self,
         window: &crate::PhysicalWindowId,

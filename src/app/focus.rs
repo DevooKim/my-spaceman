@@ -465,11 +465,11 @@ impl FocusTracker {
         if focused.is_some() && self.explains(now, focused) {
             return true;
         }
-        let guard = self.guard().cloned().unwrap_or_default();
+        let guard = self.guard();
         if focused_is_frontmost {
-            focused == guard.window.as_ref()
+            focused == guard.and_then(|g| g.window.as_ref())
         } else if let Some(frontmost) = frontmost {
-            guard.app.as_ref() == Some(frontmost)
+            guard.and_then(|g| g.app.as_ref()) == Some(frontmost)
         } else {
             true
         }
@@ -524,6 +524,12 @@ impl FocusTracker {
                     modal_rescue_pending: true,
                     ..
                 },
+                ..
+            } | FocusPhase::InFlight {
+                departure: Some(DepartureGuard {
+                    modal_rescue_pending: true,
+                    ..
+                }),
                 ..
             }
         )

@@ -189,23 +189,7 @@ impl HudFlow {
             self.hovered = false;
             return false;
         }
-        let was_active = self.is_held();
-        self.hovered = hovered;
-        let resurrected = if hovered && matches!(self.stage, Stage::Leaving { .. }) {
-            self.stage = Stage::Shown {
-                hide_at_ms: now_ms.saturating_add(HOLD_MS),
-            };
-            true
-        } else {
-            false
-        };
-        if !hovered
-            && !self.is_held()
-            && let Stage::Shown { hide_at_ms } = &mut self.stage
-        {
-            *hide_at_ms = (*hide_at_ms).max(now_ms.saturating_add(RESUME_HOLD_MS));
-        }
-        resurrected || was_active != self.is_held()
+        self.update_hold(now_ms, |flow| flow.hovered = hovered, hovered)
     }
 
     /// Tracks an open per-app context menu so the capsule stays visible while the menu tracks
@@ -215,9 +199,13 @@ impl HudFlow {
             self.menu_open = false;
             return false;
         }
+        self.update_hold(now_ms, |flow| flow.menu_open = open, open)
+    }
+
+    fn update_hold(&mut self, now_ms: u64, set: impl FnOnce(&mut Self), active: bool) -> bool {
         let was_active = self.is_held();
-        self.menu_open = open;
-        let resurrected = if open && matches!(self.stage, Stage::Leaving { .. }) {
+        set(self);
+        let resurrected = if active && matches!(self.stage, Stage::Leaving { .. }) {
             self.stage = Stage::Shown {
                 hide_at_ms: now_ms.saturating_add(HOLD_MS),
             };
@@ -225,7 +213,7 @@ impl HudFlow {
         } else {
             false
         };
-        if !open
+        if !active
             && !self.is_held()
             && let Stage::Shown { hide_at_ms } = &mut self.stage
         {

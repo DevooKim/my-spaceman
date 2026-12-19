@@ -26,8 +26,8 @@ use std::{
 };
 
 use rune::{
-    Align, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions,
-    OverlaySpec, ScreenEdge, Tx, row,
+    Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
+    ScreenEdge, Tx, row,
 };
 use spaceman::{
     WorkspaceId,
@@ -341,25 +341,18 @@ pub fn install<S: 'static>(
     let panels: Vec<Panel> = HUD_PANEL_NAMES
         .iter()
         .map(|&name| {
-            let spec = OverlaySpec {
-                name,
-                size: OVERLAY_SIZE,
-                edge: panel_edge(position),
-                margin: OVERLAY_MARGIN,
-                align: Align::Center,
-                inset: 0.0,
-                interactive: false,
-                view: overlay_view,
-            }
-            .options(OverlayOptions {
-                input: OverlayInput::Regions,
-                keys: KeyPolicy::None,
-                prewarm: false,
-                ..Default::default()
-            })
-            // Showing must not settle the view: the capsule enters from the pose it left in.
-            .animate_reveal()
-            .poll(overlay_poll);
+            let spec = OverlaySpec::new(name, OVERLAY_SIZE, overlay_view)
+                .edge(panel_edge(position))
+                .margin(OVERLAY_MARGIN)
+                .options(OverlayOptions {
+                    input: OverlayInput::Regions,
+                    keys: KeyPolicy::None,
+                    prewarm: false,
+                    ..Default::default()
+                })
+                // Showing must not settle the view: the capsule enters from the pose it left in.
+                .animate_reveal()
+                .poll(overlay_poll);
             let handle = app.overlay(
                 spec,
                 HudOverlay::new(enabled, style, position, Arc::clone(&sink)),
