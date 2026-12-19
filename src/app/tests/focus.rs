@@ -238,10 +238,12 @@ fn selecting_a_desktop_item_does_not_follow_a_parked_finder_window() {
             window_id: 30,
         };
         let target = WorkspaceId::new(2).unwrap();
+        // Staying put runs the rest of the cycle, which observes the screen.
         let mut backend = FakeBackend {
             focused: None,
             frontmost: Some(finder.app.clone()),
             focus_on_desktop: on_desktop,
+            observation: Some(observation(&current, frame(50))),
             ..FakeBackend::default()
         };
         backend.frames.insert(current.clone(), frame(50));
