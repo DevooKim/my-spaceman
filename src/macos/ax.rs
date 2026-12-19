@@ -642,6 +642,23 @@ pub(super) fn is_non_standard_window_element(element: &AXUIElement) -> bool {
     should_ignore_missing_window_id(role.as_deref(), subrole.as_deref())
 }
 
+/// Whether an Accessibility role/subrole pair names Finder's desktop (`AXDesktop`).
+pub(super) fn is_desktop_role(role: Option<&str>, subrole: Option<&str>) -> bool {
+    role == Some("AXDesktop") || subrole == Some("AXDesktop")
+}
+
+/// Whether `element` is Finder's desktop: selecting a desktop item makes it Finder's
+/// `AXFocusedWindow`, which has no `CGWindowID` (#991).
+pub(super) fn is_desktop_element(element: &AXUIElement) -> bool {
+    let role = attribute::<CFString>(element, "AXRole")
+        .ok()
+        .map(|value| value.to_string());
+    let subrole = attribute::<CFString>(element, "AXSubrole")
+        .ok()
+        .map(|value| value.to_string());
+    is_desktop_role(role.as_deref(), subrole.as_deref())
+}
+
 pub(super) fn is_settable(element: &AXUIElement, name: &'static str) -> Result<bool, AXError> {
     let attribute = CFString::from_static_str(name);
     let mut settable = 0;

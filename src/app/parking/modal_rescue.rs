@@ -139,6 +139,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             focused
                 .filter(|focused| !self.stays_on_screen(focused))
                 .and_then(|focused| self.workspaces.workspace_of_any(focused))
+        } else if focused.is_none() && self.backend.frontmost_focus_is_desktop() {
+            // Selecting a desktop item activates Finder without any of its
+            // windows: stay put rather than follow a parked Finder window (#991).
+            None
         } else {
             // Only windows the window server still lists count: an app whose
             // windows all just closed has nothing on a hidden workspace to

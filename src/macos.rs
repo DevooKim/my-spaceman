@@ -292,6 +292,18 @@ pub fn focused_window() -> Option<PhysicalWindowId> {
     physical_window_id(&id, &focused)
 }
 
+/// Whether the frontmost app's focused element is Finder's desktop, which has no
+/// window ID: a click on a desktop item focuses it (#991).
+#[must_use]
+pub fn frontmost_focus_is_desktop() -> bool {
+    let Some(id) = frontmost_application() else {
+        return false;
+    };
+    let element = application_element(id.pid);
+    attribute::<AXUIElement>(&element, "AXFocusedWindow")
+        .is_ok_and(|focused| ax::is_desktop_element(&focused))
+}
+
 #[must_use]
 pub fn frontmost_application() -> Option<AppInstanceId> {
     autoreleasepool(|_| {

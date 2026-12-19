@@ -223,6 +223,50 @@ fn following_focus_to_a_hidden_workspace_keeps_the_window_that_took_it() {
 }
 
 #[test]
+fn selecting_a_desktop_item_does_not_follow_a_parked_finder_window() {
+    // #991: a click on a desktop item activates Finder, whose focused element
+    // is then the desktop (no window). Its parked browser window on another
+    // workspace must not pull that workspace back; Finder activated any other
+    // way with no focused window still follows it.
+    for on_desktop in [true, false] {
+        let current = window(10);
+        let finder = crate::PhysicalWindowId {
+            app: AppInstanceId {
+                pid: 3,
+                launched_at: 1,
+            },
+            window_id: 30,
+        };
+        let target = WorkspaceId::new(2).unwrap();
+        let mut backend = FakeBackend {
+            focused: None,
+            frontmost: Some(finder.app.clone()),
+            focus_on_desktop: on_desktop,
+            ..FakeBackend::default()
+        };
+        backend.frames.insert(current.clone(), frame(50));
+        backend
+            .frames
+            .insert(finder.clone(), main_parked_frame(frame(500)));
+        let mut runtime = runtime_with_parked(backend, [(finder.clone(), frame(500))]);
+        bind(&mut runtime, WorkspaceId::ONE, &current);
+        bind(&mut runtime, target, &finder);
+
+        runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+
+        let expected = if on_desktop { WorkspaceId::ONE } else { target };
+        assert_eq!(
+            runtime.workspaces.active_for(&DisplaySelector::Main),
+            Some(expected),
+            "on desktop {on_desktop}"
+        );
+        if on_desktop {
+            assert!(runtime.parked.contains_key(&finder));
+        }
+    }
+}
+
+#[test]
 fn a_follow_cancelled_by_the_activation_it_answers_follows_on_the_next_cycle() {
     // Accessibility reports the clicked notification's window before AppKit's
     // activation notice reaches the main thread, which then cancels the cycle

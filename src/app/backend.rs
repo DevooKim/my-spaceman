@@ -154,6 +154,11 @@ pub(super) trait WorkspaceBackend {
     }
     fn focused_window(&mut self) -> Option<crate::PhysicalWindowId>;
     fn frontmost_application(&mut self) -> Option<AppInstanceId>;
+    /// Whether the frontmost app's focus is Finder's desktop (a desktop item
+    /// selected), which no window stands for (#991).
+    fn frontmost_focus_is_desktop(&mut self) -> bool {
+        false
+    }
     /// Recent user input timing, for focus-follow logs and to tell a late app
     /// handoff from the user's own focus change (#737).
     fn recent_input(&mut self) -> Option<macos::RecentInput> {
@@ -420,6 +425,10 @@ impl WorkspaceBackend for MacWorkspaceBackend {
 
     fn frontmost_application(&mut self) -> Option<AppInstanceId> {
         macos::frontmost_application()
+    }
+
+    fn frontmost_focus_is_desktop(&mut self) -> bool {
+        macos::frontmost_focus_is_desktop()
     }
 
     fn recent_input(&mut self) -> Option<macos::RecentInput> {

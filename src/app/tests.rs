@@ -130,6 +130,8 @@ struct FakeBackend {
     frozen_server_frames: bool,
     focused: Option<crate::PhysicalWindowId>,
     frontmost: Option<AppInstanceId>,
+    /// The frontmost app's focus is Finder's desktop (a desktop item selected).
+    focus_on_desktop: bool,
     observation: Option<crate::NativeObservation>,
     persisted: HashMap<crate::PhysicalWindowId, crate::Rect>,
     calls: Vec<BackendCall>,
@@ -579,6 +581,10 @@ impl WorkspaceBackend for FakeBackend {
 
     fn frontmost_application(&mut self) -> Option<AppInstanceId> {
         self.frontmost.clone()
+    }
+
+    fn frontmost_focus_is_desktop(&mut self) -> bool {
+        self.focus_on_desktop
     }
 
     fn recent_input(&mut self) -> Option<macos::RecentInput> {

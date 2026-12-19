@@ -7,7 +7,8 @@ use super::{
     apply::{group_placements_by_app, position_matches},
     ax::{
         EXPOSE_DOCK_LAYER, EXPOSE_SHIELD_LAYER, StackedWindow, WindowServerWindow, hover_target,
-        is_expose_overlay_surface, should_ignore_missing_window_id, windows_reaching_point,
+        is_desktop_role, is_expose_overlay_surface, should_ignore_missing_window_id,
+        windows_reaching_point,
     },
     classify::{
         DialogHint, TitleBar, TitleButton, WindowSubrole, is_chromium_popup, is_dialog,
@@ -788,6 +789,15 @@ fn missing_window_id_skips_non_standard_elements_like_finders_desktop() {
     ));
     assert!(!should_ignore_missing_window_id(Some("AXWindow"), None));
     assert!(!should_ignore_missing_window_id(None, None));
+}
+
+#[test]
+fn finders_desktop_is_recognized_as_the_desktop() {
+    // #991: selecting a desktop item makes this Finder's focused element.
+    assert!(is_desktop_role(Some("AXScrollArea"), Some("AXDesktop")));
+    assert!(!is_desktop_role(Some("AXWindow"), Some("AXStandardWindow")));
+    assert!(!is_desktop_role(Some("AXScrollArea"), None));
+    assert!(!is_desktop_role(None, None));
 }
 
 #[test]
