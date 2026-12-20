@@ -1,5 +1,5 @@
 pub(crate) fn version() -> String {
-    format!("spaceman {}", spaceman::build_version())
+    format!("my-spaceman {}", spaceman::fork::display_version())
 }
 
 pub(crate) fn is_help_flag(arg: &str) -> bool {
@@ -45,8 +45,9 @@ pub(crate) fn root_usage(executable: &str) -> String {
 pub(crate) fn root(executable: &str) -> String {
     let mut sections = vec![
         format!(
-            "Spaceman {} — macOS tiling window manager",
-            spaceman::build_version()
+            "{} {} — macOS tiling window manager",
+            spaceman::fork::NAME,
+            spaceman::fork::display_version()
         ),
         String::new(),
         format!("Usage: {executable} <command> [args...]"),

@@ -57,7 +57,7 @@ paths_overlap() {
 [ -n "$source_bundle" ] || source_bundle=$("$root/scripts/build-app.sh" | tail -n 1)
 [ -d "$source_bundle/Contents" ] || { echo "no Spaceman.app at $source_bundle" >&2; exit 1; }
 install_root="/Applications"
-installed_bundle="$install_root/Spaceman.app"
+installed_bundle="$install_root/My Spaceman.app"
 legacy_bundle="$install_root/Pane.app"
 cli_root="$HOME/.local/bin"
 was_automatic=false
@@ -241,8 +241,8 @@ if pgrep -x spaceman-agent >/dev/null 2>&1; then
   ) </dev/null >/dev/null 2>&1 &
   exit 1
 fi
-staged_bundle="$install_root/.Spaceman.app.new.$$"
-backup_bundle="$install_root/.Spaceman.app.old.$$"
+staged_bundle="$install_root/.My Spaceman.app.new.$$"
+backup_bundle="$install_root/.My Spaceman.app.old.$$"
 rollback_and_exit() {
   if [ ! -d "$installed_bundle" ] && [ -d "$backup_bundle" ]; then
     mv "$backup_bundle" "$installed_bundle" || true

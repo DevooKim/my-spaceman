@@ -231,6 +231,10 @@ fn launch_links() -> Vec<spaceman::deep_link::DeepLink> {
 }
 
 pub fn run() -> Result<(), String> {
+    if crate::upstream_guard::upstream_running() {
+        crate::upstream_guard::alert_upstream_running();
+        return Ok(());
+    }
     let links = launch_links();
     let (prepared, bridge) = match spaceman::app::prepare() {
         Ok(ready) => ready,

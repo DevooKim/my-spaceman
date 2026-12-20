@@ -65,8 +65,15 @@ signing identities are installed.
 Without a Developer ID identity, `SPACEMAN_CODESIGN_IDENTITY=- ./scripts/install-app.sh` signs ad hoc
 for your own Mac (any other identity, such as a self-signed certificate, also signs locally). An ad hoc
 signature changes on every build, so macOS may ask you to grant Accessibility again after reinstalling;
-a self-signed certificate keeps the grant across builds. Without full Xcode, the build reuses the
-precompiled icon in `app/AppIcon.prebuilt`.
+a self-signed certificate keeps the grant across builds.
+
+### My Spaceman (this fork)
+
+This repository builds **My Spaceman**, a personal fork: `/Applications/My Spaceman.app`, bundle ID
+`io.devookim.MySpaceman`, an orange icon with a `MY` badge, and its own version in `fork/VERSION`
+alongside upstream's (`spaceman --version` prints `my-spaceman 0.1.0 (spaceman 0.3.11)`). It shares
+upstream's state and config paths, and quits with an alert at launch while upstream Spaceman is
+running. See `fork/README.md`.
 
 ## Quickstart
 

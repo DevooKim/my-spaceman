@@ -2,6 +2,16 @@
 
 This file is the engineering contract for Spaceman. `README.md` and `docs/` describe current user behavior.
 
+## My Spaceman Fork
+
+- This repository is My Spaceman, a personal fork; see [fork/README.md](fork/README.md). Upstream does not take PRs.
+- Keep fork changes small and marked so `git merge upstream/dev` stays easy: identity in `src/fork.rs` and
+  `scripts/build-app.sh`, never in `app/Info.plist` or Cargo versions.
+- Bump `fork/VERSION` and add a `fork/CHANGELOG.md` entry in every PR that changes behavior; upstream's version
+  changes only through upstream merges.
+- Upstream-only workflow below (Developer ID releases, `changelog/`, the `dev` updater LaunchAgent, Homebrew) does
+  not apply to this fork.
+
 ## Working Here
 
 - Agents merge their own Spaceman PRs and redeploy without asking.
