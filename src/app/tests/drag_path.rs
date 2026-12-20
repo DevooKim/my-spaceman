@@ -90,7 +90,7 @@ fn drag_tracked(
 }
 
 fn layout(rt: &WorkspaceRuntime<FakeBackend>) -> Vec<(u32, i32, i32, i32, i32)> {
-    let settings = rt.layout_settings(displays().main().frame);
+    let settings = rt.layout_settings(WorkspaceId::ONE, displays().main().frame);
     rt.workspaces
         .engine(WorkspaceId::ONE)
         .placements(&settings)
@@ -313,7 +313,7 @@ fn full_left_and_right_edge_bands_dock_either_row_into_columns() {
 #[test]
 fn edge_band_with_three_tiles_keeps_remaining_nesting_and_relative_weights() {
     let mut rt = one_beside_two();
-    let settings = rt.layout_settings(displays().main().frame);
+    let settings = rt.layout_settings(WorkspaceId::ONE, displays().main().frame);
     // Give 20 and 30 unequal vertical weights (305 vs 1105 -> ~22% vs 78%) before docking 10
     // on the right edge, and also test docking 30 on the left edge.
     assert!(rt.workspaces.engine_mut(WorkspaceId::ONE).resize_window(
@@ -360,7 +360,7 @@ fn edge_band_with_three_tiles_keeps_remaining_nesting_and_relative_weights() {
 #[test]
 fn existing_left_or_right_column_dropped_in_its_own_edge_band_becomes_half_width() {
     let mut rt = setup(&[10, 20]);
-    let settings = rt.layout_settings(displays().main().frame);
+    let settings = rt.layout_settings(WorkspaceId::ONE, displays().main().frame);
     // Resize 10 narrow (700px) and 20 wide (1860px).
     assert!(rt.workspaces.engine_mut(WorkspaceId::ONE).resize_window(
         &window(10),
@@ -505,7 +505,7 @@ outer = 24
     .unwrap();
     let mut rt = stacked_with_config(config.clone());
     let output = displays().main().frame;
-    let usable = rt.layout_settings(output).usable();
+    let usable = rt.layout_settings(WorkspaceId::ONE, output).usable();
     let (left_band, right_band) = display_edge_bands(output, usable);
     assert_eq!(left_band.x, output.x);
     assert_eq!(left_band.width, 24 + DISPLAY_EDGE_DROP_BAND);

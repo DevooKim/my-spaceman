@@ -294,7 +294,7 @@ fn full_width_minimum_with_inner_gap_caps_at_usable_width() {
     let mut rt = runtime_with_config(backend, config);
     bind(&mut rt, WorkspaceId::ONE, &w);
     rt.layout_workspace(WorkspaceId::ONE, output, &AtomicBool::new(false));
-    let usable = rt.layout_settings(output).usable();
+    let usable = rt.layout_settings(WorkspaceId::ONE, output).usable();
     assert!(
         rt.minimum_sizes
             .get(&w)

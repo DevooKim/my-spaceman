@@ -9,6 +9,7 @@ mod labs;
 mod launch;
 mod paths;
 pub mod toml_comments;
+mod workspace_settings;
 mod write;
 pub use choices::{
     HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows, UpdateChannel,
@@ -29,6 +30,7 @@ pub use paths::{
     clear_paused_after_skip_at, config_path, load_path, managed_display_env, modified, now,
     paused_after_skip, paused_after_skip_at, record_paused_after_skip, record_paused_after_skip_at,
 };
+pub use workspace_settings::{RawWorkspaceSettings, WorkspaceSettings};
 pub use write::{
     ConfigLock, lock_config, resolve_write_target, save_workspace_monitor_at, write_config_atomic,
 };
@@ -91,6 +93,7 @@ pub struct Config {
     workspace_order: Vec<WorkspaceId>,
     shortcuts: Shortcuts,
     float_sizing: FloatSizing,
+    workspace_settings: WorkspaceSettings,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,6 +143,8 @@ struct RawConfig {
     shortcuts: RawShortcuts,
     #[serde(default)]
     float_sizes: Vec<RawFloatSize>,
+    #[serde(default)]
+    workspace_settings: Vec<RawWorkspaceSettings>,
 }
 
 #[derive(Deserialize)]
@@ -459,6 +464,7 @@ impl Config {
             workspace_order: raw.settings.workspace_order,
             shortcuts,
             float_sizing,
+            workspace_settings: WorkspaceSettings::parse(raw.workspace_settings)?,
         })
     }
 
@@ -499,6 +505,20 @@ impl Config {
     #[must_use]
     pub const fn layout(&self) -> LayoutMode {
         self.settings.layout
+    }
+
+    /// `workspace`'s layout: its `[[workspace_settings]]` entry, else `settings.layout`.
+    #[must_use]
+    pub fn layout_for(&self, workspace: WorkspaceId) -> LayoutMode {
+        self.workspace_settings
+            .layout(workspace, self.settings.layout)
+    }
+
+    /// `workspace`'s spacing: `[settings]` with its `[[workspace_settings]]` lone-window size.
+    #[must_use]
+    pub fn spacing_for(&self, workspace: WorkspaceId) -> Spacing {
+        self.workspace_settings
+            .spacing(workspace, self.settings.spacing)
     }
 
     #[must_use]

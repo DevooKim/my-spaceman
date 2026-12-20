@@ -92,7 +92,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
-        let settings = self.layout_settings(output_for(&self.workspaces, workspace, &outputs));
+        let settings =
+            self.layout_settings(workspace, output_for(&self.workspaces, workspace, &outputs));
         let target = self.float_target(&window, settings.usable(), &outputs);
         // Detach from the tiles first so the remaining windows re-fill its
         // space on the very next layout.
@@ -238,12 +239,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.float_frames.insert(window.clone(), frame);
         }
         let output = output_for(&self.workspaces, workspace, outputs);
-        let canvas = self.layout_settings(output).canvas();
+        let canvas = self.layout_settings(workspace, output).canvas();
         let anchor = self.workspaces.engine(workspace).insertion_focus();
         self.workspaces.adopt_tile(
             window.clone(),
             workspace,
-            self.config.layout(),
+            self.config.layout_for(workspace),
             canvas,
             anchor,
         );

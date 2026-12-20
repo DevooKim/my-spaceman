@@ -157,7 +157,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Result<Option<(WorkspaceId, CycleStatus)>, WorkerError> {
         let (window, workspace) = self.focused_active_workspace(outputs, cancelled, false)?;
         self.workspaces.deck(workspace).require_split(verb)?;
-        let settings = self.layout_settings(output_for(&self.workspaces, workspace, outputs));
+        let settings =
+            self.layout_settings(workspace, output_for(&self.workspaces, workspace, outputs));
         let engine = self.workspaces.engine_mut(workspace);
         let mut restored = false;
         if let Some(start) = start {

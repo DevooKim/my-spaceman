@@ -207,7 +207,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         );
         for (window, owner) in floats {
             let canvas = self
-                .layout_settings(output_for(&self.workspaces, owner, &outputs))
+                .layout_settings(owner, output_for(&self.workspaces, owner, &outputs))
                 .canvas();
             self.forget_window_on(owner, &window, canvas);
             self.workspaces

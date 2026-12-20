@@ -83,7 +83,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let output = output_for(&self.workspaces, workspace, &outputs);
         // Parked while its workspace still owns it: the recovery frame is durable before the
         // window leaves the screen, and a crash before ownership changes restores it in place.
-        let canvas = self.layout_settings(output).canvas();
+        let canvas = self.layout_settings(workspace, output).canvas();
         // The Scratchpad drops a float's record, pin included, once it is hidden. A rule pin
         // is judged again on the next observation; only a hand pin needs putting back.
         let pinned_by_hand = pinned && self.workspaces.unpin(&window);
@@ -218,7 +218,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             window: Some(window.clone()),
             frame,
         };
-        let settings = self.layout_settings(target.output);
+        let settings = self.layout_settings(target.workspace, target.output);
         let mut failed = failed_results(&self.backend.apply_managed(
             &[placement],
             &settings,

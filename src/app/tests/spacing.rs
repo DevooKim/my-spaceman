@@ -455,3 +455,72 @@ fn layout_toggles_during_a_held_drag_keep_a_small_gap_change_owed() {
         );
     }
 }
+
+/// My Spaceman: three new windows opened on workspace 1 under `config`, as laid out.
+fn three_opened(config: &str) -> [crate::Rect; 3] {
+    let windows = [
+        (window(10), frame(0)),
+        (window(11), frame(0)),
+        (window(12), frame(0)),
+    ];
+    let backend = FakeBackend {
+        frames: windows.iter().cloned().collect(),
+        focused: Some(window(12)),
+        frontmost: Some(window(12).app),
+        observation: Some(observation_for_windows(
+            "com.example.Test",
+            &window(12),
+            &windows,
+        )),
+        ..FakeBackend::default()
+    };
+    let mut runtime = runtime_with_config(backend, Config::parse(config).unwrap());
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        runtime
+            .workspaces
+            .engine(WorkspaceId::ONE)
+            .bound_windows()
+            .len(),
+        3
+    );
+    windows.map(|(window, _)| runtime.backend.frames[&window])
+}
+
+#[test]
+fn a_workspace_layout_overrides_the_global_layout_only_there() {
+    let columns =
+        three_opened("version = 1\n[[workspace_settings]]\nworkspace = 1\nlayout = 'columns'\n");
+    assert!(
+        columns
+            .iter()
+            .all(|frame| frame.y == 0 && frame.height == 800),
+        "columns: {columns:?}"
+    );
+    let dwindle =
+        three_opened("version = 1\n[[workspace_settings]]\nworkspace = 2\nlayout = 'columns'\n");
+    assert!(
+        dwindle.iter().any(|frame| frame.height < 800),
+        "dwindle splits a tile: {dwindle:?}"
+    );
+}
+
+#[test]
+fn a_workspace_single_window_width_overrides_the_global_one() {
+    let config = "version = 1\n[settings]\nsingle_window_max_width = 640\n\
+                  [[workspace_settings]]\nworkspace = 2\nsingle_window_max_width = 0\n\
+                  [[workspace_settings]]\nworkspace = 3\nsingle_window_max_width = 400\n";
+    let lone = |workspace| {
+        let window = window(10);
+        let mut backend = FakeBackend::default();
+        backend.frames.insert(window.clone(), frame(0));
+        let mut runtime = runtime_with_config(backend, Config::parse(config).unwrap());
+        bind(&mut runtime, workspace, &window);
+        runtime.layout_workspace(workspace, outputs().main().frame, &AtomicBool::new(false));
+        runtime.backend.frames[&window]
+    };
+    assert_eq!(lone(WorkspaceId::ONE).width, 640);
+    assert_eq!(lone(WorkspaceId::TWO).width, 1000);
+    let three = lone(WorkspaceId::THREE);
+    assert_eq!((three.x, three.width), (300, 400));
+}

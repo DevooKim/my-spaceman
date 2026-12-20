@@ -641,7 +641,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Vec<NavigationTile> {
         let mut tiles = Vec::new();
         for resolved in visible {
-            let settings = self.layout_settings(resolved.output);
+            let settings = self.layout_settings(resolved.workspace, resolved.output);
             let mut placements = self
                 .workspaces
                 .engine(resolved.workspace)
@@ -704,7 +704,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         dragged: Option<&crate::PhysicalWindowId>,
         cancelled: &AtomicBool,
     ) -> (LayoutStatus, Vec<macos::ApplyResult>) {
-        let mut settings = self.layout_settings(output);
+        let mut settings = self.layout_settings(workspace, output);
         if dragged.is_none() && self.exact_spacing_workspaces.contains(&workspace) {
             settings.frame_tolerance = 0;
         }
@@ -777,8 +777,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window: &crate::PhysicalWindowId,
         canvas: crate::Rect,
     ) {
-        self.workspaces
-            .forget_window_with(workspace, window, self.config.layout(), canvas);
+        self.workspaces.forget_window_with(
+            workspace,
+            window,
+            self.config.layout_for(workspace),
+            canvas,
+        );
         self.clear_fullscreen_restore_if_inactive(workspace);
         self.workspaces.forget_floating(window);
         self.frame_state[workspace.index()].remove_window(window);

@@ -60,7 +60,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let pending = self
             .workspaces
             .engine(resolved.workspace)
-            .native_tab_handoff_pending(&self.layout_settings(resolved.output), window, windows);
+            .native_tab_handoff_pending(
+                &self.layout_settings(resolved.workspace, resolved.output),
+                window,
+                windows,
+            );
         if !pending {
             return None;
         }
@@ -86,7 +90,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let outgoing = self
             .workspaces
             .engine(resolved.workspace)
-            .native_tab_handoff_target(&self.layout_settings(resolved.output), window, windows)?;
+            .native_tab_handoff_target(
+                &self.layout_settings(resolved.workspace, resolved.output),
+                window,
+                windows,
+            )?;
         let outgoing_listed = windows.iter().any(|other| other.id == outgoing);
         if outgoing_listed {
             // While the outgoing window is still on screen in WindowServer,
@@ -156,7 +164,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .patch(&app.bundle_id, source)
             .home
             .filter(|target| *target != owner)?;
-        let settings = self.layout_settings(resolved.output);
+        let settings = self.layout_settings(resolved.workspace, resolved.output);
         let now = self.backend.now();
         let engine = self.workspaces.engine(owner);
         let remaining = windows.iter().find(|window| {
@@ -351,7 +359,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.workspaces
             .engine(resolved.workspace)
             .replaces_native_tab(
-                &self.layout_settings(resolved.output),
+                &self.layout_settings(resolved.workspace, resolved.output),
                 windows,
                 &unbound,
                 focused,

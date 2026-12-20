@@ -1,5 +1,10 @@
 # My Spaceman changelog
 
+## 0.3.0 (upstream 0.3.11)
+
+- `[[workspace_settings]]`: a workspace's own `layout` (`dwindle` / `columns`) and
+  `single_window_max_width` / `single_window_max_height`, over `[settings]`.
+
 ## 0.2.1 (upstream 0.3.11)
 
 - Builds sign with the self-signed `my-spaceman Dev` identity by default, so Accessibility stays

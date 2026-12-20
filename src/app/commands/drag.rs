@@ -143,7 +143,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             prev_target,
             mut restored_failed,
         ) = self.drag_overlay(&window, source, bounds, preview, &outputs, cancelled);
-        let source_settings = self.layout_settings(source_output);
+        let source_settings = self.layout_settings(source, source_output);
         // Released where the last preview was shown, with the pointer nowhere
         // new since, the drop is what that preview showed, even if settings
         // changed in between (#390). A destination workspace that stopped

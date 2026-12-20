@@ -70,7 +70,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let Some((_, accepted)) = self.frame_state[workspace.index()].constrained.get(window) {
             return Some(*accepted);
         }
-        let settings = self.layout_settings(output);
+        let settings = self.layout_settings(workspace, output);
         let mut placements = self.workspaces.engine(workspace).placements(&settings);
         self.workspaces
             .deck(workspace)
@@ -235,7 +235,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         .any(|tile| tile.workspace == resolved.workspace)
             })
             .map(|resolved| {
-                let settings = self.layout_settings(resolved.output);
+                let settings = self.layout_settings(resolved.workspace, resolved.output);
                 NavigationTile {
                     workspace: resolved.workspace,
                     window: crate::PhysicalWindowId {

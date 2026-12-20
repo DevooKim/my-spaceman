@@ -62,7 +62,7 @@ impl Workspaces {
             self.bind_pool_selector(1, DisplaySelector::Secondary);
         } else {
             for pool in 1..=WorkspaceId::EXTRA_DISPLAY_POOLS {
-                self.rehome_pool_to_main(pool, crate::config::LayoutMode::Dwindle);
+                self.rehome_pool_to_main(pool, |_| crate::config::LayoutMode::Dwindle);
                 self.disable_pool(pool);
             }
             for workspace in WorkspaceId::numbered() {
@@ -272,7 +272,7 @@ impl Workspaces {
     pub(crate) fn rehome_pool_to_main(
         &mut self,
         pool: usize,
-        mode: crate::config::LayoutMode,
+        mode: impl Fn(WorkspaceId) -> crate::config::LayoutMode,
     ) -> Vec<(crate::PhysicalWindowId, WorkspaceId, WorkspaceId)> {
         let mut moved = Vec::new();
         if pool == 0 || pool > WorkspaceId::EXTRA_DISPLAY_POOLS {
@@ -290,11 +290,15 @@ impl Workspaces {
             let source_last_focused = self.last_focused[source.index()];
             let slots = self
                 .engine_mut(source)
-                .take_all_slots(mode, crate::Rect::default());
+                .take_all_slots(mode(source), crate::Rect::default());
             for slot in slots {
                 let window = slot.identity_window().clone();
-                self.engine_mut(target)
-                    .insert_slot_with(slot, mode, crate::Rect::default(), None);
+                self.engine_mut(target).insert_slot_with(
+                    slot,
+                    mode(target),
+                    crate::Rect::default(),
+                    None,
+                );
                 moved.push((window, source, target));
             }
             if target_was_empty {

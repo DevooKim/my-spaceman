@@ -32,11 +32,12 @@ impl DisplayWatch {
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
-    /// How tiles fill `output`: its frame with the configured gaps, padding, width cap and layout.
-    pub(super) fn layout_settings(&self, output: crate::Rect) -> Settings {
+    /// How `workspace`'s tiles fill `output`: its frame with the configured gaps, padding,
+    /// width cap and layout, with `workspace`'s `[[workspace_settings]]` over them (My Spaceman).
+    pub(super) fn layout_settings(&self, workspace: WorkspaceId, output: crate::Rect) -> Settings {
         Settings::for_output(output)
-            .spaced(self.config.spacing())
-            .with_layout(self.config.layout())
+            .spaced(self.config.spacing_for(workspace))
+            .with_layout(self.config.layout_for(workspace))
     }
 
     /// The last known display canvas for `workspace`, or an empty rect before
@@ -46,7 +47,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .known
             .as_ref()
             .map(|outputs| {
-                self.layout_settings(output_for(&self.workspaces, workspace, outputs))
+                self.layout_settings(workspace, output_for(&self.workspaces, workspace, outputs))
                     .canvas()
             })
             .unwrap_or_default()
@@ -61,11 +62,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Option<WorkspaceId> {
         let source = self.workspaces.workspace_of(window)?;
         let source_canvas = self.known_workspace_canvas(source);
-        let target_canvas = self.layout_settings(target_output).canvas();
-        self.workspaces.move_window_with(
+        let target_canvas = self.layout_settings(target, target_output).canvas();
+        self.workspaces.move_window_between(
             window,
             target,
-            self.config.layout(),
+            (
+                self.config.layout_for(source),
+                self.config.layout_for(target),
+            ),
             source_canvas,
             target_canvas,
         )
@@ -402,7 +406,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             let workspace = resolved.workspace;
             let output = resolved.output;
-            let settings = self.layout_settings(output);
+            let settings = self.layout_settings(workspace, output);
             let engine = self.workspaces.engine_mut(workspace);
             engine.fit_minimums(&settings, &self.minimum_sizes);
             let mut placements = engine.placements(&settings);

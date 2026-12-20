@@ -269,7 +269,7 @@ workspace = 1"
 
     // Arrange exact 5-app tree: [Split(V, [Aside, Slack]), Zed, Rex, Zen] on 5120x1440.
     {
-        let settings = rt.layout_settings(rect(0, 0, 5120, 1440));
+        let settings = rt.layout_settings(WorkspaceId::ONE, rect(0, 0, 5120, 1440));
         let engine = rt.workspaces.engine_mut(WorkspaceId::ONE);
         assert!(engine.move_window_relative(&zed, &aside, Direction::Right));
         assert!(engine.move_window_relative(&rex, &zed, Direction::Right));
