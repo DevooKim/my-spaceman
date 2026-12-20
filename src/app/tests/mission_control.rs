@@ -267,7 +267,7 @@ fn clicking_or_dragging_thumbnails_during_mission_control_or_exit_settle_is_igno
     let placements = runtime
         .workspaces
         .engine(WorkspaceId::ONE)
-        .placements(&runtime.layout_settings(outputs.main().frame));
+        .placements(&runtime.layout_settings(WorkspaceId::ONE, outputs.main().frame));
     assert_eq!(placements[0].frame, left_before);
     assert_eq!(placements[1].frame, right_before);
 }
@@ -563,7 +563,7 @@ fn switching_macos_desktops_through_mission_control_preserves_and_restores_depar
     let placements = runtime
         .workspaces
         .engine(WorkspaceId::ONE)
-        .placements(&runtime.layout_settings(outputs.main().frame));
+        .placements(&runtime.layout_settings(WorkspaceId::ONE, outputs.main().frame));
     assert_eq!(placements[0].window.as_ref(), Some(&left));
     assert_eq!(placements[0].frame.width, 700);
     assert_eq!(placements[1].window.as_ref(), Some(&right));

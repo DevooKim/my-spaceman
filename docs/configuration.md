@@ -89,6 +89,12 @@ bundle_id = "com.mitchellh.ghostty"   # required; first match wins
 title_contains = "Downloads"          # optional, as in rules (title also works)
 size = [1400, "70%"]                  # required: points (120-16384) or "N%" of the work area
 
+[[workspace_settings]]
+workspace = 3                         # 1 through 10 or "A" through "Z"; unique
+layout = "columns"                    # optional; else settings.layout
+single_window_max_width = 1600        # optional; else settings value; 0 (off) or 320-16384
+single_window_max_height = 0          # optional; at least one of the three keys
+
 [[workspaces]]
 workspace = 9                         # 1 through 10 or "A" through "Z"; unique
 monitor = "main"                      # optional when launch is set
@@ -204,6 +210,13 @@ workspace and applies immediately to future windows without rearranging existing
   drops, or perpendicular moves) keep their axis across closes and restarts.
 - `"columns"`: each new window joins the focused tile's split as an equal sibling.
 
+`[[workspace_settings]]` (My Spaceman) gives one workspace its own `layout`, falling back to
+`settings.layout` where it sets none. A window joins a workspace in that workspace's layout, whether
+it opens there, is routed or launched there, or moves there from another workspace or display, and
+the workspace it leaves re-fills in its own. Like `settings.layout`, a change applies to future
+windows without rearranging existing layouts. Settings › Layout and `spaceman config` edit only the
+global value; edit `[[workspace_settings]]` in `config.toml`, which the CLI keeps as written.
+
 `settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
 
 ## Float Sizes
@@ -240,7 +253,9 @@ top = 0
 
 `single_window_max_width` and `single_window_max_height` (`0` for off, or `320`–`16384` pt) center a
 lone tiled window or any Fullscreen Layout stack inside the padded work area on wide displays. Each
-axis cap works independently (`Settings › Layout › Wide displays`).
+axis cap works independently (`Settings › Layout › Wide displays`). `[[workspace_settings]]` (My
+Spaceman) sets either cap for one workspace (`0` turns it off there), falling back to `[settings]`
+for the axis it leaves out; the cap follows the workspace to whichever display shows it.
 
 Settings › Layout edits gaps with one `Window gaps` slider, or per-channel under `Customize
 separately` (`Between windows`, `Screen edges`, and each edge). Via CLI (`spaceman config

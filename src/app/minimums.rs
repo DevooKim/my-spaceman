@@ -69,7 +69,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // shrink reports) is not one: with gaps or padding, the tile that spans
         // the layout canvas is already narrower, so recording the display width
         // would leave an unfittable minimum behind.
-        let usable = self.layout_settings(output).usable();
+        let usable = self.layout_settings(workspace, output).usable();
         let mut refused = false;
         for result in results {
             let (macos::ApplyOutcome::Constrained, Some(actual)) = (result.outcome, result.actual)
@@ -97,7 +97,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !refused {
             return false;
         }
-        let settings = self.layout_settings(output);
+        let settings = self.layout_settings(workspace, output);
         let engine = self.workspaces.engine_mut(workspace);
         if !engine.fit_minimums(&settings, &self.minimum_sizes) {
             log_event!(

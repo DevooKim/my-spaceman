@@ -225,8 +225,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
                 self.note_departure(&app);
                 let canvas = self.known_workspace_canvas(workspace);
-                self.workspaces
-                    .forget_app_with(workspace, &app, self.config.layout(), canvas);
+                self.workspaces.forget_app_with(
+                    workspace,
+                    &app,
+                    self.config.layout_for(workspace),
+                    canvas,
+                );
                 for window in &windows {
                     self.forget_window(workspace, window);
                 }

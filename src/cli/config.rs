@@ -40,6 +40,8 @@ struct ShowOutput {
     shortcuts: Option<ShortcutsDoc>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     float_sizes: Vec<spaceman::config::RawFloatSize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workspace_settings: Vec<spaceman::config::RawWorkspaceSettings>,
 }
 
 #[derive(Serialize)]
@@ -392,6 +394,7 @@ fn run_show(args: &[&str], path_override: Option<&Path>) -> Result<String, Strin
             workspaces: doc.workspaces,
             shortcuts: doc.shortcuts,
             float_sizes: doc.float_sizes,
+            workspace_settings: doc.workspace_settings,
         })
     } else {
         doc.render_effective_toml()

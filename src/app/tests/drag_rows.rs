@@ -115,7 +115,7 @@ fn layout_on(
     rt: &WorkspaceRuntime<FakeBackend>,
     outputs: &macos::DisplayOutputs,
 ) -> Vec<(u32, i32, i32, i32, i32)> {
-    let settings = rt.layout_settings(outputs.main().frame);
+    let settings = rt.layout_settings(WorkspaceId::ONE, outputs.main().frame);
     rt.workspaces
         .engine(WorkspaceId::ONE)
         .placements(&settings)

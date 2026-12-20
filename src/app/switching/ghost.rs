@@ -168,7 +168,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let ghost_ids: Vec<crate::SlotId> = active_ghosts.into_iter().map(|(_, id)| id).collect();
 
         let anchor = self.insertion_anchor(workspace);
-        let mode = self.config.layout();
+        let mode = self.config.layout_for(workspace);
         self.workspaces
             .engine_mut(workspace)
             .sync_ghost_slots(&ghost_ids, &claims, mode, canvas, anchor)
@@ -213,7 +213,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             active.sort_by_key(|pending| pending.order);
             let engine = self.workspaces.engine(workspace);
             let real_tiles = engine.bound_windows().len();
-            let settings = self.layout_settings(resolved.output);
+            let settings = self.layout_settings(workspace, resolved.output);
             if self.workspaces.deck(workspace).is_monocle() {
                 if real_tiles > 0 {
                     continue;

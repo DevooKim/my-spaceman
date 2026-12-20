@@ -113,7 +113,7 @@ launch = "com.tinyspeck.slackmacgap"
     .unwrap();
     let mut rt = runtime_with_config(FakeBackend::default(), config);
     let main_frame = outputs().main().frame;
-    let expected_full = rt.layout_settings(main_frame).single();
+    let expected_full = rt.layout_settings(WorkspaceId::ONE, main_frame).single();
 
     let switched = press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
     assert_eq!(switched.ghost_displays.len(), 1);

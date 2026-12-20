@@ -415,11 +415,25 @@ impl Workspaces {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn move_window_with(
         &mut self,
         window: &PhysicalWindowId,
         target: WorkspaceId,
         mode: crate::config::LayoutMode,
+        source_output: crate::Rect,
+        target_output: crate::Rect,
+    ) -> Option<WorkspaceId> {
+        self.move_window_between(window, target, (mode, mode), source_output, target_output)
+    }
+
+    /// [`Self::move_window_with`] with the source's and the target's own layouts
+    /// (My Spaceman: `[[workspace_settings]]`).
+    pub(crate) fn move_window_between(
+        &mut self,
+        window: &PhysicalWindowId,
+        target: WorkspaceId,
+        (source_mode, mode): (crate::config::LayoutMode, crate::config::LayoutMode),
         source_output: crate::Rect,
         target_output: crate::Rect,
     ) -> Option<WorkspaceId> {
@@ -440,7 +454,7 @@ impl Workspaces {
             let (before, after) = self.engines.split_at_mut(source_index);
             (&mut after[0], &mut before[target_index])
         };
-        let slot = source_engine.take_slot_with(window, mode, source_output)?;
+        let slot = source_engine.take_slot_with(window, source_mode, source_output)?;
         target_engine.insert_slot_with(slot, mode, target_output, anchor);
         self.prune_intents(source);
         Some(source)

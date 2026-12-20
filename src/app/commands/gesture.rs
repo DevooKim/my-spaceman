@@ -109,7 +109,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if self.is_visible(overlay.workspace, outputs) {
             let output = output_for(&self.workspaces, overlay.workspace, outputs);
             if mouse_down {
-                let settings = self.layout_settings(output);
+                let settings = self.layout_settings(overlay.workspace, output);
                 let mut placements = self
                     .workspaces
                     .engine(overlay.workspace)
@@ -246,7 +246,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let while_dragging = preview || self.backend.mouse_down();
         let output = output_for(&self.workspaces, workspace, outputs);
         if while_dragging {
-            let settings = self.layout_settings(output);
+            let settings = self.layout_settings(workspace, output);
             self.preview_saved_layout(workspace, &settings, dragged, cancelled)
         } else {
             self.layout_workspace(workspace, output, cancelled).failed
@@ -307,7 +307,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(self.status(failed, &outputs));
         }
         let output = output_for(&self.workspaces, workspace, &outputs);
-        let settings = self.layout_settings(output);
+        let settings = self.layout_settings(workspace, output);
         if self.workspaces.deck(workspace).is_monocle() {
             // Fullscreen Layout has no split to resize: the tile keeps its
             // display-sized frame once the button is released.

@@ -50,7 +50,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return CrossDisplayDrop::Default;
         }
         let target_output = output_for(&self.workspaces, target, outputs);
-        let target_usable = self.layout_settings(target_output).usable();
+        let target_usable = self.layout_settings(target, target_output).usable();
         if let Some(direction) =
             display_edge_or_row_drop(point, target_output, target_usable, bounds, outputs)
         {
@@ -62,7 +62,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 && tile.frame.contains(point.0, point.1)
         }) {
             let direction = drop_direction(point, tile.frame).unwrap_or_else(|| {
-                if self.config.layout() == crate::config::LayoutMode::Columns
+                if self.config.layout_for(target) == crate::config::LayoutMode::Columns
                     || tile.frame.width >= tile.frame.height
                 {
                     Direction::Right
@@ -94,7 +94,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let mut source_engine = self.workspaces.engine(source).clone();
             let _ = source_engine.take_slot_with(
                 window,
-                self.config.layout(),
+                self.config.layout_for(source),
                 source_settings.canvas(),
             );
             source_engine.fit_minimums(source_settings, &self.minimum_sizes);
@@ -114,7 +114,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         else {
             return (failed, None, None);
         };
-        let target_settings = self.layout_settings(target_resolved.output);
+        let target_settings = self.layout_settings(target, target_resolved.output);
         if self.workspaces.deck(target).is_monocle() {
             let outline = UiDragOutline {
                 display_id: target_resolved.display_id,
@@ -123,7 +123,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             };
             return (failed, None, Some(outline));
         }
-        let mode = self.config.layout();
+        let mode = self.config.layout_for(target);
         let anchor = match mode {
             crate::config::LayoutMode::Dwindle => self.workspaces.last_focused_tile(target),
             crate::config::LayoutMode::Columns => None,

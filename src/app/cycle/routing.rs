@@ -69,7 +69,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
             let anchor = self.insertion_anchor(target);
-            let canvas = self.layout_settings(target_output).canvas();
+            let canvas = self.layout_settings(target, target_output).canvas();
             let recalled_tile = self.recalled_tile(&window, target);
             if let Some(tile) = recalled_tile {
                 let slot_bundles: HashMap<crate::SlotId, String> = self
@@ -91,7 +91,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.workspaces.adopt_recalled_tile(
                     window.clone(),
                     target,
-                    self.config.layout(),
+                    self.config.layout_for(target),
                     canvas,
                     anchor,
                     Some(&tile),
@@ -101,7 +101,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.workspaces.adopt_tile(
                     window.clone(),
                     target,
-                    self.config.layout(),
+                    self.config.layout_for(target),
                     canvas,
                     anchor,
                 );
@@ -155,7 +155,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .retain(|(bundle_id, claimant, target)| {
                 if self.workspaces.workspace_of_any(claimant) == Some(*target) {
                     let canvas = self
-                        .layout_settings(output_for(&self.workspaces, *target, outputs))
+                        .layout_settings(*target, output_for(&self.workspaces, *target, outputs))
                         .canvas();
                     self.claim_and_sync_ghost_stage(*target, canvas);
                     self.satisfy_pending_launch(bundle_id);
@@ -172,7 +172,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// split, else the root (#494).
     pub(in crate::app) fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
         let engine = self.workspaces.engine(workspace);
-        match self.config.layout() {
+        match self.config.layout_for(workspace) {
             crate::config::LayoutMode::Dwindle => engine.insertion_focus().or_else(|| {
                 self.workspaces
                     .preferred_focus(workspace)

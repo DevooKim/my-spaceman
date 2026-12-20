@@ -461,7 +461,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             screen,
             affinity_policy,
         );
-        let mut settings = self.layout_settings(output);
+        let mut settings = self.layout_settings(workspace, output);
         self.guard_omitted_windows_with_cache(
             workspace,
             &mut scoped_observation,

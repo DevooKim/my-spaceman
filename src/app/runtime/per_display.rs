@@ -105,9 +105,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     fn rehome_pool(&mut self, pool: usize, main_output: Option<crate::Rect>) {
+        let config = &self.config;
         let moved = self
             .workspaces
-            .rehome_pool_to_main(pool, self.config.layout());
+            .rehome_pool_to_main(pool, |workspace| config.layout_for(workspace));
         for (window, source, target) in moved {
             self.clear_relocation_evidence(source, target, &window);
             if let (Some(&recovery), Some(main_frame)) = (self.parked.get(&window), main_output) {

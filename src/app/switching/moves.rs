@@ -363,13 +363,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         } else {
             // Its group may show another tab where it was before it gets there (#759).
             self.note_departed_tile(&window, source);
-            let source_canvas = self.layout_settings(source_output).canvas();
-            let target_canvas = self.layout_settings(target_output).canvas();
+            let source_canvas = self.layout_settings(source, source_output).canvas();
+            let target_canvas = self.layout_settings(target, target_output).canvas();
             self.workspaces
-                .move_window_with(
+                .move_window_between(
                     &window,
                     target,
-                    self.config.layout(),
+                    (
+                        self.config.layout_for(source),
+                        self.config.layout_for(target),
+                    ),
                     source_canvas,
                     target_canvas,
                 )

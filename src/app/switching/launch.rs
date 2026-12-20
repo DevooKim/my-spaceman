@@ -148,7 +148,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let mut displaced_changed = false;
             for old_ws in outcome.displaced_workspaces {
                 let old_output = output_for(&self.workspaces, old_ws, &outputs);
-                let old_canvas = self.layout_settings(old_output).canvas();
+                let old_canvas = self.layout_settings(old_ws, old_output).canvas();
                 if self.claim_and_sync_ghost_stage(old_ws, old_canvas) {
                     displaced_changed = true;
                     if self.is_visible(old_ws, &outputs)
@@ -159,7 +159,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     }
                 }
             }
-            let canvas = self.layout_settings(output).canvas();
+            let canvas = self.layout_settings(workspace, output).canvas();
             let stage_changed = self.claim_and_sync_ghost_stage(workspace, canvas);
             if stage_changed && !self.workspaces.engine(workspace).bound_windows().is_empty() {
                 status.failed += self.layout_workspace(workspace, output, cancelled).failed;

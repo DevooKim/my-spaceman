@@ -10,8 +10,8 @@ use spaceman::{
     DisplaySelector, WorkspaceId, Workspaces,
     config::{
         Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RawFloatSize,
-        RouteWindows, UpdateChannel, WorkspaceLaunch, config_path, lock_config,
-        write_config_atomic,
+        RawWorkspaceSettings, RouteWindows, UpdateChannel, WorkspaceLaunch, config_path,
+        lock_config, write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
     swipe::{Fingers, SwipeThreshold},
@@ -36,6 +36,9 @@ pub(crate) struct ConfigDoc {
     /// My Spaceman's `[[float_sizes]]`, carried through untouched: no CLI command edits it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float_sizes: Vec<RawFloatSize>,
+    /// My Spaceman's `[[workspace_settings]]`, carried through untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_settings: Vec<RawWorkspaceSettings>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,6 +64,7 @@ impl Default for ConfigDoc {
             workspaces: Vec::new(),
             shortcuts: None,
             float_sizes: Vec::new(),
+            workspace_settings: Vec::new(),
         }
     }
 }
@@ -420,6 +424,8 @@ struct EffectiveConfigToml<'a> {
     shortcuts: Option<&'a ShortcutsDoc>,
     #[serde(skip_serializing_if = "<[RawFloatSize]>::is_empty")]
     float_sizes: &'a [RawFloatSize],
+    #[serde(skip_serializing_if = "<[RawWorkspaceSettings]>::is_empty")]
+    workspace_settings: &'a [RawWorkspaceSettings],
 }
 
 impl ConfigDoc {
@@ -519,6 +525,7 @@ impl ConfigDoc {
             workspaces: &self.workspaces,
             shortcuts: self.shortcuts.as_ref(),
             float_sizes: &self.float_sizes,
+            workspace_settings: &self.workspace_settings,
         };
         let rendered = toml::to_string_pretty(&view)
             .map_err(|error| format!("failed to format config.toml: {error}"))?;

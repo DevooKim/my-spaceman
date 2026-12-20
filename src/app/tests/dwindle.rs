@@ -591,7 +591,7 @@ fn dwindle_reorient_keeps_order_weights_and_untouched_sibling_splits() {
     let (mut rt, ws) = open_dwindle_windows(&outputs, &[10, 11, 12], Config::default());
 
     // Resize w2 taller than w3 inside the right vertical split (600 vs 200 -> 3:1).
-    let settings = rt.layout_settings(outputs.main().frame);
+    let settings = rt.layout_settings(WorkspaceId::ONE, outputs.main().frame);
     assert!(rt.workspaces.engine_mut(WorkspaceId::ONE).resize_window(
         &ws[1],
         rect(640, 0, 640, 600),
