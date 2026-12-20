@@ -7,6 +7,7 @@ pub mod config;
 pub mod control;
 pub mod deep_link;
 pub mod defaults;
+pub mod fork;
 pub mod geometry;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

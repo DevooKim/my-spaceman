@@ -26,6 +26,8 @@ mod playground;
 mod rules;
 mod switcher;
 mod updates;
+#[cfg(target_os = "macos")]
+mod upstream_guard;
 mod view;
 mod window_overlay;
 

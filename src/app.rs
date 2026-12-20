@@ -614,9 +614,10 @@ pub struct PreparedAgent {
 pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     macos::redirect_stderr_to_log();
     log_event!(
-        "agent started (pid {}, version {})",
+        "agent started (pid {}, version {}, my-spaceman {})",
         std::process::id(),
-        crate::updater::build_version()
+        crate::updater::build_version(),
+        crate::fork::VERSION
     );
     let scope = ManagementScope::from_environment()?;
     let (control_requests, controls) = channel();

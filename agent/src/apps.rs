@@ -188,7 +188,7 @@ pub fn running() -> Vec<Running> {
                     name: app.localizedName()?.to_string(),
                 })
             })
-            .filter(|app| app.bundle_id != "anomaly.spaceman")
+            .filter(|app| !spaceman::fork::is_own_bundle_id(&app.bundle_id))
             .collect();
         running.sort_by_key(|app| app.name.to_lowercase());
         running.dedup_by(|a, b| a.bundle_id == b.bundle_id);

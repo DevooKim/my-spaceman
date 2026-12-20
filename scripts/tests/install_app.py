@@ -26,7 +26,7 @@ class InstallApp(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="spaceman-install-") as temporary:
             root = Path(temporary)
             source = root / "built/Spaceman.app"
-            installed = root / "Applications/Spaceman.app"
+            installed = root / "Applications/My Spaceman.app"
             for bundle, version in [(source, "new"), (installed, "old")]:
                 (bundle / "Contents/MacOS").mkdir(parents=True)
                 (bundle / "version").write_text(version)

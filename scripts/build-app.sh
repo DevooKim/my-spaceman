@@ -13,9 +13,8 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 bundle="$root/target/Spaceman.app"
-icon_output="$root/target/AppIcon.assets"
-icon_info="$root/target/AppIcon-info.plist"
 identity=${SPACEMAN_CODESIGN_IDENTITY:-}
+bundle_id=io.devookim.MySpaceman  # src/fork.rs BUNDLE_ID
 unsigned=${SPACEMAN_RELEASE_UNSIGNED:-}
 deployment_target=$(/usr/bin/plutil -extract LSMinimumSystemVersion raw "$root/app/Info.plist")
 sdk_version=$(/usr/bin/xcrun --sdk macosx --show-sdk-version)
@@ -106,26 +105,22 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$root/target/release/spaceman-agent" "$bundle/Contents/MacOS/spaceman-agent"
 cp "$root/target/release/spaceman" "$bundle/Contents/MacOS/spaceman"
 cp "$root/app/Info.plist" "$bundle/Contents/Info.plist"
-rm -rf "$icon_output"
-mkdir -p "$icon_output"
-# actool ships only with full Xcode. Without it, reuse the icon compiled for the 0.3.11 release
-# (app/AppIcon.prebuilt), which goes stale if app/AppIcon.icon changes.
-if ! xcrun --find actool >/dev/null 2>&1; then
-  echo "actool not found (it needs full Xcode); using app/AppIcon.prebuilt." >&2
-  cp "$root/app/AppIcon.prebuilt/AppIcon.icns" "$root/app/AppIcon.prebuilt/Assets.car" "$icon_output/"
-else
-  xcrun actool "$root/app/AppIcon.icon" \
-    --compile "$icon_output" \
-    --platform macosx \
-    --minimum-deployment-target "$deployment_target" \
-    --app-icon AppIcon \
-    --standalone-icon-behavior all \
-    --output-partial-info-plist "$icon_info" \
-    --output-format human-readable-text \
-    --warnings \
-    --notices >&2
-fi
-cp "$icon_output/AppIcon.icns" "$icon_output/Assets.car" "$bundle/Contents/Resources/"
+# My Spaceman identity (src/fork.rs): its own name, bundle ID, version and icon on top of
+# upstream's app/Info.plist, which stays untouched (with upstream's version) so upstream merges
+# cleanly. The icon is fork/AppIcon.icns (fork/icon.swift), so actool and full Xcode are not needed.
+plist="$bundle/Contents/Info.plist"
+upstream_version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")
+fork_version=$(tr -d '[:space:]' < "$root/fork/VERSION")
+/usr/bin/plutil -replace CFBundleIdentifier -string "$bundle_id" "$plist"
+/usr/bin/plutil -replace CFBundleName -string "My Spaceman" "$plist"
+/usr/bin/plutil -replace CFBundleDisplayName -string "My Spaceman" "$plist"
+/usr/bin/plutil -replace CFBundleShortVersionString -string "$fork_version" "$plist"
+/usr/bin/plutil -replace MySpacemanUpstreamVersion -string "$upstream_version" "$plist"
+/usr/bin/plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "$bundle_id.url" "$plist"
+/usr/bin/plutil -replace NSAccessibilityUsageDescription \
+  -string "My Spaceman uses Accessibility access to observe and tile application windows." "$plist"
+/usr/bin/plutil -remove CFBundleIconName "$plist"
+cp "$root/fork/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 plutil -lint "$bundle/Contents/Info.plist" >/dev/null
 if [ -n "$unsigned" ]; then
   printf '%s\n' "$bundle"
@@ -138,7 +133,7 @@ codesign --force "$timestamp_flag" --options runtime --sign "$identity" \
 codesign --force "$timestamp_flag" --options runtime --sign "$identity" \
   "$bundle/Contents/MacOS/spaceman-agent"
 codesign --force "$timestamp_flag" --options runtime --sign "$identity" \
-  --identifier anomaly.spaceman \
+  --identifier "$bundle_id" \
   "$bundle"
 codesign --verify --deep --strict "$bundle"
 

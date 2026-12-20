@@ -94,7 +94,7 @@ fn sidebar(ui: &Ui, p: Paint) -> El {
         .child(nav)
         .child(el().key("spacer").grow(1.0))
         .child(
-            text(format!("Version {}", spaceman::build_version()))
+            text(format!("Version {}", spaceman::fork::display_version()))
                 .key("version")
                 .font(p.tabular(p.meta()))
                 .color(p.faint())
