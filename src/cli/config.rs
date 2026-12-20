@@ -38,6 +38,8 @@ struct ShowOutput {
     workspaces: Vec<WorkspaceDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shortcuts: Option<ShortcutsDoc>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    float_sizes: Vec<spaceman::config::RawFloatSize>,
 }
 
 #[derive(Serialize)]
@@ -71,6 +73,9 @@ enum SettingKey {
     PauseOnBuiltinDisplay,
     PerDisplayWorkspaces,
     FloatNewWindows,
+    FloatSizePercent,
+    FloatMaxSize,
+    FloatClampToTile,
     Outer,
     Spacing(SpacingKey),
 }
@@ -92,6 +97,9 @@ impl SettingKey {
             "pause_on_builtin_display" => Ok(Self::PauseOnBuiltinDisplay),
             "per_display_workspaces" => Ok(Self::PerDisplayWorkspaces),
             "float_new_windows" => Ok(Self::FloatNewWindows),
+            "float_size_percent" => Ok(Self::FloatSizePercent),
+            "float_max_size" => Ok(Self::FloatMaxSize),
+            "float_clamp_to_tile" => Ok(Self::FloatClampToTile),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -99,7 +107,8 @@ impl SettingKey {
                      update_channel, mouse_follows_focus, trackpad_swipe, \
                      trackpad_swipe_fingers, trackpad_swipe_threshold, \
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
-                     per_display_workspaces, float_new_windows, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
+                     per_display_workspaces, float_new_windows, float_size_percent, float_max_size, \
+                     float_clamp_to_tile, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
             }),
@@ -122,6 +131,9 @@ impl SettingKey {
             Self::PauseOnBuiltinDisplay => "pause_on_builtin_display",
             Self::PerDisplayWorkspaces => "per_display_workspaces",
             Self::FloatNewWindows => "float_new_windows",
+            Self::FloatSizePercent => "float_size_percent",
+            Self::FloatMaxSize => "float_max_size",
+            Self::FloatClampToTile => "float_clamp_to_tile",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -199,6 +211,12 @@ impl SettingKey {
                 let on = settings.effective_float_new_windows();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
+            Self::FloatSizePercent => pair_output(settings.effective_float_size_percent()),
+            Self::FloatMaxSize => pair_output(settings.effective_float_max_size()),
+            Self::FloatClampToTile => {
+                let on = settings.effective_float_clamp_to_tile();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -227,6 +245,9 @@ impl SettingKey {
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display.is_some(),
             Self::PerDisplayWorkspaces => settings.per_display_workspaces.is_some(),
             Self::FloatNewWindows => settings.float_new_windows.is_some(),
+            Self::FloatSizePercent => settings.float_size_percent.is_some(),
+            Self::FloatMaxSize => settings.float_max_size.is_some(),
+            Self::FloatClampToTile => settings.float_clamp_to_tile.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -249,6 +270,9 @@ impl SettingKey {
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display = None,
             Self::PerDisplayWorkspaces => settings.per_display_workspaces = None,
             Self::FloatNewWindows => settings.float_new_windows = None,
+            Self::FloatSizePercent => settings.float_size_percent = None,
+            Self::FloatMaxSize => settings.float_max_size = None,
+            Self::FloatClampToTile => settings.float_clamp_to_tile = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -367,6 +391,7 @@ fn run_show(args: &[&str], path_override: Option<&Path>) -> Result<String, Strin
             rules,
             workspaces: doc.workspaces,
             shortcuts: doc.shortcuts,
+            float_sizes: doc.float_sizes,
         })
     } else {
         doc.render_effective_toml()
@@ -409,6 +434,9 @@ enum SettingValue {
     PauseOnBuiltinDisplay(bool),
     PerDisplayWorkspaces(bool),
     FloatNewWindows(bool),
+    FloatSizePercent([i64; 2]),
+    FloatMaxSize([i64; 2]),
+    FloatClampToTile(bool),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -486,6 +514,17 @@ impl SettingValue {
             }
             SettingKey::FloatNewWindows => {
                 parse_switch(Key::Setting(key), raw_value).map(Self::FloatNewWindows)
+            }
+            SettingKey::FloatSizePercent => {
+                parse_pair(key, raw_value, spaceman::config::FLOAT_PERCENT_RANGE, "percent")
+                    .map(Self::FloatSizePercent)
+            }
+            SettingKey::FloatMaxSize => {
+                parse_pair(key, raw_value, spaceman::config::FLOAT_POINTS_RANGE, "points")
+                    .map(Self::FloatMaxSize)
+            }
+            SettingKey::FloatClampToTile => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::FloatClampToTile)
             }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
@@ -619,6 +658,23 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                     serde_json::Value::Bool(parsed),
                 )
             }
+            SettingValue::FloatSizePercent(parsed) => {
+                doc.settings.float_size_percent = Some(parsed);
+                let (text, value) = pair_output(parsed);
+                (format!("set float_size_percent = {text}"), value)
+            }
+            SettingValue::FloatMaxSize(parsed) => {
+                doc.settings.float_max_size = Some(parsed);
+                let (text, value) = pair_output(parsed);
+                (format!("set float_max_size = {text}"), value)
+            }
+            SettingValue::FloatClampToTile(parsed) => {
+                doc.settings.float_clamp_to_tile = Some(parsed);
+                (
+                    format!("set float_clamp_to_tile = {parsed}"),
+                    serde_json::Value::Bool(parsed),
+                )
+            }
             SettingValue::Outer(parsed) => {
                 let value = doc.settings.set_outer(parsed)?;
                 (
@@ -721,6 +777,38 @@ fn parse_switch(key: Key, raw: &str) -> Result<bool, String> {
             key.as_str()
         )),
     }
+}
+
+/// A `WIDTH,HEIGHT` pair (My Spaceman's float size settings), each within `range`.
+fn parse_pair(
+    key: SettingKey,
+    raw: &str,
+    (low, high): (i64, i64),
+    unit: &str,
+) -> Result<[i64; 2], String> {
+    let invalid = || {
+        format!(
+            "invalid value for {}: expected WIDTH,HEIGHT in {unit} between {low} and {high}, got {raw:?}",
+            key.as_str()
+        )
+    };
+    let (width, height) = raw.split_once(',').ok_or_else(invalid)?;
+    let parse = |part: &str| {
+        part.trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|value| (low..=high).contains(value))
+            .ok_or_else(invalid)
+    };
+    Ok([parse(width)?, parse(height)?])
+}
+
+/// A `WIDTH,HEIGHT` pair as text and as a JSON array.
+fn pair_output([width, height]: [i64; 2]) -> (String, serde_json::Value) {
+    (
+        format!("{width},{height}"),
+        serde_json::json!([width, height]),
+    )
 }
 
 fn parse_points(key: SettingKey, raw: &str) -> Result<i64, String> {

@@ -78,8 +78,9 @@ it there, while same-display drag/reorder, resize, and balance require leaving F
 first.
 
 **Floating** (`Option+Shift+Space`) lifts a tile out of the split tree (re-filling its space) into a
-centered card at 72% × 78% of the work area, capped at `1280 × 860` pt and never larger than the
-tile it left, or restores its previous float frame. Floating state follows the window across
+centered card at 72% × 78% of the work area, capped at `1600 × 1000` pt, or restores its previous
+float frame. `float_size_percent`, `float_max_size` and `float_clamp_to_tile` change that card, and
+`[[float_sizes]]` gives an app its own size (see [Float Sizes](configuration.md#float-sizes)). Floating state follows the window across
 switches, native-tab selections, minimize/hide, and restarts until the window closes or
 `Option+Shift+Space` retiles it (rule-floated and non-resizable windows stay floating). Dragging a
 float so its center lands on another display hands it to that display's visible workspace at the

@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 mod choices;
 mod disposition;
+mod float_size;
 mod labs;
 mod launch;
 mod paths;
@@ -13,6 +14,9 @@ pub use choices::{
     HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows, UpdateChannel,
 };
 pub use disposition::{DispositionPatch, Management};
+pub use float_size::{
+    FLOAT_PERCENT_RANGE, FLOAT_POINTS_RANGE, FloatSizing, RawFloatLength, RawFloatSize,
+};
 use labs::RawLabs;
 pub use labs::{LabFeature, LabsConfig, LabsDoc};
 pub use launch::WorkspaceLaunch;
@@ -86,6 +90,7 @@ pub struct Config {
     workspace_launches: Vec<(WorkspaceId, Vec<String>)>,
     workspace_order: Vec<WorkspaceId>,
     shortcuts: Shortcuts,
+    float_sizing: FloatSizing,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,6 +138,8 @@ struct RawConfig {
     workspaces: Vec<RawWorkspace>,
     #[serde(default)]
     shortcuts: RawShortcuts,
+    #[serde(default)]
+    float_sizes: Vec<RawFloatSize>,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +174,12 @@ struct RawSettings {
     #[serde(default)]
     float_new_windows: bool,
     #[serde(default)]
+    float_size_percent: Option<[i64; 2]>,
+    #[serde(default)]
+    float_max_size: Option<[i64; 2]>,
+    #[serde(default)]
+    float_clamp_to_tile: bool,
+    #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
     single_window_max_height: i64,
@@ -193,6 +206,9 @@ impl Default for RawSettings {
             pause_on_builtin_display: false,
             per_display_workspaces: false,
             float_new_windows: false,
+            float_size_percent: None,
+            float_max_size: None,
+            float_clamp_to_tile: false,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -410,6 +426,12 @@ impl Config {
                 ));
             }
         }
+        let float_sizing = FloatSizing::parse(
+            raw.settings.float_size_percent,
+            raw.settings.float_max_size,
+            raw.settings.float_clamp_to_tile,
+            raw.float_sizes,
+        )?;
         let mut shortcuts = raw.shortcuts.parse()?;
         shortcuts.scratchpad = raw.labs.scratchpad;
         Ok(Self {
@@ -436,7 +458,15 @@ impl Config {
             workspace_launches,
             workspace_order: raw.settings.workspace_order,
             shortcuts,
+            float_sizing,
         })
+    }
+
+    /// How big first floats lift (`float_size_percent`, `float_max_size`,
+    /// `float_clamp_to_tile`, `[[float_sizes]]`).
+    #[must_use]
+    pub const fn float_sizing(&self) -> &FloatSizing {
+        &self.float_sizing
     }
 
     /// The `[shortcuts]` table: user bindings and whether built-in shortcuts stay.

@@ -71,24 +71,81 @@ impl Rect {
     }
 }
 
-/// How much of a display's usable area a first floating window takes, per axis.
-const FLOAT_LIFT_PERCENT: (i64, i64) = (72, 78);
-/// The largest first float, so an ultrawide or 5K display still shows a card.
-pub const FLOAT_LIFT_MAX: (i32, i32) = (1280, 860);
+/// One axis of a first float's size: points, or a percentage of the display's usable area.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FloatLength {
+    Points(i32),
+    Percent(i64),
+}
 
-/// A first float's frame in `area`: 72% × 78% of it, capped at
-/// [`FLOAT_LIFT_MAX`] and never wider or taller than the `tiled` frame it
-/// leaves (a narrow column stays narrow), centered.
+impl FloatLength {
+    /// This length on an axis `extent` points long.
+    #[must_use]
+    pub const fn resolve(self, extent: i32) -> i32 {
+        match self {
+            Self::Points(points) => points,
+            Self::Percent(value) => percent(extent, value),
+        }
+    }
+}
+
+/// How big a first float lifts (My Spaceman: `settings.float_size_percent`,
+/// `float_max_size`, `float_clamp_to_tile`, and `[[float_sizes]]`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FloatLift {
+    pub width: FloatLength,
+    pub height: FloatLength,
+    /// The largest lift, so an ultrawide or 5K display still shows a card; `None` for an
+    /// app's own `[[float_sizes]]` entry, which only the display bounds.
+    pub max: Option<(i32, i32)>,
+    /// Never wider or taller than the tile it leaves (a narrow column stays narrow).
+    pub clamp_to_tile: bool,
+}
+
+/// The default share of a display's usable area a first float takes, per axis.
+pub const FLOAT_LIFT_PERCENT: (i64, i64) = (72, 78);
+/// The default largest first float.
+pub const FLOAT_LIFT_MAX: (i32, i32) = (1600, 1000);
+
+impl Default for FloatLift {
+    fn default() -> Self {
+        Self {
+            width: FloatLength::Percent(FLOAT_LIFT_PERCENT.0),
+            height: FloatLength::Percent(FLOAT_LIFT_PERCENT.1),
+            max: Some(FLOAT_LIFT_MAX),
+            clamp_to_tile: false,
+        }
+    }
+}
+
+/// A first float's frame in `area` with the default [`FloatLift`].
 #[must_use]
 pub fn centered_float(area: Rect, tiled: Rect) -> Rect {
+    lifted_float(area, tiled, FloatLift::default())
+}
+
+/// A first float's frame in `area`: `lift`'s size, capped at its maximum, at the `tiled`
+/// frame it leaves when it clamps to the tile, and at `area`, centered.
+#[must_use]
+pub fn lifted_float(area: Rect, tiled: Rect, lift: FloatLift) -> Rect {
+    let (max_width, max_height) = lift.max.unwrap_or((i32::MAX, i32::MAX));
+    let (tile_width, tile_height) = if lift.clamp_to_tile {
+        (tiled.width, tiled.height)
+    } else {
+        (i32::MAX, i32::MAX)
+    };
     let size = Rect {
-        width: percent(area.width, FLOAT_LIFT_PERCENT.0)
-            .min(FLOAT_LIFT_MAX.0)
-            .min(tiled.width)
+        width: lift
+            .width
+            .resolve(area.width)
+            .min(max_width)
+            .min(tile_width)
             .max(1),
-        height: percent(area.height, FLOAT_LIFT_PERCENT.1)
-            .min(FLOAT_LIFT_MAX.1)
-            .min(tiled.height)
+        height: lift
+            .height
+            .resolve(area.height)
+            .min(max_height)
+            .min(tile_height)
             .max(1),
         ..area
     };
@@ -364,6 +421,60 @@ pub fn parked_frame_clear_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AREA: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 2000,
+        height: 1200,
+    };
+    const NARROW_TILE: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 500,
+        height: 1200,
+    };
+
+    #[test]
+    fn a_default_first_float_no_longer_shrinks_to_its_tile() {
+        let lifted = centered_float(AREA, NARROW_TILE);
+        assert_eq!((lifted.width, lifted.height), (1440, 936));
+        assert_eq!((lifted.x, lifted.y), (280, 132));
+    }
+
+    #[test]
+    fn a_first_float_clamps_to_its_tile_and_maximum_when_asked() {
+        let lift = FloatLift {
+            clamp_to_tile: true,
+            ..FloatLift::default()
+        };
+        assert_eq!(lifted_float(AREA, NARROW_TILE, lift).width, 500);
+        let capped = FloatLift {
+            max: Some((1000, 600)),
+            ..FloatLift::default()
+        };
+        let lifted = lifted_float(AREA, NARROW_TILE, capped);
+        assert_eq!((lifted.width, lifted.height), (1000, 600));
+    }
+
+    #[test]
+    fn an_explicit_float_size_is_bounded_only_by_the_display() {
+        let lift = FloatLift {
+            width: FloatLength::Points(3000),
+            height: FloatLength::Percent(50),
+            max: None,
+            clamp_to_tile: false,
+        };
+        assert_eq!(
+            lifted_float(AREA, NARROW_TILE, lift),
+            Rect {
+                x: 0,
+                y: 300,
+                width: 2000,
+                height: 600
+            }
+        );
+    }
 
     #[test]
     fn a_frame_is_covered_only_when_every_pixel_is_hidden() {

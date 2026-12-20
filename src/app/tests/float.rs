@@ -128,7 +128,7 @@ fn a_first_float_lifts_a_full_screen_tile_to_a_centered_card() {
 }
 
 #[test]
-fn a_first_float_keeps_a_narrow_tiles_width_and_centers_it() {
+fn a_first_float_from_a_narrow_tile_takes_the_full_card() {
     let mut runtime = two_tiled_windows();
     let narrow = window(10);
     // A narrow column: 300 points of a 1000-point display.
@@ -146,13 +146,14 @@ fn a_first_float_keeps_a_narrow_tiles_width_and_centers_it() {
         .toggle_float(outputs(), &AtomicBool::new(false))
         .unwrap();
 
-    // Never wider than the tile; the height still takes the lift.
+    // My Spaceman: the lift no longer clamps to the tile by default
+    // (`float_clamp_to_tile`), so a narrow column floats at the full card.
     assert_eq!(
         runtime.backend.frames[&narrow],
         crate::Rect {
-            x: 350,
+            x: 140,
             y: 88,
-            width: 300,
+            width: 720,
             height: 624,
         }
     );
@@ -247,14 +248,14 @@ fn an_ultrawide_first_float_stays_within_the_card_cap() {
 
     runtime.toggle_float(wide, &AtomicBool::new(false)).unwrap();
 
-    // 72% × 78% would be 3686 × 1123; the card cap holds it at 1280 × 860.
+    // 72% × 78% would be 3686 × 1123; the card cap holds it at 1600 × 1000.
     assert_eq!(
         runtime.backend.frames[&tiled],
         crate::Rect {
-            x: 1920,
-            y: 290,
-            width: 1280,
-            height: 860,
+            x: 1760,
+            y: 220,
+            width: 1600,
+            height: 1000,
         }
     );
 }
@@ -790,4 +791,84 @@ fn visible_workspace_shortcut_skips_a_minimized_remembered_float() {
         BackendCall::Focus(window) | BackendCall::Raise(window) if window == &floating
     )));
     assert_both_workspaces_stayed(&runtime);
+}
+
+/// Floats `window(10)` of [`two_tiled_windows`] under `config` and returns where it lifted.
+fn lifted_under(config: &str) -> crate::Rect {
+    lifted_from_tile(config).1
+}
+
+/// The tile `window(10)` of [`two_tiled_windows`] leaves and where it lifts under `config`.
+fn lifted_from_tile(config: &str) -> (crate::Rect, crate::Rect) {
+    let mut runtime = two_tiled_windows();
+    runtime.config = Config::parse(config).unwrap();
+    let tile = runtime.backend.frames[&window(10)];
+    runtime
+        .toggle_float(outputs(), &AtomicBool::new(false))
+        .unwrap();
+    (tile, runtime.backend.frames[&window(10)])
+}
+
+#[test]
+fn an_apps_float_size_lifts_its_first_float_to_that_size() {
+    let points = lifted_under(
+        "version = 1\n[[float_sizes]]\nbundle_id = 'com.example.Test'\nsize = [600, 400]",
+    );
+    assert_eq!(
+        points,
+        crate::Rect {
+            x: 200,
+            y: 200,
+            width: 600,
+            height: 400
+        }
+    );
+    let percent = lifted_under(
+        "version = 1\n[[float_sizes]]\nbundle_id = 'com.example.Test'\nsize = ['50%', '25%']",
+    );
+    assert_eq!(
+        percent,
+        crate::Rect {
+            x: 250,
+            y: 300,
+            width: 500,
+            height: 200
+        }
+    );
+    // Another app's entry leaves this one at the default lift.
+    let other = lifted_under(
+        "version = 1\n[[float_sizes]]\nbundle_id = 'com.example.Other'\nsize = [600, 400]",
+    );
+    assert_eq!(
+        other,
+        crate::geometry::centered_float(outputs().main().frame, frame(50))
+    );
+}
+
+#[test]
+fn settings_change_the_default_first_float() {
+    let area = outputs().main().frame;
+    let lifted = lifted_under(
+        "version = 1\n[settings]\nfloat_size_percent = [50, 50]\nfloat_max_size = [400, 1000]",
+    );
+    assert_eq!(
+        lifted,
+        crate::Rect {
+            x: 300,
+            y: 200,
+            width: 400,
+            height: 400
+        }
+    );
+    let (tile, clamped) = lifted_from_tile("version = 1\n[settings]\nfloat_clamp_to_tile = true");
+    assert!(
+        clamped.width <= tile.width && clamped.height <= tile.height,
+        "{clamped:?} within {tile:?}"
+    );
+    let (_, unclamped) = lifted_from_tile("version = 1");
+    assert!(
+        unclamped.width > tile.width,
+        "{unclamped:?} wider than {tile:?}"
+    );
+    assert!(area.contains_center(clamped));
 }
