@@ -1,6 +1,9 @@
 #!/bin/sh
 # Builds target/Spaceman.app and signs it with a Developer ID identity
 # (SPACEMAN_CODESIGN_IDENTITY, or the first one in the keychain).
+# SPACEMAN_CODESIGN_IDENTITY=- signs ad hoc, and any other non-Developer ID
+# identity (such as a self-signed certificate) signs locally: both skip the
+# secure timestamp, and neither build can be distributed or notarized.
 # SPACEMAN_RELEASE_UNSIGNED=1 skips signing: the Release workflow's build job
 # makes the bundle that way and its sign job signs it (.github/release/).
 # With it, SPACEMAN_RELEASE_CHANNEL (stable or dev) and SPACEMAN_RELEASE_VERSION
@@ -43,17 +46,17 @@ if [ -z "$unsigned" ]; then
       | head -1)
   fi
   if [ -z "$identity" ]; then
-    echo "No Developer ID Application identity found; set SPACEMAN_CODESIGN_IDENTITY." >&2
+    echo "No Developer ID Application identity found; set SPACEMAN_CODESIGN_IDENTITY" \
+      "(- signs ad hoc for this Mac only)." >&2
     exit 1
   fi
-  case "$identity" in
-    "Developer ID Application:"*) ;;
-    *)
-      echo "SPACEMAN_CODESIGN_IDENTITY must be a Developer ID Application identity, not '$identity'." >&2
-      exit 1
-      ;;
-  esac
 fi
+# Developer ID signatures carry Apple's secure timestamp; ad hoc and local identities cannot.
+timestamp_flag=--timestamp
+case "$identity" in
+  "Developer ID Application:"*) ;;
+  *) timestamp_flag=--timestamp=none ;;
+esac
 
 release_channel=${SPACEMAN_RELEASE_CHANNEL:-}
 release_version=${SPACEMAN_RELEASE_VERSION:-}
@@ -105,16 +108,23 @@ cp "$root/target/release/spaceman" "$bundle/Contents/MacOS/spaceman"
 cp "$root/app/Info.plist" "$bundle/Contents/Info.plist"
 rm -rf "$icon_output"
 mkdir -p "$icon_output"
-xcrun actool "$root/app/AppIcon.icon" \
-  --compile "$icon_output" \
-  --platform macosx \
-  --minimum-deployment-target "$deployment_target" \
-  --app-icon AppIcon \
-  --standalone-icon-behavior all \
-  --output-partial-info-plist "$icon_info" \
-  --output-format human-readable-text \
-  --warnings \
-  --notices >&2
+# actool ships only with full Xcode. Without it, reuse the icon compiled for the 0.3.11 release
+# (app/AppIcon.prebuilt), which goes stale if app/AppIcon.icon changes.
+if ! xcrun --find actool >/dev/null 2>&1; then
+  echo "actool not found (it needs full Xcode); using app/AppIcon.prebuilt." >&2
+  cp "$root/app/AppIcon.prebuilt/AppIcon.icns" "$root/app/AppIcon.prebuilt/Assets.car" "$icon_output/"
+else
+  xcrun actool "$root/app/AppIcon.icon" \
+    --compile "$icon_output" \
+    --platform macosx \
+    --minimum-deployment-target "$deployment_target" \
+    --app-icon AppIcon \
+    --standalone-icon-behavior all \
+    --output-partial-info-plist "$icon_info" \
+    --output-format human-readable-text \
+    --warnings \
+    --notices >&2
+fi
 cp "$icon_output/AppIcon.icns" "$icon_output/Assets.car" "$bundle/Contents/Resources/"
 plutil -lint "$bundle/Contents/Info.plist" >/dev/null
 if [ -n "$unsigned" ]; then
@@ -123,11 +133,11 @@ if [ -n "$unsigned" ]; then
 fi
 # Inside out: nested executables before the bundle that contains them, so
 # `codesign --verify --deep --strict` sees every architecture signed.
-codesign --force --timestamp --options runtime --sign "$identity" \
+codesign --force "$timestamp_flag" --options runtime --sign "$identity" \
   "$bundle/Contents/MacOS/spaceman"
-codesign --force --timestamp --options runtime --sign "$identity" \
+codesign --force "$timestamp_flag" --options runtime --sign "$identity" \
   "$bundle/Contents/MacOS/spaceman-agent"
-codesign --force --timestamp --options runtime --sign "$identity" \
+codesign --force "$timestamp_flag" --options runtime --sign "$identity" \
   --identifier anomaly.spaceman \
   "$bundle"
 codesign --verify --deep --strict "$bundle"
