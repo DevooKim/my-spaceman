@@ -5,10 +5,21 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
 ## My Spaceman Fork
 
 - This repository is My Spaceman, a personal fork; see [fork/README.md](fork/README.md). Upstream does not take PRs.
+  Work is tracked in Linear project `my-spaceman` (P-MY-12); name the issue (`MY-127`) in branch, PR title, and PR body.
 - Keep fork changes small and marked so `git merge upstream/dev` stays easy: identity in `src/fork.rs` and
-  `scripts/build-app.sh`, never in `app/Info.plist` or Cargo versions.
+  `scripts/build-app.sh`, never in `app/Info.plist` or Cargo versions. Mark fork-only config keys, docs, and
+  comments with `My Spaceman`, and put new fork code in its own files (`src/config/float_size.rs`) where possible.
 - Bump `fork/VERSION` and add a `fork/CHANGELOG.md` entry in every PR that changes behavior; upstream's version
   changes only through upstream merges.
+- Build and install: `SPACEMAN_CODESIGN_IDENTITY=- scripts/install-app.sh` builds ad hoc, installs
+  `/Applications/My Spaceman.app` (bundle ID `io.devookim.MySpaceman`), links `~/.local/bin/spaceman`, and restores
+  every window before swapping. There is no Developer ID certificate or full Xcode here. An ad hoc signature changes
+  per build, so macOS may need Accessibility granted again after an install; check `spaceman ctl status` for
+  `"mode":"automatic"`.
+- Use Rust 1.100.0 through rustup: prefix commands with `PATH=/opt/homebrew/opt/rustup/bin:$PATH`, since
+  `~/.cargo/bin/cargo` points straight at a stable toolchain and ignores `rust-toolchain.toml`.
+- My Spaceman shares upstream's state and config paths and quits at launch while upstream (`anomaly.spaceman`) runs.
+  Never run both, and never delete `parked-windows.json` when switching between them.
 - Upstream-only workflow below (Developer ID releases, `changelog/`, the `dev` updater LaunchAgent, Homebrew) does
   not apply to this fork.
 
