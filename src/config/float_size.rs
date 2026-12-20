@@ -132,6 +132,13 @@ impl FloatSizing {
     /// `[[float_sizes]]` entry's size, bounded only by the display, else the default.
     #[must_use]
     pub fn lift_for(&self, bundle_id: &str, title: Option<&str>) -> FloatLift {
+        self.entry_lift(bundle_id, title).unwrap_or(self.default)
+    }
+
+    /// The first matching `[[float_sizes]]` entry's size for `bundle_id`'s window titled
+    /// `title`, if any: rule-floated and `float_new_windows` windows take only these.
+    #[must_use]
+    pub fn entry_lift(&self, bundle_id: &str, title: Option<&str>) -> Option<FloatLift> {
         let lower_title = title.map(str::to_lowercase);
         self.entries
             .iter()
@@ -151,7 +158,7 @@ impl FloatSizing {
                             .is_some_and(|lowered| lowered.contains(needle))
                     })
             })
-            .map_or(self.default, |entry| FloatLift {
+            .map(|entry| FloatLift {
                 width: entry.width,
                 height: entry.height,
                 max: None,

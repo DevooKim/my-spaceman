@@ -1,5 +1,11 @@
 # My Spaceman changelog
 
+## 0.4.0 (upstream 0.3.11)
+
+- `[[float_sizes]]` also sizes new resizable windows that a `float`/`pin` rule or
+  `float_new_windows` floats, centered on their display. Dialogs, fixed-size windows and
+  built-in utilities keep their own size.
+
 ## 0.3.0 (upstream 0.3.11)
 
 - `[[workspace_settings]]`: a workspace's own `layout` (`dwindle` / `columns`) and

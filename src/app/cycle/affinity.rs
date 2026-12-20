@@ -23,6 +23,16 @@ pub(super) enum FrozenWindowAffinity {
     Ignored,
 }
 
+/// My Spaceman: a new rule-floated or `float_new_windows` window adopted where it opened, to
+/// size by its app's `[[float_sizes]]` entry on `workspace`'s display.
+pub(super) struct FloatSize {
+    pub(super) window: crate::PhysicalWindowId,
+    pub(super) workspace: WorkspaceId,
+    pub(super) output: crate::Rect,
+    pub(super) observed: crate::Rect,
+    pub(super) lift: crate::geometry::FloatLift,
+}
+
 /// A float sent to `workspace` from wherever it opened (`observed`).
 pub(super) struct FloatHome {
     pub(super) window: crate::PhysicalWindowId,
@@ -41,6 +51,8 @@ pub(super) struct FrozenAffinityPolicy {
     /// Floats this observation gave a workspace (a route, a recall, a detached tab); routing
     /// brings each onto its workspace's display before reconciliation.
     pub(super) float_homes: Vec<FloatHome>,
+    /// New floats to size by `[[float_sizes]]` once routing has placed every float home.
+    pub(super) float_sizes: Vec<FloatSize>,
     pub(super) visible_workspaces: HashSet<WorkspaceId>,
     /// A visible Fullscreen Layout workspace that gained a tiled window during
     /// affinity healing or pre-reconcile routing.
@@ -85,6 +97,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let empty_adoption = self.focused_empty_adoption_target(observation, visible);
         let mut affinities = HashMap::new();
         let mut float_homes = Vec::new();
+        let mut float_sizes = Vec::new();
         let mut fullscreen_hud = None;
         let mut holds = super::tab_handoff::HandoffHolds::default();
         let mut deferred_default_floats = HashSet::new();
@@ -424,6 +437,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             PlacementSource::Active,
                             resolved.workspace,
                         );
+                        // Only a rule or `float_new_windows` floats it, never a dialog,
+                        // a fixed size or a built-in utility, and only its app's own entry
+                        // sizes it: the `[settings]` default lift is Option+Shift+Space's.
+                        if window.resizable
+                            && recalled.is_none()
+                            && (rules.floats() || default_float)
+                            && let Some(lift) = self
+                                .config
+                                .float_sizing()
+                                .entry_lift(&app.bundle_id, window.title.as_deref())
+                        {
+                            float_sizes.push(FloatSize {
+                                window: window.id.clone(),
+                                workspace: resolved.workspace,
+                                output: resolved.output,
+                                observed: window.frame,
+                                lift,
+                            });
+                        }
                         FrozenWindowAffinity::Floating
                     } else {
                         FrozenWindowAffinity::CurrentDisplay
@@ -606,6 +638,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             launch_candidates,
             windows: affinities,
             float_homes,
+            float_sizes,
             visible_workspaces: visible.iter().map(|resolved| resolved.workspace).collect(),
             fullscreen_hud,
         })

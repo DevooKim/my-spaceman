@@ -233,8 +233,12 @@ pairs written `WIDTH,HEIGHT`: `spaceman config set float_size_percent 80,85`.
 string of the work area. Entries run in file order and the first match wins; the same matcher twice
 is an error. An entry ignores `float_max_size` and `float_clamp_to_tile` and is bounded only by the
 display. It only sizes the float: whether a window floats stays with `[[rules]]`,
-`Option+Shift+Space`, and `float_new_windows`. Entries apply to `Option+Shift+Space` and take
-effect on the next first float, never resizing windows already floating. The CLI keeps them as
+`Option+Shift+Space`, and `float_new_windows`. An entry sizes a window's first `Option+Shift+Space`
+float, and also a new resizable window that a `float` or `pin` rule or `float_new_windows` floats
+where it opens, centered on its display (the `[settings]` default only applies to
+`Option+Shift+Space`). Dialogs, fixed-size windows, built-in floating utilities, and windows with a
+remembered floating placement keep their own size. Entries take effect for the next new or first
+float, never resizing windows already floating. The CLI keeps them as
 written; edit them in `config.toml`.
 
 ## Gaps, Screen Edges, and Single-Window Width
