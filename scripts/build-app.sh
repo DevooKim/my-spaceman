@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds target/Spaceman.app and signs it with a Developer ID identity
-# (SPACEMAN_CODESIGN_IDENTITY, or the first one in the keychain).
+# Builds target/Spaceman.app and signs it with SPACEMAN_CODESIGN_IDENTITY, else the
+# keychain's first Developer ID identity, else My Spaceman's self-signed "my-spaceman Dev"
+# (a stable identity, so Accessibility stays granted across builds).
 # SPACEMAN_CODESIGN_IDENTITY=- signs ad hoc, and any other non-Developer ID
 # identity (such as a self-signed certificate) signs locally: both skip the
 # secure timestamp, and neither build can be distributed or notarized.
@@ -44,9 +45,12 @@ if [ -z "$unsigned" ]; then
       | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' \
       | head -1)
   fi
+  if [ -z "$identity" ] && security find-identity -v -p codesigning | grep -q '"my-spaceman Dev"'; then
+    identity="my-spaceman Dev"
+  fi
   if [ -z "$identity" ]; then
-    echo "No Developer ID Application identity found; set SPACEMAN_CODESIGN_IDENTITY" \
-      "(- signs ad hoc for this Mac only)." >&2
+    echo "No Developer ID Application or \"my-spaceman Dev\" identity found; set" \
+      "SPACEMAN_CODESIGN_IDENTITY (- signs ad hoc for this Mac only)." >&2
     exit 1
   fi
 fi

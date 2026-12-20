@@ -65,7 +65,8 @@ signing identities are installed.
 Without a Developer ID identity, `SPACEMAN_CODESIGN_IDENTITY=- ./scripts/install-app.sh` signs ad hoc
 for your own Mac (any other identity, such as a self-signed certificate, also signs locally). An ad hoc
 signature changes on every build, so macOS may ask you to grant Accessibility again after reinstalling;
-a self-signed certificate keeps the grant across builds.
+a self-signed certificate keeps the grant across builds. Without a Developer ID identity, the build uses
+a code-signing identity named `my-spaceman Dev` when the keychain has one.
 
 ### My Spaceman (this fork)
 

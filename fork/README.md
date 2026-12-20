@@ -19,6 +19,12 @@ State and config paths (`~/Library/Application Support/Spaceman`, `~/.config/spa
 with upstream, so the two never run together: My Spaceman shows an alert and quits at launch while
 upstream Spaceman runs, and the shared `control.lock` stops whichever starts second.
 
+## Signing
+
+Builds sign with the self-signed `my-spaceman Dev` code-signing identity (login keychain, trusted for
+code signing) when no Developer ID identity exists. A stable identity keeps Accessibility granted
+across builds; an ad hoc signature (`SPACEMAN_CODESIGN_IDENTITY=-`) changes with every build.
+
 ## Versions
 
 - **Fork version** (`fork/VERSION`, semver): bump it in each PR that changes behavior, and add an
