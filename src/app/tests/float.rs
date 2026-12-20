@@ -872,3 +872,58 @@ fn settings_change_the_default_first_float() {
     );
     assert!(area.contains_center(clamped));
 }
+
+/// My Spaceman: a new window of `com.example.Test` under `config`, after one cycle: its
+/// frame and whether it floats.
+fn new_window_under(config: &str, resizable: bool) -> (crate::Rect, bool) {
+    let w = window(10);
+    let mut observation = observation(&w, frame(50));
+    if let crate::AppObservation::Complete { windows, .. } = &mut observation.applications[0] {
+        windows[0].resizable = resizable;
+    }
+    let backend = FakeBackend {
+        focused: Some(w.clone()),
+        frontmost: Some(w.app.clone()),
+        frames: HashMap::from([(w.clone(), frame(50))]),
+        observation: Some(observation),
+        ..FakeBackend::default()
+    };
+    let mut runtime = runtime_with_config(backend, Config::parse(config).unwrap());
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    (
+        runtime.backend.frames[&w],
+        runtime.workspaces.floating_workspace_of(&w).is_some(),
+    )
+}
+
+const SIZED: &str = "\n[[float_sizes]]\nbundle_id = 'com.example.Test'\nsize = [600, 400]";
+const CENTERED_600_400: crate::Rect = crate::Rect {
+    x: 200,
+    y: 200,
+    width: 600,
+    height: 400,
+};
+
+#[test]
+fn a_rule_floated_new_window_takes_its_apps_float_size() {
+    let rule = "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'";
+    assert_eq!(
+        new_window_under(&format!("{rule}{SIZED}"), true),
+        (CENTERED_600_400, true)
+    );
+    // Without an entry, a rule float keeps the size it opened at.
+    assert_eq!(new_window_under(rule, true), (frame(50), true));
+}
+
+#[test]
+fn a_float_new_windows_window_takes_its_apps_float_size() {
+    let config = format!("version = 1\n[settings]\nfloat_new_windows = true{SIZED}");
+    assert_eq!(new_window_under(&config, true), (CENTERED_600_400, true));
+}
+
+#[test]
+fn a_fixed_size_window_is_never_sized() {
+    // A non-resizable window floats by default; its app's entry leaves it alone.
+    let config = format!("version = 1{SIZED}");
+    assert_eq!(new_window_under(&config, false), (frame(50), true));
+}

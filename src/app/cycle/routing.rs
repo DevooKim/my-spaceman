@@ -150,6 +150,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
         }
+        for size in std::mem::take(&mut policy.float_sizes) {
+            self.size_new_float(&size);
+        }
         policy
             .launch_candidates
             .retain(|(bundle_id, claimant, target)| {
@@ -180,6 +183,30 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }),
             crate::config::LayoutMode::Columns => engine.insertion_focus(),
         }
+    }
+
+    /// My Spaceman: lifts a new rule-floated or `float_new_windows` window to its app's
+    /// `[[float_sizes]]` size, centered on its display, unless it already floats somewhere
+    /// remembered. An app may refuse the size; the float stays either way.
+    fn size_new_float(&mut self, size: &super::affinity::FloatSize) {
+        if self.float_frames.contains_key(&size.window)
+            || self.workspaces.floating_workspace_of(&size.window) != Some(size.workspace)
+        {
+            return;
+        }
+        let usable = self.layout_settings(size.workspace, size.output).usable();
+        let frame = crate::geometry::lifted_float(usable, size.observed, size.lift);
+        self.float_frames.insert(size.window.clone(), frame);
+        if frame.approximately_equals(size.observed, 1) {
+            return;
+        }
+        let outcome = self.backend.set_float_frame(&size.window, frame);
+        log_event!(
+            "float size: {:?} to {:?} ({:?})",
+            size.window,
+            frame,
+            outcome
+        );
     }
 
     /// Brings a float its observation sent to another workspace onto that workspace's display:
