@@ -1,5 +1,11 @@
 # My Spaceman changelog
 
+## 0.2.0 (upstream 0.3.11)
+
+- Float sizes: `float_size_percent`, `float_max_size` and `float_clamp_to_tile` set the card
+  `Option+Shift+Space` lifts a window into, and `[[float_sizes]]` gives an app its own size.
+- A first float no longer shrinks to the tile it leaves, and the card cap rises to 1600 × 1000.
+
 ## 0.1.0 (upstream 0.3.11)
 
 - Own identity: `My Spaceman.app`, bundle ID `io.devookim.MySpaceman`, orange `MY` icon.

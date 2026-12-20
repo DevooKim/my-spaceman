@@ -9,8 +9,9 @@ pub(crate) use spaceman::config::LabsDoc;
 use spaceman::{
     DisplaySelector, WorkspaceId, Workspaces,
     config::{
-        Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows,
-        UpdateChannel, WorkspaceLaunch, config_path, lock_config, write_config_atomic,
+        Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RawFloatSize,
+        RouteWindows, UpdateChannel, WorkspaceLaunch, config_path, lock_config,
+        write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
     swipe::{Fingers, SwipeThreshold},
@@ -32,6 +33,9 @@ pub(crate) struct ConfigDoc {
     /// `[shortcuts]`, carried through untouched: no CLI command edits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcuts: Option<ShortcutsDoc>,
+    /// My Spaceman's `[[float_sizes]]`, carried through untouched: no CLI command edits it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_sizes: Vec<RawFloatSize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -56,6 +60,7 @@ impl Default for ConfigDoc {
             rules: Vec::new(),
             workspaces: Vec::new(),
             shortcuts: None,
+            float_sizes: Vec::new(),
         }
     }
 }
@@ -91,6 +96,12 @@ pub(crate) struct SettingsDoc {
     pub per_display_workspaces: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_new_windows: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_size_percent: Option<[i64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_max_size: Option<[i64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_clamp_to_tile: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +157,9 @@ impl SettingsDoc {
             && self.pause_on_builtin_display.is_none()
             && self.per_display_workspaces.is_none()
             && self.float_new_windows.is_none()
+            && self.float_size_percent.is_none()
+            && self.float_max_size.is_none()
+            && self.float_clamp_to_tile.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -284,6 +298,21 @@ impl SettingsDoc {
     pub(crate) fn effective_float_new_windows(&self) -> bool {
         self.float_new_windows.unwrap_or(false)
     }
+
+    pub(crate) fn effective_float_size_percent(&self) -> [i64; 2] {
+        let (width, height) = spaceman::geometry::FLOAT_LIFT_PERCENT;
+        self.float_size_percent.unwrap_or([width, height])
+    }
+
+    pub(crate) fn effective_float_max_size(&self) -> [i64; 2] {
+        let (width, height) = spaceman::geometry::FLOAT_LIFT_MAX;
+        self.float_max_size
+            .unwrap_or([i64::from(width), i64::from(height)])
+    }
+
+    pub(crate) fn effective_float_clamp_to_tile(&self) -> bool {
+        self.float_clamp_to_tile.unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -329,6 +358,9 @@ pub(crate) struct EffectiveSettings {
     pub pause_on_builtin_display: bool,
     pub per_display_workspaces: bool,
     pub float_new_windows: bool,
+    pub float_size_percent: [i64; 2],
+    pub float_max_size: [i64; 2],
+    pub float_clamp_to_tile: bool,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -386,6 +418,8 @@ struct EffectiveConfigToml<'a> {
     workspaces: &'a [WorkspaceDoc],
     #[serde(skip_serializing_if = "Option::is_none")]
     shortcuts: Option<&'a ShortcutsDoc>,
+    #[serde(skip_serializing_if = "<[RawFloatSize]>::is_empty")]
+    float_sizes: &'a [RawFloatSize],
 }
 
 impl ConfigDoc {
@@ -452,6 +486,9 @@ impl ConfigDoc {
             pause_on_builtin_display: self.settings.effective_pause_on_builtin_display(),
             per_display_workspaces: self.settings.effective_per_display_workspaces(),
             float_new_windows: self.settings.effective_float_new_windows(),
+            float_size_percent: self.settings.effective_float_size_percent(),
+            float_max_size: self.settings.effective_float_max_size(),
+            float_clamp_to_tile: self.settings.effective_float_clamp_to_tile(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),
@@ -481,6 +518,7 @@ impl ConfigDoc {
             rules: &self.rules,
             workspaces: &self.workspaces,
             shortcuts: self.shortcuts.as_ref(),
+            float_sizes: &self.float_sizes,
         };
         let rendered = toml::to_string_pretty(&view)
             .map_err(|error| format!("failed to format config.toml: {error}"))?;

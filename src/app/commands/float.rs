@@ -93,7 +93,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
         let settings = self.layout_settings(output_for(&self.workspaces, workspace, &outputs));
-        let target = self.float_target(&window, settings.usable());
+        let target = self.float_target(&window, settings.usable(), &outputs);
         // Detach from the tiles first so the remaining windows re-fill its
         // space on the very next layout.
         self.forget_window_on(workspace, &window, settings.canvas());
@@ -122,12 +122,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Where `window` floats on `area`: where it last floated (clamped onto the
-    /// display it is shown on now), or a first float's centered lift over the
-    /// frame it holds as a tile.
+    /// display it is shown on now), or a first float's centered lift
+    /// ([`Self::float_lift`]) over the frame it holds as a tile.
     fn float_target(
         &mut self,
         window: &crate::PhysicalWindowId,
         area: crate::Rect,
+        outputs: &macos::DisplayOutputs,
     ) -> Option<crate::Rect> {
         if let Some(remembered) = self.float_frames.get(window).copied() {
             return Some(crate::geometry::clamp_to(remembered, area));
@@ -137,7 +138,43 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .frame(window)
             .ok()
             .or_else(|| self.backend.window_server_frame(window))?;
-        Some(crate::geometry::centered_float(area, tiled))
+        let lift = self.float_lift(window, outputs);
+        Some(crate::geometry::lifted_float(area, tiled, lift))
+    }
+
+    /// How a first float of `window` lifts: its app's `[[float_sizes]]` entry, else the
+    /// `[settings]` default. Reads the live title only when an entry for its app needs it.
+    fn float_lift(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        outputs: &macos::DisplayOutputs,
+    ) -> crate::geometry::FloatLift {
+        let sizing = self.config.float_sizing();
+        let Some(bundle_id) = self.bundle_id(&window.app).map(str::to_owned) else {
+            return sizing.default_lift();
+        };
+        if !sizing.needs_title(&bundle_id) {
+            return sizing.lift_for(&bundle_id, None);
+        }
+        let title = self
+            .backend
+            .snapshot(0, outputs)
+            .ok()
+            .and_then(|observation| {
+                observation
+                    .applications
+                    .iter()
+                    .find_map(|application| match application {
+                        crate::AppObservation::Complete { windows, .. } => windows
+                            .iter()
+                            .find(|observed| &observed.id == window)
+                            .and_then(|observed| observed.title.clone()),
+                        _ => None,
+                    })
+            });
+        self.config
+            .float_sizing()
+            .lift_for(&bundle_id, title.as_deref())
     }
 
     fn tile_window(

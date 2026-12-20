@@ -53,6 +53,9 @@ menu_bar_icon = "full"                # default: "full"; or "compact", "off"
 pause_on_builtin_display = false      # default: false; auto-pause on laptop screen alone
 per_display_workspaces = false        # default: false; independent 1-10 per display
 float_new_windows = false             # default: false; open unrecognized new windows floating
+float_size_percent = [72, 78]         # default: [72, 78]; first float, % of the work area (10-100)
+float_max_size = [1600, 1000]         # default: [1600, 1000]; largest first float, 120-16384 pt
+float_clamp_to_tile = false           # default: false; never larger than the tile it leaves
 single_window_max_width = 0           # default: 0 (off); or 320 through 16384 points
 single_window_max_height = 0          # default: 0 (off); or 320 through 16384 points
 workspace_order = []                  # default: []; workspaces listed first, in order
@@ -80,6 +83,11 @@ windows = "first"                     # optional, route only: "first" (default) 
 [[rules]]
 bundle_id = "com.apple.Stickies"
 action = "tile"                       # tiles an app Spaceman floats by default
+
+[[float_sizes]]
+bundle_id = "com.mitchellh.ghostty"   # required; first match wins
+title_contains = "Downloads"          # optional, as in rules (title also works)
+size = [1400, "70%"]                  # required: points (120-16384) or "N%" of the work area
 
 [[workspaces]]
 workspace = 9                         # 1 through 10 or "A" through "Z"; unique
@@ -197,6 +205,24 @@ workspace and applies immediately to future windows without rearranging existing
 - `"columns"`: each new window joins the focused tile's split as an equal sibling.
 
 `settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
+
+## Float Sizes
+
+`Option+Shift+Space` lifts a window into a centered card the first time it floats; later toggles
+restore where it last floated. The card is `settings.float_size_percent` of the display's work area
+(default `[72, 78]`, 10 through 100 percent), capped at `settings.float_max_size` (default
+`[1600, 1000]`, 120 through 16384 points). `settings.float_clamp_to_tile = true` also keeps it no
+larger than the tile it leaves, so a narrow column stays narrow. Each key is also a CLI setting, with
+pairs written `WIDTH,HEIGHT`: `spaceman config set float_size_percent 80,85`.
+
+`[[float_sizes]]` gives an app its own first-float size: `bundle_id` (required), optional `title` or
+`title_contains` matched as in `[[rules]]`, and `size = [width, height]`, each points or a `"N%"`
+string of the work area. Entries run in file order and the first match wins; the same matcher twice
+is an error. An entry ignores `float_max_size` and `float_clamp_to_tile` and is bounded only by the
+display. It only sizes the float: whether a window floats stays with `[[rules]]`,
+`Option+Shift+Space`, and `float_new_windows`. Entries apply to `Option+Shift+Space` and take
+effect on the next first float, never resizing windows already floating. The CLI keeps them as
+written; edit them in `config.toml`.
 
 ## Gaps, Screen Edges, and Single-Window Width
 
