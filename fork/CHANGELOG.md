@@ -1,5 +1,10 @@
 # My Spaceman changelog
 
+## 0.2.1 (upstream 0.3.11)
+
+- Builds sign with the self-signed `my-spaceman Dev` identity by default, so Accessibility stays
+  granted across reinstalls.
+
 ## 0.2.0 (upstream 0.3.11)
 
 - Float sizes: `float_size_percent`, `float_max_size` and `float_clamp_to_tile` set the card

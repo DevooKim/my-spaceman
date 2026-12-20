@@ -11,11 +11,11 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   comments with `My Spaceman`, and put new fork code in its own files (`src/config/float_size.rs`) where possible.
 - Bump `fork/VERSION` and add a `fork/CHANGELOG.md` entry in every PR that changes behavior; upstream's version
   changes only through upstream merges.
-- Build and install: `SPACEMAN_CODESIGN_IDENTITY=- scripts/install-app.sh` builds ad hoc, installs
-  `/Applications/My Spaceman.app` (bundle ID `io.devookim.MySpaceman`), links `~/.local/bin/spaceman`, and restores
-  every window before swapping. There is no Developer ID certificate or full Xcode here. An ad hoc signature changes
-  per build, so macOS may need Accessibility granted again after an install; check `spaceman ctl status` for
-  `"mode":"automatic"`.
+- Build and install: `scripts/install-app.sh` builds, signs with the self-signed `my-spaceman Dev` identity in the
+  login keychain, installs `/Applications/My Spaceman.app` (bundle ID `io.devookim.MySpaceman`), links
+  `~/.local/bin/spaceman`, and restores every window before swapping. There is no Developer ID certificate or full
+  Xcode here. The stable identity keeps Accessibility granted across builds; never sign the installed app ad hoc
+  (`SPACEMAN_CODESIGN_IDENTITY=-`), which loses the grant. Check `spaceman ctl status` for `"mode":"automatic"`.
 - Use Rust 1.100.0 through rustup: prefix commands with `PATH=/opt/homebrew/opt/rustup/bin:$PATH`, since
   `~/.cargo/bin/cargo` points straight at a stable toolchain and ignores `rust-toolchain.toml`.
 - My Spaceman shares upstream's state and config paths and quits at launch while upstream (`anomaly.spaceman`) runs.
