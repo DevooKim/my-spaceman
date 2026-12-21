@@ -180,7 +180,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             (crate::Axis::Horizontal, Direction::Down | Direction::Up)
                 | (crate::Axis::Vertical, Direction::Left | Direction::Right)
         );
-        let tiles = self.navigation_tiles(&outputs);
+        let tiles = self.direction_tiles(&outputs);
         let local_tiles = tiles
             .iter()
             .filter(|tile| tile.workspace == workspace)
@@ -191,6 +191,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .workspaces
                 .engine_mut(workspace)
                 .swap_windows(&window, &target.window)
+            {
+                return Ok(self.status(0, &outputs));
+            }
+            return self.relayout_persist(workspace, &outputs, cancelled);
+        }
+        // My Spaceman: a Scroll workspace keeps its strip. Up and down past a column's end
+        // stack the tile into the neighboring column, or take it out of a stack.
+        if self.config.layout_for(workspace) == crate::config::LayoutMode::Scroll
+            && axis == crate::Axis::Horizontal
+            && perpendicular
+        {
+            if !self
+                .workspaces
+                .engine_mut(workspace)
+                .restack(&window, direction)
             {
                 return Ok(self.status(0, &outputs));
             }

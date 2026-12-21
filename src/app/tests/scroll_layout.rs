@@ -92,3 +92,39 @@ fn a_strip_shows_two_columns_and_scrolls_to_the_focused_one() {
     assert_eq!(rt.backend.frames[&windows[3]], right);
     assert_eq!(rt.backend.frames[&windows[0]], left);
 }
+
+#[test]
+fn moving_down_stacks_into_the_neighboring_column_and_keeps_the_strip() {
+    let windows = [window(10), window(11), window(12), window(13)];
+    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let mut rt = runtime_with_config(FakeBackend::default(), config);
+    for count in 1..=windows.len() {
+        observe(&mut rt, &windows[count - 1], &windows[..count]);
+    }
+
+    // The last column joins the one to its left: three columns remain, still a strip.
+    rt.reorder_focused(Direction::Down, single_display(), &AtomicBool::new(false))
+        .unwrap();
+    observe(&mut rt, &windows[3], &windows);
+    assert_eq!(rt.backend.frames[&windows[1]], rect(0, 0, 640, 800));
+    assert_eq!(rt.backend.frames[&windows[2]], rect(640, 0, 640, 400));
+    assert_eq!(rt.backend.frames[&windows[3]], rect(640, 400, 640, 400));
+    // The column out of view waits behind the focused tile, at its frame.
+    assert_eq!(rt.backend.frames[&windows[0]], rect(640, 400, 640, 400));
+
+    // What other features read is where the windows are, never the strip.
+    let tiles = rt.navigation_tiles(&single_display());
+    assert!(tiles.iter().all(|tile| tile.frame.x >= 0));
+    assert!(
+        rt.direction_tiles(&single_display())
+            .iter()
+            .any(|tile| tile.frame.x < 0)
+    );
+
+    // Down again leaves the stack for a column of its own, to the right.
+    rt.reorder_focused(Direction::Down, single_display(), &AtomicBool::new(false))
+        .unwrap();
+    observe(&mut rt, &windows[3], &windows);
+    assert_eq!(rt.backend.frames[&windows[2]], rect(0, 0, 640, 800));
+    assert_eq!(rt.backend.frames[&windows[3]], rect(640, 0, 640, 800));
+}

@@ -52,6 +52,30 @@ impl Engine {
         ))
     }
 
+    /// Move `window` up or down past the end of its column
+    /// ([`LayoutTree::restack`]): into the neighboring column, or out of a stack into its own.
+    pub(crate) fn restack(
+        &mut self,
+        window: &PhysicalWindowId,
+        direction: crate::Direction,
+    ) -> bool {
+        let Some(slot) = self.slot_for_window(window) else {
+            return false;
+        };
+        if let Some(mut layout) = self.ghost_stage.as_ref().map(|stage| stage.layout.clone()) {
+            if !layout.restack(slot, direction) {
+                return false;
+            }
+            self.commit_ghost_stage_layout(layout);
+            return true;
+        }
+        if !self.layout.restack(slot, direction) {
+            return false;
+        }
+        self.commit_layout();
+        true
+    }
+
     /// Scroll just far enough that `window`'s column is one of the `visible` in view. A window
     /// that is not a tile here leaves the strip where it is.
     pub(crate) fn scroll_to(&mut self, window: &PhysicalWindowId, visible: u8) {

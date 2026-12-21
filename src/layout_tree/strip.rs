@@ -10,7 +10,7 @@
 //! window stays where quit, pause and crash recovery expect it.
 
 use super::{Axis, Child, LayoutTree, Node, average_weight, place};
-use crate::{Rect, SlotId};
+use crate::{Direction, Rect, SlotId};
 
 /// Which columns of a strip share the display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,8 +145,8 @@ impl LayoutTree {
             .collect()
     }
 
-    /// Open `slot` as a new column to the right of `anchor`'s column, or at the end of the strip.
-    pub(super) fn insert_column(&mut self, slot: SlotId, anchor: Option<SlotId>) {
+    /// Make the root a horizontal split, the strip, keeping what it holds as its first column.
+    fn ensure_strip_root(&mut self) {
         match &mut self.root {
             Node::Split {
                 axis: Axis::Horizontal,
@@ -161,17 +161,27 @@ impl LayoutTree {
                 *auto_axis = false;
             }
             root => {
-                let previous = std::mem::replace(root, Node::Leaf(slot));
-                *root = Node::Split {
-                    axis: Axis::Horizontal,
-                    auto_axis: false,
-                    children: vec![Child {
+                let previous = std::mem::replace(
+                    root,
+                    Node::Split {
+                        axis: Axis::Horizontal,
+                        auto_axis: false,
+                        children: Vec::new(),
+                    },
+                );
+                if let Node::Split { children, .. } = root {
+                    children.push(Child {
                         weight: 1,
                         node: previous,
-                    }],
-                };
+                    });
+                }
             }
         }
+    }
+
+    /// Open `slot` as a new column to the right of `anchor`'s column, or at the end of the strip.
+    pub(super) fn insert_column(&mut self, slot: SlotId, anchor: Option<SlotId>) {
+        self.ensure_strip_root();
         let Node::Split { children, .. } = &mut self.root else {
             return;
         };
@@ -190,6 +200,94 @@ impl LayoutTree {
                 node: Node::Leaf(slot),
             },
         );
+    }
+
+    /// Move `slot` up or down past the end of its column: a tile alone in its column joins the
+    /// column to its left (to its right from the first column), on top going up and at the
+    /// bottom going down; a tile leaving a stacked column opens its own column to the right.
+    pub(crate) fn restack(&mut self, slot: SlotId, direction: Direction) -> bool {
+        if !matches!(direction, Direction::Up | Direction::Down) {
+            return false;
+        }
+        let Some(columns) = self.columns() else {
+            return false;
+        };
+        let Some(index) = columns.iter().position(|c| c.node.contains(slot)) else {
+            return false;
+        };
+        let alone = columns[index].node == Node::Leaf(slot);
+        let anchor = if alone {
+            let neighbor = if index > 0 { index - 1 } else { index + 1 };
+            columns
+                .get(neighbor)
+                .and_then(|c| other_leaf(&c.node, slot))
+        } else {
+            other_leaf(&columns[index].node, slot)
+        };
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let Some((remaining, _)) = self.take_slot(slot) else {
+            return false;
+        };
+        self.root = remaining;
+        if !alone {
+            self.insert_column(slot, Some(anchor));
+            return true;
+        }
+        self.ensure_strip_root();
+        let Node::Split { children, .. } = &mut self.root else {
+            return false;
+        };
+        let Some(column) = children.iter_mut().find(|c| c.node.contains(anchor)) else {
+            return false;
+        };
+        let top = direction == Direction::Up;
+        if let Node::Split {
+            axis: Axis::Vertical,
+            children: stack,
+            ..
+        } = &mut column.node
+        {
+            let child = Child {
+                weight: average_weight(stack),
+                node: Node::Leaf(slot),
+            };
+            if top {
+                stack.insert(0, child);
+            } else {
+                stack.push(child);
+            }
+            return true;
+        }
+        let previous = Child {
+            weight: 1,
+            node: std::mem::replace(&mut column.node, Node::Leaf(slot)),
+        };
+        let joined = Child {
+            weight: 1,
+            node: Node::Leaf(slot),
+        };
+        column.node = Node::Split {
+            axis: Axis::Vertical,
+            auto_axis: false,
+            children: if top {
+                vec![joined, previous]
+            } else {
+                vec![previous, joined]
+            },
+        };
+        true
+    }
+}
+
+/// A leaf of `node` other than `slot`.
+fn other_leaf(node: &Node, slot: SlotId) -> Option<SlotId> {
+    match node {
+        Node::Leaf(leaf) => (*leaf != slot).then_some(*leaf),
+        Node::Split { children, .. } => children
+            .iter()
+            .find_map(|child| other_leaf(&child.node, slot)),
     }
 }
 
@@ -285,6 +383,44 @@ mod tests {
         assert_eq!(cells[0], (SlotId(1), lower));
         assert_eq!(cells[2], (SlotId(3), lower));
         assert_eq!(cells[4], (SlotId(5), lower));
+    }
+
+    #[test]
+    fn moving_past_a_column_end_stacks_then_expels() {
+        let mut tree = strip(3);
+        // 3 is alone: down joins the column to its left, at the bottom.
+        assert!(tree.restack(SlotId(3), Direction::Down));
+        let cells = tree.placements(CANVAS);
+        assert_eq!(cells[1].0, SlotId(2));
+        assert_eq!(cells[2].0, SlotId(3));
+        assert_eq!(
+            cells[2].1,
+            Rect {
+                x: 600,
+                y: 400,
+                width: 600,
+                height: 400
+            }
+        );
+        // The first column has nothing to its left: up joins the one to its right, on top.
+        assert!(tree.restack(SlotId(1), Direction::Up));
+        assert_eq!(tree.slots(), [SlotId(1), SlotId(2), SlotId(3)]);
+        assert_eq!(tree.placements(CANVAS)[0].1.height, 266);
+        // Leaving the stack opens a column to its right.
+        assert!(tree.restack(SlotId(2), Direction::Down));
+        assert_eq!(tree.slots(), [SlotId(1), SlotId(3), SlotId(2)]);
+        assert_eq!(
+            tree.placements(CANVAS)[2].1,
+            Rect {
+                x: 600,
+                width: 600,
+                ..CANVAS
+            }
+        );
+        // A lone column has nowhere to go.
+        let mut lone = strip(1);
+        assert!(!lone.restack(SlotId(1), Direction::Down));
+        assert!(!tree.restack(SlotId(2), Direction::Left));
     }
 
     #[test]
