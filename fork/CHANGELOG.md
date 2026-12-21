@@ -1,5 +1,12 @@
 # My Spaceman changelog
 
+## 0.6.1 (upstream 0.3.11)
+
+- Scroll layout: moving a window up or down past its column's end stacks it into the neighboring
+  column or takes it out of a stack, where it used to turn the whole strip into rows (MY-132).
+- Scroll layout: `spaceman ctl debug`, the Window Overlay and the arrangement journal read each
+  window's real frame again, not its place on the strip (MY-132).
+
 ## 0.6.0 (upstream 0.3.11)
 
 - `layout = "scroll"`: a niri-style strip of side-by-side columns. Each new window opens a column

@@ -635,18 +635,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.navigation_tiles_for(&self.visible_workspaces(outputs))
     }
 
+    /// My Spaceman: [`Self::navigation_tiles`] for directional focus and moves, where a Scroll
+    /// workspace's tiles sit on its whole strip, columns out of view included, not at the
+    /// frames that hide them. Never where a window is.
+    pub(super) fn direction_tiles(&self, outputs: &macos::DisplayOutputs) -> Vec<NavigationTile> {
+        self.tiles_for(&self.visible_workspaces(outputs), true)
+    }
+
     pub(super) fn navigation_tiles_for(
         &self,
         visible: &[ResolvedWorkspace],
     ) -> Vec<NavigationTile> {
+        self.tiles_for(visible, false)
+    }
+
+    fn tiles_for(&self, visible: &[ResolvedWorkspace], strip: bool) -> Vec<NavigationTile> {
         let mut tiles = Vec::new();
         for resolved in visible {
             let settings = self.layout_settings(resolved.workspace, resolved.output);
             let engine = self.workspaces.engine(resolved.workspace);
             let deck = self.workspaces.deck(resolved.workspace);
-            // My Spaceman: a Scroll workspace navigates its whole strip, columns out of view
-            // included, not the frames that hide them.
-            let strip = (!deck.is_monocle())
+            let strip = (strip && !deck.is_monocle())
                 .then(|| engine.strip_placements(&settings))
                 .flatten();
             let mut placements = strip.unwrap_or_else(|| engine.placements(&settings));

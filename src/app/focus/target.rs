@@ -108,7 +108,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         direction: Direction,
         outputs: &macos::DisplayOutputs,
     ) -> Option<FocusDestination> {
-        let tiles = self.navigation_tiles(outputs);
+        let tiles = self.direction_tiles(outputs);
         let mut candidates = self.empty_display_targets(outputs, &tiles);
         candidates.extend(tiles);
         let frames = self.backend.window_server_frames().unwrap_or_default();

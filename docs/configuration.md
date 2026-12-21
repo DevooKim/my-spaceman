@@ -218,7 +218,9 @@ workspace and applies immediately to future windows without rearranging existing
   shortcut, click, or `Command+Tab`. Columns out of view are never moved off screen: their windows
   wait behind the focused window, at its frame, so quit, pause, and crash recovery find every
   window on its display. Directional focus and moves walk the whole strip, columns out of view
-  included, and moving a window above or below another stacks them in one column. With no more
+  included. Moving a window up or down past the end of its column stacks it into the column to its
+  left (to its right from the first column), and moving a stacked window past the end of its stack
+  opens its own column to the right; the split axis never flips. With no more
   columns than fit, the workspace tiles like any split and resizing works as usual; while it
   scrolls, column widths are equal and width resizing waits until the columns fit again. A window
   larger than the focused one's frame (a minimum size) can show past its edges while it waits, and
