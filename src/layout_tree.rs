@@ -2,6 +2,8 @@ mod fitting;
 mod recall;
 mod retain;
 mod sizing;
+// My Spaceman
+mod strip;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Axis, Direction, Rect, SlotId, config::LayoutMode};
 use retain::{extract, retain_root};
 pub(crate) use sizing::Minimums;
+pub(crate) use strip::Viewport;
 
 /// The smallest cell a split gives a tile, before the inner gap.
 pub(crate) const MIN_TILE_EXTENT: i32 = 50;
@@ -226,6 +229,10 @@ impl LayoutTree {
                         } else {
                             self.append(fallback_axis, slot.id, 1);
                         }
+                    }
+                    LayoutMode::Scroll => {
+                        self.insert_column(slot.id, anchor);
+                        anchor = Some(slot.id);
                     }
                 }
             }

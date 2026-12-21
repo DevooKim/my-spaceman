@@ -642,13 +642,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let mut tiles = Vec::new();
         for resolved in visible {
             let settings = self.layout_settings(resolved.workspace, resolved.output);
-            let mut placements = self
-                .workspaces
-                .engine(resolved.workspace)
-                .placements(&settings);
-            self.workspaces
-                .deck(resolved.workspace)
-                .place(&mut placements, settings.single());
+            let engine = self.workspaces.engine(resolved.workspace);
+            let deck = self.workspaces.deck(resolved.workspace);
+            // My Spaceman: a Scroll workspace navigates its whole strip, columns out of view
+            // included, not the frames that hide them.
+            let strip = (!deck.is_monocle())
+                .then(|| engine.strip_placements(&settings))
+                .flatten();
+            let mut placements = strip.unwrap_or_else(|| engine.placements(&settings));
+            deck.place(&mut placements, settings.single());
             let display = Some(settings.usable());
             tiles.extend(placements.into_iter().filter_map(|placement| {
                 placement.window.map(|window| NavigationTile {

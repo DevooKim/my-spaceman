@@ -82,6 +82,23 @@ pub(super) fn three_tiles(layout: LayoutMode, spacing: Spacing, display: Rect) -
                 },
             ]
         }
+        // My Spaceman: two columns in view, the third waiting behind the focused one.
+        LayoutMode::Scroll => {
+            let half = canvas.width / 2;
+            let right = Rect {
+                x: canvas.x + half,
+                width: canvas.width - half,
+                ..canvas
+            };
+            vec![
+                Rect {
+                    width: half,
+                    ..canvas
+                },
+                right,
+                right,
+            ]
+        }
     };
     spacing
         .place(usable, cells.into_iter().map(|cell| ((), cell)).collect())

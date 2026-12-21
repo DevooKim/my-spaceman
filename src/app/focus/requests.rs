@@ -56,9 +56,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.focus.note_shown_focus(target.clone(), workspace);
         }
         if let Some(workspace) = self.workspaces.workspace_of(target) {
-            self.workspaces
-                .engine_mut(workspace)
-                .remember_insertion_focus(target);
+            let visible = self.config.scroll_visible_columns();
+            let engine = self.workspaces.engine_mut(workspace);
+            engine.remember_insertion_focus(target);
+            // My Spaceman: a Scroll workspace scrolls to the tile a command focuses.
+            engine.scroll_to(target, visible);
         }
         true
     }

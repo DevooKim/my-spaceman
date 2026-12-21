@@ -67,6 +67,20 @@ pub struct Settings {
     /// How newly opened tiled windows split the workspace.
     #[serde(default, skip_serializing_if = "is_default_layout")]
     pub layout: crate::config::LayoutMode,
+    /// My Spaceman: how many columns the Scroll layout shows at once.
+    #[serde(
+        default = "default_scroll_columns",
+        skip_serializing_if = "is_default_scroll_columns"
+    )]
+    pub scroll_columns: u8,
+}
+
+const fn default_scroll_columns() -> u8 {
+    crate::config::SCROLL_VISIBLE_COLUMNS
+}
+
+fn is_default_scroll_columns(columns: &u8) -> bool {
+    *columns == crate::config::SCROLL_VISIBLE_COLUMNS
 }
 
 pub const DEFAULT_FRAME_TOLERANCE: i32 = 2;
@@ -83,6 +97,7 @@ impl Settings {
             frame_tolerance: DEFAULT_FRAME_TOLERANCE,
             spacing: crate::spacing::Spacing::NONE,
             layout: crate::config::LayoutMode::Dwindle,
+            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
         }
     }
 
@@ -94,6 +109,15 @@ impl Settings {
     #[must_use]
     pub const fn with_layout(self, layout: crate::config::LayoutMode) -> Self {
         Self { layout, ..self }
+    }
+
+    /// My Spaceman: how many columns the Scroll layout shows at once.
+    #[must_use]
+    pub const fn with_scroll_columns(self, scroll_columns: u8) -> Self {
+        Self {
+            scroll_columns,
+            ..self
+        }
     }
 
     /// The rect the layout partitions: the output less its outer padding.

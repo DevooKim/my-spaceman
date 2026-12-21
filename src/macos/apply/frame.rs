@@ -254,6 +254,7 @@ mod tests {
             frame_tolerance: crate::reconcile::DEFAULT_FRAME_TOLERANCE,
             spacing: crate::spacing::Spacing::default(),
             layout: crate::config::LayoutMode::default(),
+            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
         }
     }
 

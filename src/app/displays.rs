@@ -38,6 +38,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Settings::for_output(output)
             .spaced(self.config.spacing_for(workspace))
             .with_layout(self.config.layout_for(workspace))
+            .with_scroll_columns(self.config.scroll_visible_columns())
     }
 
     /// The last known display canvas for `workspace`, or an empty rect before

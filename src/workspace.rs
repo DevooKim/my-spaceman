@@ -444,7 +444,9 @@ impl Workspaces {
             return None;
         }
         let anchor = match mode {
-            crate::config::LayoutMode::Dwindle => self.last_focused[target_index],
+            crate::config::LayoutMode::Dwindle | crate::config::LayoutMode::Scroll => {
+                self.last_focused[target_index]
+            }
             crate::config::LayoutMode::Columns => None,
         };
         let (source_engine, target_engine) = if source_index < target_index {
