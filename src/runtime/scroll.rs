@@ -42,6 +42,22 @@ fn strip_widths(
     }
 }
 
+/// `layout` fitted to its windows' known minimum sizes. A strip is wider than the display by
+/// design, so its columns are never grouped into a stack to make them fit side by side.
+pub(super) fn fitted(
+    layout: &LayoutTree,
+    settings: &Settings,
+    widths: &ColumnWidths,
+    minimums: &std::collections::HashMap<SlotId, (i32, i32)>,
+) -> Option<LayoutTree> {
+    let columns = layout.strip_column_slots();
+    if strip_widths(settings, &columns, widths).is_some() {
+        layout.fitted_columns(settings.canvas(), minimums)
+    } else {
+        layout.fitted(settings.canvas(), minimums)
+    }
+}
+
 impl Engine {
     fn viewport(&self, layout: &LayoutTree, settings: &Settings) -> Option<Viewport> {
         let columns = layout.strip_column_slots();
