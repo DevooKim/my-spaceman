@@ -60,6 +60,8 @@ mod parking;
 mod pins;
 mod runtime;
 mod scratchpad;
+// My Spaceman
+mod scroll;
 mod space_transition;
 mod stale_parked;
 mod state_writer;

@@ -39,6 +39,16 @@ impl Engine {
         }
     }
 
+    /// The tiles sharing the display, or None while the tree places its tiles as it stands.
+    pub(crate) fn tiles_in_view(
+        &self,
+        settings: &Settings,
+    ) -> Option<std::collections::HashSet<SlotId>> {
+        let layout = self.display_layout();
+        let viewport = self.viewport(layout, settings)?;
+        Some(layout.slots_in_view(viewport).into_iter().collect())
+    }
+
     /// Where each tile sits on the strip, columns out of view lying past the display's edges,
     /// for directional focus and moves. Never a frame to give a window. None while the tree
     /// places its tiles as it stands.

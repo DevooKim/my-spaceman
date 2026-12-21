@@ -76,6 +76,16 @@ impl LayoutTree {
         Some(Viewport::scrolled(first, focus, columns.len(), visible))
     }
 
+    /// The tiles of the columns in view.
+    pub(crate) fn slots_in_view(&self, viewport: Viewport) -> Vec<SlotId> {
+        self.strip_columns(Rect::default(), viewport)
+            .into_iter()
+            .filter(|(shown, _)| *shown)
+            .flat_map(|(_, cells)| cells)
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
     /// Every tile's cell on the strip itself: columns out of view lie beyond `canvas`'s left and
     /// right edges. Directional focus and moves read this, never a window.
     pub(crate) fn strip_cells(&self, canvas: Rect, viewport: Viewport) -> Vec<(SlotId, Rect)> {

@@ -716,9 +716,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         });
         if !placements.is_empty() {
             *applied_any = true;
-            let results = self
-                .backend
-                .apply_observed(&placements, &settings, cancelled);
+            // My Spaceman: a Scroll workspace writes the tiles in view first.
+            let results = self.apply_in_view_first(
+                workspace,
+                &placements,
+                &settings,
+                |backend, placements| backend.apply_observed(placements, &settings, cancelled),
+            );
             self.record_results(workspace, &results);
             // A tile still parked (its workspace revealed by a config reload, its
             // restore not yet confirmed) is on screen now: retire its recovery

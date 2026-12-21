@@ -740,9 +740,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             Some(d) => self
                 .backend
                 .apply_managed_during_drag(&placements, &settings, d, cancelled),
-            None => self
-                .backend
-                .apply_managed(&placements, &settings, cancelled),
+            // My Spaceman: a Scroll workspace writes the tiles in view first.
+            None => self.apply_in_view_first(
+                workspace,
+                &placements,
+                &settings,
+                |backend, placements| backend.apply_managed(placements, &settings, cancelled),
+            ),
         };
         // Managed layout runs without a fresh observation; the next cycle validates readback.
         self.record_results(workspace, &results);

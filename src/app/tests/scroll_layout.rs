@@ -128,3 +128,50 @@ fn moving_down_stacks_into_the_neighboring_column_and_keeps_the_strip() {
     assert_eq!(rt.backend.frames[&windows[2]], rect(0, 0, 640, 800));
     assert_eq!(rt.backend.frames[&windows[3]], rect(640, 0, 640, 800));
 }
+
+#[test]
+fn a_focus_command_scrolls_at_once_and_writes_the_tiles_in_view_first() {
+    let windows = [window(10), window(11), window(12), window(13)];
+    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let backend = FakeBackend {
+        honors_tolerance: true,
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime_with_config(backend, config);
+    for count in 1..=windows.len() {
+        observe(&mut rt, &windows[count - 1], &windows[..count]);
+    }
+    let left = rect(0, 0, 640, 800);
+    let right = rect(640, 0, 640, 800);
+    let focus_left = |rt: &mut WorkspaceRuntime<FakeBackend>| {
+        rt.backend.calls.clear();
+        rt.focus_relative(Direction::Left, single_display(), &AtomicBool::new(false))
+            .unwrap();
+        rt.backend
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                BackendCall::Focus(window) => Some((window.window_id, None)),
+                BackendCall::Apply(window, frame) => Some((window.window_id, Some(*frame))),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Within the view only the columns out of view move, to behind the newly focused tile.
+    assert_eq!(
+        focus_left(&mut rt),
+        [(12, None), (10, Some(left)), (11, Some(left))]
+    );
+
+    // Past the edge the strip scrolls with the command, no cycle between: the tile in view
+    // takes its place before the column leaving view goes behind the focused tile.
+    assert_eq!(
+        focus_left(&mut rt),
+        [(11, None), (12, Some(right)), (13, Some(left))]
+    );
+    assert_eq!(rt.backend.frames[&windows[1]], left);
+    assert_eq!(rt.backend.frames[&windows[2]], right);
+    assert_eq!(rt.backend.frames[&windows[0]], left);
+    assert_eq!(rt.backend.frames[&windows[3]], left);
+}
