@@ -9,9 +9,9 @@ pub(crate) use spaceman::config::LabsDoc;
 use spaceman::{
     DisplaySelector, WorkspaceId, Workspaces,
     config::{
-        Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RawFloatSize,
-        RawWorkspaceSettings, RouteWindows, SettingsLanguage, UpdateChannel, WorkspaceLaunch,
-        config_path, lock_config, write_config_atomic,
+        CenterFocusedColumn, Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon,
+        MouseFollowsFocus, RawFloatSize, RawWorkspaceSettings, RouteWindows, SettingsLanguage,
+        UpdateChannel, WorkspaceLaunch, config_path, lock_config, write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
     swipe::{Fingers, SwipeThreshold},
@@ -115,6 +115,9 @@ pub(crate) struct SettingsDoc {
     /// My Spaceman.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<SettingsLanguage>,
+    /// My Spaceman.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_center_focused_column: Option<CenterFocusedColumn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +179,7 @@ impl SettingsDoc {
             && self.scroll_visible_columns.is_none()
             && self.scroll_column_width.is_none()
             && self.language.is_none()
+            && self.scroll_center_focused_column.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -335,6 +339,10 @@ impl SettingsDoc {
         self.scroll_visible_columns
     }
 
+    pub(crate) fn effective_scroll_center_focused_column(&self) -> CenterFocusedColumn {
+        self.scroll_center_focused_column.unwrap_or_default()
+    }
+
     pub(crate) fn effective_scroll_column_width(&self) -> f64 {
         self.scroll_column_width
             .0
@@ -410,6 +418,7 @@ pub(crate) struct EffectiveSettings {
     pub scroll_visible_columns: Option<i64>,
     pub scroll_column_width: f64,
     pub language: &'static str,
+    pub scroll_center_focused_column: &'static str,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -543,6 +552,10 @@ impl ConfigDoc {
             scroll_visible_columns: self.settings.effective_scroll_visible_columns(),
             scroll_column_width: self.settings.effective_scroll_column_width(),
             language: self.settings.effective_language().as_str(),
+            scroll_center_focused_column: self
+                .settings
+                .effective_scroll_center_focused_column()
+                .as_str(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),

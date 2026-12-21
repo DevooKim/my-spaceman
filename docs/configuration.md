@@ -46,6 +46,7 @@ layout = "dwindle"                    # default: "dwindle"; or "columns", "scrol
 # scroll_visible_columns = 2          # default: unset (columns keep their own widths); 1 through 5 equal columns
 scroll_column_width = 0.5             # default: 0.5; a new "scroll" column's width, 0.05 through 1.0 of the display
 language = "system"                   # default: "system"; Settings window language: "system", "ko", or "en" (My Spaceman)
+scroll_center_focused_column = "never" # default: "never"; or "always", "on_overflow"
 update_channel = "stable"             # default: "stable"; or "dev" (every merge to dev)
 mouse_follows_focus = "off"           # default: "off"; or "display", "window"
 trackpad_swipe = true                 # default: true; horizontal swipe switches workspaces
@@ -238,11 +239,42 @@ workspace and applies immediately to future windows without rearranging existing
   display and never crosses onto a neighboring one. Directional focus and moves walk the whole strip, columns out of view
   included. Moving a window up or down past the end of its column stacks it into the column to its
   left (to its right from the first column), and moving a stacked window past the end of its stack
-  opens its own column to the right; the split axis never flips. A single column, and with
+  opens its own column to the right; the split axis never flips. `column consume-or-expel
+  left|right` does the same sideways: a window alone in its column joins the neighboring column on
+  that side at the bottom of its stack (nothing at the strip's end), and a stacked window leaves
+  its column for one of its own on that side at `scroll_column_width`. A single column, and with
   `scroll_visible_columns` set no more columns than that, tiles like any split and resizing works as
   usual; while equal columns scroll, width resizing waits until the columns fit again. A window
   larger than the focused one's frame (a minimum size) can show past its edges while it waits, and
   a see-through focused window shows the ones behind it.
+
+  `settings.scroll_center_focused_column` (My Spaceman; Settings › Layout › `Center focused
+  column`) sets where the strip puts a newly focused column: `"never"` (default) scrolls the least
+  that shows it whole; `"always"` centers it on the display whenever focus moves, so the strip may
+  show empty space past its first or last column (a single column, or `scroll_visible_columns`
+  set with no more columns than that, is not a strip and stays as it is); `"on_overflow"` centers
+  it only when it was not whole in view and otherwise leaves the strip where it is, short of
+  empty space past either end. A column partly in view follows the rule above wherever it falls.
+  `column center` centers the focused column once in any mode, short of empty space past either
+  end, so a strip narrower than the display stays at its left edge. The `column` commands work
+  in a Scroll workspace, in both width modes, and say so in the status line elsewhere:
+
+  | Command | Does |
+  | --- | --- |
+  | `column center` | Center the focused column once |
+  | `column focus first\|last` | Focus the first or last column: the tile focused last in it, else its topmost |
+  | `column move left\|right` | Swap the focused column, every window stacked in it and its width, with its neighbor; nothing at the strip's end |
+  | `column move first\|last` | Move the focused column to the start or end of the strip |
+  | `column move-to WORKSPACE` | Send the whole column to workspace `1`–`10` or `A`–`Z`. Into a Scroll workspace its windows arrive as one stacked column of the same width (where columns keep their own widths); into any other layout they arrive as that layout's ordinary new tiles. A window of the column moves as `move` does, so a workspace on screen on another display takes focus there |
+  | `column consume-or-expel left\|right` | See above |
+
+  After each of these the strip scrolls to keep the focused column in view and the change is
+  written at once. Default shortcuts, with the base modifier `[shortcuts] modifier` (`Option`) held
+  by each: `Home` and `End` focus the first and last column, `Control+Home` and `Control+End` move
+  the column to the start and end, and `Control+Shift+Left` and `Control+Shift+Right` move it one
+  place; with `Control` already in the base modifier, moving to an end has no default (it would
+  be the chord of focusing it). `column center`, `column move-to` and `column consume-or-expel`
+  have no default shortcut.
 
 `[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
 windows tile on that workspace; every other app's open floating there at their native size, as
@@ -364,7 +396,8 @@ option_click_keep_visible = true      # default: true; Option-click won't hide t
   `move WORKSPACE [--follow]`, `move next|prev [--follow]`, `move-tab WORKSPACE [--follow]`,
   `back-and-forth`, `move-workspace [next|prev|DISPLAY]`, `focus left|down|up|right|next|prev|recent`,
   `move-direction left|down|up|right`, `layout`, `fullscreen`, `float`, `pin`, `resize shrink|grow`,
-  `resize width|height POINTS`, `balance`, `column-width next|prev|full` (My Spaceman), and `retile`
+  `resize width|height POINTS`, `balance`, `column-width next|prev|full` and `column center|focus first|last|move
+  left|right|first|last|move-to WORKSPACE|consume-or-expel left|right` (My Spaceman), and `retile`
   (see [Controls › CLI](controls.md#cli)).
   Bindings claim chords ahead of built-ins; with `defaults = false`, at least one command must be
   bound. Duplicate chords or unknown keys/commands are config errors; bindings for disabled

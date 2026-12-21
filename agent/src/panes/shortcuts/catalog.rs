@@ -14,8 +14,9 @@ pub struct Action {
     pub title: &'static str,
     /// In `spaceman ctl` syntax, as `[shortcuts.bindings]` writes it.
     pub command: &'static str,
-    /// The built-in chord's key, and whether it adds Shift to the base modifier.
-    pub default: Option<(bool, Key)>,
+    /// The built-in chord's key, and whether it adds Shift and (My Spaceman, MY-137) Control to
+    /// the base modifier.
+    pub default: Option<(bool, bool, Key)>,
 }
 
 impl Action {
@@ -25,12 +26,9 @@ impl Action {
 
     /// The built-in chord under `modifier`, if this shortcut has one.
     pub fn default_chord(&self, modifier: Modifiers) -> Option<Chord> {
-        self.default.map(|(shift, key)| Chord {
-            modifiers: if shift {
-                modifier.with_shift()
-            } else {
-                modifier
-            },
+        let (shift, control, key) = self.default?;
+        Some(Chord {
+            modifiers: shortcuts::column_default_modifiers(modifier, shift, control)?,
             key,
         })
     }
@@ -72,7 +70,7 @@ const fn action(id: &'static str, title: &'static str, command: &'static str) ->
         id,
         title,
         command,
-        default: spaceman::shortcuts::built_in_action_default(command),
+        default: spaceman::shortcuts::built_in_default(command),
     }
 }
 
@@ -142,6 +140,40 @@ pub const LAYOUT_ACTIONS: &[Action] = &[
         "column-width-full",
         "Full-width column",
         "column-width full",
+    ),
+    // My Spaceman: the `column` commands of a Scroll workspace (MY-137).
+    action("column-center", "Center column", "column center"),
+    action(
+        "column-focus-first",
+        "Focus first column",
+        "column focus first",
+    ),
+    action(
+        "column-focus-last",
+        "Focus last column",
+        "column focus last",
+    ),
+    action("column-move-left", "Move column left", "column move left"),
+    action(
+        "column-move-right",
+        "Move column right",
+        "column move right",
+    ),
+    action(
+        "column-move-first",
+        "Move column to start",
+        "column move first",
+    ),
+    action("column-move-last", "Move column to end", "column move last"),
+    action(
+        "column-consume-left",
+        "Consume or expel left",
+        "column consume-or-expel left",
+    ),
+    action(
+        "column-consume-right",
+        "Consume or expel right",
+        "column consume-or-expel right",
     ),
     action("retile", "Retile", "retile"),
 ];

@@ -404,6 +404,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.resize_focused_to(axis, points, outputs, cancelled)
             }
             WorkerAction::Balance => self.balance_focused(outputs, cancelled),
+            WorkerAction::Column(command) => self.column_command(command, outputs, cancelled),
             WorkerAction::ColumnWidth(change) => {
                 self.column_width_focused(change, outputs, cancelled)
             }

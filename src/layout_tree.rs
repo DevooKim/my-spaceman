@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Axis, Direction, Rect, SlotId, config::LayoutMode};
 use retain::{extract, retain_root};
 pub(crate) use sizing::Minimums;
-pub(crate) use strip::{Partial, Viewport};
+pub(crate) use strip::{Centering, Partial, Viewport};
 
 /// The smallest cell a split gives a tile, before the inner gap.
 pub(crate) const MIN_TILE_EXTENT: i32 = 50;

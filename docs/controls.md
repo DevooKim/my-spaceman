@@ -21,6 +21,9 @@ reports `Hotkeys unavailable`.
 | `Option+-` / `Option+=` | Shrink or grow the focused tile by 50 points at its immediate split |
 | `Option+Shift+F` | My Spaceman: toggle the focused Scroll column full width (`column-width full`) |
 | `Option+,` / `Option+.` | My Spaceman: narrower or wider Scroll column width preset, 1/3, 1/2, 2/3 (`column-width prev` / `next`) |
+| `Option+Home` / `Option+End` | My Spaceman: focus the first or last Scroll column (`column focus first` / `last`) |
+| `Control+Option+Home` / `Control+Option+End` | My Spaceman: move the focused Scroll column to the start or end of the strip (`column move first` / `last`) |
+| `Control+Option+Shift+Left` / `Right` | My Spaceman: swap the focused Scroll column, with its stacked windows and width, with its neighbor (`column move left` / `right`) |
 | `Option+Shift+Space` | Float the focused window above the tiles, or tile it again |
 | 3- or 4-finger swipe left/right | Step to the next or previous occupied workspace on the display under the pointer |
 
@@ -250,6 +253,11 @@ links `~/.local/bin/spaceman`, and direct ZIP installs bundle
 | `spaceman ctl resize shrink\|grow` | Shrink or grow the focused tile by 50 points at its immediate split; in a Scroll workspace whose columns keep their own widths, a window alone in its column changes the column's width by 5% (My Spaceman) |
 | `spaceman ctl resize width\|height POINTS` | Resize the focused window to `1`–`16384` points (gaps excluded; siblings clamped `>= 50` pt); `width` sets a Scroll column's own width (My Spaceman) |
 | `spaceman ctl column-width next\|prev\|full` | My Spaceman: cycle the focused Scroll column through 1/3, 1/2, 2/3 of the display, or toggle it full width; only where columns keep their own widths |
+| `spaceman ctl column center` | My Spaceman: center the focused Scroll column once ([Configuration › Layouts](configuration.md#new-window-layout)) |
+| `spaceman ctl column focus first\|last` | My Spaceman: focus the first or last Scroll column |
+| `spaceman ctl column move left\|right\|first\|last` | My Spaceman: move the focused Scroll column, with every window stacked in it and its width |
+| `spaceman ctl column move-to WORKSPACE` | My Spaceman: send the focused Scroll column's windows to a workspace together; a Scroll workspace gets them as one stacked column of the same width |
+| `spaceman ctl column consume-or-expel left\|right` | My Spaceman: a window alone in its column joins the neighbor on that side; a stacked window leaves for a column of its own there |
 | `spaceman ctl balance` / `retile` | Equalize the immediate split (respecting minimums) / force an immediate observation and retile |
 | `spaceman ctl scratchpad toggle\|mark` | Summon/hide or mark/unmark a scratchpad window (`[labs] scratchpad`) |
 | `spaceman ctl pause` / `resume` | Pause (restoring parked windows) or resume automatic tiling |

@@ -28,7 +28,7 @@ fn beside_another() -> macos::DisplayOutputs {
 }
 
 /// A runtime showing `count` windows, each opened as a new column with focus.
-fn opened(
+pub(super) fn opened(
     config: Config,
     count: u32,
     outputs: &macos::DisplayOutputs,

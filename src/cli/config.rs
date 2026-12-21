@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use spaceman::{
     config::{
-        HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
-        SettingsLanguage, UpdateChannel, load_path,
+        CenterFocusedColumn, HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon,
+        MouseFollowsFocus, SettingsLanguage, UpdateChannel, load_path,
     },
     spacing::{self, SpacingKey},
     swipe::{Fingers, SwipeThreshold},
@@ -81,6 +81,7 @@ enum SettingKey {
     ScrollVisibleColumns,
     ScrollColumnWidth,
     Language,
+    ScrollCenterFocusedColumn,
     Outer,
     Spacing(SpacingKey),
 }
@@ -108,6 +109,7 @@ impl SettingKey {
             "scroll_visible_columns" => Ok(Self::ScrollVisibleColumns),
             "scroll_column_width" => Ok(Self::ScrollColumnWidth),
             "language" => Ok(Self::Language),
+            "scroll_center_focused_column" => Ok(Self::ScrollCenterFocusedColumn),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -117,6 +119,7 @@ impl SettingKey {
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
                      per_display_workspaces, float_new_windows, float_size_percent, float_max_size, \
                      float_clamp_to_tile, scroll_visible_columns, scroll_column_width, language, gaps.inner, gaps.outer, \
+                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, scroll_center_focused_column, gaps.inner, gaps.outer, \
                      gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
@@ -146,6 +149,7 @@ impl SettingKey {
             Self::ScrollVisibleColumns => "scroll_visible_columns",
             Self::ScrollColumnWidth => "scroll_column_width",
             Self::Language => "language",
+            Self::ScrollCenterFocusedColumn => "scroll_center_focused_column",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -241,6 +245,13 @@ impl SettingKey {
                 let lang = settings.effective_language().as_str();
                 (lang.to_owned(), serde_json::Value::String(lang.to_owned()))
             }
+            Self::ScrollCenterFocusedColumn => {
+                let value = settings.effective_scroll_center_focused_column().as_str();
+                (
+                    value.to_owned(),
+                    serde_json::Value::String(value.to_owned()),
+                )
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -275,6 +286,7 @@ impl SettingKey {
             Self::ScrollVisibleColumns => settings.scroll_visible_columns.is_some(),
             Self::ScrollColumnWidth => settings.scroll_column_width.0.is_some(),
             Self::Language => settings.language.is_some(),
+            Self::ScrollCenterFocusedColumn => settings.scroll_center_focused_column.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -303,6 +315,7 @@ impl SettingKey {
             Self::ScrollVisibleColumns => settings.scroll_visible_columns = None,
             Self::ScrollColumnWidth => settings.scroll_column_width = ScrollColumnWidth(None),
             Self::Language => settings.language = None,
+            Self::ScrollCenterFocusedColumn => settings.scroll_center_focused_column = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -455,6 +468,7 @@ enum SettingValue {
     HudStyle(HudStyle),
     HudPosition(HudPosition),
     Layout(LayoutMode),
+    ScrollCenterFocusedColumn(CenterFocusedColumn),
     UpdateChannel(UpdateChannel),
     MouseFollowsFocus(MouseFollowsFocus),
     TrackpadSwipe(bool),
@@ -589,6 +603,15 @@ impl SettingValue {
                         "invalid value for language: expected 'system', 'ko', or 'en', got {raw_value:?}"
                     )
                 }),
+            SettingKey::ScrollCenterFocusedColumn => {
+                CenterFocusedColumn::parse(raw_value)
+                    .map(Self::ScrollCenterFocusedColumn)
+                    .map_err(|_| {
+                        format!(
+                            "invalid value for scroll_center_focused_column: expected 'never', 'always' or 'on_overflow', got {raw_value:?}"
+                        )
+                    })
+            }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
                 spacing::check_outer(parsed)?;
@@ -762,6 +785,13 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 doc.settings.language = Some(parsed);
                 (
                     format!("set language = {}", parsed.as_str()),
+                    serde_json::Value::String(parsed.as_str().to_owned()),
+                )
+            }
+            SettingValue::ScrollCenterFocusedColumn(parsed) => {
+                doc.settings.scroll_center_focused_column = Some(parsed);
+                (
+                    format!("set scroll_center_focused_column = {}", parsed.as_str()),
                     serde_json::Value::String(parsed.as_str().to_owned()),
                 )
             }

@@ -1,12 +1,25 @@
 # My Spaceman changelog
 
-## 0.8.2 (upstream 0.3.11)
+## 0.9.1 (upstream 0.3.11)
 
 - Settings window: Korean localization for every Settings pane (General, Layout, Rules,
   Workspaces, Shortcuts, Labs, Activity), plus their menus, modals, tooltips, and update notices.
   New `settings.language` key (`"system"` default, `"ko"`, or `"en"`) and Settings › General ›
   `Language` picker; `"system"` follows macOS's first preferred language and changes take effect
   immediately without a restart (MY-140).
+
+## 0.9.0 (upstream 0.3.11)
+
+- Scroll layout: `column` commands (MY-137). `column focus first|last` (`⌥Home` / `⌥End`),
+  `column move left|right` (`⌃⌥⇧←` / `⌃⌥⇧→`) and `column move first|last` (`⌃⌥Home` / `⌃⌥End`)
+  move the focused column with every window stacked in it and its width. `column move-to
+  WORKSPACE` sends it to another workspace, as one stacked column of the same width into a Scroll
+  workspace. `column consume-or-expel left|right` takes a window alone in its column into the
+  neighbor, or a stacked window out into its own column. `column center` centers the focused
+  column once. Settings › Shortcuts lists them; with `Control` already in the base modifier, moving
+  to an end has no default.
+- `scroll_center_focused_column` (`"never"` default, `"always"`, `"on_overflow"`; Settings ›
+  Layout › `Center focused column`) centers the focused column on focus changes.
 
 ## 0.8.1 (upstream 0.3.11)
 

@@ -2,6 +2,7 @@ mod edits;
 pub(crate) mod ghost;
 // My Spaceman
 mod column_widths;
+mod columns;
 mod scroll;
 mod space_snapshot;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;

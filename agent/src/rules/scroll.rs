@@ -1,9 +1,10 @@
-//! My Spaceman: `settings.scroll_visible_columns` and `settings.scroll_column_width`, edited by
-//! Settings › Layout.
+//! My Spaceman: `settings.scroll_visible_columns`, `settings.scroll_column_width` and
+//! `settings.scroll_center_focused_column`, edited by Settings › Layout.
 
 use spaceman::column_width::{fraction_of_units, units_of_fraction};
 use spaceman::config::{
-    SCROLL_COLUMN_WIDTH, SCROLL_VISIBLE_COLUMNS_RANGE, check_scroll_column_width,
+    CenterFocusedColumn, SCROLL_COLUMN_WIDTH, SCROLL_VISIBLE_COLUMNS_RANGE,
+    check_scroll_column_width,
 };
 use toml_edit::Item;
 
@@ -39,6 +40,21 @@ impl Doc {
             .and_then(Item::as_float)
             .and_then(|value| check_scroll_column_width(value).ok())
             .unwrap_or_else(|| units_of_fraction(SCROLL_COLUMN_WIDTH))
+    }
+
+    /// When the Scroll layout centers the focused column; unset or invalid reads as Never.
+    pub fn scroll_center_focused_column(&self) -> CenterFocusedColumn {
+        self.scroll_setting("scroll_center_focused_column")
+            .and_then(Item::as_str)
+            .and_then(|value| CenterFocusedColumn::parse(value).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_scroll_center_focused_column(&mut self, center: CenterFocusedColumn) {
+        self.set_setting(
+            "scroll_center_focused_column",
+            (center != CenterFocusedColumn::Never).then(|| toml_edit::value(center.as_str())),
+        );
     }
 
     pub fn set_scroll_column_width(&mut self, units: u32) {
@@ -88,5 +104,26 @@ mod tests {
         );
         doc.set_scroll_column_width(1800);
         assert!(!doc.source().contains("scroll_column_width"));
+    }
+
+    #[test]
+    fn scroll_center_focused_column_round_trips_and_leaves_never_unwritten() {
+        let mut doc = Doc::parse("version = 1\n");
+        assert_eq!(
+            doc.scroll_center_focused_column(),
+            CenterFocusedColumn::Never
+        );
+        doc.set_scroll_center_focused_column(CenterFocusedColumn::OnOverflow);
+        let source = doc.source();
+        assert!(
+            source.contains("scroll_center_focused_column = \"on_overflow\""),
+            "{source}"
+        );
+        assert_eq!(
+            Doc::parse(&source).scroll_center_focused_column(),
+            CenterFocusedColumn::OnOverflow
+        );
+        doc.set_scroll_center_focused_column(CenterFocusedColumn::Never);
+        assert!(!doc.source().contains("scroll_center_focused_column"));
     }
 }

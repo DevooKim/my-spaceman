@@ -353,6 +353,8 @@ pub(crate) enum WorkerAction {
     Balance,
     /// My Spaceman: change the focused Scroll column's width (`column-width`).
     ColumnWidth(crate::column_width::ColumnWidthChange),
+    /// My Spaceman: a `column` command of a Scroll workspace.
+    Column(crate::column_command::ColumnCommand),
     ToggleFullscreenLayout,
     /// Float the focused window above the workspace's tiles, or tile it again.
     ToggleFloat,
@@ -433,6 +435,7 @@ impl WorkerAction {
             Self::ResizeTo(..) => "resize queued".into(),
             Self::Balance => "balance queued".into(),
             Self::ColumnWidth(_) => "column width queued".into(),
+            Self::Column(command) => format!("{} queued", command.description()),
             Self::ToggleFullscreenLayout => "fullscreen layout toggle queued".into(),
             Self::ToggleFloat => "float toggle queued".into(),
             Self::TogglePin => "pin toggle queued".into(),

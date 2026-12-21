@@ -257,6 +257,7 @@ pub(crate) const SCENES: &[Scene] = &[
         ui.edit(|doc| {
             doc.set_layout(spaceman::config::LayoutMode::Scroll);
             doc.set_scroll_column_width(1200);
+            doc.set_scroll_center_focused_column(spaceman::config::CenterFocusedColumn::OnOverflow);
         });
     }),
     ("layout-my-spaceman", |ui| {
