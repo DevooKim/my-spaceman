@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn single_display() -> macos::DisplayOutputs {
+pub(super) fn single_display() -> macos::DisplayOutputs {
     macos::DisplayOutputs::new(vec![macos::DisplayOutput {
         id: "main-id".into(),
         name: "Main".into(),
@@ -12,8 +12,18 @@ fn single_display() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn observe(
+pub(super) fn observe(
     rt: &mut WorkspaceRuntime<FakeBackend>,
+    focused: &crate::PhysicalWindowId,
+    windows: &[crate::PhysicalWindowId],
+) {
+    observe_on(rt, single_display(), focused, windows);
+}
+
+/// One cycle on `outputs` that sees `windows`, `focused` focused.
+pub(super) fn observe_on(
+    rt: &mut WorkspaceRuntime<FakeBackend>,
+    outputs: macos::DisplayOutputs,
     focused: &crate::PhysicalWindowId,
     windows: &[crate::PhysicalWindowId],
 ) {
@@ -33,13 +43,15 @@ fn observe(
         focused,
         &listed,
     ));
-    rt.cycle(single_display(), &AtomicBool::new(false)).unwrap();
+    rt.cycle(outputs, &AtomicBool::new(false)).unwrap();
 }
 
 #[test]
 fn a_strip_shows_two_columns_and_scrolls_to_the_focused_one() {
     let windows = [window(10), window(11), window(12), window(13)];
-    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let config =
+        Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n")
+            .unwrap();
     let mut rt = runtime_with_config(FakeBackend::default(), config);
     let left = rect(0, 0, 640, 800);
     let right = rect(640, 0, 640, 800);
@@ -96,7 +108,9 @@ fn a_strip_shows_two_columns_and_scrolls_to_the_focused_one() {
 #[test]
 fn moving_down_stacks_into_the_neighboring_column_and_keeps_the_strip() {
     let windows = [window(10), window(11), window(12), window(13)];
-    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let config =
+        Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n")
+            .unwrap();
     let mut rt = runtime_with_config(FakeBackend::default(), config);
     for count in 1..=windows.len() {
         observe(&mut rt, &windows[count - 1], &windows[..count]);
@@ -132,7 +146,9 @@ fn moving_down_stacks_into_the_neighboring_column_and_keeps_the_strip() {
 #[test]
 fn a_focus_command_scrolls_at_once_and_writes_the_tiles_in_view_first() {
     let windows = [window(10), window(11), window(12), window(13)];
-    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let config =
+        Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n")
+            .unwrap();
     let backend = FakeBackend {
         honors_tolerance: true,
         ..FakeBackend::default()
@@ -196,7 +212,9 @@ fn a_focus_command_scrolls_at_once_and_writes_the_tiles_in_view_first() {
 #[test]
 fn a_focus_command_that_scrolls_slides_the_strip_to_its_new_places() {
     let windows = [window(10), window(11), window(12)];
-    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let config =
+        Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n")
+            .unwrap();
     let mut rt = runtime_with_config(FakeBackend::default(), config);
     for shown in 1..=windows.len() {
         observe(&mut rt, &windows[shown - 1], &windows[..shown]);

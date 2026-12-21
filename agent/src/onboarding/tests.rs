@@ -274,6 +274,8 @@ fn try_it_never_advances_by_itself() {
     // Making every move leaves the tour on Try it: Done is the only way on.
     let mut ui = crate::playground::blank_fixture();
     super::tour_scene(&mut ui, Step::TryIt, true, false);
+    let fullscreen = spaceman::shortcuts::parse_chord("alt+shift+f").ok();
+    ui.edit(|doc| doc.set_shortcut("fullscreen", None, fullscreen));
     for mv in super::ALL_LESSONS {
         let pressed = super::press(&mut ui, mv, 0.0);
         assert!(pressed.is_some_and(|pressed| pressed.learned), "{mv:?}");

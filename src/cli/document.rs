@@ -109,6 +109,9 @@ pub(crate) struct SettingsDoc {
     /// My Spaceman.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_visible_columns: Option<i64>,
+    /// My Spaceman.
+    #[serde(default, skip_serializing_if = "ScrollColumnWidth::is_none")]
+    pub scroll_column_width: ScrollColumnWidth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +171,7 @@ impl SettingsDoc {
             && self.float_max_size.is_none()
             && self.float_clamp_to_tile.is_none()
             && self.scroll_visible_columns.is_none()
+            && self.scroll_column_width.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -322,9 +326,29 @@ impl SettingsDoc {
         self.float_clamp_to_tile.unwrap_or(false)
     }
 
-    pub(crate) fn effective_scroll_visible_columns(&self) -> i64 {
+    /// My Spaceman: `None` is off, columns keep their own widths.
+    pub(crate) fn effective_scroll_visible_columns(&self) -> Option<i64> {
         self.scroll_visible_columns
-            .unwrap_or_else(|| i64::from(spaceman::config::SCROLL_VISIBLE_COLUMNS))
+    }
+
+    pub(crate) fn effective_scroll_column_width(&self) -> f64 {
+        self.scroll_column_width
+            .0
+            .unwrap_or(spaceman::config::SCROLL_COLUMN_WIDTH)
+    }
+}
+
+/// My Spaceman: `scroll_column_width`, an `f64` kept `Eq` so `SettingsDoc` stays `Eq`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ScrollColumnWidth(pub Option<f64>);
+
+// Checked values are finite, never NaN.
+impl Eq for ScrollColumnWidth {}
+
+impl ScrollColumnWidth {
+    const fn is_none(&self) -> bool {
+        self.0.is_none()
     }
 }
 
@@ -374,7 +398,8 @@ pub(crate) struct EffectiveSettings {
     pub float_size_percent: [i64; 2],
     pub float_max_size: [i64; 2],
     pub float_clamp_to_tile: bool,
-    pub scroll_visible_columns: i64,
+    pub scroll_visible_columns: Option<i64>,
+    pub scroll_column_width: f64,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -506,6 +531,7 @@ impl ConfigDoc {
             float_max_size: self.settings.effective_float_max_size(),
             float_clamp_to_tile: self.settings.effective_float_clamp_to_tile(),
             scroll_visible_columns: self.settings.effective_scroll_visible_columns(),
+            scroll_column_width: self.settings.effective_scroll_column_width(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),

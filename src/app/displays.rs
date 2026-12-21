@@ -35,10 +35,29 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// How `workspace`'s tiles fill `output`: its frame with the configured gaps, padding,
     /// width cap and layout, with `workspace`'s `[[workspace_settings]]` over them (My Spaceman).
     pub(super) fn layout_settings(&self, workspace: WorkspaceId, output: crate::Rect) -> Settings {
+        let layout = self.config.layout_for(workspace);
         Settings::for_output(output)
             .spaced(self.config.spacing_for(workspace))
-            .with_layout(self.config.layout_for(workspace))
-            .with_scroll_columns(self.config.scroll_visible_columns())
+            .with_layout(layout)
+            .with_scroll(self.scroll_settings(layout, output))
+    }
+
+    /// My Spaceman: the Scroll layout's settings on `output`, with which of its edges another
+    /// display shares, where a column partly in view would show on that display.
+    fn scroll_settings(
+        &self,
+        layout: crate::config::LayoutMode,
+        output: crate::Rect,
+    ) -> crate::config::ScrollSettings {
+        let mut scroll = self.config.scroll_settings();
+        if layout == crate::config::LayoutMode::Scroll
+            && let Some(outputs) = &self.displays.known
+        {
+            let bounds = crate::motion::ScrollingDisplayBounds::new(output, outputs.frames());
+            scroll.shared_left = bounds.adjacent_left;
+            scroll.shared_right = bounds.adjacent_right;
+        }
+        scroll
     }
 
     /// The last known display canvas for `workspace`, or an empty rect before

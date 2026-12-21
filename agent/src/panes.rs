@@ -251,11 +251,19 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // My Spaceman: the Scroll layout, an app's own float size and a workspace with its own
     // layout and width.
+    // My Spaceman: Scroll with columns keeping their own widths.
+    ("layout-scroll-widths", |ui| {
+        reset_fixture(ui, Pane::Layout);
+        ui.edit(|doc| {
+            doc.set_layout(spaceman::config::LayoutMode::Scroll);
+            doc.set_scroll_column_width(1200);
+        });
+    }),
     ("layout-my-spaceman", |ui| {
         reset_fixture(ui, Pane::Layout);
         ui.edit(|doc| {
             doc.set_layout(spaceman::config::LayoutMode::Scroll);
-            doc.set_scroll_visible_columns(3);
+            doc.set_scroll_visible_columns(Some(3));
             doc.set_float_size_percent((85, 90));
             doc.add_float_size(
                 "com.mitchellh.ghostty",

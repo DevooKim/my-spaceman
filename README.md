@@ -95,7 +95,8 @@ Accessibility permission and global shortcuts are available, automatic tiling st
 | `⌥⇧H` `⌥⇧J` `⌥⇧K` `⌥⇧L` | Move or nest the focused tile in that direction |
 | `` ⌥` `` / `` ⌥⇧` `` | Focus the next or previous window on the workspace (tiles, then floats) |
 | `⌥/` · `⌥-` `⌥=` | Flip the root split axis · shrink or grow the focused tile by 50 pt |
-| `⌥⇧F` · `⌥⇧Space` | Toggle workspace Fullscreen Layout · float or retile the focused window |
+| `⌥⇧Space` | Float or retile the focused window |
+| `⌥,` `⌥.` · `⌥⇧F` | My Spaceman, Scroll layout: narrower or wider column width preset (1/3, 1/2, 2/3) · toggle the focused column full width |
 | 3-finger swipe left/right | Step to the next or previous occupied workspace on the display under the pointer |
 
 Every shortcut can be rebound in Settings › Shortcuts (`⌘,`) or `[shortcuts]` in `config.toml`, and

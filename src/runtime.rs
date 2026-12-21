@@ -1,6 +1,7 @@
 mod edits;
 pub(crate) mod ghost;
 // My Spaceman
+mod column_widths;
 mod scroll;
 mod space_snapshot;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;
@@ -35,7 +36,7 @@ pub struct Engine {
     /// Pure in-memory reservation tree while `PendingLaunch` tiles are booting.
     ghost_stage: Option<ghost::GhostStage>,
     insertion_focus: Option<crate::SlotId>,
-    /// My Spaceman: the Scroll layout's viewport.
+    /// My Spaceman: the Scroll layout's viewport and column widths.
     scroll: scroll::Scroll,
     /// Slots in the order they last had focus, most recent first, kept only in
     /// memory. A native tab keeps its slot, so it keeps its place here.
@@ -152,6 +153,7 @@ impl Engine {
             self.insertion_focus = self
                 .insertion_focus
                 .filter(|&id| result.model.slot(id).is_some());
+            self.remember_columns();
         }
         result.placements = placements_for(self.display_layout(), &result.model, settings);
         self.evidence.record(observation, &result);
@@ -628,6 +630,8 @@ impl Engine {
             .insertion_focus
             .filter(|&id| self.model.slot(id).is_some());
         self.prune_focus_order();
+        // My Spaceman: each Scroll column keeps its width through the change.
+        self.remember_columns();
         self.invalidate();
     }
 
@@ -943,7 +947,7 @@ mod tests {
             frame_tolerance: 2,
             spacing: crate::spacing::Spacing::NONE,
             layout: LayoutMode::default(),
-            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
+            scroll: crate::config::ScrollSettings::DEFAULT,
         }
     }
 

@@ -19,7 +19,8 @@ reports `Hotkeys unavailable`.
 | `Option+Shift+H/J/K/L` | Move or nest the focused tile in that direction |
 | `Option+/` | Toggle the active workspace layout's root horizontal/vertical axis |
 | `Option+-` / `Option+=` | Shrink or grow the focused tile by 50 points at its immediate split |
-| `Option+Shift+F` | Toggle workspace-wide Fullscreen Layout without macOS native fullscreen |
+| `Option+Shift+F` | My Spaceman: toggle the focused Scroll column full width (`column-width full`) |
+| `Option+,` / `Option+.` | My Spaceman: narrower or wider Scroll column width preset, 1/3, 1/2, 2/3 (`column-width prev` / `next`) |
 | `Option+Shift+Space` | Float the focused window above the tiles, or tile it again |
 | 3- or 4-finger swipe left/right | Step to the next or previous occupied workspace on the display under the pointer |
 
@@ -64,7 +65,8 @@ instead shows the matching numbered `1`–`10` workspace on the destination disp
 source workspace's windows into it, joining any windows already there (a one-way move, not a swap);
 named workspaces `A`–`Z` keep the regular move.
 
-**Fullscreen Layout** (`Option+Shift+F`, indicated by a filled menu-bar glyph) gives every tiled
+**Fullscreen Layout** (`spaceman ctl fullscreen`, no built-in shortcut in My Spaceman: bind
+`fullscreen` in Settings › Shortcuts; indicated by a filled menu-bar glyph) gives every tiled
 window the full padded display area (centered within `single_window_max_width` and
 `single_window_max_height` when set) and raises the focused tile. `Option+H/K` and `Option+L/J` step
 backward and forward through the stack without wrapping, continuing onto adjacent displays past
@@ -245,8 +247,9 @@ links `~/.local/bin/spaceman`, and direct ZIP installs bundle
 | `spaceman ctl focus left\|down\|up\|right\|next\|prev\|recent` | Focus in a direction (including empty adjacent displays), cycle workspace windows, or toggle to the last used window on the current workspace |
 | `spaceman ctl move-direction left\|down\|up\|right` | Move or nest the focused tile in that direction |
 | `spaceman ctl layout` / `fullscreen` / `float` / `pin` | Toggle root split axis, Fullscreen Layout, floating, or cross-workspace pin |
-| `spaceman ctl resize shrink\|grow` | Shrink or grow the focused tile by 50 points at its immediate split |
-| `spaceman ctl resize width\|height POINTS` | Resize the focused window to `1`–`16384` points (gaps excluded; siblings clamped `>= 50` pt) |
+| `spaceman ctl resize shrink\|grow` | Shrink or grow the focused tile by 50 points at its immediate split; in a Scroll workspace whose columns keep their own widths, a window alone in its column changes the column's width by 5% (My Spaceman) |
+| `spaceman ctl resize width\|height POINTS` | Resize the focused window to `1`–`16384` points (gaps excluded; siblings clamped `>= 50` pt); `width` sets a Scroll column's own width (My Spaceman) |
+| `spaceman ctl column-width next\|prev\|full` | My Spaceman: cycle the focused Scroll column through 1/3, 1/2, 2/3 of the display, or toggle it full width; only where columns keep their own widths |
 | `spaceman ctl balance` / `retile` | Equalize the immediate split (respecting minimums) / force an immediate observation and retile |
 | `spaceman ctl scratchpad toggle\|mark` | Summon/hide or mark/unmark a scratchpad window (`[labs] scratchpad`) |
 | `spaceman ctl pause` / `resume` | Pause (restoring parked windows) or resume automatic tiling |

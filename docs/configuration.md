@@ -43,7 +43,8 @@ hud = true                            # default: true; non-activating Workspace 
 hud_style = "icons"                   # default: "icons"; or "layouts"
 hud_position = "bottom"               # default: "bottom"; or "top"
 layout = "dwindle"                    # default: "dwindle"; or "columns", "scroll"
-scroll_visible_columns = 2            # default: 2; columns "scroll" shows at once, 1 through 5
+# scroll_visible_columns = 2          # default: unset (columns keep their own widths); 1 through 5 equal columns
+scroll_column_width = 0.5             # default: 0.5; a new "scroll" column's width, 0.05 through 1.0 of the display
 update_channel = "stable"             # default: "stable"; or "dev" (every merge to dev)
 mouse_follows_focus = "off"           # default: "off"; or "display", "window"
 trackpad_swipe = true                 # default: true; horizontal swipe switches workspaces
@@ -212,19 +213,33 @@ workspace and applies immediately to future windows without rearranging existing
 - `"columns"`: each new window joins the focused tile's split as an equal sibling.
 - `"scroll"` (My Spaceman): a strip of side-by-side columns that may be wider than the display, in
   the manner of niri. Each new window opens a column to the right of the focused tile's column.
-  While the strip has more columns than `settings.scroll_visible_columns` (default `2`, 1 through
-  5; Settings › Layout › `Columns in view`), that many share the display at equal widths and the
-  strip scrolls just far enough to keep the focused column in view, whether focus moves by
-  shortcut, click, or `Command+Tab`. Columns out of view are never moved off screen: their windows
-  wait behind the focused window, at its frame, so quit, pause, and crash recovery find every
-  window on its display. A focus shortcut that scrolls the strip slides it there in about a
+  Each column keeps its own width, a fraction of the display: a new column takes
+  `settings.scroll_column_width` (default `0.5`, `0.05` through `1.0`; Settings › Layout ›
+  `Column width`), and `column-width next|prev` (`Option+.` / `Option+,`) cycle the focused column
+  through 1/3, 1/2 and 2/3, `column-width full` (`Option+Shift+F`) toggles it between the whole
+  display and its earlier width, and `resize grow|shrink` on a window alone in its column change
+  the column's width by 5% (`resize width POINTS` sets it; on a stacked window they still size it
+  within its column). Widths are kept in memory only: after a restart every column is back at
+  `scroll_column_width`. A column keeps its width when windows are stacked into or out of it and
+  when columns move; a window taken out of a stack opens at `scroll_column_width`. From two
+  columns on, the display is a window onto the strip: a strip narrower than the display stays at
+  its left edge, and the strip scrolls just far enough to show the whole focused column, whether
+  focus moves by shortcut, click, or `Command+Tab`, never past either end. A column partly in view
+  stays at its place past the display's edge while its window's center stays on the display and
+  no other display shares that edge; otherwise it counts as out of view. With
+  `settings.scroll_visible_columns` set (1 through 5; Settings › Layout › `Columns in view`), columns
+  share the display equally instead: while the strip has more columns than that, that many share
+  the display at equal widths, and the width commands do nothing. Columns out of view are never
+  moved off screen: their windows wait behind the focused window, at its frame, so quit, pause,
+  and crash recovery find every window on its display. A focus shortcut that scrolls the strip
+  slides it there in about a
   fifth of a second (faster while the key repeats); a window in transit keeps a sliver on its own
   display and never crosses onto a neighboring one. Directional focus and moves walk the whole strip, columns out of view
   included. Moving a window up or down past the end of its column stacks it into the column to its
   left (to its right from the first column), and moving a stacked window past the end of its stack
-  opens its own column to the right; the split axis never flips. With no more
-  columns than fit, the workspace tiles like any split and resizing works as usual; while it
-  scrolls, column widths are equal and width resizing waits until the columns fit again. A window
+  opens its own column to the right; the split axis never flips. A single column, and with
+  `scroll_visible_columns` set no more columns than that, tiles like any split and resizing works as
+  usual; while equal columns scroll, width resizing waits until the columns fit again. A window
   larger than the focused one's frame (a minimum size) can show past its edges while it waits, and
   a see-through focused window shows the ones behind it.
 
@@ -338,7 +353,8 @@ option_click_keep_visible = true      # default: true; Option-click won't hide t
   `move WORKSPACE [--follow]`, `move next|prev [--follow]`, `move-tab WORKSPACE [--follow]`,
   `back-and-forth`, `move-workspace [next|prev|DISPLAY]`, `focus left|down|up|right|next|prev|recent`,
   `move-direction left|down|up|right`, `layout`, `fullscreen`, `float`, `pin`, `resize shrink|grow`,
-  `resize width|height POINTS`, `balance`, and `retile` (see [Controls › CLI](controls.md#cli)).
+  `resize width|height POINTS`, `balance`, `column-width next|prev|full` (My Spaceman), and `retile`
+  (see [Controls › CLI](controls.md#cli)).
   Bindings claim chords ahead of built-ins; with `defaults = false`, at least one command must be
   bound. Duplicate chords or unknown keys/commands are config errors; bindings for disabled
   workspaces or untypeable keys are skipped and logged in `agent.log`.

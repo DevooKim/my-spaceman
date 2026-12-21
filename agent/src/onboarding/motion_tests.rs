@@ -31,6 +31,9 @@ impl Tour {
     fn on(step: Step) -> Self {
         let mut ui = crate::playground::blank_fixture();
         super::tour_scene(&mut ui, step, true, false);
+        // Fullscreen has no default chord; ⌥⇧F keeps its lessons in play.
+        let fullscreen = spaceman::shortcuts::parse_chord("alt+shift+f").ok();
+        ui.edit(|doc| doc.set_shortcut("fullscreen", None, fullscreen));
         let mut rt = Runtime::new(ui, crate::view::view, (920.0, 660.0), Env::new(true, 2.0));
         rt.poll = Some(|ui, _, tx| super::poll(ui, tx));
         let mut run = Run::new(rt, HZ);

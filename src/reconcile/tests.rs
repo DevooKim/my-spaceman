@@ -136,7 +136,7 @@ fn run(model: &Model, cycle: u64, applications: Vec<AppObservation>) -> Reconcil
             frame_tolerance: 2,
             spacing: crate::spacing::Spacing::NONE,
             layout: crate::config::LayoutMode::default(),
-            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
+            scroll: crate::config::ScrollSettings::DEFAULT,
         },
     )
 }
@@ -318,7 +318,7 @@ fn valid_ghostty_replacement_preserves_slot() {
             frame_tolerance: 2,
             spacing: crate::spacing::Spacing::NONE,
             layout: crate::config::LayoutMode::default(),
-            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
+            scroll: crate::config::ScrollSettings::DEFAULT,
         },
     );
 
@@ -670,7 +670,7 @@ fn incomplete_observations_do_not_advance_ghostty_settling() {
             frame_tolerance: 2,
             spacing: crate::spacing::Spacing::NONE,
             layout: crate::config::LayoutMode::default(),
-            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
+            scroll: crate::config::ScrollSettings::DEFAULT,
         },
     );
     let unavailable = run(
@@ -723,7 +723,7 @@ fn mouse_down_defers_all_model_changes() {
             frame_tolerance: 2,
             spacing: crate::spacing::Spacing::NONE,
             layout: crate::config::LayoutMode::default(),
-            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
+            scroll: crate::config::ScrollSettings::DEFAULT,
         },
     );
 

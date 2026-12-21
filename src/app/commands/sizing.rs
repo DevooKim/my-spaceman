@@ -12,6 +12,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
+        // My Spaceman: a lone tile in a Scroll column grows or shrinks its column.
+        if let Some(status) = self.resize_column(Some(direction), 0, &outputs, cancelled)? {
+            return Ok(status);
+        }
         let mut start = None;
         let mut written = None;
         let mut rounds = super::super::minimums::learning_rounds(0);
@@ -57,6 +61,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
+        // My Spaceman: `resize width` sets a Scroll column's width.
+        if axis == crate::Axis::Horizontal
+            && let Some(status) = self.resize_column(None, points, &outputs, cancelled)?
+        {
+            return Ok(status);
+        }
         let mut written = None;
         let mut rounds = super::super::minimums::learning_rounds(0);
         let mut round = 0;

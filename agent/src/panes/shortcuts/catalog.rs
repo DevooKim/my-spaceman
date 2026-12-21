@@ -127,6 +127,22 @@ pub const LAYOUT_ACTIONS: &[Action] = &[
     action("float", "Toggle floating window", "float"),
     action("fullscreen", "Fullscreen layout", "fullscreen"),
     action("balance", "Balance layout", "balance"),
+    // My Spaceman: Scroll columns' own widths (MY-136).
+    action(
+        "column-width-next",
+        "Next column width",
+        "column-width next",
+    ),
+    action(
+        "column-width-prev",
+        "Previous column width",
+        "column-width prev",
+    ),
+    action(
+        "column-width-full",
+        "Full-width column",
+        "column-width full",
+    ),
     action("retile", "Retile", "retile"),
 ];
 

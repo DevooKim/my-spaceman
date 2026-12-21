@@ -608,7 +608,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         engine.fit_minimums(&settings, &self.minimum_sizes);
         // My Spaceman: a Scroll workspace keeps the focused tile's column in view.
         if let Some(focused) = pre_focus {
-            engine.scroll_to(focused, settings.scroll_columns);
+            engine.scroll_to(focused, &settings);
         }
         let mut placements = engine.placements(&settings);
         for placement in &placements {

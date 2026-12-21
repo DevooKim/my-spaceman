@@ -5,6 +5,8 @@ mod float;
 mod float_drop;
 mod gesture;
 mod sizing;
+// My Spaceman
+mod column_width;
 pub(super) use drag::{CrossDisplayDrop, apply_cross_display_drop};
 #[cfg(test)]
 pub(super) use drag::{DISPLAY_EDGE_DROP_BAND, display_edge_bands, display_row_bands};

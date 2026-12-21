@@ -48,8 +48,18 @@ const LAYOUT_MODES: [(&str, LayoutMode, &str); 3] = [
         "Scrolls a strip of columns to the focused one",
     ),
 ];
-/// My Spaceman: the `scroll_visible_columns` values Scroll offers.
-const SCROLL_COLUMNS: [u8; 4] = [1, 2, 3, 4];
+/// My Spaceman: the `scroll_visible_columns` values Scroll offers; `None` is Off.
+const SCROLL_COLUMNS: [Option<u8>; 5] = [None, Some(1), Some(2), Some(3), Some(4)];
+/// My Spaceman: the `scroll_column_width` presets, labels and strip units.
+const SCROLL_WIDTHS: [(&str, u32); 4] = {
+    use spaceman::column_width::{COLUMN_WIDTH_PRESETS as W, STRIP_UNIT};
+    [
+        ("1/3", W[0]),
+        ("1/2", W[1]),
+        ("2/3", W[2]),
+        ("Full", STRIP_UNIT),
+    ]
+};
 
 fn layout_mode_index(mode: LayoutMode) -> usize {
     LAYOUT_MODES
@@ -174,7 +184,11 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     )];
     // My Spaceman
     if layout == LayoutMode::Scroll {
-        new_windows_rows.push(scroll_columns_row(p, ui.doc.scroll_visible_columns()));
+        let columns = ui.doc.scroll_visible_columns();
+        new_windows_rows.push(scroll_columns_row(p, columns));
+        if columns.is_none() {
+            new_windows_rows.push(scroll_width_row(p, ui.doc.scroll_column_width()));
+        }
     }
     let new_windows = controls::card(p, "new-windows-card", new_windows_rows);
     // A deep link to the gaps lights every row of their card.
@@ -239,7 +253,7 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
 }
 
 /// My Spaceman: how many columns a Scroll workspace shows at once.
-fn scroll_columns_row(p: Paint, columns: u8) -> El {
+fn scroll_columns_row(p: Paint, columns: Option<u8>) -> El {
     controls::setting_row(
         p,
         "scroll-columns",
@@ -249,7 +263,7 @@ fn scroll_columns_row(p: Paint, columns: u8) -> El {
             p.muted(),
         )),
         SegmentedControl::new(
-            &SCROLL_COLUMNS.map(|count| count.to_string()),
+            &SCROLL_COLUMNS.map(|count| count.map_or_else(|| "Off".to_owned(), |n| n.to_string())),
             SCROLL_COLUMNS.iter().position(|count| *count == columns),
         )
         .fit()
@@ -260,6 +274,31 @@ fn scroll_columns_row(p: Paint, columns: u8) -> El {
         })
         .build(p.k)
         .key("scroll-columns-picker"),
+    )
+}
+
+/// My Spaceman: a new Scroll column's width while columns keep their own widths.
+fn scroll_width_row(p: Paint, units: u32) -> El {
+    controls::setting_row(
+        p,
+        "scroll-column-width",
+        "Column width",
+        Some((
+            "Where a new column starts; shortcuts change the focused one".to_owned(),
+            p.muted(),
+        )),
+        SegmentedControl::new(
+            &SCROLL_WIDTHS.map(|(label, _)| label.to_owned()),
+            SCROLL_WIDTHS.iter().position(|(_, width)| *width == units),
+        )
+        .fit()
+        .on_pick(|ui: &mut Ui, index, _: &mut Tx| {
+            if let Some((_, width)) = SCROLL_WIDTHS.get(index) {
+                ui.edit(|doc| doc.set_scroll_column_width(*width));
+            }
+        })
+        .build(p.k)
+        .key("scroll-column-width-picker"),
     )
 }
 

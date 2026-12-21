@@ -33,7 +33,8 @@ pub use paths::{
     paused_after_skip, paused_after_skip_at, record_paused_after_skip, record_paused_after_skip_at,
 };
 pub use scroll::{
-    SCROLL_VISIBLE_COLUMNS, SCROLL_VISIBLE_COLUMNS_RANGE, check_scroll_visible_columns,
+    SCROLL_COLUMN_WIDTH, SCROLL_COLUMN_WIDTH_RANGE, SCROLL_VISIBLE_COLUMNS_RANGE, ScrollSettings,
+    check_scroll_column_width, check_scroll_visible_columns,
 };
 pub use workspace_settings::{RawWorkspaceSettings, WorkspaceSettings};
 pub use write::{
@@ -63,8 +64,10 @@ struct AppSettings {
     pause_on_builtin_display: bool,
     per_display_workspaces: bool,
     float_new_windows: bool,
-    /// My Spaceman: `scroll_visible_columns`.
-    scroll_visible_columns: u8,
+    /// My Spaceman: `scroll_visible_columns`; None for columns of their own widths.
+    scroll_visible_columns: Option<u8>,
+    /// My Spaceman: `scroll_column_width`, in [`crate::column_width::STRIP_UNIT`]s.
+    scroll_column_width: u32,
     spacing: Spacing,
 }
 
@@ -85,7 +88,8 @@ impl Default for AppSettings {
             pause_on_builtin_display: false,
             per_display_workspaces: false,
             float_new_windows: false,
-            scroll_visible_columns: SCROLL_VISIBLE_COLUMNS,
+            scroll_visible_columns: None,
+            scroll_column_width: ScrollSettings::default().column_width,
             spacing: Spacing::default(),
         }
     }
@@ -195,6 +199,9 @@ struct RawSettings {
     /// My Spaceman: columns a `layout = "scroll"` workspace shows at once.
     #[serde(default)]
     scroll_visible_columns: Option<i64>,
+    /// My Spaceman: a new Scroll column's width, a fraction of the display.
+    #[serde(default)]
+    scroll_column_width: Option<f64>,
     #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
@@ -226,6 +233,7 @@ impl Default for RawSettings {
             float_max_size: None,
             float_clamp_to_tile: false,
             scroll_visible_columns: None,
+            scroll_column_width: None,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -452,7 +460,12 @@ impl Config {
         let scroll_visible_columns = raw
             .settings
             .scroll_visible_columns
-            .map_or(Ok(SCROLL_VISIBLE_COLUMNS), check_scroll_visible_columns)?;
+            .map(check_scroll_visible_columns)
+            .transpose()?;
+        let scroll_column_width = raw.settings.scroll_column_width.map_or(
+            Ok(ScrollSettings::default().column_width),
+            check_scroll_column_width,
+        )?;
         let mut shortcuts = raw.shortcuts.parse()?;
         shortcuts.scratchpad = raw.labs.scratchpad;
         Ok(Self {
@@ -472,6 +485,7 @@ impl Config {
                 per_display_workspaces: raw.settings.per_display_workspaces,
                 float_new_windows: raw.settings.float_new_windows,
                 scroll_visible_columns,
+                scroll_column_width,
                 spacing: raw.settings.spacing()?,
             },
             labs: raw.labs.into(),
@@ -524,10 +538,28 @@ impl Config {
         self.settings.layout
     }
 
-    /// My Spaceman: how many columns a Scroll workspace shows at once.
+    /// My Spaceman: how many equal columns a Scroll workspace shows at once; None for columns
+    /// of their own widths.
     #[must_use]
-    pub const fn scroll_visible_columns(&self) -> u8 {
+    pub const fn scroll_visible_columns(&self) -> Option<u8> {
         self.settings.scroll_visible_columns
+    }
+
+    /// My Spaceman: a new Scroll column's width, in [`crate::column_width::STRIP_UNIT`]s.
+    #[must_use]
+    pub const fn scroll_column_width(&self) -> u32 {
+        self.settings.scroll_column_width
+    }
+
+    /// My Spaceman: [`ScrollSettings`] as `config.toml` sets them, for a display no other
+    /// display borders.
+    #[must_use]
+    pub fn scroll_settings(&self) -> ScrollSettings {
+        ScrollSettings {
+            columns: self.settings.scroll_visible_columns,
+            column_width: self.settings.scroll_column_width,
+            ..ScrollSettings::default()
+        }
     }
 
     /// `workspace`'s layout: its `[[workspace_settings]]` entry, else `settings.layout`.

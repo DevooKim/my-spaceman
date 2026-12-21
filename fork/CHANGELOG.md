@@ -1,5 +1,20 @@
 # My Spaceman changelog
 
+## 0.8.0 (upstream 0.3.11)
+
+- Scroll layout: each column keeps its own width, and the display is a window that moves over the
+  strip as in niri. A new column takes `scroll_column_width` (default 0.5 of the display);
+  `column-width next|prev` (`⌥.` / `⌥,`) cycle the focused column through 1/3, 1/2 and 2/3,
+  `column-width full` (`⌥⇧F`) toggles it full width, and `resize grow|shrink|width` on a lone
+  window change its column's width. The strip scrolls the least that shows the whole focused
+  column; a column partly in view stays past a free display edge while its window's center is
+  on the display. Widths live in memory only (MY-136).
+- `scroll_visible_columns` is now unset by default (Settings › Layout › `Columns in view` › `Off`);
+  set it to 1 through 5 for the old equal columns. Settings › Layout gains `Column width`.
+- `⌥⇧F` no longer toggles Fullscreen Layout by default: bind `fullscreen` in Settings › Shortcuts
+  or `[shortcuts.bindings]` to keep it. The Setup Tour skips its Fullscreen lessons while
+  `fullscreen` is unbound.
+
 ## 0.7.1 (upstream 0.3.11)
 
 - Scroll layout: a focus shortcut that scrolls the strip now slides it to its new place, where

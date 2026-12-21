@@ -14,6 +14,7 @@ pub(crate) use table::HotkeyTable;
 use crate::{
     Direction, DisplayTarget, ResizeDirection, WorkspaceId,
     app::{Action, WorkerAction},
+    column_width::ColumnWidthChange,
     keyboard_layout::{
         LayoutFingerprint, LayoutSnapshot, LogicalKey, OPTION_LAYER_PUNCTUATION, SemanticKey,
     },
@@ -136,7 +137,7 @@ impl HotkeyPlan {
         shortcuts: &Shortcuts,
         layout: &LayoutSnapshot,
     ) -> Result<Self, String> {
-        let mut plan = PlanBuilder::new(layout, 18 + enabled.len() * 2 + shortcuts.bindings.len());
+        let mut plan = PlanBuilder::new(layout, 20 + enabled.len() * 2 + shortcuts.bindings.len());
         // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same
         // chord quietly gives way instead of colliding.
         let named = enabled
@@ -236,11 +237,25 @@ fn push_defaults(plan: &mut PlanBuilder<'_>, enabled: &[WorkspaceId], base: u32)
         );
     }
     for (key, modifiers, action, description) in [
+        // My Spaceman: `⌥⇧F` toggles a full-width Scroll column; `fullscreen` has no default
+        // chord since MY-136.
         (
             LogicalKey::Character('f'),
             base | SHIFT_KEY,
-            WorkerAction::ToggleFullscreenLayout,
-            "toggle fullscreen layout",
+            WorkerAction::ColumnWidth(ColumnWidthChange::Full),
+            "column width full",
+        ),
+        (
+            LogicalKey::Character('.'),
+            base,
+            WorkerAction::ColumnWidth(ColumnWidthChange::Next),
+            "column width next",
+        ),
+        (
+            LogicalKey::Character(','),
+            base,
+            WorkerAction::ColumnWidth(ColumnWidthChange::Prev),
+            "column width prev",
         ),
         (
             LogicalKey::Semantic(SemanticKey::Space),
@@ -360,6 +375,7 @@ fn worker_action(command: &Command) -> WorkerAction {
         Command::ResizeTo(axis, points) => WorkerAction::ResizeTo(*axis, *points),
         Command::Balance => WorkerAction::Balance,
         Command::Retile => WorkerAction::Retile,
+        Command::ColumnWidth(change) => WorkerAction::ColumnWidth(*change),
     }
 }
 
@@ -766,8 +782,16 @@ mod tests {
         for (description, expected) in [
             ("switch workspace 1", WorkerAction::SwitchWorkspace(one)),
             (
-                "toggle fullscreen layout",
-                WorkerAction::ToggleFullscreenLayout,
+                "column width full",
+                WorkerAction::ColumnWidth(ColumnWidthChange::Full),
+            ),
+            (
+                "column width next",
+                WorkerAction::ColumnWidth(ColumnWidthChange::Next),
+            ),
+            (
+                "column width prev",
+                WorkerAction::ColumnWidth(ColumnWidthChange::Prev),
             ),
             ("toggle floating window", WorkerAction::ToggleFloat),
             ("toggle layout", WorkerAction::ToggleLayout),
@@ -848,11 +872,43 @@ mod tests {
     }
 
     #[test]
-    fn full_plan_contains_all_thirty_seven_registrations() {
+    fn column_width_shortcuts_follow_the_base_modifier_and_the_defaults_switch() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let full = WorkerAction::ColumnWidth(ColumnWidthChange::Full);
+        let modifiers = |source: &str| {
+            let config = crate::config::Config::parse(source).unwrap();
+            HotkeyPlan::from_layout(&enabled, config.shortcuts(), &layout())
+                .unwrap()
+                .registrations
+                .into_iter()
+                .filter(|registration| registration.action == full)
+                .map(|registration| registration.modifiers)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(modifiers("version = 1"), [OPTION_KEY | SHIFT_KEY]);
+        assert_eq!(
+            modifiers("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"),
+            [CONTROL_KEY | OPTION_KEY | SHIFT_KEY]
+        );
+        assert!(
+            modifiers(
+                "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"alt+h\" = \"float\"\n"
+            )
+            .is_empty()
+        );
+        assert!(shortcuts::is_built_in_chord(
+            shortcuts::parse_chord("alt+.").unwrap(),
+            shortcuts::Modifiers::OPTION,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn full_plan_contains_all_thirty_nine_registrations() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &layout()).unwrap();
-        assert_eq!(plan.registrations.len(), 37);
-        assert!(plan.registrations.capacity() >= 37);
+        assert_eq!(plan.registrations.len(), 39);
+        assert!(plan.registrations.capacity() >= 39);
         let move_ws = plan
             .registrations
             .iter()
@@ -1567,7 +1623,7 @@ modifier = "ctrl+alt"
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &us).unwrap();
         assert_eq!(chords(&plan, "focus right"), vec![(63, OPTION_KEY)]);
-        assert_eq!(plan.registrations.len(), 37);
+        assert_eq!(plan.registrations.len(), 39);
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 

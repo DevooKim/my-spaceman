@@ -2,6 +2,8 @@
 pub mod agent_log;
 #[cfg(target_os = "macos")]
 pub mod app;
+// My Spaceman
+pub mod column_width;
 pub mod config;
 #[cfg(target_os = "macos")]
 pub mod control;

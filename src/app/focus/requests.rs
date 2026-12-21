@@ -56,11 +56,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.focus.note_shown_focus(target.clone(), workspace);
         }
         if let Some(workspace) = self.workspaces.workspace_of(target) {
-            let visible = self.config.scroll_visible_columns();
+            // My Spaceman: a Scroll workspace scrolls to the tile a command focuses. How far
+            // is measured in display widths, so any display's settings do.
+            let settings = Settings::for_output(crate::Rect::default())
+                .with_layout(self.config.layout_for(workspace))
+                .with_scroll(self.config.scroll_settings());
             let engine = self.workspaces.engine_mut(workspace);
             engine.remember_insertion_focus(target);
-            // My Spaceman: a Scroll workspace scrolls to the tile a command focuses.
-            engine.scroll_to(target, visible);
+            engine.scroll_to(target, &settings);
         }
         true
     }
