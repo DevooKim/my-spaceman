@@ -1,5 +1,12 @@
 # My Spaceman changelog
 
+## 0.5.0 (upstream 0.3.11)
+
+- Settings › Layout gains `Floating windows`: first float size, largest first float, stay within the
+  tile, and per-app sizes (add a running app, pick a preset, remove) (MY-131).
+- Settings › Layout gains `Per workspace`: add a workspace, then its own new-window layout and
+  single-window width and height, each with `Default` to follow the global value (MY-131).
+
 ## 0.4.0 (upstream 0.3.11)
 
 - `[[float_sizes]]` also sizes new resizable windows that a `float`/`pin` rule or

@@ -215,7 +215,9 @@ workspace and applies immediately to future windows without rearranging existing
 it opens there, is routed or launched there, or moves there from another workspace or display, and
 the workspace it leaves re-fills in its own. Like `settings.layout`, a change applies to future
 windows without rearranging existing layouts. Settings › Layout and `spaceman config` edit only the
-global value; edit `[[workspace_settings]]` in `config.toml`, which the CLI keeps as written.
+global value; `[[workspace_settings]]` is edited under Settings › Layout › `Per workspace` (`Add
+workspace`, then `Default`, `Dwindle`, or `Columns` and each lone-window cap) or in `config.toml`, which
+the CLI keeps as written.
 
 `settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
 
@@ -239,7 +241,10 @@ where it opens, centered on its display (the `[settings]` default only applies t
 `Option+Shift+Space`). Dialogs, fixed-size windows, built-in floating utilities, and windows with a
 remembered floating placement keep their own size. Entries take effect for the next new or first
 float, never resizing windows already floating. The CLI keeps them as
-written; edit them in `config.toml`.
+written. Settings › Layout › `Floating windows` (My Spaceman) sets the first float's size (`Small`,
+`Medium`, `Large`), `Largest first float`, and `Stay within the tile`, and lists app-wide entries: `Add
+app` picks a running app, and each app's menu offers preset sizes and `Remove`. Other sizes and title
+matchers are edited in `config.toml`.
 
 ## Gaps, Screen Edges, and Single-Window Width
 

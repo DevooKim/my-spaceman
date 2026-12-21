@@ -2,8 +2,12 @@
 //! screen edge on its own, and the width and height a lone window keeps on a wide display,
 //! under a live miniature of the result.
 
+// My Spaceman
+mod floating;
 mod preview;
 mod slider;
+// My Spaceman
+mod workspace_overrides;
 
 use rune::{El, Tx, icon, text};
 use rune_kit::SegmentedControl;
@@ -136,7 +140,7 @@ fn apply_highlight(el: El, p: Paint, target: Option<Highlight>, wanted: Highligh
     controls::highlight(p, el, target == Some(wanted))
 }
 
-pub fn pane(ui: &Ui, p: Paint) -> El {
+pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let layout = ui.doc.layout();
     let spacing = ui.spacing_draft.unwrap_or_else(|| ui.doc.spacing());
     let open = customize_open(ui, &spacing);
@@ -207,24 +211,22 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
         Highlight::MaxHeight,
     );
     let wide = vec![width, height];
-    scroll_body(
-        "layout-body",
-        controls::page(
-            "sections",
-            vec![
-                preview::card(p, layout, spacing),
-                new_windows,
-                gaps,
-                controls::section_with(
-                    p,
-                    "wide",
-                    "Wide displays",
-                    controls::caption(p, "Lone window and Fullscreen Layout"),
-                    wide,
-                ),
-            ],
+    let mut sections = vec![
+        preview::card(p, layout, spacing),
+        new_windows,
+        gaps,
+        controls::section_with(
+            p,
+            "wide",
+            "Wide displays",
+            controls::caption(p, "Lone window and Fullscreen Layout"),
+            wide,
         ),
-    )
+        // My Spaceman
+        floating::section(ui, p, layer),
+    ];
+    sections.extend(workspace_overrides::sections(ui, p, layer));
+    scroll_body("layout-body", controls::page("sections", sections))
 }
 
 /// One slider for every gap, then the disclosure; opened, the slider sets only the space between
@@ -427,12 +429,12 @@ mod tests {
         ui.open_target(parse_url("spaceman://features/gaps").unwrap().resolve());
         assert_eq!(ui.pane, crate::Pane::Layout);
         assert_eq!(highlight_target(&ui), Some(Highlight::Gaps));
-        let _ = pane(&ui, p);
+        let _ = pane(&ui, p, &mut Vec::new());
 
         ui.open_target(parse_url("spaceman://settings/layout").unwrap().resolve());
         assert_eq!(ui.pane, crate::Pane::Layout);
         assert_eq!(highlight_target(&ui), None);
-        let _ = pane(&ui, p);
+        let _ = pane(&ui, p, &mut Vec::new());
 
         ui.open_target(
             parse_url("spaceman://features/max-width")
@@ -441,7 +443,7 @@ mod tests {
         );
         assert_eq!(ui.pane, crate::Pane::Layout);
         assert_eq!(highlight_target(&ui), Some(Highlight::MaxWidth));
-        let _ = pane(&ui, p);
+        let _ = pane(&ui, p, &mut Vec::new());
     }
 
     #[test]
@@ -476,8 +478,8 @@ mod tests {
         let p = Paint::new(true, 2.0);
         let mut ui = crate::playground::blank_fixture();
         ui.doc.set_layout(LayoutMode::Columns);
-        let _ = pane(&ui, p);
+        let _ = pane(&ui, p, &mut Vec::new());
         ui.doc.set_layout(LayoutMode::Dwindle);
-        let _ = pane(&ui, p);
+        let _ = pane(&ui, p, &mut Vec::new());
     }
 }
