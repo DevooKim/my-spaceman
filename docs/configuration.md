@@ -295,11 +295,6 @@ workspace and applies immediately to future windows without rearranging existing
 
 `[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
 windows tile on that workspace; every other app's open floating there at their native size, as
-`settings.language` (My Spaceman, default `"system"`; `"system"`, `"ko"`, or `"en"`; Settings ›
-General › `Language`) sets the Settings window's language. `"system"` shows Korean when macOS's
-first preferred language is Korean and English otherwise. Changes take effect immediately without
-restarting.
-
 `settings.float_new_windows` does everywhere, and an empty list floats every app's:
 
 ```toml
