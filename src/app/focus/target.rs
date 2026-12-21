@@ -346,9 +346,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
         command: CommandOrigin,
     ) -> Result<(), String> {
+        // My Spaceman: a Scroll workspace scrolls with the command, not a cycle later.
+        let strip_before = self
+            .workspaces
+            .workspace_of(target)
+            .and_then(|workspace| self.scroll_frames(workspace, outputs))
+            .map(|(_, placements)| placements);
         if !self.request_focus(target, left) {
             return Err("Target window could not be focused".into());
         }
+        self.scroll_after_focus(target, strip_before, outputs);
         if let Some(workspace) = self.workspaces.workspace_of(target) {
             self.remember_fullscreen_focus(workspace, target)?;
         }

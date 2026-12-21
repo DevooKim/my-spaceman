@@ -1,5 +1,11 @@
 # My Spaceman changelog
 
+## 0.6.2 (upstream 0.3.11)
+
+- Scroll layout: a scroll no longer flickers. Windows coming into view are placed before the
+  column leaving view moves away, and a focus shortcut scrolls at once, not a cycle later
+  (MY-133).
+
 ## 0.6.1 (upstream 0.3.11)
 
 - Scroll layout: moving a window up or down past its column's end stacks it into the neighboring
