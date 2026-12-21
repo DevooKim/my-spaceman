@@ -33,8 +33,9 @@ pub use paths::{
     paused_after_skip, paused_after_skip_at, record_paused_after_skip, record_paused_after_skip_at,
 };
 pub use scroll::{
-    SCROLL_COLUMN_WIDTH, SCROLL_COLUMN_WIDTH_RANGE, SCROLL_VISIBLE_COLUMNS_RANGE, ScrollSettings,
-    check_scroll_column_width, check_scroll_visible_columns,
+    CenterFocusedColumn, SCROLL_COLUMN_WIDTH, SCROLL_COLUMN_WIDTH_RANGE,
+    SCROLL_VISIBLE_COLUMNS_RANGE, ScrollSettings, check_scroll_column_width,
+    check_scroll_visible_columns,
 };
 pub use workspace_settings::{RawWorkspaceSettings, WorkspaceSettings};
 pub use write::{
@@ -68,6 +69,8 @@ struct AppSettings {
     scroll_visible_columns: Option<u8>,
     /// My Spaceman: `scroll_column_width`, in [`crate::column_width::STRIP_UNIT`]s.
     scroll_column_width: u32,
+    /// My Spaceman: `scroll_center_focused_column`.
+    scroll_center_focused_column: CenterFocusedColumn,
     spacing: Spacing,
 }
 
@@ -90,6 +93,7 @@ impl Default for AppSettings {
             float_new_windows: false,
             scroll_visible_columns: None,
             scroll_column_width: ScrollSettings::default().column_width,
+            scroll_center_focused_column: CenterFocusedColumn::Never,
             spacing: Spacing::default(),
         }
     }
@@ -202,6 +206,9 @@ struct RawSettings {
     /// My Spaceman: a new Scroll column's width, a fraction of the display.
     #[serde(default)]
     scroll_column_width: Option<f64>,
+    /// My Spaceman: `"never"`, `"always"` or `"on_overflow"`.
+    #[serde(default)]
+    scroll_center_focused_column: CenterFocusedColumn,
     #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
@@ -234,6 +241,7 @@ impl Default for RawSettings {
             float_clamp_to_tile: false,
             scroll_visible_columns: None,
             scroll_column_width: None,
+            scroll_center_focused_column: CenterFocusedColumn::Never,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -486,6 +494,7 @@ impl Config {
                 float_new_windows: raw.settings.float_new_windows,
                 scroll_visible_columns,
                 scroll_column_width,
+                scroll_center_focused_column: raw.settings.scroll_center_focused_column,
                 spacing: raw.settings.spacing()?,
             },
             labs: raw.labs.into(),
@@ -551,6 +560,12 @@ impl Config {
         self.settings.scroll_column_width
     }
 
+    /// My Spaceman: when a Scroll workspace centers the focused column.
+    #[must_use]
+    pub const fn scroll_center_focused_column(&self) -> CenterFocusedColumn {
+        self.settings.scroll_center_focused_column
+    }
+
     /// My Spaceman: [`ScrollSettings`] as `config.toml` sets them, for a display no other
     /// display borders.
     #[must_use]
@@ -558,6 +573,7 @@ impl Config {
         ScrollSettings {
             columns: self.settings.scroll_visible_columns,
             column_width: self.settings.scroll_column_width,
+            center: self.settings.scroll_center_focused_column,
             ..ScrollSettings::default()
         }
     }

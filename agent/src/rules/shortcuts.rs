@@ -154,12 +154,9 @@ impl Doc {
                 }
             }
             for chord in suppress_moved {
-                let modifiers = if chord.modifiers.shift {
-                    modifier.with_shift()
-                } else {
-                    modifier
+                let Some(moved) = shortcuts::rebased_built_in(chord, old, modifier) else {
+                    continue;
                 };
-                let moved = Chord { modifiers, ..chord };
                 if find_chord(bindings, moved).is_none() {
                     let key = moved.source();
                     bindings.insert(&key, value("none"));

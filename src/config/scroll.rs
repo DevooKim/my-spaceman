@@ -1,6 +1,6 @@
 //! My Spaceman: the Scroll layout's settings (`layout = "scroll"`): `scroll_visible_columns`, how
 //! many equal columns share the display, unset for columns of their own widths; and
-//! `scroll_column_width`, a new column's width then.
+//! `scroll_column_width`, a new column's width then; `scroll_center_focused_column` (MY-137).
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,44 @@ pub fn check_scroll_column_width(value: f64) -> Result<u32, String> {
     }
 }
 
+/// `scroll_center_focused_column` (My Spaceman, MY-137): when the Scroll layout centers the
+/// focused column on the display.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CenterFocusedColumn {
+    /// Scroll the least that brings the focused column whole into view.
+    #[default]
+    Never,
+    /// Center the focused column whenever focus moves, even past either end of the strip.
+    Always,
+    /// Center a newly focused column that was not whole in view; otherwise leave the strip.
+    OnOverflow,
+}
+
+impl CenterFocusedColumn {
+    /// The `config.toml` spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Always => "always",
+            Self::OnOverflow => "on_overflow",
+        }
+    }
+
+    /// Parses the `config.toml` spelling.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "never" => Ok(Self::Never),
+            "always" => Ok(Self::Always),
+            "on_overflow" => Ok(Self::OnOverflow),
+            other => Err(format!(
+                "settings.scroll_center_focused_column must be \"never\", \"always\" or \"on_overflow\", got {other:?}"
+            )),
+        }
+    }
+}
+
 /// How a Scroll workspace lays out its strip on one display.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -50,6 +88,8 @@ pub struct ScrollSettings {
     pub columns: Option<u8>,
     /// `scroll_column_width`: a new column's width, in [`STRIP_UNIT`]s.
     pub column_width: u32,
+    /// `scroll_center_focused_column`.
+    pub center: CenterFocusedColumn,
     /// Whether another display shares the display's left edge, where a column partly in view
     /// would show on it.
     pub shared_left: bool,
@@ -68,6 +108,7 @@ impl ScrollSettings {
     pub const DEFAULT: Self = Self {
         columns: None,
         column_width: STRIP_UNIT / 2,
+        center: CenterFocusedColumn::Never,
         shared_left: false,
         shared_right: false,
     };
@@ -95,6 +136,26 @@ mod tests {
         assert_eq!(unset.scroll_column_width(), STRIP_UNIT / 2);
         assert!(Config::parse("version = 1\n[settings]\nscroll_visible_columns = 0").is_err());
         assert!(Config::parse("version = 1\n[settings]\nscroll_visible_columns = 6").is_err());
+    }
+
+    #[test]
+    fn scroll_center_focused_column_parses_its_three_values() {
+        let center = |value: &str| {
+            Config::parse(&format!(
+                "version = 1\n[settings]\nscroll_center_focused_column = \"{value}\""
+            ))
+            .map(|config| config.scroll_center_focused_column())
+        };
+        assert_eq!(center("never"), Ok(CenterFocusedColumn::Never));
+        assert_eq!(center("always"), Ok(CenterFocusedColumn::Always));
+        assert_eq!(center("on_overflow"), Ok(CenterFocusedColumn::OnOverflow));
+        assert!(center("sometimes").is_err());
+        let unset = Config::parse("version = 1").unwrap();
+        assert_eq!(
+            unset.scroll_center_focused_column(),
+            CenterFocusedColumn::Never
+        );
+        assert_eq!(unset.scroll_settings().center, CenterFocusedColumn::Never);
     }
 
     #[test]

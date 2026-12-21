@@ -12,9 +12,10 @@
 //! at its place on the strip, past a free display edge, only while its window's center stays on
 //! the display.
 
+mod columns;
 mod view;
 
-pub(crate) use view::{Partial, Viewport};
+pub(crate) use view::{Centering, Partial, Viewport};
 
 use super::{Axis, Child, LayoutTree, Node, average_weight};
 use crate::{Direction, SlotId};
@@ -121,6 +122,11 @@ impl LayoutTree {
             self.insert_column(slot, Some(anchor));
             return true;
         }
+        self.join_column(slot, anchor, direction == Direction::Up)
+    }
+
+    /// Stack `slot`, already out of the tree, into `anchor`'s column: on top, or at the bottom.
+    pub(super) fn join_column(&mut self, slot: SlotId, anchor: SlotId, top: bool) -> bool {
         self.ensure_strip_root();
         let Node::Split { children, .. } = &mut self.root else {
             return false;
@@ -128,7 +134,6 @@ impl LayoutTree {
         let Some(column) = children.iter_mut().find(|c| c.node.contains(anchor)) else {
             return false;
         };
-        let top = direction == Direction::Up;
         if let Node::Split {
             axis: Axis::Vertical,
             children: stack,

@@ -7,17 +7,19 @@ use super::{Engine, Placement, column_widths::ColumnWidths, placed};
 use crate::{
     PhysicalWindowId, Rect, Settings, SlotId,
     column_width::{ColumnWidthChange, STRIP_UNIT},
+    config::CenterFocusedColumn,
     config::LayoutMode,
-    layout_tree::{LayoutTree, Partial, Viewport},
+    layout_tree::{Centering, LayoutTree, Partial, Viewport},
 };
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Scroll {
     /// The strip position at the display's left edge, in [`STRIP_UNIT`]s, before the strip it
-    /// measures is checked again.
-    offset: u32,
+    /// measures is checked again. Negative while `scroll_center_focused_column = "always"`
+    /// centers a first column.
+    pub(super) offset: i32,
     /// The tile whose column stays in view and that covers the columns out of view.
-    focus: Option<SlotId>,
+    pub(super) focus: Option<SlotId>,
     pub(super) widths: ColumnWidths,
 }
 
@@ -59,7 +61,23 @@ pub(super) fn fitted(
 }
 
 impl Engine {
+    /// The view the display has of the strip, scrolled from where it stands the least that
+    /// brings the focused column whole into view (centered under `always`).
     fn viewport(&self, layout: &LayoutTree, settings: &Settings) -> Option<Viewport> {
+        let centering = match settings.scroll.center {
+            CenterFocusedColumn::Always => Centering::Always,
+            _ => Centering::Least,
+        };
+        self.viewport_centered(layout, settings, centering)
+    }
+
+    /// [`Self::viewport`], with `centering` applied to the focused column.
+    pub(super) fn viewport_centered(
+        &self,
+        layout: &LayoutTree,
+        settings: &Settings,
+        centering: Centering,
+    ) -> Option<Viewport> {
         let columns = layout.strip_column_slots();
         let widths = strip_widths(settings, &columns, &self.scroll.widths)?;
         let focus = self
@@ -91,6 +109,7 @@ impl Engine {
             widths,
             self.scroll.offset,
             focus,
+            centering,
             partial,
             min_widths,
         ))
@@ -150,16 +169,28 @@ impl Engine {
         let Some(slot) = self.slot_for_window(window) else {
             return false;
         };
+        self.edit_strip(Some(slot), |layout| layout.restack(slot, direction))
+    }
+
+    /// Edit the strip's tree with `edit` (which says whether it changed anything), each column
+    /// keeping its width, and the tile `forget` (leaving its column) starting at the default one.
+    pub(super) fn edit_strip(
+        &mut self,
+        forget: Option<SlotId>,
+        edit: impl FnOnce(&mut LayoutTree) -> bool,
+    ) -> bool {
         let staged = self.ghost_stage.is_some();
         let mut layout = self
             .ghost_stage
             .as_ref()
             .map_or_else(|| self.layout.clone(), |stage| stage.layout.clone());
-        if !layout.restack(slot, direction) {
+        if !edit(&mut layout) {
             return false;
         }
         self.remember_columns();
-        self.scroll.widths.forget(slot);
+        if let Some(slot) = forget {
+            self.scroll.widths.forget(slot);
+        }
         if staged {
             self.commit_ghost_stage_layout(layout);
         } else {
@@ -175,9 +206,16 @@ impl Engine {
         let Some(slot) = self.slot_for_window(window) else {
             return;
         };
+        let moved = self.scroll.focus != Some(slot);
         self.remember_columns();
         self.scroll.focus = Some(slot);
-        if let Some(viewport) = self.viewport(self.display_layout(), settings) {
+        // My Spaceman: `scroll_center_focused_column`.
+        let centering = match settings.scroll.center {
+            CenterFocusedColumn::Always => Centering::Always,
+            CenterFocusedColumn::OnOverflow if moved => Centering::OnOverflow,
+            _ => Centering::Least,
+        };
+        if let Some(viewport) = self.viewport_centered(self.display_layout(), settings, centering) {
             self.scroll.offset = viewport.offset;
         }
     }

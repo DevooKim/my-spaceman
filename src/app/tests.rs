@@ -51,6 +51,7 @@ mod restart_recall;
 mod rules;
 mod scratchpad;
 // My Spaceman
+mod scroll_columns;
 mod scroll_layout;
 mod scroll_widths;
 mod settle_grace;

@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::{
     Axis, Direction, DisplaySelector, DisplayTarget, ResizeDirection, WorkspaceId, WorkspaceStep,
+    column_command::ColumnCommand,
 };
 
 /// The parsed `[shortcuts]` table.
@@ -270,6 +271,77 @@ pub const BUILT_IN_ACTION_DEFAULTS: &[(&str, bool, Key)] = &[
     ("column-width prev", false, Key::Character(',')),
 ];
 
+/// My Spaceman: the `column` commands' built-in chords (MY-137), `(command, shift, control, key)`:
+/// the base modifier, plus Shift and Control where set. Home, End and the arrows are free in
+/// [`BUILT_IN_ACTION_DEFAULTS`].
+pub const BUILT_IN_COLUMN_DEFAULTS: &[(&str, bool, bool, Key)] = &[
+    ("column focus first", false, false, Key::Code(0x73)),
+    ("column focus last", false, false, Key::Code(0x77)),
+    ("column move left", true, true, Key::Code(0x7b)),
+    ("column move right", true, true, Key::Code(0x7c)),
+    ("column move first", false, true, Key::Code(0x73)),
+    ("column move last", false, true, Key::Code(0x77)),
+];
+
+/// The modifiers of a [`BUILT_IN_COLUMN_DEFAULTS`] chord under `base`. None when `base` holds
+/// Control already and the chord adds only that: it would be the same chord as the command
+/// without Control, which keeps it.
+#[must_use]
+pub const fn column_default_modifiers(
+    base: Modifiers,
+    shift: bool,
+    control: bool,
+) -> Option<Modifiers> {
+    if control && base.control && !shift {
+        return None;
+    }
+    Some(Modifiers {
+        shift: base.shift || shift,
+        control: base.control || control,
+        ..base
+    })
+}
+
+/// The built-in `(shift, control, key)` default of `command`: [`built_in_action_default`]'s, or
+/// [`BUILT_IN_COLUMN_DEFAULTS`]'. Const, so the Settings catalog is.
+#[must_use]
+pub const fn built_in_default(command: &str) -> Option<(bool, bool, Key)> {
+    if let Some((shift, key)) = built_in_action_default(command) {
+        return Some((shift, false, key));
+    }
+    let mut index = 0;
+    while index < BUILT_IN_COLUMN_DEFAULTS.len() {
+        let (candidate, shift, control, key) = BUILT_IN_COLUMN_DEFAULTS[index];
+        if str_eq(candidate, command) {
+            return Some((shift, control, key));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The built-in shortcut `chord` is under `old`, as the chord it becomes under `new`; None
+/// when it has none there.
+#[must_use]
+pub fn rebased_built_in(chord: Chord, old: Modifiers, new: Modifiers) -> Option<Chord> {
+    let column = BUILT_IN_COLUMN_DEFAULTS
+        .iter()
+        .find(|&&(_, shift, control, key)| {
+            key == chord.key
+                && column_default_modifiers(old, shift, control) == Some(chord.modifiers)
+        });
+    if let Some(&(_, shift, control, key)) = column {
+        return column_default_modifiers(new, shift, control)
+            .map(|modifiers| Chord { modifiers, key });
+    }
+    let modifiers = if chord.modifiers.shift {
+        new.with_shift()
+    } else {
+        new
+    };
+    Some(Chord { modifiers, ..chord })
+}
+
 /// Returns the built-in `(shift, Key)` default for `command`, if any.
 #[must_use]
 pub const fn built_in_action_default(command: &str) -> Option<(bool, Key)> {
@@ -307,6 +379,15 @@ const fn str_eq(left: &str, right: &str) -> bool {
 /// `[shortcuts] modifier` and return `false`.
 #[must_use]
 pub fn is_built_in_chord(chord: Chord, base: Modifiers, named_workspaces: &[WorkspaceId]) -> bool {
+    if BUILT_IN_COLUMN_DEFAULTS
+        .iter()
+        .any(|&(_, shift, control, key)| {
+            key == chord.key
+                && column_default_modifiers(base, shift, control) == Some(chord.modifiers)
+        })
+    {
+        return true;
+    }
     let shift = if chord.modifiers == base {
         false
     } else if chord.modifiers == base.with_shift() {
@@ -375,9 +456,11 @@ pub enum Command {
     Retile,
     /// My Spaceman: change the focused Scroll column's width.
     ColumnWidth(crate::column_width::ColumnWidthChange),
+    /// My Spaceman: a `column` command of a Scroll workspace (MY-137).
+    Column(ColumnCommand),
 }
 
-pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|retile|none";
+pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|column center|focus first|last|move left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|retile|none";
 
 /// `[shortcuts]` as written.
 #[derive(Deserialize)]
@@ -615,6 +698,7 @@ pub fn parse_command(source: &str) -> Result<Option<Command>, String> {
         ["column-width", change] => {
             Command::ColumnWidth(crate::column_width::ColumnWidthChange::parse(change)?)
         }
+        ["column", rest @ ..] => Command::Column(ColumnCommand::parse(rest)?),
         _ => {
             return Err(format!(
                 "unknown command {trimmed:?}; expected {COMMAND_USAGE}"
@@ -634,6 +718,7 @@ impl Command {
             | Self::MoveFollow(workspace)
             | Self::MoveTab(workspace)
             | Self::MoveTabFollow(workspace) => Some(*workspace),
+            Self::Column(command) => command.workspace(),
             _ => None,
         }
     }
@@ -692,6 +777,7 @@ impl Command {
             }
             Self::Balance => "balance layout".into(),
             Self::Retile => "retile".into(),
+            Self::Column(command) => command.description(),
             Self::ColumnWidth(change) => match change.as_str() {
                 Some(change) => format!("column width {change}"),
                 None => "column width".into(),

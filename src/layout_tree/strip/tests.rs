@@ -17,10 +17,15 @@ const HALF: u32 = STRIP_UNIT / 2;
 /// A view of `widths` scrolled from `offset` to keep `focus` whole in view, at a display whose
 /// edges are both free.
 fn view(widths: &[u32], offset: u32, focus: Option<usize>) -> Viewport {
+    centered(widths, offset, focus, Centering::Least)
+}
+
+fn centered(widths: &[u32], offset: u32, focus: Option<usize>, centering: Centering) -> Viewport {
     Viewport::new(
         widths.to_vec(),
-        offset,
+        i32::try_from(offset).unwrap(),
         focus,
+        centering,
         Partial {
             free_left: true,
             free_right: true,
@@ -33,18 +38,18 @@ fn view(widths: &[u32], offset: u32, focus: Option<usize>) -> Viewport {
 #[test]
 fn the_viewport_scrolls_only_as_far_as_the_focused_column() {
     let halves = [HALF; 5];
-    let at = |column: u32, focus| view(&halves, column * HALF, Some(focus)).offset / HALF;
+    let at = |column: u32, focus| view(&halves, column * HALF, Some(focus)).offset / HALF as i32;
     assert_eq!(at(0, 1), 0);
     assert_eq!(at(0, 2), 1);
     assert_eq!(at(1, 2), 1);
     assert_eq!(at(1, 4), 3);
     assert_eq!(at(3, 0), 0);
     // A closed column cannot leave the display half empty.
-    assert_eq!(view(&halves, 9 * HALF, None).offset, 3 * HALF);
+    assert_eq!(view(&halves, 9 * HALF, None).offset, 3 * HALF as i32);
     // A strip narrower than the display starts at its left edge.
     assert_eq!(view(&[HALF / 2, HALF / 2], 900, Some(1)).offset, 0);
     // Without a focus, the column at the left edge comes whole into view.
-    assert_eq!(view(&halves, 2 * HALF + 100, None).offset, 2 * HALF);
+    assert_eq!(view(&halves, 2 * HALF + 100, None).offset, 2 * HALF as i32);
 }
 
 #[test]
@@ -52,7 +57,7 @@ fn columns_in_view_keep_their_place_and_the_rest_wait_behind_the_focused_tile() 
     let tree = strip(4);
     let focus = Some(SlotId(3));
     let viewport = view(&[HALF; 4], 0, Some(2));
-    assert_eq!(viewport.offset, HALF);
+    assert_eq!(viewport.offset, HALF as i32);
     let cells = tree.scrolled_cells(CANVAS, &viewport, focus);
     let left = Rect {
         width: 600,
@@ -109,6 +114,7 @@ fn a_column_partly_in_view_shows_only_past_a_free_edge_with_its_center_inside() 
             vec![2400, HALF],
             0,
             Some(focus),
+            Centering::Least,
             Partial {
                 free_left,
                 free_right,
@@ -138,7 +144,7 @@ fn a_stacked_column_scrolls_as_one() {
     assert_eq!(tree.strip_column_slots().len(), 4);
     let focus = Some(SlotId(3));
     let viewport = view(&[HALF; 4], 2 * HALF, Some(1));
-    assert_eq!(viewport.offset, HALF);
+    assert_eq!(viewport.offset, HALF as i32);
     let cells = tree.scrolled_cells(CANVAS, &viewport, focus);
     let lower = Rect {
         y: 400,
@@ -197,4 +203,42 @@ fn a_new_column_opens_beside_the_anchor_whatever_the_root_was() {
     assert_eq!(tree.slots(), [SlotId(1), SlotId(2), SlotId(3)]);
     tree.insert_column(SlotId(4), Some(SlotId(2)));
     assert_eq!(tree.slots(), [SlotId(1), SlotId(2), SlotId(4), SlotId(3)]);
+}
+
+/// Five columns of mixed widths, 1/3, 1/2, 2/3, 1/3 and 1/2 of the display, starting at 0,
+/// 1200, 3000, 5400 and 6600 units on a strip 8400 units long.
+const MIXED: [u32; 5] = [1200, 1800, 2400, 1200, 1800];
+
+#[test]
+fn always_centers_the_focused_column_even_past_the_strip_ends() {
+    let offset = |focus| centered(&MIXED, 0, Some(focus), Centering::Always).offset;
+    assert_eq!(offset(2), 2400);
+    // The first column's middle is left of the display's: empty space shows before it.
+    assert_eq!(offset(0), -1200);
+    // The last one's is past the strip's last scroll position, 4800.
+    assert_eq!(offset(4), 5700);
+}
+
+#[test]
+fn a_clamped_center_stops_at_the_strip_ends_and_leaves_a_narrow_strip_left_aligned() {
+    let offset =
+        |widths: &[u32], focus| centered(widths, 0, Some(focus), Centering::Clamped).offset;
+    assert_eq!(offset(&MIXED, 2), 2400);
+    assert_eq!(offset(&MIXED, 0), 0);
+    assert_eq!(offset(&MIXED, 4), 4800);
+    assert_eq!(offset(&[HALF / 2, HALF / 2], 1), 0);
+}
+
+#[test]
+fn on_overflow_centers_only_a_column_that_was_not_whole_in_view() {
+    let offset =
+        |from: u32, focus| centered(&MIXED, from, Some(focus), Centering::OnOverflow).offset;
+    // The second column, 1200..3000, is whole in the view 0..3600: it stays.
+    assert_eq!(offset(0, 1), 0);
+    // The third, 3000..5400, runs past the right edge: centered.
+    assert_eq!(offset(0, 2), 2400);
+    // The last is past the view 2400..6000: centered, but only as far as the strip's end.
+    assert_eq!(offset(2400, 4), 4800);
+    // The third is whole in 2400..6000: it stays.
+    assert_eq!(offset(2400, 2), 2400);
 }
