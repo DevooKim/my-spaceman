@@ -17,11 +17,26 @@ pub(crate) struct Viewport {
     /// Each column's width, in [`STRIP_UNIT`]s.
     widths: Vec<u32>,
     /// The strip position at the canvas's left edge, in [`STRIP_UNIT`]s.
-    pub offset: u32,
+    pub offset: i32,
     /// Where a column partly in view may stay there.
     partial: Partial,
     /// Each column's widest known window minimum, in canvas points; empty when none is known.
     min_widths: Vec<i32>,
+}
+
+/// How far a [`Viewport`] scrolls to the focused column (My Spaceman, MY-137).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Centering {
+    /// The least that brings it whole into view.
+    #[default]
+    Least,
+    /// Mid-display, even where that shows empty space past an end of the strip.
+    Always,
+    /// Mid-display, but never past an end of a strip wider than the display.
+    Clamped,
+    /// Mid-display when the column was not whole in view from where the view stood, as
+    /// [`Self::Clamped`]; else where the view stands.
+    OnOverflow,
 }
 
 /// Where a column partly in view stays in place, half past the display's edge: never at an
@@ -38,39 +53,52 @@ pub(crate) struct Partial {
 impl Viewport {
     /// A view of columns `widths` wide, scrolled from `offset` the least that brings the
     /// `focus` column whole into view, and never past either end of a strip wider than the
-    /// display. Without a focus, the column at the left edge comes whole into view.
+    /// display. Without a focus, the column at the left edge comes whole into view. `centering`
+    /// (My Spaceman, MY-137) puts the focus column mid-display instead.
     #[must_use]
     pub(crate) fn new(
         widths: Vec<u32>,
-        offset: u32,
+        offset: i32,
         focus: Option<usize>,
+        centering: Centering,
         partial: Partial,
         min_widths: Vec<i32>,
     ) -> Self {
-        let total: u32 = widths.iter().sum();
-        let mut offset = offset.min(total.saturating_sub(STRIP_UNIT));
-        let mut start = 0;
-        let spans: Vec<(u32, u32)> = widths
+        let unit = i64::from(STRIP_UNIT);
+        let total: i64 = widths.iter().map(|&width| i64::from(width)).sum();
+        let last = (total - unit).max(0);
+        let held = i64::from(offset).clamp(0, last);
+        let mut start = 0_i64;
+        let spans: Vec<(i64, i64)> = widths
             .iter()
-            .map(|width| {
-                let span = (start, start + width);
-                start += width;
+            .map(|&width| {
+                let span = (start, start + i64::from(width));
+                start += i64::from(width);
                 span
             })
             .collect();
         let focus = focus
             .filter(|&focus| focus < spans.len())
-            .or_else(|| spans.iter().position(|&(_, end)| end > offset));
+            .or_else(|| spans.iter().position(|&(_, end)| end > held));
+        let mut offset = held;
         if let Some(&(start, end)) = focus.and_then(|focus| spans.get(focus)) {
             if start < offset {
                 offset = start;
-            } else if end > offset + STRIP_UNIT {
-                offset = end - STRIP_UNIT;
+            } else if end > offset + unit {
+                offset = end - unit;
+            }
+            let middle = (start + end - unit) / 2;
+            match centering {
+                Centering::Least => {}
+                Centering::Always => offset = middle,
+                Centering::Clamped => offset = middle.clamp(0, last),
+                Centering::OnOverflow if offset != held => offset = middle.clamp(0, last),
+                Centering::OnOverflow => {}
             }
         }
         Self {
             widths,
-            offset,
+            offset: i32::try_from(offset).unwrap_or(0),
             partial,
             min_widths,
         }

@@ -137,7 +137,7 @@ impl HotkeyPlan {
         shortcuts: &Shortcuts,
         layout: &LayoutSnapshot,
     ) -> Result<Self, String> {
-        let mut plan = PlanBuilder::new(layout, 20 + enabled.len() * 2 + shortcuts.bindings.len());
+        let mut plan = PlanBuilder::new(layout, 26 + enabled.len() * 2 + shortcuts.bindings.len());
         // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same
         // chord quietly gives way instead of colliding.
         let named = enabled
@@ -164,6 +164,7 @@ impl HotkeyPlan {
         }
         if shortcuts.defaults {
             push_defaults(&mut plan, enabled, carbon_modifiers(shortcuts.modifier));
+            push_column_defaults(&mut plan, shortcuts.modifier);
         }
         if shortcuts.scratchpad {
             push_scratchpad(&mut plan);
@@ -313,6 +314,27 @@ fn push_defaults(plan: &mut PlanBuilder<'_>, enabled: &[WorkspaceId], base: u32)
     }
 }
 
+/// My Spaceman: the `column` commands' built-in shortcuts (MY-137), under `base`. A chord that
+/// would be the same as another default's under this base modifier is left unplanned rather
+/// than displacing it.
+fn push_column_defaults(plan: &mut PlanBuilder<'_>, base: shortcuts::Modifiers) {
+    for &(command, shift, control, key) in shortcuts::BUILT_IN_COLUMN_DEFAULTS {
+        let Some(modifiers) = shortcuts::column_default_modifiers(base, shift, control) else {
+            continue;
+        };
+        let Ok(Some(Command::Column(column))) = shortcuts::parse_command(command) else {
+            continue;
+        };
+        let description = column.description();
+        plan.push(
+            logical_key(key),
+            carbon_modifiers(modifiers),
+            WorkerAction::Column(column),
+            description,
+        );
+    }
+}
+
 /// The Scratchpad Lab's shortcuts, planned only while `[labs] scratchpad` is on so a default
 /// install registers exactly the built-in set.
 fn push_scratchpad(plan: &mut PlanBuilder<'_>) {
@@ -376,6 +398,7 @@ fn worker_action(command: &Command) -> WorkerAction {
         Command::Balance => WorkerAction::Balance,
         Command::Retile => WorkerAction::Retile,
         Command::ColumnWidth(change) => WorkerAction::ColumnWidth(*change),
+        Command::Column(command) => WorkerAction::Column(command.clone()),
     }
 }
 
@@ -904,11 +927,80 @@ mod tests {
     }
 
     #[test]
-    fn full_plan_contains_all_thirty_nine_registrations() {
+    fn column_shortcuts_follow_the_base_modifier_and_never_displace_another_default() {
+        use crate::column_command::{ColumnCommand, ColumnEnd, ColumnMove, Side};
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let chords = |source: &str| {
+            let config = crate::config::Config::parse(source).unwrap();
+            let plan = HotkeyPlan::from_layout(&enabled, config.shortcuts(), &layout()).unwrap();
+            let mut chords = plan
+                .registrations
+                .iter()
+                .filter_map(|registration| match &registration.action {
+                    WorkerAction::Column(command) => Some((
+                        command.clone(),
+                        registration.key_code,
+                        registration.modifiers,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            // No two registrations share a chord.
+            let mut all = plan
+                .registrations
+                .iter()
+                .map(|registration| (registration.key_code, registration.modifiers))
+                .collect::<Vec<_>>();
+            all.sort_unstable();
+            all.dedup();
+            assert_eq!(all.len(), plan.registrations.len(), "{source}");
+            chords.sort_by_key(|(_, key, modifiers)| (*key, *modifiers));
+            chords
+        };
+        let (home, end, left, right) = (0x73, 0x77, 0x7b, 0x7c);
+        let first = ColumnCommand::Focus(ColumnEnd::First);
+        let last = ColumnCommand::Focus(ColumnEnd::Last);
+        let move_to = |end| ColumnCommand::Move(ColumnMove::End(end));
+        let step = |side| ColumnCommand::Move(ColumnMove::Side(side));
+        let option = OPTION_KEY;
+        let control = CONTROL_KEY;
+        let shift = SHIFT_KEY;
+        // ⌥Home/End focus the ends; ⌃⌥Home/End and ⌃⌥⇧←/→ move columns.
+        let mut expected = vec![
+            (first.clone(), home, option),
+            (move_to(ColumnEnd::First), home, option | control),
+            (last.clone(), end, option),
+            (move_to(ColumnEnd::Last), end, option | control),
+            (step(Side::Left), left, option | control | shift),
+            (step(Side::Right), right, option | control | shift),
+        ];
+        expected.sort_by_key(|(_, key, modifiers)| (*key, *modifiers));
+        assert_eq!(chords("version = 1"), expected);
+        // With Control in the base, moving to an end would be the chord of focusing it: that
+        // command keeps it and the move goes without a default.
+        assert_eq!(
+            chords("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"),
+            [
+                (first.clone(), home, option | control),
+                (last.clone(), end, option | control),
+                (step(Side::Left), left, option | control | shift),
+                (step(Side::Right), right, option | control | shift),
+            ]
+        );
+        assert!(chords("version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"alt+h\" = \"float\"\n").is_empty());
+        assert!(shortcuts::is_built_in_chord(
+            shortcuts::parse_chord("ctrl+alt+shift+left").unwrap(),
+            shortcuts::Modifiers::OPTION,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn full_plan_contains_all_forty_five_registrations() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &layout()).unwrap();
-        assert_eq!(plan.registrations.len(), 39);
-        assert!(plan.registrations.capacity() >= 39);
+        assert_eq!(plan.registrations.len(), 45);
+        assert!(plan.registrations.capacity() >= 45);
         let move_ws = plan
             .registrations
             .iter()
@@ -1623,7 +1715,7 @@ modifier = "ctrl+alt"
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &us).unwrap();
         assert_eq!(chords(&plan, "focus right"), vec![(63, OPTION_KEY)]);
-        assert_eq!(plan.registrations.len(), 39);
+        assert_eq!(plan.registrations.len(), 45);
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 

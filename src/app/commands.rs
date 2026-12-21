@@ -7,6 +7,7 @@ mod gesture;
 mod sizing;
 // My Spaceman
 mod column_width;
+mod columns;
 pub(super) use drag::{CrossDisplayDrop, apply_cross_display_drop};
 #[cfg(test)]
 pub(super) use drag::{DISPLAY_EDGE_DROP_BAND, display_edge_bands, display_row_bands};
@@ -44,7 +45,8 @@ impl CommandOrigin {
             | WorkerAction::MoveFocusedFollow(_)
             | WorkerAction::StepWorkspace(_)
             | WorkerAction::MoveFocusedStep { .. }
-            | WorkerAction::MoveTab { .. } => Self::Explicit,
+            | WorkerAction::MoveTab { .. }
+            | WorkerAction::Column(_) => Self::Explicit,
             _ => Self::Passive,
         }
     }

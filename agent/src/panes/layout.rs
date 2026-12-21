@@ -12,7 +12,7 @@ mod workspace_overrides;
 use rune::{El, Tx, icon, text};
 use rune_kit::SegmentedControl;
 use spaceman::{
-    config::LayoutMode,
+    config::{CenterFocusedColumn, LayoutMode},
     spacing::{Spacing, SpacingKey},
 };
 
@@ -50,6 +50,12 @@ const LAYOUT_MODES: [(&str, LayoutMode, &str); 3] = [
 ];
 /// My Spaceman: the `scroll_visible_columns` values Scroll offers; `None` is Off.
 const SCROLL_COLUMNS: [Option<u8>; 5] = [None, Some(1), Some(2), Some(3), Some(4)];
+/// My Spaceman: the `scroll_center_focused_column` values, labels first.
+const SCROLL_CENTERS: [(&str, CenterFocusedColumn); 3] = [
+    ("Never", CenterFocusedColumn::Never),
+    ("Always", CenterFocusedColumn::Always),
+    ("On overflow", CenterFocusedColumn::OnOverflow),
+];
 /// My Spaceman: the `scroll_column_width` presets, labels and strip units.
 const SCROLL_WIDTHS: [(&str, u32); 4] = {
     use spaceman::column_width::{COLUMN_WIDTH_PRESETS as W, STRIP_UNIT};
@@ -189,6 +195,7 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         if columns.is_none() {
             new_windows_rows.push(scroll_width_row(p, ui.doc.scroll_column_width()));
         }
+        new_windows_rows.push(scroll_center_row(p, ui.doc.scroll_center_focused_column()));
     }
     let new_windows = controls::card(p, "new-windows-card", new_windows_rows);
     // A deep link to the gaps lights every row of their card.
@@ -274,6 +281,33 @@ fn scroll_columns_row(p: Paint, columns: Option<u8>) -> El {
         })
         .build(p.k)
         .key("scroll-columns-picker"),
+    )
+}
+
+/// My Spaceman: when the Scroll strip centers the focused column.
+fn scroll_center_row(p: Paint, center: CenterFocusedColumn) -> El {
+    controls::setting_row(
+        p,
+        "scroll-center",
+        "Center focused column",
+        Some((
+            "Otherwise scrolls the least that shows it whole".to_owned(),
+            p.muted(),
+        )),
+        SegmentedControl::new(
+            &SCROLL_CENTERS.map(|(label, _)| label.to_owned()),
+            SCROLL_CENTERS
+                .iter()
+                .position(|(_, value)| *value == center),
+        )
+        .fit()
+        .on_pick(|ui: &mut Ui, index, _: &mut Tx| {
+            if let Some((_, value)) = SCROLL_CENTERS.get(index) {
+                ui.edit(|doc| doc.set_scroll_center_focused_column(*value));
+            }
+        })
+        .build(p.k)
+        .key("scroll-center-picker"),
     )
 }
 

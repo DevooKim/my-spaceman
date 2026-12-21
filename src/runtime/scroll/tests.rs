@@ -336,3 +336,247 @@ fn the_offset_survives_a_change_of_display_size() {
     .with_layout(LayoutMode::Scroll);
     assert_eq!(xs(&engine, &wide)[1..], [(2, 0, 1200), (3, 1200, 1200)]);
 }
+
+// My Spaceman: `scroll_center_focused_column` and the `column` commands (MY-137).
+
+fn centering(center: CenterFocusedColumn) -> Settings {
+    settings().with_scroll(ScrollSettings {
+        center,
+        ..ScrollSettings::DEFAULT
+    })
+}
+
+/// Four columns 400, 600, 800 and 600 points wide, starting at 0, 400, 1000 and 1800 on a
+/// strip 2400 points long, for a 1200-point display.
+fn mixed(settings: &Settings) -> Engine {
+    let mut engine = engine(4, settings);
+    change(&mut engine, 1, ColumnWidthChange::Prev, settings);
+    change(&mut engine, 3, ColumnWidthChange::Next, settings);
+    engine
+}
+
+/// Where the column holding tile `id` sits on the strip: its left edge and width.
+fn on_strip(engine: &Engine, settings: &Settings, id: u64) -> (i32, i32) {
+    let placement = engine
+        .strip_placements(settings)
+        .unwrap()
+        .into_iter()
+        .find(|placement| placement.slot == SlotId(id))
+        .unwrap();
+    (placement.frame.x, placement.frame.width)
+}
+
+#[test]
+fn never_scrolls_the_least_that_shows_the_focused_column_whole() {
+    let settings = centering(CenterFocusedColumn::Never);
+    let mut engine = mixed(&settings);
+    engine.scroll_to(&window(1), &settings);
+    assert_eq!(on_strip(&engine, &settings, 1), (0, 400));
+    engine.scroll_to(&window(3), &settings);
+    assert_eq!(on_strip(&engine, &settings, 3), (400, 800));
+    engine.scroll_to(&window(4), &settings);
+    assert_eq!(on_strip(&engine, &settings, 4), (600, 600));
+}
+
+#[test]
+fn always_centers_every_focus_including_the_strip_ends() {
+    let settings = centering(CenterFocusedColumn::Always);
+    let mut engine = mixed(&settings);
+    // Each column's middle on the display's, 600: empty space shows past either end.
+    for (id, (x, width)) in [
+        (1, (400, 400)),
+        (2, (300, 600)),
+        (3, (200, 800)),
+        (4, (300, 600)),
+    ] {
+        engine.scroll_to(&window(id), &settings);
+        assert_eq!(on_strip(&engine, &settings, id), (x, width), "column {id}");
+        assert_eq!(x + width / 2, 600);
+    }
+    // What the display shows follows, not only what a focus left behind: the focused column
+    // is on screen at its centered place.
+    engine.scroll_to(&window(1), &settings);
+    assert_eq!(xs(&engine, &settings)[0], (1, 400, 400));
+}
+
+#[test]
+fn on_overflow_centers_a_column_that_was_not_whole_in_view_and_stops_at_the_ends() {
+    let settings = centering(CenterFocusedColumn::OnOverflow);
+    let mut engine = mixed(&settings);
+    // The first two are whole in view from the start: nothing scrolls.
+    engine.scroll_to(&window(1), &settings);
+    engine.scroll_to(&window(2), &settings);
+    assert_eq!(on_strip(&engine, &settings, 2), (400, 600));
+    // The third runs past the right edge: centered.
+    engine.scroll_to(&window(3), &settings);
+    assert_eq!(on_strip(&engine, &settings, 3), (200, 800));
+    // The second now starts left of the display: centered, short of the strip's start.
+    engine.scroll_to(&window(2), &settings);
+    assert_eq!(on_strip(&engine, &settings, 2), (300, 600));
+    // The last is far past the right edge: centered as far as the strip's end allows.
+    engine.scroll_to(&window(4), &settings);
+    assert_eq!(on_strip(&engine, &settings, 4), (600, 600));
+    // Focus did not move: a cycle's scroll_to leaves the strip alone.
+    engine.scroll_to(&window(4), &settings);
+    assert_eq!(on_strip(&engine, &settings, 4), (600, 600));
+}
+
+#[test]
+fn center_command_centers_once_in_any_mode_and_leaves_a_narrow_strip_left_aligned() {
+    let settings = centering(CenterFocusedColumn::Never);
+    let mut engine = mixed(&settings);
+    engine.scroll_to(&window(3), &settings);
+    assert!(engine.center_column(&window(3), &settings));
+    assert_eq!(on_strip(&engine, &settings, 3), (200, 800));
+    // It stays centered while focus stays: the least-scroll rule keeps what is whole.
+    engine.scroll_to(&window(3), &settings);
+    assert_eq!(on_strip(&engine, &settings, 3), (200, 800));
+    // Already centered.
+    assert!(!engine.center_column(&window(3), &settings));
+    // At a strip end it goes only as far as the strip does.
+    assert!(engine.center_column(&window(4), &settings));
+    assert_eq!(on_strip(&engine, &settings, 4), (600, 600));
+    assert!(engine.center_column(&window(1), &settings));
+    assert_eq!(on_strip(&engine, &settings, 1), (0, 400));
+
+    // Two thirds-wide columns are narrower than the display: left aligned, unless `always`.
+    let mut narrow = engine_of_thirds(&settings);
+    assert!(!narrow.center_column(&window(1), &settings));
+    assert_eq!(on_strip(&narrow, &settings, 1), (0, 400));
+    let always = centering(CenterFocusedColumn::Always);
+    narrow.scroll_to(&window(1), &always);
+    assert_eq!(on_strip(&narrow, &always, 1), (400, 400));
+}
+
+fn engine_of_thirds(settings: &Settings) -> Engine {
+    let mut engine = engine(2, settings);
+    change(&mut engine, 1, ColumnWidthChange::Prev, settings);
+    change(&mut engine, 2, ColumnWidthChange::Prev, settings);
+    engine
+}
+
+#[test]
+fn a_partly_visible_column_follows_the_free_edge_rule_when_centered() {
+    // Centering the first of two columns leaves the second, wide enough to run past the right
+    // edge, to follow the rule for a column partly in view.
+    let settings = centering(CenterFocusedColumn::Always);
+    let mut engine = engine(2, &settings);
+    change(&mut engine, 1, ColumnWidthChange::Prev, &settings);
+    change(&mut engine, 2, ColumnWidthChange::Next, &settings);
+    engine.scroll_to(&window(1), &settings);
+    // Column 1 (400) centered at 400..800; column 2 (800) starts at 800, ending 1600: its center
+    // 1200 is on the display's edge, so it is not in view and waits behind the focused tile.
+    assert_eq!(xs(&engine, &settings), [(1, 400, 400), (2, 400, 400)]);
+    // Past a shared edge it would wait as well.
+    let shared = settings.with_scroll(ScrollSettings {
+        shared_right: true,
+        center: CenterFocusedColumn::Always,
+        ..ScrollSettings::DEFAULT
+    });
+    assert_eq!(xs(&engine, &shared), [(1, 400, 400), (2, 400, 400)]);
+}
+
+/// Each column's width, in points.
+fn column_widths(engine: &Engine, settings: &Settings) -> Vec<i32> {
+    engine
+        .layout()
+        .strip_column_slots()
+        .iter()
+        .map(|column| on_strip(engine, settings, column[0].0).1)
+        .collect()
+}
+
+fn slots(engine: &Engine) -> Vec<u64> {
+    engine
+        .layout()
+        .slots()
+        .into_iter()
+        .map(|slot| slot.0)
+        .collect()
+}
+
+#[test]
+fn column_moves_take_the_stack_and_its_width_along() {
+    let settings = settings();
+    let mut engine = engine(4, &settings);
+    change(&mut engine, 2, ColumnWidthChange::Prev, &settings);
+    // 4 stacked into 3's column, so 3 and 4 are one column; 2 is a third wide.
+    assert!(engine.restack(&window(4), Direction::Down));
+    assert_eq!(slots(&engine), [1, 2, 3, 4]);
+    assert_eq!(column_widths(&engine, &settings), [600, 400, 600]);
+
+    use crate::column_command::{ColumnEnd, ColumnMove, Side};
+    // The stacked column left one place, to the second place.
+    assert!(engine.move_column(&window(4), ColumnMove::Side(Side::Left), &settings));
+    assert_eq!(slots(&engine), [1, 3, 4, 2]);
+    assert_eq!(column_widths(&engine, &settings), [600, 600, 400]);
+    // Right, back.
+    assert!(engine.move_column(&window(3), ColumnMove::Side(Side::Right), &settings));
+    assert_eq!(slots(&engine), [1, 2, 3, 4]);
+    assert_eq!(column_widths(&engine, &settings), [600, 400, 600]);
+    // First and last.
+    assert!(engine.move_column(&window(3), ColumnMove::End(ColumnEnd::First), &settings));
+    assert_eq!(slots(&engine), [3, 4, 1, 2]);
+    assert_eq!(column_widths(&engine, &settings), [600, 600, 400]);
+    assert!(engine.move_column(&window(3), ColumnMove::End(ColumnEnd::Last), &settings));
+    assert_eq!(slots(&engine), [1, 2, 3, 4]);
+    // Already at an end: nothing moves.
+    assert!(!engine.move_column(&window(1), ColumnMove::Side(Side::Left), &settings));
+    assert!(!engine.move_column(&window(1), ColumnMove::End(ColumnEnd::First), &settings));
+    assert!(!engine.move_column(&window(4), ColumnMove::Side(Side::Right), &settings));
+    assert!(!engine.move_column(&window(4), ColumnMove::End(ColumnEnd::Last), &settings));
+    assert_eq!(slots(&engine), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_moved_column_is_scrolled_into_view() {
+    let settings = settings();
+    let mut engine = engine(3, &settings);
+    engine.scroll_to(&window(3), &settings);
+    use crate::column_command::{ColumnEnd, ColumnMove};
+    // The last column moved to the start: the strip scrolls back to it.
+    assert!(engine.move_column(&window(3), ColumnMove::End(ColumnEnd::First), &settings));
+    assert_eq!(on_strip(&engine, &settings, 3), (0, 600));
+}
+
+#[test]
+fn consume_or_expel_joins_the_neighbor_or_opens_a_column_with_the_default_width() {
+    use crate::column_command::Side;
+    let settings = settings();
+    let mut engine = engine(3, &settings);
+    change(&mut engine, 2, ColumnWidthChange::Prev, &settings);
+    // At the strip's ends a lone tile has no neighbor on that side.
+    assert!(!engine.consume_or_expel(&window(1), Side::Left, &settings));
+    assert!(!engine.consume_or_expel(&window(3), Side::Right, &settings));
+    // 1 joins 2's column on its right, at the bottom, and the column keeps 2's width.
+    assert!(engine.consume_or_expel(&window(1), Side::Right, &settings));
+    assert_eq!(engine.column_windows(&window(1)), [window(2), window(1)]);
+    assert_eq!(column_widths(&engine, &settings), [400, 600]);
+    // 3 joins the stack from the other side, at the bottom as well.
+    assert!(engine.consume_or_expel(&window(3), Side::Left, &settings));
+    assert_eq!(
+        engine.column_windows(&window(1)),
+        [window(2), window(1), window(3)]
+    );
+    // A tile of a stack leaves it for its own column, to the left or the right.
+    assert!(engine.consume_or_expel(&window(1), Side::Left, &settings));
+    assert_eq!(slots(&engine), [1, 2, 3]);
+    assert_eq!(engine.column_windows(&window(2)), [window(2), window(3)]);
+    assert_eq!(column_widths(&engine, &settings), [600, 400]);
+    assert!(engine.consume_or_expel(&window(3), Side::Right, &settings));
+    assert_eq!(slots(&engine), [1, 2, 3]);
+    assert_eq!(column_widths(&engine, &settings), [600, 400, 600]);
+}
+
+#[test]
+fn the_end_columns_are_found_by_recent_focus_then_topmost_tile() {
+    use crate::column_command::ColumnEnd;
+    let settings = settings();
+    let mut engine = engine(3, &settings);
+    assert!(engine.restack(&window(3), Direction::Down));
+    // Columns [1], [2, 3]: 3 was focused last, then 2, then 1.
+    assert_eq!(engine.column_edge_window(ColumnEnd::First), Some(window(1)));
+    assert_eq!(engine.column_edge_window(ColumnEnd::Last), Some(window(3)));
+    engine.remember_insertion_focus(&window(2));
+    assert_eq!(engine.column_edge_window(ColumnEnd::Last), Some(window(2)));
+}
