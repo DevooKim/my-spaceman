@@ -468,7 +468,7 @@ impl Engine {
     ) -> Vec<Placement> {
         let slots = self.slot_minimums(settings, minimums);
         let fitted = (!slots.is_empty())
-            .then(|| layout.fitted(settings.canvas(), &slots))
+            .then(|| scroll::fitted(layout, settings, &self.scroll.widths, &slots))
             .flatten();
         let layout = fitted.as_ref().unwrap_or(layout);
         placed(self.cells(layout, settings), &self.model, settings)
@@ -542,7 +542,8 @@ impl Engine {
         {
             return false;
         }
-        let tree = self.layout.fitted(output, &slots);
+        // My Spaceman: a Scroll strip's columns are never grouped to fit the display.
+        let tree = scroll::fitted(&self.layout, settings, &self.scroll.widths, &slots);
         let changed = self.fit.as_ref().and_then(|fit| fit.tree.as_ref()) != tree.as_ref();
         self.fit = Some(DisplayFit {
             output,

@@ -336,3 +336,22 @@ fn the_offset_survives_a_change_of_display_size() {
     .with_layout(LayoutMode::Scroll);
     assert_eq!(xs(&engine, &wide)[1..], [(2, 0, 1200), (3, 1200, 1200)]);
 }
+
+#[test]
+fn a_strip_never_stacks_columns_to_fit_their_minimum_widths() {
+    let minimums: std::collections::HashMap<_, _> =
+        (1..=3).map(|id| (window(id), (500, 300))).collect();
+    let columns = |settings: &Settings| {
+        let mut engine = engine(3, settings);
+        engine.fit_minimums(settings, &minimums);
+        engine.display_layout().strip_column_slots().len()
+    };
+    // Three windows 500 wide cannot share 1200: a split groups two of them into a stack.
+    let split = Settings::for_output(settings().canvas()).with_layout(LayoutMode::Columns);
+    assert_eq!(columns(&split), 2);
+    // A strip scrolls instead, with own widths and with equal shares.
+    assert_eq!(columns(&settings()), 3);
+    assert_eq!(columns(&equal(2)), 3);
+    // Equal shares with room for every column lay out as a split does.
+    assert_eq!(columns(&equal(3)), 2);
+}

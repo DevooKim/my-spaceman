@@ -270,7 +270,8 @@ impl Engine {
         {
             return Some(false);
         }
-        let tree = stage.layout.fitted(output, &slots);
+        // My Spaceman: a Scroll strip's columns are never grouped to fit the display.
+        let tree = super::scroll::fitted(&stage.layout, settings, &self.scroll.widths, &slots);
         let changed = stage.fit.as_ref().and_then(|fit| fit.tree.as_ref()) != tree.as_ref();
         stage.fit = Some(DisplayFit {
             output,

@@ -1,5 +1,10 @@
 # My Spaceman changelog
 
+## 0.8.1 (upstream 0.3.11)
+
+- Scroll layout: columns are no longer stacked on their own when their windows' minimum widths
+  add up to more than the display. That fit is for splits; a strip scrolls instead (MY-138).
+
 ## 0.8.0 (upstream 0.3.11)
 
 - Scroll layout: each column keeps its own width, and the display is a window that moves over the
