@@ -191,6 +191,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(target) = crate::navigation::target(&local_tiles, &window, direction) {
+            // My Spaceman: a Scroll strip slides to its new places (MY-139).
+            let shot =
+                self.strip_shot(workspace, output_for(&self.workspaces, workspace, &outputs));
             if !self
                 .workspaces
                 .engine_mut(workspace)
@@ -198,6 +201,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 return Ok(self.status(0, &outputs));
             }
+            self.slide_strip(shot, cancelled);
             return self.relayout_persist(workspace, &outputs, cancelled);
         }
         // My Spaceman: a Scroll workspace keeps its strip. Up and down past a column's end
@@ -206,6 +210,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             && axis == crate::Axis::Horizontal
             && perpendicular
         {
+            // My Spaceman: the strip slides to its new places (MY-139).
+            let shot =
+                self.strip_shot(workspace, output_for(&self.workspaces, workspace, &outputs));
             if !self
                 .workspaces
                 .engine_mut(workspace)
@@ -213,6 +220,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 return Ok(self.status(0, &outputs));
             }
+            self.slide_strip(shot, cancelled);
             return self.relayout_persist(workspace, &outputs, cancelled);
         }
         if windows.len() >= 2

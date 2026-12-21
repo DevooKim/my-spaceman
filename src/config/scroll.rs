@@ -1,6 +1,7 @@
 //! My Spaceman: the Scroll layout's settings (`layout = "scroll"`): `scroll_visible_columns`, how
 //! many equal columns share the display, unset for columns of their own widths; and
-//! `scroll_column_width`, a new column's width then; `scroll_center_focused_column` (MY-137).
+//! `scroll_column_width`, a new column's width then; `scroll_center_focused_column` (MY-137);
+//! `scroll_animation`, whether the strip slides (MY-139).
 
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +91,8 @@ pub struct ScrollSettings {
     pub column_width: u32,
     /// `scroll_center_focused_column`.
     pub center: CenterFocusedColumn,
+    /// `scroll_animation` (MY-139): whether the strip slides to its new places.
+    pub animate: bool,
     /// Whether another display shares the display's left edge, where a column partly in view
     /// would show on it.
     pub shared_left: bool,
@@ -109,6 +112,7 @@ impl ScrollSettings {
         columns: None,
         column_width: STRIP_UNIT / 2,
         center: CenterFocusedColumn::Never,
+        animate: true,
         shared_left: false,
         shared_right: false,
     };
@@ -156,6 +160,14 @@ mod tests {
             CenterFocusedColumn::Never
         );
         assert_eq!(unset.scroll_settings().center, CenterFocusedColumn::Never);
+    }
+
+    #[test]
+    fn scroll_animation_defaults_on() {
+        let unset = Config::parse("version = 1").unwrap();
+        assert!(unset.scroll_animation() && unset.scroll_settings().animate);
+        let off = Config::parse("version = 1\n[settings]\nscroll_animation = false").unwrap();
+        assert!(!off.scroll_animation() && !off.scroll_settings().animate);
     }
 
     #[test]

@@ -453,7 +453,8 @@ pub(super) fn observe_window(
     if let Some(frame) = frame
         && (frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
             || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
-            || !output.contains_center(frame))
+            // My Spaceman: a Scroll tile past a free display edge (MY-139).
+            || (!output.contains_center(frame) && !super::strip_overhang::placed(&id, frame)))
     {
         return Ok(WindowObservation::Ignored);
     }

@@ -67,6 +67,8 @@ mod slide;
 mod space_transition;
 mod stale_parked;
 mod state_writer;
+// My Spaceman: Scroll tiles past a free display edge (MY-139).
+mod strip_overhang;
 mod switcher;
 mod switching;
 // My Spaceman

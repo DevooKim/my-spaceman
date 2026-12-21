@@ -47,6 +47,7 @@ layout = "dwindle"                    # default: "dwindle"; or "columns", "scrol
 scroll_column_width = 0.5             # default: 0.5; a new "scroll" column's width, 0.05 through 1.0 of the display
 language = "system"                   # default: "system"; Settings window language: "system", "ko", or "en" (My Spaceman)
 scroll_center_focused_column = "never" # default: "never"; or "always", "on_overflow"
+scroll_animation = true               # default: true; the "scroll" strip slides to its new places
 update_channel = "stable"             # default: "stable"; or "dev" (every merge to dev)
 mouse_follows_focus = "off"           # default: "off"; or "display", "window"
 trackpad_swipe = true                 # default: true; horizontal swipe switches workspaces
@@ -226,17 +227,33 @@ workspace and applies immediately to future windows without rearranging existing
   when columns move; a window taken out of a stack opens at `scroll_column_width`. From two
   columns on, the display is a window onto the strip: a strip narrower than the display stays at
   its left edge, and the strip scrolls just far enough to show the whole focused column, whether
-  focus moves by shortcut, click, or `Command+Tab`, never past either end. A column partly in view
-  stays at its place past the display's edge while its window's center stays on the display and
-  no other display shares that edge; otherwise it counts as out of view. With
+  focus moves by shortcut, click, or `Command+Tab`, never past either end. A column with any part
+  on the display stays at its place on the strip, past the display's edge however little of it
+  shows, as long as no other display shares that edge; past a shared edge it counts as out of view,
+  since its window would show on the neighbor. Clicking such a column focuses it and scrolls it
+  whole into view. A column is at least as wide as the widest minimum width its windows are known
+  to have (learned the first time a window refuses a narrower frame, and fitted at once): the
+  columns after it start where that window really ends, and the focused column whole in view
+  means the whole window. The column's own width is kept, and it returns to it once the window
+  accepts it. With
   `settings.scroll_visible_columns` set (1 through 5; Settings › Layout › `Columns in view`), columns
   share the display equally instead: while the strip has more columns than that, that many share
-  the display at equal widths, and the width commands do nothing. Columns out of view are never
-  moved off screen: their windows wait behind the focused window, at its frame, so quit, pause,
-  and crash recovery find every window on its display. A focus shortcut that scrolls the strip
-  slides it there in about a
-  fifth of a second (faster while the key repeats); a window in transit keeps a sliver on its own
-  display and never crosses onto a neighboring one. Directional focus and moves walk the whole strip, columns out of view
+  the display at equal widths, and the width commands do nothing. Columns wholly out of view are
+  never moved off screen: their windows wait behind the focused window, at its frame. A window
+  past a free edge stays a tile of its workspace; leaving the workspace parks it with a recovery
+  frame wholly on its display, and pause, quit and restart move it wholly onto its display first,
+  so the next launch finds it there. After a crash it stays where the strip put it, partly on
+  screen, and is tiled again only once its center is back on a display.
+
+  Every change of the strip's places slides: a focus shortcut, a click or `Command+Tab` that
+  scrolls, a window opening or closing, `column-width`, `resize` on a column, the `column`
+  commands, moving a window, and stacking up or down. The windows travel by position in about a
+  fifth of a second (faster while slides follow each other, as while a key repeats); a window
+  that grows takes its new size before it moves and one that shrinks after, so no desktop shows
+  between columns. A window in transit keeps a sliver on its own display and never crosses onto
+  a neighboring one; a pause or quit waits for one slide at most. `settings.scroll_animation = false`
+  (My Spaceman; Settings › Layout › `Animate scrolling`) writes every change at once. Directional
+  focus and moves walk the whole strip, columns out of view
   included. Moving a window up or down past the end of its column stacks it into the column to its
   left (to its right from the first column), and moving a stacked window past the end of its stack
   opens its own column to the right; the split axis never flips. `column consume-or-expel
@@ -268,8 +285,8 @@ workspace and applies immediately to future windows without rearranging existing
   | `column move-to WORKSPACE` | Send the whole column to workspace `1`–`10` or `A`–`Z`. Into a Scroll workspace its windows arrive as one stacked column of the same width (where columns keep their own widths); into any other layout they arrive as that layout's ordinary new tiles. A window of the column moves as `move` does, so a workspace on screen on another display takes focus there |
   | `column consume-or-expel left\|right` | See above |
 
-  After each of these the strip scrolls to keep the focused column in view and the change is
-  written at once. Default shortcuts, with the base modifier `[shortcuts] modifier` (`Option`) held
+  After each of these the strip scrolls to keep the focused column in view and slides to its new
+  places. Default shortcuts, with the base modifier `[shortcuts] modifier` (`Option`) held
   by each: `Home` and `End` focus the first and last column, `Control+Home` and `Control+End` move
   the column to the start and end, and `Control+Shift+Left` and `Control+Shift+Right` move it one
   place; with `Control` already in the base modifier, moving to an end has no default (it would

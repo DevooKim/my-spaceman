@@ -82,6 +82,7 @@ enum SettingKey {
     ScrollColumnWidth,
     Language,
     ScrollCenterFocusedColumn,
+    ScrollAnimation,
     Outer,
     Spacing(SpacingKey),
 }
@@ -110,6 +111,7 @@ impl SettingKey {
             "scroll_column_width" => Ok(Self::ScrollColumnWidth),
             "language" => Ok(Self::Language),
             "scroll_center_focused_column" => Ok(Self::ScrollCenterFocusedColumn),
+            "scroll_animation" => Ok(Self::ScrollAnimation),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -118,8 +120,8 @@ impl SettingKey {
                      trackpad_swipe_fingers, trackpad_swipe_threshold, \
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
                      per_display_workspaces, float_new_windows, float_size_percent, float_max_size, \
-                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, language, gaps.inner, gaps.outer, \
-                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, scroll_center_focused_column, gaps.inner, gaps.outer, \
+                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, language, \
+                     scroll_center_focused_column, scroll_animation, gaps.inner, gaps.outer, \
                      gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
@@ -150,6 +152,7 @@ impl SettingKey {
             Self::ScrollColumnWidth => "scroll_column_width",
             Self::Language => "language",
             Self::ScrollCenterFocusedColumn => "scroll_center_focused_column",
+            Self::ScrollAnimation => "scroll_animation",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -252,6 +255,10 @@ impl SettingKey {
                     serde_json::Value::String(value.to_owned()),
                 )
             }
+            Self::ScrollAnimation => {
+                let on = settings.effective_scroll_animation();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -287,6 +294,7 @@ impl SettingKey {
             Self::ScrollColumnWidth => settings.scroll_column_width.0.is_some(),
             Self::Language => settings.language.is_some(),
             Self::ScrollCenterFocusedColumn => settings.scroll_center_focused_column.is_some(),
+            Self::ScrollAnimation => settings.scroll_animation.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -316,6 +324,7 @@ impl SettingKey {
             Self::ScrollColumnWidth => settings.scroll_column_width = ScrollColumnWidth(None),
             Self::Language => settings.language = None,
             Self::ScrollCenterFocusedColumn => settings.scroll_center_focused_column = None,
+            Self::ScrollAnimation => settings.scroll_animation = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -469,6 +478,7 @@ enum SettingValue {
     HudPosition(HudPosition),
     Layout(LayoutMode),
     ScrollCenterFocusedColumn(CenterFocusedColumn),
+    ScrollAnimation(bool),
     UpdateChannel(UpdateChannel),
     MouseFollowsFocus(MouseFollowsFocus),
     TrackpadSwipe(bool),
@@ -611,6 +621,9 @@ impl SettingValue {
                             "invalid value for scroll_center_focused_column: expected 'never', 'always' or 'on_overflow', got {raw_value:?}"
                         )
                     })
+            }
+            SettingKey::ScrollAnimation => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::ScrollAnimation)
             }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
@@ -793,6 +806,13 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 (
                     format!("set scroll_center_focused_column = {}", parsed.as_str()),
                     serde_json::Value::String(parsed.as_str().to_owned()),
+                )
+            }
+            SettingValue::ScrollAnimation(parsed) => {
+                doc.settings.scroll_animation = Some(parsed);
+                (
+                    format!("set scroll_animation = {parsed}"),
+                    serde_json::Value::Bool(parsed),
                 )
             }
             SettingValue::Outer(parsed) => {

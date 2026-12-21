@@ -545,7 +545,8 @@ impl Engine {
         }
         // My Spaceman: a Scroll strip's columns are never grouped to fit the display.
         let tree = scroll::fitted(&self.layout, settings, &self.scroll.widths, &slots);
-        let changed = self.fit.as_ref().and_then(|fit| fit.tree.as_ref()) != tree.as_ref();
+        let changed = self.fit.as_ref().and_then(|fit| fit.tree.as_ref()) != tree.as_ref()
+            || self.strip_minimums_change(settings, &slots);
         self.fit = Some(DisplayFit {
             output,
             minimums: slots,

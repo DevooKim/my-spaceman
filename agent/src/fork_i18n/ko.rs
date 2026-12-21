@@ -178,6 +178,11 @@ pub(crate) const TABLE: &[(&str, &str)] = &[
     ),
     ("Column width", "열 너비"),
     ("Center focused column", "포커스된 열 가운데 정렬"),
+    ("Animate scrolling", "스크롤 애니메이션"),
+    (
+        "Windows slide to their new places on the strip",
+        "창이 스트립의 새 자리로 미끄러지듯 이동합니다",
+    ),
     ("Never", "안 함"),
     ("Always", "항상"),
     ("On overflow", "넘칠 때"),

@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod strip;
+
 pub(super) fn single_display() -> macos::DisplayOutputs {
     macos::DisplayOutputs::new(vec![macos::DisplayOutput {
         id: "main-id".into(),

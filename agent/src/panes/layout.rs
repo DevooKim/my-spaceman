@@ -196,6 +196,7 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
             new_windows_rows.push(scroll_width_row(p, ui.doc.scroll_column_width()));
         }
         new_windows_rows.push(scroll_center_row(p, ui.doc.scroll_center_focused_column()));
+        new_windows_rows.push(scroll_animation_row(p, ui.doc.scroll_animation()));
     }
     let new_windows = controls::card(p, "new-windows-card", new_windows_rows);
     // A deep link to the gaps lights every row of their card.
@@ -308,6 +309,21 @@ fn scroll_center_row(p: Paint, center: CenterFocusedColumn) -> El {
         })
         .build(p.k)
         .key("scroll-center-picker"),
+    )
+}
+
+/// My Spaceman: whether the Scroll strip slides to its new places (MY-139).
+fn scroll_animation_row(p: Paint, on: bool) -> El {
+    controls::toggle_row(
+        p,
+        "scroll-animation",
+        "Animate scrolling",
+        Some((
+            "Windows slide to their new places on the strip".to_owned(),
+            p.muted(),
+        )),
+        on,
+        move |ui| ui.edit(|doc| doc.set_scroll_animation(!on)),
     )
 }
 

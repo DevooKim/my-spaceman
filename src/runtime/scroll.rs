@@ -79,7 +79,7 @@ impl Engine {
         centering: Centering,
     ) -> Option<Viewport> {
         let columns = layout.strip_column_slots();
-        let widths = strip_widths(settings, &columns, &self.scroll.widths)?;
+        let mut widths = strip_widths(settings, &columns, &self.scroll.widths)?;
         let focus = self
             .scroll
             .focus
@@ -87,32 +87,39 @@ impl Engine {
         let partial = Partial {
             free_left: !settings.scroll.shared_left,
             free_right: !settings.scroll.shared_right,
-            inside: settings.usable(),
         };
-        let minimums = self.fit.as_ref().map(|fit| &fit.minimums);
-        let min_widths = minimums
-            .filter(|minimums| !minimums.is_empty())
-            .map(|minimums| {
-                columns
+        // MY-139: a column is as wide as its widest window's known minimum, so the next column
+        // starts where that window really ends. Its own width stays as it was.
+        if let Some(minimums) = self.fit.as_ref().map(|fit| &fit.minimums) {
+            let canvas = i64::from(settings.canvas().width.max(1));
+            for (width, column) in widths.iter_mut().zip(&columns) {
+                let cell = column
                     .iter()
-                    .map(|column| {
-                        column
-                            .iter()
-                            .filter_map(|slot| minimums.get(slot).map(|&(width, _)| width))
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .filter_map(|slot| minimums.get(slot).map(|&(width, _)| i64::from(width)))
+                    .max()
+                    .unwrap_or(0);
+                let units = (cell * i64::from(STRIP_UNIT) + canvas - 1) / canvas;
+                *width = (*width).max(u32::try_from(units).unwrap_or(u32::MAX));
+            }
+        }
         Some(Viewport::new(
             widths,
             self.scroll.offset,
             focus,
             centering,
             partial,
-            min_widths,
         ))
+    }
+
+    /// Whether `minimums` (each tile's cell minimum) widen or narrow a column of this strip
+    /// from what it is laid out with now (MY-139): the strip then moves though its tree stays.
+    pub(super) fn strip_minimums_change(
+        &self,
+        settings: &Settings,
+        minimums: &std::collections::HashMap<SlotId, (i32, i32)>,
+    ) -> bool {
+        let known = self.fit.as_ref().map(|fit| &fit.minimums);
+        known != Some(minimums) && self.viewport(self.display_layout(), settings).is_some()
     }
 
     /// Each tile's cell in `settings.canvas()`: the tree's own, or the Scroll layout's strip.

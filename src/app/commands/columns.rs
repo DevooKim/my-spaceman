@@ -18,8 +18,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.workspaces
             .deck(workspace)
             .require_split("moving columns")?;
-        let settings =
-            self.layout_settings(workspace, output_for(&self.workspaces, workspace, &outputs));
+        let output = output_for(&self.workspaces, workspace, &outputs);
+        let settings = self.layout_settings(workspace, output);
+        // MY-139: the strip slides to its new places.
+        let shot = self.strip_shot(workspace, output);
         let engine = self.workspaces.engine_mut(workspace);
         let changed = match command {
             ColumnCommand::Center => engine.center_column(&window, &settings),
@@ -39,6 +41,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         };
         if changed {
+            self.slide_strip(shot, cancelled);
             self.relayout_persist(workspace, &outputs, cancelled)
         } else {
             Ok(self.status(0, &outputs))

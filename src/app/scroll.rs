@@ -22,6 +22,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         settings: &Settings,
         mut apply: impl FnMut(&mut B, &[Placement]) -> Vec<macos::ApplyResult>,
     ) -> Vec<macos::ApplyResult> {
+        self.note_strip_overhang(workspace, settings);
         let in_view = self.workspaces.engine(workspace).tiles_in_view(settings);
         let (shown, hidden): (Vec<Placement>, Vec<Placement>) = match in_view {
             Some(in_view) => placements
@@ -80,7 +81,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if before.as_ref() == Some(&after) {
             return;
         }
-        let (status, _) = self.apply_layout(workspace, output, None, &AtomicBool::new(false));
+        // A window refusing its width is fitted in the same pass (MY-139).
+        let status = self.layout_workspace(workspace, output, &AtomicBool::new(false));
         if status.failed > 0 {
             log_event!(
                 "scroll: {} frame(s) of workspace {workspace} wait for the next cycle",

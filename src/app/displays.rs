@@ -441,7 +441,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 else {
                     continue;
                 };
-                if self.window_frame_is_transient(window, frame, &displays) {
+                // My Spaceman: a Scroll tile its strip put past a free edge (MY-139).
+                if self.window_frame_is_transient(window, frame, &displays)
+                    || self.strip_overhang.accepts(window, frame)
+                {
                     continue;
                 }
                 log_event!(

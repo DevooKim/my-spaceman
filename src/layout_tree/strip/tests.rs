@@ -29,9 +29,7 @@ fn centered(widths: &[u32], offset: u32, focus: Option<usize>, centering: Center
         Partial {
             free_left: true,
             free_right: true,
-            inside: CANVAS,
         },
-        Vec::new(),
     )
 }
 
@@ -106,32 +104,33 @@ fn the_strip_itself_runs_past_both_edges_and_its_columns_meet_exactly() {
 }
 
 #[test]
-fn a_column_partly_in_view_shows_only_past_a_free_edge_with_its_center_inside() {
-    let tree = strip(2);
-    // 2/3 and 1/2 of 1200 points: 800 and 600.
-    let shown = |focus, free_left, free_right, min_widths: Vec<i32>| {
+fn a_column_reaching_the_display_shows_past_a_free_edge_however_little_is_in_view() {
+    let tree = strip(3);
+    let shown = |widths: Vec<u32>, focus, free_left, free_right| {
         let viewport = Viewport::new(
-            vec![2400, HALF],
+            widths,
             0,
             Some(focus),
             Centering::Least,
             Partial {
                 free_left,
                 free_right,
-                inside: CANVAS,
             },
-            min_widths,
         );
         tree.slots_in_view(CANVAS, &viewport)
     };
-    // The second column runs 200 points past the right edge, its center at 1100.
-    assert_eq!(shown(0, true, true, Vec::new()), [SlotId(1), SlotId(2)]);
-    assert_eq!(shown(0, true, false, Vec::new()), [SlotId(1)]);
-    // A window that refuses to shrink below 800 points would take its center to the edge.
-    assert_eq!(shown(0, true, true, vec![0, 800]), [SlotId(1)]);
-    // Scrolled to the second, the first runs 200 points past the left edge.
-    assert_eq!(shown(1, true, true, Vec::new()), [SlotId(1), SlotId(2)]);
-    assert_eq!(shown(1, false, true, Vec::new()), [SlotId(2)]);
+    // 2/3, 1/2, 1/2 of 1200 points: the second runs 200 points past the right edge, the
+    // third starts past it.
+    let mixed = || vec![2400, HALF, HALF];
+    assert_eq!(shown(mixed(), 0, true, true), [SlotId(1), SlotId(2)]);
+    assert_eq!(shown(mixed(), 0, true, false), [SlotId(1)]);
+    // 11/12 then 1/2: the second shows 100 of its 600 points, its center far past the edge.
+    let sliver = || vec![3300, HALF, HALF];
+    assert_eq!(shown(sliver(), 0, true, true), [SlotId(1), SlotId(2)]);
+    assert_eq!(shown(sliver(), 0, true, false), [SlotId(1)]);
+    // Scrolled to the second, the first runs past the left edge.
+    assert_eq!(shown(mixed(), 1, true, true), [SlotId(1), SlotId(2)]);
+    assert_eq!(shown(mixed(), 1, false, true), [SlotId(2)]);
 }
 
 #[test]

@@ -310,6 +310,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // park write, so Pause/Quit or returning to the workspace brings it back
                 // on screen.
                 crate::geometry::onto_displays(frame, &[], output)
+            } else if self.strip_overhang.accepts(&window, frame) {
+                // My Spaceman: a Scroll tile its strip put past a free edge comes back whole on
+                // its display (MY-139).
+                super::strip_overhang::onto_own_display(frame, &displays, output)
             } else {
                 frame
             };

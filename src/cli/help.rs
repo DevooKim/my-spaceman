@@ -170,6 +170,7 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  scroll_column_width  0.05-1.0     A new scroll column's width as a fraction of the display (default: 0.5)",
         "  language        system | ko | en  Settings window language (default: system)",
         "  scroll_center_focused_column  never | always | on_overflow  When the scroll layout centers the focused column (default: never)",
+        "  scroll_animation  true | false  Whether the scroll layout slides its windows to their new places (default: true)",
         "  update_channel  stable | dev      In-app updater release channel (default: stable)",
         "  mouse_follows_focus  off | display | window  Move pointer on focus changes (default: off)",
         "  trackpad_swipe  true | false      Horizontal trackpad swipe switches workspaces (default: true)",
