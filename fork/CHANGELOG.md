@@ -1,5 +1,13 @@
 # My Spaceman changelog
 
+## 0.8.2 (upstream 0.3.11)
+
+- Settings window: Korean localization for every Settings pane (General, Layout, Rules,
+  Workspaces, Shortcuts, Labs, Activity), plus their menus, modals, tooltips, and update notices.
+  New `settings.language` key (`"system"` default, `"ko"`, or `"en"`) and Settings › General ›
+  `Language` picker; `"system"` follows macOS's first preferred language and changes take effect
+  immediately without a restart (MY-140).
+
 ## 0.8.1 (upstream 0.3.11)
 
 - Scroll layout: columns are no longer stacked on their own when their windows' minimum widths

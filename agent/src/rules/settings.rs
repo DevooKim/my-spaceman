@@ -3,7 +3,7 @@
 use spaceman::{
     config::{
         HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
-        UpdateChannel,
+        SettingsLanguage, UpdateChannel,
     },
     swipe::{Fingers, SwipeThreshold},
 };
@@ -242,6 +242,25 @@ impl Doc {
 
     pub fn set_per_display_workspaces(&mut self, enabled: bool) {
         self.set_setting("per_display_workspaces", enabled.then(|| value(true)));
+    }
+
+    /// My Spaceman: Settings window language, from `settings.language` (defaults to `system`).
+    pub fn language(&self) -> SettingsLanguage {
+        self.doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("language"))
+            .and_then(Item::as_str)
+            .and_then(SettingsLanguage::parse)
+            .unwrap_or_default()
+    }
+
+    /// My Spaceman: sets `settings.language`, removing it for the `system` default.
+    pub fn set_language(&mut self, language: SettingsLanguage) {
+        self.set_setting(
+            "language",
+            (language != SettingsLanguage::default()).then(|| value(language.as_str())),
+        );
     }
 
     /// Sets `key` in `[settings]`, or removes it (and an emptied table) for `None`, the default.

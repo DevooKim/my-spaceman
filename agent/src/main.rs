@@ -14,6 +14,8 @@ mod deep_link;
 mod design_tokens;
 mod drag_overlay;
 mod focus_overlay;
+// My Spaceman
+mod fork_i18n;
 mod ghost_overlay;
 #[cfg(target_os = "macos")]
 mod host;

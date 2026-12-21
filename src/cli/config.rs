@@ -4,7 +4,7 @@ use serde::Serialize;
 use spaceman::{
     config::{
         HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
-        UpdateChannel, load_path,
+        SettingsLanguage, UpdateChannel, load_path,
     },
     spacing::{self, SpacingKey},
     swipe::{Fingers, SwipeThreshold},
@@ -80,6 +80,7 @@ enum SettingKey {
     FloatClampToTile,
     ScrollVisibleColumns,
     ScrollColumnWidth,
+    Language,
     Outer,
     Spacing(SpacingKey),
 }
@@ -106,6 +107,7 @@ impl SettingKey {
             "float_clamp_to_tile" => Ok(Self::FloatClampToTile),
             "scroll_visible_columns" => Ok(Self::ScrollVisibleColumns),
             "scroll_column_width" => Ok(Self::ScrollColumnWidth),
+            "language" => Ok(Self::Language),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -114,7 +116,7 @@ impl SettingKey {
                      trackpad_swipe_fingers, trackpad_swipe_threshold, \
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
                      per_display_workspaces, float_new_windows, float_size_percent, float_max_size, \
-                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, gaps.inner, gaps.outer, \
+                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, language, gaps.inner, gaps.outer, \
                      gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
@@ -143,6 +145,7 @@ impl SettingKey {
             Self::FloatClampToTile => "float_clamp_to_tile",
             Self::ScrollVisibleColumns => "scroll_visible_columns",
             Self::ScrollColumnWidth => "scroll_column_width",
+            Self::Language => "language",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -234,6 +237,10 @@ impl SettingKey {
                 let value = settings.effective_scroll_column_width();
                 (value.to_string(), serde_json::Value::from(value))
             }
+            Self::Language => {
+                let lang = settings.effective_language().as_str();
+                (lang.to_owned(), serde_json::Value::String(lang.to_owned()))
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -267,6 +274,7 @@ impl SettingKey {
             Self::FloatClampToTile => settings.float_clamp_to_tile.is_some(),
             Self::ScrollVisibleColumns => settings.scroll_visible_columns.is_some(),
             Self::ScrollColumnWidth => settings.scroll_column_width.0.is_some(),
+            Self::Language => settings.language.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -294,6 +302,7 @@ impl SettingKey {
             Self::FloatClampToTile => settings.float_clamp_to_tile = None,
             Self::ScrollVisibleColumns => settings.scroll_visible_columns = None,
             Self::ScrollColumnWidth => settings.scroll_column_width = ScrollColumnWidth(None),
+            Self::Language => settings.language = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -462,6 +471,7 @@ enum SettingValue {
     /// My Spaceman: `None` is `off`, which removes the key.
     ScrollVisibleColumns(Option<i64>),
     ScrollColumnWidth(f64),
+    Language(SettingsLanguage),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -572,6 +582,13 @@ impl SettingValue {
                 spaceman::config::check_scroll_column_width(parsed)?;
                 Ok(Self::ScrollColumnWidth(parsed))
             }
+            SettingKey::Language => SettingsLanguage::parse(raw_value)
+                .map(Self::Language)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid value for language: expected 'system', 'ko', or 'en', got {raw_value:?}"
+                    )
+                }),
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
                 spacing::check_outer(parsed)?;
@@ -739,6 +756,13 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 (
                     format!("set scroll_column_width = {parsed}"),
                     serde_json::Value::from(parsed),
+                )
+            }
+            SettingValue::Language(parsed) => {
+                doc.settings.language = Some(parsed);
+                (
+                    format!("set language = {}", parsed.as_str()),
+                    serde_json::Value::String(parsed.as_str().to_owned()),
                 )
             }
             SettingValue::Outer(parsed) => {
