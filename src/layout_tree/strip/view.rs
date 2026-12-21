@@ -167,6 +167,21 @@ impl LayoutTree {
         }
     }
 
+    /// [`Self::fitted`] for a strip: every tile gets its window's minimum where its split can
+    /// spare it, and no columns are grouped, since a strip may be wider than `output`.
+    pub(crate) fn fitted_columns(
+        &self,
+        output: Rect,
+        minimums: &std::collections::HashMap<SlotId, (i32, i32)>,
+    ) -> Option<Self> {
+        if minimums.is_empty() {
+            return None;
+        }
+        let mut candidate = self.clone();
+        candidate.fit_minimums(output, minimums);
+        (candidate != *self).then_some(candidate)
+    }
+
     /// The tiles of the columns showing.
     pub(crate) fn slots_in_view(&self, canvas: Rect, viewport: &Viewport) -> Vec<SlotId> {
         self.strip_columns(canvas, viewport)
