@@ -168,6 +168,7 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  layout          dwindle | columns | scroll  How new windows split the layout (default: dwindle)",
         "  scroll_visible_columns  off | 1-5  Columns the scroll layout shows at once (default: off = columns keep their own widths)",
         "  scroll_column_width  0.05-1.0     A new scroll column's width as a fraction of the display (default: 0.5)",
+        "  language        system | ko | en  Settings window language (default: system)",
         "  scroll_center_focused_column  never | always | on_overflow  When the scroll layout centers the focused column (default: never)",
         "  update_channel  stable | dev      In-app updater release channel (default: stable)",
         "  mouse_follows_focus  off | display | window  Move pointer on focus changes (default: off)",

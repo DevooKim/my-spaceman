@@ -50,6 +50,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(sidebar(ui, p))
         .child(panel);
     panes::sheet(ui, p, cx.is_reduced_motion(), &mut layer);
+    // My Spaceman: translate only the Settings window and its menus/sheets; non-Settings
+    // overlays pushed below (Setup Tour, HUD, switcher, window overlay, ghost slots) stay English.
+    let window = crate::fork_i18n::apply(ui, window, &mut layer);
     if let Some(tour) = onboarding::overlay(ui, p, cx.is_reduced_motion()) {
         layer.push(tour);
     }

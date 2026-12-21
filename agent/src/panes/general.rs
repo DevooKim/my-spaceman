@@ -5,7 +5,7 @@ use rune::{El, Tx, row};
 use rune_kit::SegmentedControl;
 use spaceman::{
     app::UiLaunchAtLogin,
-    config::{HudPosition, HudStyle, MenuBarIcon, MouseFollowsFocus},
+    config::{HudPosition, HudStyle, MenuBarIcon, MouseFollowsFocus, SettingsLanguage},
 };
 
 use crate::{
@@ -92,6 +92,20 @@ fn menu_bar_icon_index(icon: MenuBarIcon) -> usize {
     MENU_BAR_ICONS
         .iter()
         .position(|(_, candidate, _)| *candidate == icon)
+        .unwrap_or(0)
+}
+
+/// My Spaceman: Settings window language choices.
+const LANGUAGES: [(&str, SettingsLanguage); 3] = [
+    ("System", SettingsLanguage::System),
+    ("한국어", SettingsLanguage::Ko),
+    ("English", SettingsLanguage::En),
+];
+
+fn language_index(language: SettingsLanguage) -> usize {
+    LANGUAGES
+        .iter()
+        .position(|(_, candidate)| *candidate == language)
         .unwrap_or(0)
 }
 
@@ -193,6 +207,8 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
                 highlight(hud_row(ui, p), "hud"),
                 highlight(menu_bar_icon_row(ui, p), "menu-bar-icon"),
                 highlight(mouse_follows_focus_row(ui, p), "mouse-follows-focus"),
+                // My Spaceman
+                highlight(language_row(ui, p), "language"),
             ],
         ));
     }
@@ -358,6 +374,30 @@ fn menu_bar_icon_row(ui: &Ui, p: Paint) -> El {
         })
         .build(p.k)
         .key("menu-bar-icon-picker"),
+    )
+}
+
+/// My Spaceman: Settings window language (`settings.language`).
+fn language_row(ui: &Ui, p: Paint) -> El {
+    let selected = language_index(ui.doc.language());
+    controls::setting_row(
+        p,
+        "language",
+        "Language",
+        None,
+        SegmentedControl::new(
+            &LANGUAGES.map(|(label, _)| label.to_owned()),
+            Some(selected),
+        )
+        .label("Language")
+        .fit()
+        .on_pick(|ui: &mut Ui, index, _: &mut Tx| {
+            if let Some((_, language)) = LANGUAGES.get(index) {
+                ui.edit(|doc| doc.set_language(*language));
+            }
+        })
+        .build(p.k)
+        .key("language-picker"),
     )
 }
 
