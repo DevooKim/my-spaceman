@@ -205,18 +205,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             || self.released_set_aside_tiles.contains(window)
     }
 
-    /// Whether an unowned window should default to floating under `settings.float_new_windows`.
+    /// Whether an unowned window should default to floating under `settings.float_new_windows`
+    /// or, in My Spaceman, a `tile_only` workspace (`floats_new`).
     /// Sits strictly below explicit `[[rules]]`, recalled relaunch placements, setup tour targets,
     /// saved Desktop Space round trips (#826), released set-aside tiles (#668), and native
     /// fullscreen returns (#884).
     pub(super) fn should_default_float(
         &self,
+        floats_new: bool,
         window: &crate::PhysicalWindowId,
         rule_management: Option<crate::config::Management>,
         already_floating: bool,
         has_recall: bool,
     ) -> bool {
-        self.config.float_new_windows()
+        floats_new
             && self.workspaces.residency(window).is_none()
             && rule_management.is_none()
             && !already_floating

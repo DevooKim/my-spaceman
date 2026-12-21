@@ -5,7 +5,10 @@ use rune::{El, Tx};
 use rune_kit::{Menu as KitMenu, MenuItem, Placement, SegmentedControl};
 use spaceman::{WorkspaceId, config::LayoutMode};
 
-use super::{HEIGHTS, LAYOUT_MODES, WIDTHS};
+use super::{
+    HEIGHTS, LAYOUT_MODES, WIDTHS,
+    floating::{app_name, chip, kit_menu},
+};
 use crate::{
     Menu, Ui,
     controls::{self, Paint},
@@ -46,16 +49,18 @@ pub(super) fn sections(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
         let remove = controls::quiet_button(p, "remove", "Remove", move |ui: &mut Ui, _| {
             ui.edit(|doc| doc.remove_workspace_override(workspace));
         });
+        let mut rows = vec![
+            layout_row(p, &entry, global_layout),
+            cap_row(p, &entry, Cap::Width, global.single_window_max_width),
+            cap_row(p, &entry, Cap::Height, global.single_window_max_height),
+        ];
+        rows.extend(tile_only_rows(ui, p, &entry, layer));
         out.push(controls::section_with(
             p,
             &format!("workspace-override-{workspace}"),
             &format!("Workspace {workspace}"),
             remove,
-            vec![
-                layout_row(p, &entry, global_layout),
-                cap_row(p, &entry, Cap::Width, global.single_window_max_width),
-                cap_row(p, &entry, Cap::Height, global.single_window_max_height),
-            ],
+            rows,
         ));
     }
     out
@@ -140,6 +145,87 @@ fn cap_row(p: Paint, entry: &WorkspaceOverride, cap: Cap, global: i32) -> El {
     )
 }
 
+/// `tile_only`: the switch, then the apps that tile and the menu that adds a running one.
+fn tile_only_rows(ui: &Ui, p: Paint, entry: &WorkspaceOverride, layer: &mut Vec<El>) -> Vec<El> {
+    let workspace = entry.workspace;
+    let on = entry.tile_only.is_some();
+    let mut rows = vec![controls::toggle_row(
+        p,
+        "tile-only",
+        "Tile only chosen apps",
+        Some((
+            "Every other app's new windows open floating here".to_owned(),
+            p.muted(),
+        )),
+        on,
+        move |ui: &mut Ui| {
+            ui.edit(|doc| doc.set_workspace_tile_only(workspace, (!on).then(Vec::new)));
+        },
+    )];
+    let Some(apps) = &entry.tile_only else {
+        return rows;
+    };
+    for (index, bundle_id) in apps.iter().enumerate() {
+        let app = bundle_id.clone();
+        rows.push(controls::setting_row(
+            p,
+            &format!("tile-app-{index}"),
+            &app_name(ui, bundle_id),
+            None,
+            controls::quiet_button(p, "remove", "Remove", move |ui: &mut Ui, _| {
+                ui.edit(|doc| doc.remove_workspace_tile_app(workspace, &app));
+            }),
+        ));
+    }
+    let menu_id = Menu::AddTileApp(workspace);
+    let open = ui.menu == Some(menu_id);
+    let mut menu = kit_menu(
+        format!("tile-app-{workspace}-menu"),
+        chip(p, "add", "Add app", open, menu_id),
+        open,
+    );
+    if open {
+        let candidates: Vec<_> = ui
+            .running
+            .iter()
+            .filter(|running| {
+                !apps
+                    .iter()
+                    .any(|app| spaceman::config::same_bundle_id(app, &running.bundle_id))
+            })
+            .map(|running| (running.bundle_id.clone(), running.name.clone()))
+            .collect();
+        if candidates.is_empty() {
+            menu = menu.item(MenuItem::new("No other apps are running").disabled(true));
+        }
+        for (bundle_id, name) in candidates {
+            let lead = controls::icon_or_initial(
+                p,
+                ui.apps.cached(&bundle_id),
+                &name,
+                controls::METRICS.icon,
+            );
+            menu = menu.item(
+                MenuItem::new(name)
+                    .lead(lead)
+                    .on_select(move |ui: &mut Ui| {
+                        ui.menu = None;
+                        ui.edit(|doc| doc.add_workspace_tile_app(workspace, &bundle_id));
+                    }),
+            );
+        }
+    }
+    rows.push(controls::setting_row(
+        p,
+        "tile-app-add",
+        "Tiled apps",
+        apps.is_empty()
+            .then(|| ("No app tiles here yet".to_owned(), p.muted())),
+        menu.build(p.k, layer),
+    ));
+    rows
+}
+
 /// Workspaces without their own settings yet: 1-10, then the named ones the file uses.
 fn add_candidates(ui: &Ui, overrides: &[WorkspaceOverride]) -> Vec<WorkspaceId> {
     WorkspaceId::numbered()
@@ -211,6 +297,7 @@ mod tests {
                 layout: Some(LayoutMode::Columns),
                 width: Some(1680),
                 height: Some(0),
+                tile_only: None,
             }]
         );
 
@@ -244,5 +331,35 @@ mod tests {
         ui.doc
             .add_workspace_override(WorkspaceId::new(2).unwrap(), LayoutMode::Columns);
         assert_eq!(sections(&ui, p, &mut Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn tile_only_round_trips_and_keeps_an_emptied_list() {
+        let three = WorkspaceId::new(3).unwrap();
+        let mut doc = Doc::parse("# Keep me.\nversion = 1\n");
+        doc.set_workspace_tile_only(three, Some(Vec::new()));
+        doc.add_workspace_tile_app(three, "com.mitchellh.ghostty");
+        doc.add_workspace_tile_app(three, "com.mitchellh.Ghostty");
+        doc.add_workspace_tile_app(three, "dev.zed.Zed");
+        let source = doc.source();
+        assert!(source.contains("# Keep me."), "{source}");
+        let config = spaceman::config::Config::parse(&source).unwrap();
+        assert!(!config.floats_unlisted(three, "dev.zed.Zed"));
+        assert!(config.floats_unlisted(three, "com.apple.Safari"));
+        assert_eq!(
+            doc.workspace_overrides()[0].tile_only,
+            Some(vec![
+                "com.mitchellh.ghostty".to_owned(),
+                "dev.zed.Zed".to_owned()
+            ])
+        );
+
+        // Removing the last app still floats everything; only the switch tiles every app again.
+        doc.remove_workspace_tile_app(three, "com.mitchellh.ghostty");
+        doc.remove_workspace_tile_app(three, "dev.zed.Zed");
+        assert_eq!(doc.workspace_overrides()[0].tile_only, Some(Vec::new()));
+        doc.set_workspace_tile_only(three, None);
+        assert!(doc.workspace_overrides().is_empty());
+        assert!(!doc.source().contains("workspace_settings"));
     }
 }

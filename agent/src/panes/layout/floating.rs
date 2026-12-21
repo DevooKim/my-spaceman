@@ -147,7 +147,7 @@ fn pair_picker(
         .key(key)
 }
 
-fn app_name(ui: &Ui, bundle_id: &str) -> String {
+pub(super) fn app_name(ui: &Ui, bundle_id: &str) -> String {
     ui.apps
         .cached(bundle_id)
         .map_or_else(|| apps::fallback_name(bundle_id), |app| app.name.clone())
@@ -160,7 +160,7 @@ impl Ui {
             self.menu = None;
             return;
         }
-        if menu == Menu::AddFloatSize {
+        if matches!(menu, Menu::AddFloatSize | Menu::AddTileApp(_)) {
             self.running = if self.fixture {
                 apps::fixture_running()
             } else {
@@ -175,7 +175,7 @@ impl Ui {
 }
 
 /// A menu trigger showing the current value, styled like Workspaces' launch chip.
-fn chip(p: Paint, key: &str, label: &str, open: bool, menu: Menu) -> El {
+pub(super) fn chip(p: Paint, key: &str, label: &str, open: bool, menu: Menu) -> El {
     let c = &p.k.c;
     row()
         .key(key)
@@ -201,7 +201,7 @@ fn chip(p: Paint, key: &str, label: &str, open: bool, menu: Menu) -> El {
         .child(rune::icon(p.k.glyph.chevron_down, 12.0).color(c.icon_muted))
 }
 
-fn kit_menu(key: String, trigger: El, open: bool) -> KitMenu {
+pub(super) fn kit_menu(key: String, trigger: El, open: bool) -> KitMenu {
     KitMenu::new(key)
         .trigger(trigger)
         .placement(Placement::BottomEnd)

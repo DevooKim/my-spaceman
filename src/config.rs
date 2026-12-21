@@ -537,6 +537,14 @@ impl Config {
             .layout(workspace, self.settings.layout)
     }
 
+    /// My Spaceman: whether a new window of `bundle_id` opens floating on `workspace`, whose
+    /// `[[workspace_settings]] tile_only` does not list it.
+    #[must_use]
+    pub fn floats_unlisted(&self, workspace: WorkspaceId, bundle_id: &str) -> bool {
+        self.workspace_settings
+            .floats_unlisted(workspace, bundle_id)
+    }
+
     /// `workspace`'s spacing: `[settings]` with its `[[workspace_settings]]` lone-window size.
     #[must_use]
     pub fn spacing_for(&self, workspace: WorkspaceId) -> Spacing {
