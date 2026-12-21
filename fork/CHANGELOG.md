@@ -1,5 +1,11 @@
 # My Spaceman changelog
 
+## 0.7.0 (upstream 0.3.11)
+
+- `[[workspace_settings]] tile_only = ["bundle.id", ...]`: on that workspace only the listed apps'
+  new windows tile and every other app's open floating. Settings › Layout › `Per workspace` gains
+  `Tile only chosen apps` and `Tiled apps` (MY-134).
+
 ## 0.6.2 (upstream 0.3.11)
 
 - Scroll layout: a scroll no longer flickers. Windows coming into view are placed before the

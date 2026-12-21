@@ -226,6 +226,24 @@ workspace and applies immediately to future windows without rearranging existing
   larger than the focused one's frame (a minimum size) can show past its edges while it waits, and
   a see-through focused window shows the ones behind it.
 
+`[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
+windows tile on that workspace; every other app's open floating there at their native size, as
+`settings.float_new_windows` does everywhere, and an empty list floats every app's:
+
+```toml
+[[workspace_settings]]
+workspace = 3
+tile_only = ["com.mitchellh.ghostty", "dev.zed.Zed"]
+```
+
+The workspace is the one a `[[rules]]` route sends the window to, else the one showing on the
+display it opens on. Precedence matches `float_new_windows`: an explicit `[[rules]]` `tile`,
+`float`, `pin`, or `ignore` wins either way, then saved workspace and relaunch placement, then
+`tile_only`. It decides only how a window opens: windows already tiled stay tiled, a window moved
+there later keeps its state, and Toggle Float (`Option+Shift+Space`) still tiles or floats any
+window by hand. Settings › Layout › `Per workspace` edits it with `Tile only chosen apps` and
+`Tiled apps` › `Add app`.
+
 `[[workspace_settings]]` (My Spaceman) gives one workspace its own `layout`, falling back to
 `settings.layout` where it sets none. A window joins a workspace in that workspace's layout, whether
 it opens there, is routed or launched there, or moves there from another workspace or display, and

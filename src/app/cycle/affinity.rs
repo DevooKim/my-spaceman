@@ -195,7 +195,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && recalled
                         .as_ref()
                         .is_some_and(|placement| placement.floating);
-                let float_blocked = if self.config.float_new_windows() {
+                // My Spaceman: `tile_only` workspaces float as `float_new_windows` does.
+                let floats_new =
+                    self.floats_new_windows(&app.bundle_id, window, patch.home, visible);
+                let float_blocked = if floats_new {
                     patch.floats()
                 } else {
                     rules.floats()
@@ -215,6 +218,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .is_some_and(|placement| !placement.floating);
                 let was_released_tile = self.is_released_tile(&window.id) || recalled_tile;
                 let default_float = self.should_default_float(
+                    floats_new,
                     &window.id,
                     rules.management,
                     floating,
@@ -232,7 +236,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             .float_former_tile(window.id.clone(), owner, cause);
                     }
                 } else if let Some(prev_ws) = self.workspaces.floating_workspace_of(&window.id) {
-                    if self.config.float_new_windows()
+                    if floats_new
                         && rules.management.is_none()
                         && !recalled_tile
                         && self.arranged_target(&window.id).is_none()

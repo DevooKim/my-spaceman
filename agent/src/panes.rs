@@ -273,6 +273,10 @@ pub(crate) const SCENES: &[Scene] = &[
                 crate::rules::Cap::Width,
                 Some(1680),
             );
+            doc.add_workspace_tile_app(
+                spaceman::WorkspaceId::new(3).unwrap_or(spaceman::WorkspaceId::ONE),
+                "com.mitchellh.ghostty",
+            );
         });
     }),
     ("workspaces", |ui| reset_fixture(ui, Pane::Workspaces)),

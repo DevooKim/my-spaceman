@@ -64,6 +64,8 @@ pub enum Menu {
     FloatSize(usize),
     /// My Spaceman: pick a workspace to give its own layout.
     AddWorkspaceOverride,
+    /// My Spaceman: pick a running app to tile on this `tile_only` workspace.
+    AddTileApp(spaceman::WorkspaceId),
 }
 
 pub struct Ui {

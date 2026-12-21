@@ -2,7 +2,7 @@
 //! lone-window size.
 
 use spaceman::{WorkspaceId, config::LayoutMode};
-use toml_edit::{Item, Value};
+use toml_edit::{Array, Item, Value};
 
 use super::{
     Doc,
@@ -29,12 +29,15 @@ impl Cap {
 }
 
 /// A `[[workspace_settings]]` entry as Settings lists it; `None` keys follow `[settings]`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceOverride {
     pub workspace: WorkspaceId,
     pub layout: Option<LayoutMode>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    /// `tile_only`: the only apps whose new windows tile here, by bundle ID. `None` tiles
+    /// every app.
+    pub tile_only: Option<Vec<String>>,
 }
 
 impl WorkspaceOverride {
@@ -66,6 +69,11 @@ impl Doc {
                         .and_then(LayoutMode::parse),
                     width: cap(Cap::Width),
                     height: cap(Cap::Height),
+                    tile_only: table.get("tile_only").and_then(Item::as_array).map(|apps| {
+                        apps.iter()
+                            .filter_map(|app| app.as_str().map(str::to_owned))
+                            .collect()
+                    }),
                 })
             })
             .collect()
@@ -92,6 +100,43 @@ impl Doc {
             cap.key(),
             size.map(|size| Value::from(i64::from(size))),
         );
+    }
+
+    /// Sets the only apps whose new windows tile on `workspace` (an empty list floats every
+    /// app's), or `None` to tile every app there again.
+    pub fn set_workspace_tile_only(&mut self, workspace: WorkspaceId, apps: Option<Vec<String>>) {
+        self.set_workspace_key(
+            workspace,
+            "tile_only",
+            apps.map(|apps| Value::Array(apps.into_iter().collect::<Array>())),
+        );
+    }
+
+    fn workspace_tile_only(&self, workspace: WorkspaceId) -> Vec<String> {
+        self.workspace_overrides()
+            .into_iter()
+            .find(|entry| entry.workspace == workspace)
+            .and_then(|entry| entry.tile_only)
+            .unwrap_or_default()
+    }
+
+    /// Adds `bundle_id` to `workspace`'s tiled apps, starting the list when it has none.
+    pub fn add_workspace_tile_app(&mut self, workspace: WorkspaceId, bundle_id: &str) {
+        let mut apps = self.workspace_tile_only(workspace);
+        if !apps
+            .iter()
+            .any(|app| spaceman::config::same_bundle_id(app, bundle_id))
+        {
+            apps.push(bundle_id.to_owned());
+        }
+        self.set_workspace_tile_only(workspace, Some(apps));
+    }
+
+    /// Takes `bundle_id` off `workspace`'s tiled apps; the list stays, even empty.
+    pub fn remove_workspace_tile_app(&mut self, workspace: WorkspaceId, bundle_id: &str) {
+        let mut apps = self.workspace_tile_only(workspace);
+        apps.retain(|app| !spaceman::config::same_bundle_id(app, bundle_id));
+        self.set_workspace_tile_only(workspace, Some(apps));
     }
 
     pub fn remove_workspace_override(&mut self, workspace: WorkspaceId) {
