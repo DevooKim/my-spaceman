@@ -30,7 +30,7 @@ const SLIDER_MAX: i32 = 32;
 const WIDTHS: [i32; 3] = [1440, 1680, 1920];
 /// Single-window heights offered besides Off: the 16:10 counterparts of [`WIDTHS`].
 const HEIGHTS: [i32; 3] = [900, 1050, 1200];
-const LAYOUT_MODES: [(&str, LayoutMode, &str); 2] = [
+const LAYOUT_MODES: [(&str, LayoutMode, &str); 3] = [
     (
         "Dwindle",
         LayoutMode::Dwindle,
@@ -41,7 +41,15 @@ const LAYOUT_MODES: [(&str, LayoutMode, &str); 2] = [
         LayoutMode::Columns,
         "Places windows side by side",
     ),
+    // My Spaceman
+    (
+        "Scroll",
+        LayoutMode::Scroll,
+        "Scrolls a strip of columns to the focused one",
+    ),
 ];
+/// My Spaceman: the `scroll_visible_columns` values Scroll offers.
+const SCROLL_COLUMNS: [u8; 4] = [1, 2, 3, 4];
 
 fn layout_mode_index(mode: LayoutMode) -> usize {
     LAYOUT_MODES
@@ -146,28 +154,29 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let open = customize_open(ui, &spacing);
     let target = highlight_target(ui);
     let mode_index = layout_mode_index(layout);
-    let new_windows = controls::card(
+    let mut new_windows_rows = vec![controls::setting_row(
         p,
-        "new-windows-card",
-        vec![controls::setting_row(
-            p,
-            "new-windows",
-            "New windows",
-            Some((LAYOUT_MODES[mode_index].2.to_owned(), p.muted())),
-            SegmentedControl::new(
-                &LAYOUT_MODES.map(|(label, _, _)| label.to_owned()),
-                Some(mode_index),
-            )
-            .fit()
-            .on_pick(|ui: &mut Ui, index, _: &mut Tx| {
-                if let Some((_, mode, _)) = LAYOUT_MODES.get(index) {
-                    ui.edit(|doc| doc.set_layout(*mode));
-                }
-            })
-            .build(p.k)
-            .key("layout-mode-picker"),
-        )],
-    );
+        "new-windows",
+        "New windows",
+        Some((LAYOUT_MODES[mode_index].2.to_owned(), p.muted())),
+        SegmentedControl::new(
+            &LAYOUT_MODES.map(|(label, _, _)| label.to_owned()),
+            Some(mode_index),
+        )
+        .fit()
+        .on_pick(|ui: &mut Ui, index, _: &mut Tx| {
+            if let Some((_, mode, _)) = LAYOUT_MODES.get(index) {
+                ui.edit(|doc| doc.set_layout(*mode));
+            }
+        })
+        .build(p.k)
+        .key("layout-mode-picker"),
+    )];
+    // My Spaceman
+    if layout == LayoutMode::Scroll {
+        new_windows_rows.push(scroll_columns_row(p, ui.doc.scroll_visible_columns()));
+    }
+    let new_windows = controls::card(p, "new-windows-card", new_windows_rows);
     // A deep link to the gaps lights every row of their card.
     let gap_rows = gap_rows(p, &spacing, open)
         .into_iter()
@@ -227,6 +236,31 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     ];
     sections.extend(workspace_overrides::sections(ui, p, layer));
     scroll_body("layout-body", controls::page("sections", sections))
+}
+
+/// My Spaceman: how many columns a Scroll workspace shows at once.
+fn scroll_columns_row(p: Paint, columns: u8) -> El {
+    controls::setting_row(
+        p,
+        "scroll-columns",
+        "Columns in view",
+        Some((
+            "More columns wait behind the focused window".to_owned(),
+            p.muted(),
+        )),
+        SegmentedControl::new(
+            &SCROLL_COLUMNS.map(|count| count.to_string()),
+            SCROLL_COLUMNS.iter().position(|count| *count == columns),
+        )
+        .fit()
+        .on_pick(|ui: &mut Ui, index, _: &mut Tx| {
+            if let Some(count) = SCROLL_COLUMNS.get(index) {
+                ui.edit(|doc| doc.set_scroll_visible_columns(*count));
+            }
+        })
+        .build(p.k)
+        .key("scroll-columns-picker"),
+    )
 }
 
 /// One slider for every gap, then the disclosure; opened, the slider sets only the space between

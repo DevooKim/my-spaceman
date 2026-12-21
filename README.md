@@ -106,7 +106,8 @@ fire together.
 
 By default, workspaces `1`–`5` live on the main display and `6`–`10` on the secondary display (or
 set `per_display_workspaces = true` for independent `1`–`10` per display). New windows split in
-Dwindle or Columns order, small utilities such as Calculator and Stickies float automatically, and
+Dwindle or Columns order (or open as columns of a scrolling strip with My Spaceman's
+`layout = "scroll"`), small utilities such as Calculator and Stickies float automatically, and
 a non-activating Workspace HUD capsule shows workspace switches on each display (`Icons` or
 `Layouts`, bottom or top edge).
 

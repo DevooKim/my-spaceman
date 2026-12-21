@@ -8,6 +8,8 @@ mod float_size;
 mod labs;
 mod launch;
 mod paths;
+// My Spaceman
+mod scroll;
 pub mod toml_comments;
 mod workspace_settings;
 mod write;
@@ -29,6 +31,9 @@ pub use paths::{
     PAUSED_AFTER_SKIP_FILE, application_support_path, clear_paused_after_skip,
     clear_paused_after_skip_at, config_path, load_path, managed_display_env, modified, now,
     paused_after_skip, paused_after_skip_at, record_paused_after_skip, record_paused_after_skip_at,
+};
+pub use scroll::{
+    SCROLL_VISIBLE_COLUMNS, SCROLL_VISIBLE_COLUMNS_RANGE, check_scroll_visible_columns,
 };
 pub use workspace_settings::{RawWorkspaceSettings, WorkspaceSettings};
 pub use write::{
@@ -58,6 +63,8 @@ struct AppSettings {
     pause_on_builtin_display: bool,
     per_display_workspaces: bool,
     float_new_windows: bool,
+    /// My Spaceman: `scroll_visible_columns`.
+    scroll_visible_columns: u8,
     spacing: Spacing,
 }
 
@@ -78,6 +85,7 @@ impl Default for AppSettings {
             pause_on_builtin_display: false,
             per_display_workspaces: false,
             float_new_windows: false,
+            scroll_visible_columns: SCROLL_VISIBLE_COLUMNS,
             spacing: Spacing::default(),
         }
     }
@@ -184,6 +192,9 @@ struct RawSettings {
     float_max_size: Option<[i64; 2]>,
     #[serde(default)]
     float_clamp_to_tile: bool,
+    /// My Spaceman: columns a `layout = "scroll"` workspace shows at once.
+    #[serde(default)]
+    scroll_visible_columns: Option<i64>,
     #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
@@ -214,6 +225,7 @@ impl Default for RawSettings {
             float_size_percent: None,
             float_max_size: None,
             float_clamp_to_tile: false,
+            scroll_visible_columns: None,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -437,6 +449,10 @@ impl Config {
             raw.settings.float_clamp_to_tile,
             raw.float_sizes,
         )?;
+        let scroll_visible_columns = raw
+            .settings
+            .scroll_visible_columns
+            .map_or(Ok(SCROLL_VISIBLE_COLUMNS), check_scroll_visible_columns)?;
         let mut shortcuts = raw.shortcuts.parse()?;
         shortcuts.scratchpad = raw.labs.scratchpad;
         Ok(Self {
@@ -455,6 +471,7 @@ impl Config {
                 pause_on_builtin_display: raw.settings.pause_on_builtin_display,
                 per_display_workspaces: raw.settings.per_display_workspaces,
                 float_new_windows: raw.settings.float_new_windows,
+                scroll_visible_columns,
                 spacing: raw.settings.spacing()?,
             },
             labs: raw.labs.into(),
@@ -505,6 +522,12 @@ impl Config {
     #[must_use]
     pub const fn layout(&self) -> LayoutMode {
         self.settings.layout
+    }
+
+    /// My Spaceman: how many columns a Scroll workspace shows at once.
+    #[must_use]
+    pub const fn scroll_visible_columns(&self) -> u8 {
+        self.settings.scroll_visible_columns
     }
 
     /// `workspace`'s layout: its `[[workspace_settings]]` entry, else `settings.layout`.

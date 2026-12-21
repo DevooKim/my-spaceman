@@ -463,6 +463,9 @@ fn outward_move_from_temporarily_stacked_pair_crosses_displays() {
                     crate::config::LayoutMode::Columns => {
                         Config::parse("version = 1\n[settings]\nlayout = \"columns\"\n").unwrap()
                     }
+                    crate::config::LayoutMode::Scroll => {
+                        Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap()
+                    }
                 };
                 let mut rt = runtime_with_config(backend, config);
                 for (index, tile) in pair.iter().enumerate() {

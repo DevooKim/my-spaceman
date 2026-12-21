@@ -106,6 +106,9 @@ pub(crate) struct SettingsDoc {
     pub float_max_size: Option<[i64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_clamp_to_tile: Option<bool>,
+    /// My Spaceman.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_visible_columns: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +167,7 @@ impl SettingsDoc {
             && self.float_size_percent.is_none()
             && self.float_max_size.is_none()
             && self.float_clamp_to_tile.is_none()
+            && self.scroll_visible_columns.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -317,6 +321,11 @@ impl SettingsDoc {
     pub(crate) fn effective_float_clamp_to_tile(&self) -> bool {
         self.float_clamp_to_tile.unwrap_or(false)
     }
+
+    pub(crate) fn effective_scroll_visible_columns(&self) -> i64 {
+        self.scroll_visible_columns
+            .unwrap_or_else(|| i64::from(spaceman::config::SCROLL_VISIBLE_COLUMNS))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -365,6 +374,7 @@ pub(crate) struct EffectiveSettings {
     pub float_size_percent: [i64; 2],
     pub float_max_size: [i64; 2],
     pub float_clamp_to_tile: bool,
+    pub scroll_visible_columns: i64,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -495,6 +505,7 @@ impl ConfigDoc {
             float_size_percent: self.settings.effective_float_size_percent(),
             float_max_size: self.settings.effective_float_max_size(),
             float_clamp_to_tile: self.settings.effective_float_clamp_to_tile(),
+            scroll_visible_columns: self.settings.effective_scroll_visible_columns(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),

@@ -11,6 +11,9 @@ pub enum LayoutMode {
     Dwindle,
     /// Side-by-side columns: each new window joins the active tile's split as a sibling.
     Columns,
+    /// My Spaceman: a strip of columns wider than the display that scrolls to the focused one;
+    /// each new window opens a column beside the active tile's.
+    Scroll,
 }
 
 impl LayoutMode {
@@ -19,6 +22,7 @@ impl LayoutMode {
         match self {
             Self::Dwindle => "dwindle",
             Self::Columns => "columns",
+            Self::Scroll => "scroll",
         }
     }
 
@@ -27,6 +31,7 @@ impl LayoutMode {
         match value {
             "dwindle" => Some(Self::Dwindle),
             "columns" => Some(Self::Columns),
+            "scroll" => Some(Self::Scroll),
             _ => None,
         }
     }

@@ -1,5 +1,13 @@
 # My Spaceman changelog
 
+## 0.6.0 (upstream 0.3.11)
+
+- `layout = "scroll"`: a niri-style strip of side-by-side columns. Each new window opens a column
+  beside the focused one, `scroll_visible_columns` (default 2) share the display, and the strip
+  scrolls to the focused column. Columns out of view wait behind the focused window, never off
+  screen. Settings › Layout offers `Scroll` and `Columns in view`; `[[workspace_settings]]` takes
+  it per workspace (MY-132).
+
 ## 0.5.0 (upstream 0.3.11)
 
 - Settings › Layout gains `Floating windows`: first float size, largest first float, stay within the

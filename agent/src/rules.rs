@@ -517,6 +517,8 @@ mod comments;
 mod filters;
 // My Spaceman
 mod float_sizes;
+// My Spaceman
+mod scroll;
 mod settings;
 mod shortcuts;
 mod spacing;

@@ -78,6 +78,7 @@ enum SettingKey {
     FloatSizePercent,
     FloatMaxSize,
     FloatClampToTile,
+    ScrollVisibleColumns,
     Outer,
     Spacing(SpacingKey),
 }
@@ -102,6 +103,7 @@ impl SettingKey {
             "float_size_percent" => Ok(Self::FloatSizePercent),
             "float_max_size" => Ok(Self::FloatMaxSize),
             "float_clamp_to_tile" => Ok(Self::FloatClampToTile),
+            "scroll_visible_columns" => Ok(Self::ScrollVisibleColumns),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -110,7 +112,7 @@ impl SettingKey {
                      trackpad_swipe_fingers, trackpad_swipe_threshold, \
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
                      per_display_workspaces, float_new_windows, float_size_percent, float_max_size, \
-                     float_clamp_to_tile, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
+                     float_clamp_to_tile, scroll_visible_columns, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
             }),
@@ -136,6 +138,7 @@ impl SettingKey {
             Self::FloatSizePercent => "float_size_percent",
             Self::FloatMaxSize => "float_max_size",
             Self::FloatClampToTile => "float_clamp_to_tile",
+            Self::ScrollVisibleColumns => "scroll_visible_columns",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -219,6 +222,10 @@ impl SettingKey {
                 let on = settings.effective_float_clamp_to_tile();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
+            Self::ScrollVisibleColumns => {
+                let value = settings.effective_scroll_visible_columns();
+                (value.to_string(), serde_json::Value::from(value))
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -250,6 +257,7 @@ impl SettingKey {
             Self::FloatSizePercent => settings.float_size_percent.is_some(),
             Self::FloatMaxSize => settings.float_max_size.is_some(),
             Self::FloatClampToTile => settings.float_clamp_to_tile.is_some(),
+            Self::ScrollVisibleColumns => settings.scroll_visible_columns.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -275,6 +283,7 @@ impl SettingKey {
             Self::FloatSizePercent => settings.float_size_percent = None,
             Self::FloatMaxSize => settings.float_max_size = None,
             Self::FloatClampToTile => settings.float_clamp_to_tile = None,
+            Self::ScrollVisibleColumns => settings.scroll_visible_columns = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -440,6 +449,7 @@ enum SettingValue {
     FloatSizePercent([i64; 2]),
     FloatMaxSize([i64; 2]),
     FloatClampToTile(bool),
+    ScrollVisibleColumns(i64),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -467,7 +477,7 @@ impl SettingValue {
                 .map(Self::Layout)
                 .ok_or_else(|| {
                     format!(
-                        "invalid value for layout: expected 'dwindle' or 'columns', got {raw_value:?}"
+                        "invalid value for layout: expected 'dwindle' or 'columns' (or My Spaceman's 'scroll'), got {raw_value:?}"
                     )
                 }),
             SettingKey::UpdateChannel => UpdateChannel::parse(raw_value)
@@ -528,6 +538,15 @@ impl SettingValue {
             }
             SettingKey::FloatClampToTile => {
                 parse_switch(Key::Setting(key), raw_value).map(Self::FloatClampToTile)
+            }
+            SettingKey::ScrollVisibleColumns => {
+                let parsed: i64 = raw_value.parse().map_err(|_| {
+                    format!(
+                        "invalid value for scroll_visible_columns: expected a whole number, got {raw_value:?}"
+                    )
+                })?;
+                spaceman::config::check_scroll_visible_columns(parsed)?;
+                Ok(Self::ScrollVisibleColumns(parsed))
             }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
@@ -676,6 +695,13 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 (
                     format!("set float_clamp_to_tile = {parsed}"),
                     serde_json::Value::Bool(parsed),
+                )
+            }
+            SettingValue::ScrollVisibleColumns(parsed) => {
+                doc.settings.scroll_visible_columns = Some(parsed);
+                (
+                    format!("set scroll_visible_columns = {parsed}"),
+                    serde_json::Value::from(parsed),
                 )
             }
             SettingValue::Outer(parsed) => {

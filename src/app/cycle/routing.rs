@@ -176,11 +176,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(in crate::app) fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
         let engine = self.workspaces.engine(workspace);
         match self.config.layout_for(workspace) {
-            crate::config::LayoutMode::Dwindle => engine.insertion_focus().or_else(|| {
-                self.workspaces
-                    .preferred_focus(workspace)
-                    .and_then(|window| engine.slot_for_window(&window))
-            }),
+            crate::config::LayoutMode::Dwindle | crate::config::LayoutMode::Scroll => {
+                engine.insertion_focus().or_else(|| {
+                    self.workspaces
+                        .preferred_focus(workspace)
+                        .and_then(|window| engine.slot_for_window(&window))
+                })
+            }
             crate::config::LayoutMode::Columns => engine.insertion_focus(),
         }
     }

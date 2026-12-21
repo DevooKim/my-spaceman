@@ -316,6 +316,10 @@ impl super::LayoutTree {
                         self.append(fallback_axis, id, 1);
                     }
                 }
+                crate::config::LayoutMode::Scroll => {
+                    self.insert_column(id, anchor);
+                    anchor = Some(id);
+                }
             }
         }
         true

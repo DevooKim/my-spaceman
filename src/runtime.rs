@@ -1,5 +1,7 @@
 mod edits;
 pub(crate) mod ghost;
+// My Spaceman
+mod scroll;
 mod space_snapshot;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;
 
@@ -33,6 +35,8 @@ pub struct Engine {
     /// Pure in-memory reservation tree while `PendingLaunch` tiles are booting.
     ghost_stage: Option<ghost::GhostStage>,
     insertion_focus: Option<crate::SlotId>,
+    /// My Spaceman: the Scroll layout's viewport.
+    scroll: scroll::Scroll,
     /// Slots in the order they last had focus, most recent first, kept only in
     /// memory. A native tab keeps its slot, so it keeps its place here.
     focus_order: Vec<crate::SlotId>,
@@ -177,7 +181,8 @@ impl Engine {
 
     #[must_use]
     pub fn placements(&self, settings: &Settings) -> Vec<Placement> {
-        placements_for(self.display_layout(), &self.model, settings)
+        let layout = self.display_layout();
+        placed(self.cells(layout, settings), &self.model, settings)
     }
 
     /// Whether this workspace's reconciliation would bind the app's focused window to its
@@ -463,7 +468,8 @@ impl Engine {
         let fitted = (!slots.is_empty())
             .then(|| layout.fitted(settings.canvas(), &slots))
             .flatten();
-        placements_for(fitted.as_ref().unwrap_or(layout), &self.model, settings)
+        let layout = fitted.as_ref().unwrap_or(layout);
+        placed(self.cells(layout, settings), &self.model, settings)
     }
 
     /// The requested layout and the fit on display, to make an edit again from the same start.
@@ -650,9 +656,18 @@ impl Engine {
 }
 
 fn placements_for(layout: &LayoutTree, model: &Model, settings: &Settings) -> Vec<Placement> {
+    placed(layout.placements(settings.canvas()), model, settings)
+}
+
+/// `cells` of `settings.canvas()` as the frames their tiles' windows take.
+fn placed(
+    cells: Vec<(crate::SlotId, crate::Rect)>,
+    model: &Model,
+    settings: &Settings,
+) -> Vec<Placement> {
     settings
         .spacing
-        .place(settings.usable(), layout.placements(settings.canvas()))
+        .place(settings.usable(), cells)
         .into_iter()
         .filter_map(|(id, frame)| {
             let slot = model.slot(id)?;
@@ -928,6 +943,7 @@ mod tests {
             frame_tolerance: 2,
             spacing: crate::spacing::Spacing::NONE,
             layout: LayoutMode::default(),
+            scroll_columns: crate::config::SCROLL_VISIBLE_COLUMNS,
         }
     }
 

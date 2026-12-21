@@ -125,7 +125,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let mode = self.config.layout_for(target);
         let anchor = match mode {
-            crate::config::LayoutMode::Dwindle => self.workspaces.last_focused_tile(target),
+            crate::config::LayoutMode::Dwindle | crate::config::LayoutMode::Scroll => {
+                self.workspaces.last_focused_tile(target)
+            }
             crate::config::LayoutMode::Columns => None,
         };
         let mut target_engine = self.workspaces.engine(target).clone();

@@ -42,7 +42,8 @@ version = 1
 hud = true                            # default: true; non-activating Workspace HUD
 hud_style = "icons"                   # default: "icons"; or "layouts"
 hud_position = "bottom"               # default: "bottom"; or "top"
-layout = "dwindle"                    # default: "dwindle"; or "columns"
+layout = "dwindle"                    # default: "dwindle"; or "columns", "scroll"
+scroll_visible_columns = 2            # default: 2; columns "scroll" shows at once, 1 through 5
 update_channel = "stable"             # default: "stable"; or "dev" (every merge to dev)
 mouse_follows_focus = "off"           # default: "off"; or "display", "window"
 trackpad_swipe = true                 # default: true; horizontal swipe switches workspaces
@@ -209,6 +210,19 @@ workspace and applies immediately to future windows without rearranging existing
   their new longer side while preserving order and weights; splits set manually (`Option+/`, pointer
   drops, or perpendicular moves) keep their axis across closes and restarts.
 - `"columns"`: each new window joins the focused tile's split as an equal sibling.
+- `"scroll"` (My Spaceman): a strip of side-by-side columns that may be wider than the display, in
+  the manner of niri. Each new window opens a column to the right of the focused tile's column.
+  While the strip has more columns than `settings.scroll_visible_columns` (default `2`, 1 through
+  5; Settings › Layout › `Columns in view`), that many share the display at equal widths and the
+  strip scrolls just far enough to keep the focused column in view, whether focus moves by
+  shortcut, click, or `Command+Tab`. Columns out of view are never moved off screen: their windows
+  wait behind the focused window, at its frame, so quit, pause, and crash recovery find every
+  window on its display. Directional focus and moves walk the whole strip, columns out of view
+  included, and moving a window above or below another stacks them in one column. With no more
+  columns than fit, the workspace tiles like any split and resizing works as usual; while it
+  scrolls, column widths are equal and width resizing waits until the columns fit again. A window
+  larger than the focused one's frame (a minimum size) can show past its edges while it waits, and
+  a see-through focused window shows the ones behind it.
 
 `[[workspace_settings]]` (My Spaceman) gives one workspace its own `layout`, falling back to
 `settings.layout` where it sets none. A window joins a workspace in that workspace's layout, whether
@@ -216,7 +230,7 @@ it opens there, is routed or launched there, or moves there from another workspa
 the workspace it leaves re-fills in its own. Like `settings.layout`, a change applies to future
 windows without rearranging existing layouts. Settings › Layout and `spaceman config` edit only the
 global value; `[[workspace_settings]]` is edited under Settings › Layout › `Per workspace` (`Add
-workspace`, then `Default`, `Dwindle`, or `Columns` and each lone-window cap) or in `config.toml`, which
+workspace`, then `Default`, `Dwindle`, `Columns`, or `Scroll` and each lone-window cap) or in `config.toml`, which
 the CLI keeps as written.
 
 `settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
