@@ -33,6 +33,14 @@ pub(super) trait WorkspaceBackend {
     fn pause(&mut self, duration: Duration) {
         thread::sleep(duration);
     }
+    /// My Spaceman: start moving `windows` by position alone, frame after frame
+    /// (`super::slide`). Nothing moves until [`Self::slide`].
+    fn slide_begin(&mut self, _windows: &[crate::PhysicalWindowId]) {}
+    /// My Spaceman: each window's next position in a slide. Never waits for a slow app; a
+    /// position not yet written is replaced by the next.
+    fn slide(&mut self, _positions: &[(crate::PhysicalWindowId, (i32, i32))]) {}
+    /// My Spaceman: end the slide once its last positions are written, or a short wait is up.
+    fn slide_end(&mut self) {}
     fn snapshot(
         &mut self,
         cycle: u64,
@@ -270,12 +278,15 @@ pub(super) trait WorkspaceBackend {
 
 pub(super) struct MacWorkspaceBackend {
     writer: StateWriter,
+    /// My Spaceman: moves a Scroll workspace's windows while its strip slides.
+    slider: macos::InteractivePresenter,
 }
 
 impl MacWorkspaceBackend {
     pub(super) fn new() -> Self {
         Self {
             writer: StateWriter::spawn(),
+            slider: macos::InteractivePresenter::new(),
         }
     }
 
@@ -301,6 +312,20 @@ impl MacWorkspaceBackend {
 impl WorkspaceBackend for MacWorkspaceBackend {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn slide_begin(&mut self, windows: &[crate::PhysicalWindowId]) {
+        self.slider.begin_session(windows);
+    }
+
+    fn slide(&mut self, positions: &[(crate::PhysicalWindowId, (i32, i32))]) {
+        self.slider.submit_positions(positions);
+    }
+
+    fn slide_end(&mut self) {
+        // The layout's frames follow; a position still in flight would land over them.
+        self.slider.wait_idle(Duration::from_millis(250));
+        self.slider.end_session();
     }
 
     fn snapshot(

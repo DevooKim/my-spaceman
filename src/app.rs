@@ -62,6 +62,8 @@ mod runtime;
 mod scratchpad;
 // My Spaceman
 mod scroll;
+// My Spaceman: the slide that shows a Scroll workspace scrolling.
+mod slide;
 mod space_transition;
 mod stale_parked;
 mod state_writer;

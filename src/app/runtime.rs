@@ -94,6 +94,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// restores them as tiles and preserves Fullscreen Layout resumption (#668, #905).
     pub(super) released_set_aside_tiles: HashSet<crate::PhysicalWindowId>,
     pub(super) exact_spacing_workspaces: HashSet<WorkspaceId>,
+    /// My Spaceman: when the last Scroll slide ended (`super::slide`).
+    pub(super) last_slide: Option<Instant>,
     pub(super) persisted_workspace_state: crate::workspace::WorkspaceState,
     last_state_error: Option<String>,
     /// Title-free placements that survive application relaunches and reboots.
@@ -503,6 +505,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             fullscreen_set_aside: HashMap::new(),
             released_set_aside_tiles: HashSet::new(),
             exact_spacing_workspaces: WorkspaceId::all_slots().filter(|_| has_spacing).collect(),
+            last_slide: None,
             persisted_workspace_state,
             last_state_error: None,
             memory: MemoryState::default(),
