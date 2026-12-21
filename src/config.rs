@@ -9,6 +9,7 @@ mod labs;
 mod launch;
 mod paths;
 // My Spaceman
+mod language;
 mod scroll;
 pub mod toml_comments;
 mod workspace_settings;
@@ -22,6 +23,7 @@ pub use float_size::{
 };
 use labs::RawLabs;
 pub use labs::{LabFeature, LabsConfig, LabsDoc};
+pub use language::{SettingsLanguage, settings_language_env};
 pub use launch::WorkspaceLaunch;
 use paths::parse_path;
 pub(crate) use paths::seed_first_run_config;
@@ -69,6 +71,8 @@ struct AppSettings {
     scroll_visible_columns: Option<u8>,
     /// My Spaceman: `scroll_column_width`, in [`crate::column_width::STRIP_UNIT`]s.
     scroll_column_width: u32,
+    /// My Spaceman: `settings.language`.
+    language: SettingsLanguage,
     /// My Spaceman: `scroll_center_focused_column`.
     scroll_center_focused_column: CenterFocusedColumn,
     /// My Spaceman: `scroll_animation`.
@@ -95,6 +99,7 @@ impl Default for AppSettings {
             float_new_windows: false,
             scroll_visible_columns: None,
             scroll_column_width: ScrollSettings::default().column_width,
+            language: SettingsLanguage::default(),
             scroll_center_focused_column: CenterFocusedColumn::Never,
             scroll_animation: true,
             spacing: Spacing::default(),
@@ -209,6 +214,9 @@ struct RawSettings {
     /// My Spaceman: a new Scroll column's width, a fraction of the display.
     #[serde(default)]
     scroll_column_width: Option<f64>,
+    /// My Spaceman: Settings window language (`"system"`, `"ko"`, `"en"`).
+    #[serde(default)]
+    language: SettingsLanguage,
     /// My Spaceman: `"never"`, `"always"` or `"on_overflow"`.
     #[serde(default)]
     scroll_center_focused_column: CenterFocusedColumn,
@@ -247,6 +255,7 @@ impl Default for RawSettings {
             float_clamp_to_tile: false,
             scroll_visible_columns: None,
             scroll_column_width: None,
+            language: SettingsLanguage::default(),
             scroll_center_focused_column: CenterFocusedColumn::Never,
             scroll_animation: true,
             single_window_max_width: 0,
@@ -505,6 +514,7 @@ impl Config {
                 float_new_windows: raw.settings.float_new_windows,
                 scroll_visible_columns,
                 scroll_column_width,
+                language: raw.settings.language,
                 scroll_center_focused_column: raw.settings.scroll_center_focused_column,
                 scroll_animation: raw.settings.scroll_animation,
                 spacing: raw.settings.spacing()?,
@@ -595,6 +605,12 @@ impl Config {
             animate: self.settings.scroll_animation,
             ..ScrollSettings::default()
         }
+    }
+
+    /// My Spaceman: Settings window language (`settings.language`).
+    #[must_use]
+    pub const fn language(&self) -> SettingsLanguage {
+        self.settings.language
     }
 
     /// `workspace`'s layout: its `[[workspace_settings]]` entry, else `settings.layout`.

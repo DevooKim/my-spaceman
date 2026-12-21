@@ -45,6 +45,7 @@ hud_position = "bottom"               # default: "bottom"; or "top"
 layout = "dwindle"                    # default: "dwindle"; or "columns", "scroll"
 # scroll_visible_columns = 2          # default: unset (columns keep their own widths); 1 through 5 equal columns
 scroll_column_width = 0.5             # default: 0.5; a new "scroll" column's width, 0.05 through 1.0 of the display
+language = "system"                   # default: "system"; Settings window language: "system", "ko", or "en" (My Spaceman)
 scroll_center_focused_column = "never" # default: "never"; or "always", "on_overflow"
 scroll_animation = true               # default: true; the "scroll" strip slides to its new places
 update_channel = "stable"             # default: "stable"; or "dev" (every merge to dev)
@@ -294,6 +295,11 @@ workspace and applies immediately to future windows without rearranging existing
 
 `[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
 windows tile on that workspace; every other app's open floating there at their native size, as
+`settings.language` (My Spaceman, default `"system"`; `"system"`, `"ko"`, or `"en"`; Settings ›
+General › `Language`) sets the Settings window's language. `"system"` shows Korean when macOS's
+first preferred language is Korean and English otherwise. Changes take effect immediately without
+restarting.
+
 `settings.float_new_windows` does everywhere, and an empty list floats every app's:
 
 ```toml
@@ -318,6 +324,11 @@ windows without rearranging existing layouts. Settings › Layout and `spaceman 
 global value; `[[workspace_settings]]` is edited under Settings › Layout › `Per workspace` (`Add
 workspace`, then `Default`, `Dwindle`, `Columns`, or `Scroll` and each lone-window cap) or in `config.toml`, which
 the CLI keeps as written.
+
+`settings.language` (My Spaceman, default `"system"`; `"system"`, `"ko"`, or `"en"`; Settings ›
+General › `Language`) sets the Settings window's language. `"system"` shows Korean when macOS's
+first preferred language is Korean and English otherwise. Changes take effect immediately without
+restarting.
 
 `settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
 

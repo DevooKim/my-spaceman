@@ -16,6 +16,14 @@
   closing. A growing window takes its size before the slide, a shrinking one after.
   `scroll_animation = false` (Settings › Layout › `Animate scrolling`) writes changes at once.
 
+## 0.9.1 (upstream 0.3.11)
+
+- Settings window: Korean localization for every Settings pane (General, Layout, Rules,
+  Workspaces, Shortcuts, Labs, Activity), plus their menus, modals, tooltips, and update notices.
+  New `settings.language` key (`"system"` default, `"ko"`, or `"en"`) and Settings › General ›
+  `Language` picker; `"system"` follows macOS's first preferred language and changes take effect
+  immediately without a restart (MY-140).
+
 ## 0.9.0 (upstream 0.3.11)
 
 - Scroll layout: `column` commands (MY-137). `column focus first|last` (`⌥Home` / `⌥End`),
