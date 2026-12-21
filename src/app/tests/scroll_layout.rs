@@ -164,14 +164,75 @@ fn a_focus_command_scrolls_at_once_and_writes_the_tiles_in_view_first() {
         [(12, None), (10, Some(left)), (11, Some(left))]
     );
 
-    // Past the edge the strip scrolls with the command, no cycle between: the tile in view
-    // takes its place before the column leaving view goes behind the focused tile.
+    // Past the edge the strip scrolls with the command, no cycle between: the column coming
+    // in waits at the display's edge before it is raised, the strip slides into place, and
+    // only then does the column leaving view go behind the focused tile.
     assert_eq!(
         focus_left(&mut rt),
-        [(11, None), (12, Some(right)), (13, Some(left))]
+        [
+            (11, Some(rect(-639, 0, 640, 800))),
+            (11, None),
+            (10, Some(left)),
+            (13, Some(left))
+        ]
     );
+    // The first tile, out of view throughout, rode under the tile covering it.
+    let slid_to = |window: &crate::PhysicalWindowId| {
+        rt.backend
+            .slides
+            .iter()
+            .rev()
+            .find(|(slid, _)| slid == window)
+            .map(|(_, position)| *position)
+    };
+    assert_eq!(slid_to(&windows[0]), Some((640, 0)));
+    assert_eq!(slid_to(&windows[0]), slid_to(&windows[2]));
     assert_eq!(rt.backend.frames[&windows[1]], left);
     assert_eq!(rt.backend.frames[&windows[2]], right);
     assert_eq!(rt.backend.frames[&windows[0]], left);
     assert_eq!(rt.backend.frames[&windows[3]], left);
+}
+
+#[test]
+fn a_focus_command_that_scrolls_slides_the_strip_to_its_new_places() {
+    let windows = [window(10), window(11), window(12)];
+    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"\n").unwrap();
+    let mut rt = runtime_with_config(FakeBackend::default(), config);
+    for shown in 1..=windows.len() {
+        observe(&mut rt, &windows[shown - 1], &windows[..shown]);
+    }
+    let last = |rt: &WorkspaceRuntime<FakeBackend>, window: &crate::PhysicalWindowId| {
+        rt.backend
+            .slides
+            .iter()
+            .rev()
+            .find(|(slid, _)| slid == window)
+            .map(|(_, position)| *position)
+    };
+
+    // The second and third columns share the display: focusing the second scrolls nothing.
+    rt.focus_relative(Direction::Left, single_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert!(rt.backend.slides.is_empty());
+
+    // Focusing the first scrolls one column: it comes in from the left edge as the second
+    // moves right and the third leaves past the right edge, a sliver still on the display.
+    rt.focus_relative(Direction::Left, single_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(rt.backend.focused.as_ref(), Some(&windows[0]));
+    let first = rt
+        .backend
+        .slides
+        .iter()
+        .find(|(slid, _)| slid == &windows[0])
+        .map(|(_, position)| *position)
+        .unwrap();
+    assert!(first.0 < 0 && first.0 > -640, "{first:?}");
+    assert_eq!(last(&rt, &windows[0]), Some((0, 0)));
+    assert_eq!(last(&rt, &windows[1]), Some((640, 0)));
+    assert_eq!(last(&rt, &windows[2]), Some((1279, 0)));
+    // The layout's frames follow the slide: the column out of view waits behind the focused tile.
+    assert_eq!(rt.backend.frames[&windows[0]], rect(0, 0, 640, 800));
+    assert_eq!(rt.backend.frames[&windows[1]], rect(640, 0, 640, 800));
+    assert_eq!(rt.backend.frames[&windows[2]], rect(0, 0, 640, 800));
 }

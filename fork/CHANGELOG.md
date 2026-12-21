@@ -1,5 +1,10 @@
 # My Spaceman changelog
 
+## 0.7.1 (upstream 0.3.11)
+
+- Scroll layout: a focus shortcut that scrolls the strip now slides it to its new place, where
+  the columns used to jump there. Builds turn on upstream's `motion` feature for this (MY-135).
+
 ## 0.7.0 (upstream 0.3.11)
 
 - `[[workspace_settings]] tile_only = ["bundle.id", ...]`: on that workspace only the listed apps'

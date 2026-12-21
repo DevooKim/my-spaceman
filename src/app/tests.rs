@@ -140,6 +140,8 @@ struct FakeBackend {
     persisted: HashMap<crate::PhysicalWindowId, crate::Rect>,
     calls: Vec<BackendCall>,
     pauses: Vec<Duration>,
+    /// My Spaceman: every position a slide gave a window, in order.
+    slides: Vec<(crate::PhysicalWindowId, (i32, i32))>,
     /// Windows whose position writes went through the parking path.
     parked_writes: Vec<crate::PhysicalWindowId>,
     /// Off-screen windows classified as ignored chrome (e.g. Emacs posframe or non-dialog layer-3 overlay).
@@ -324,6 +326,15 @@ impl WorkspaceBackend for FakeBackend {
     fn pause(&mut self, duration: Duration) {
         self.pauses.push(duration);
         self.advance(duration);
+    }
+
+    fn slide(&mut self, positions: &[(crate::PhysicalWindowId, (i32, i32))]) {
+        self.slides.extend_from_slice(positions);
+        for (window, (x, y)) in positions {
+            if let Some(frame) = self.frames.get_mut(window) {
+                (frame.x, frame.y) = (*x, *y);
+            }
+        }
     }
 
     fn confirms_no_windows(&mut self, app: &AppInstanceId) -> bool {

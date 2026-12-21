@@ -352,8 +352,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .workspace_of(target)
             .and_then(|workspace| self.scroll_frames(workspace, outputs))
             .map(|(_, placements)| placements);
+        let slide = self.prepare_slide(target, outputs);
         if !self.request_focus(target, left) {
             return Err("Target window could not be focused".into());
+        }
+        if let Some(slide) = &slide {
+            self.play_slide(slide);
         }
         self.scroll_after_focus(target, strip_before, outputs);
         if let Some(workspace) = self.workspaces.workspace_of(target) {

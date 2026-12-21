@@ -217,7 +217,9 @@ workspace and applies immediately to future windows without rearranging existing
   strip scrolls just far enough to keep the focused column in view, whether focus moves by
   shortcut, click, or `Command+Tab`. Columns out of view are never moved off screen: their windows
   wait behind the focused window, at its frame, so quit, pause, and crash recovery find every
-  window on its display. Directional focus and moves walk the whole strip, columns out of view
+  window on its display. A focus shortcut that scrolls the strip slides it there in about a
+  fifth of a second (faster while the key repeats); a window in transit keeps a sliver on its own
+  display and never crosses onto a neighboring one. Directional focus and moves walk the whole strip, columns out of view
   included. Moving a window up or down past the end of its column stacks it into the column to its
   left (to its right from the first column), and moving a stacked window past the end of its stack
   opens its own column to the right; the split axis never flips. With no more
