@@ -58,6 +58,12 @@ pub enum Menu {
     Default(usize),
     /// Pick an app to launch when switching to this workspace.
     Launch(spaceman::WorkspaceId),
+    /// My Spaceman: pick a running app to give its own first-float size.
+    AddFloatSize,
+    /// My Spaceman: a `[[float_sizes]]` entry's sizes, by its place in the file.
+    FloatSize(usize),
+    /// My Spaceman: pick a workspace to give its own layout.
+    AddWorkspaceOverride,
 }
 
 pub struct Ui {

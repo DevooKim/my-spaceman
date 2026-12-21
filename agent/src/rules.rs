@@ -116,6 +116,10 @@ mod cached_doc {
 
 use cached_doc::CachedDoc;
 
+// My Spaceman
+pub use float_sizes::{FloatSide, FloatSize, FloatSizeEntry, size_label};
+pub use workspace_settings::{Cap, WorkspaceOverride};
+
 #[derive(Clone)]
 pub struct Doc {
     path: Option<PathBuf>,
@@ -511,11 +515,15 @@ fn set_place(table: &mut dyn TableLike, place: Place) {
 
 mod comments;
 mod filters;
+// My Spaceman
+mod float_sizes;
 mod settings;
 mod shortcuts;
 mod spacing;
 #[cfg(test)]
 mod tests;
+// My Spaceman
+mod workspace_settings;
 mod workspaces;
 
 /// Updates an existing key in place so its key comment decor and value

@@ -113,7 +113,7 @@ impl Pane {
     pub fn render(self, ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         match self {
             Pane::General => general::pane(ui, p),
-            Pane::Layout => layout::pane(ui, p),
+            Pane::Layout => layout::pane(ui, p, layer),
             Pane::Rules => map::pane(ui, p, layer),
             Pane::Workspaces => workspaces::pane(ui, p, layer),
             Pane::Shortcuts => shortcuts::pane(ui, p),
@@ -247,6 +247,29 @@ pub(crate) const SCENES: &[Scene] = &[
                 single_window_max_width: 1680,
                 single_window_max_height: 0,
             });
+        });
+    }),
+    // My Spaceman: an app's own float size and a workspace with its own layout and width.
+    ("layout-my-spaceman", |ui| {
+        reset_fixture(ui, Pane::Layout);
+        ui.edit(|doc| {
+            doc.set_float_size_percent((85, 90));
+            doc.add_float_size(
+                "com.mitchellh.ghostty",
+                [
+                    crate::rules::FloatSide::Points(1400),
+                    crate::rules::FloatSide::Points(900),
+                ],
+            );
+            doc.add_workspace_override(
+                spaceman::WorkspaceId::new(3).unwrap_or(spaceman::WorkspaceId::ONE),
+                spaceman::config::LayoutMode::Columns,
+            );
+            doc.set_workspace_cap(
+                spaceman::WorkspaceId::new(3).unwrap_or(spaceman::WorkspaceId::ONE),
+                crate::rules::Cap::Width,
+                Some(1680),
+            );
         });
     }),
     ("workspaces", |ui| reset_fixture(ui, Pane::Workspaces)),
