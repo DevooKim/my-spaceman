@@ -449,6 +449,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // A new window centered over this display's Dock or menu-bar strip is
         // on this display, though outside its tiling area (#394).
         let screen = resolved.screen;
+        // My Spaceman: the strip as it stood, to slide from (MY-139).
+        let shot = self.strip_shot(workspace, output);
         let ticket = {
             let engine = self.workspaces.engine_mut(workspace);
             engine.invalidate();
@@ -688,8 +690,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
         }
+        // My Spaceman: a Scroll strip slides to its new places, and every window it moved is
+        // written, wherever it was seen (MY-139).
+        let slid = match shot.as_ref().filter(|_| !scoped_observation.mouse_down) {
+            Some(shot) => self.slide_strip_seen(shot, &observed_frames, cancelled),
+            None => HashSet::new(),
+        };
         placements.retain(|placement| {
-            live::needs_application(placement, &observed_frames, settings.frame_tolerance)
+            placement
+                .window
+                .as_ref()
+                .is_some_and(|window| slid.contains(window))
+                || live::needs_application(placement, &observed_frames, settings.frame_tolerance)
         });
         placements.retain(|placement| {
             let Some(window) = placement.window.as_ref() else {

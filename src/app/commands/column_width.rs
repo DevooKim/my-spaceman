@@ -56,8 +56,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Result<Option<CycleStatus>, WorkerError> {
         let (window, workspace) = self.focused_active_workspace(outputs, cancelled, false)?;
         self.workspaces.deck(workspace).require_split("resizing")?;
-        let settings =
-            self.layout_settings(workspace, output_for(&self.workspaces, workspace, outputs));
+        let output = output_for(&self.workspaces, workspace, outputs);
+        let settings = self.layout_settings(workspace, output);
+        // My Spaceman: the strip slides to its new places (MY-139).
+        let shot = self.strip_shot(workspace, output);
         let Some(changed) = self.workspaces.engine_mut(workspace).change_column_width(
             &window,
             change(&settings),
@@ -68,6 +70,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !changed {
             return Ok(Some(self.status(0, outputs)));
         }
+        self.slide_strip(shot, cancelled);
         self.relayout_persist(workspace, outputs, cancelled)
             .map(Some)
     }

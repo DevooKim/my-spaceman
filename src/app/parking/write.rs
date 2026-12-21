@@ -216,6 +216,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Ok(None);
             }
             crate::geometry::onto_displays(frame, &[], output)
+        } else if !was_parked && self.strip_overhang.accepts(window, frame) {
+            // My Spaceman: a Scroll tile its strip put past a free edge comes back whole on its
+            // display (MY-139).
+            super::super::strip_overhang::onto_own_display(frame, &displays, output)
         } else {
             frame
         };

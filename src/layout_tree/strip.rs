@@ -6,11 +6,11 @@
 //! display equally while the strip holds more. The display is a window onto the strip
 //! ([`Viewport`]) that scrolls just far enough to keep the focused column whole in view.
 //!
-//! Nothing is ever parked off screen: a column scrolled out of view waits behind the focused
-//! tile, at that tile's frame. The focused window is frontmost, so it covers them, and every
-//! window stays where quit, pause and crash recovery expect it. A column partly in view stays
-//! at its place on the strip, past a free display edge, only while its window's center stays on
-//! the display.
+//! Nothing is ever parked off screen: a column wholly out of view waits behind the focused tile,
+//! at that tile's frame. The focused window is frontmost, so it covers them. A column with any
+//! part on the display stays at its place on the strip, past a free display edge however little
+//! shows (MY-139); `crate::app` treats such a window as a tile of its workspace though its center
+//! is off the display.
 
 mod columns;
 mod view;

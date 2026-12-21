@@ -1,5 +1,6 @@
-//! My Spaceman: `settings.scroll_visible_columns`, `settings.scroll_column_width` and
-//! `settings.scroll_center_focused_column`, edited by Settings › Layout.
+//! My Spaceman: `settings.scroll_visible_columns`, `settings.scroll_column_width`,
+//! `settings.scroll_center_focused_column` and `settings.scroll_animation`, edited by
+//! Settings › Layout.
 
 use spaceman::column_width::{fraction_of_units, units_of_fraction};
 use spaceman::config::{
@@ -55,6 +56,17 @@ impl Doc {
             "scroll_center_focused_column",
             (center != CenterFocusedColumn::Never).then(|| toml_edit::value(center.as_str())),
         );
+    }
+
+    /// Whether the Scroll strip slides to its new places; unset or invalid reads as on.
+    pub fn scroll_animation(&self) -> bool {
+        self.scroll_setting("scroll_animation")
+            .and_then(Item::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub fn set_scroll_animation(&mut self, on: bool) {
+        self.set_setting("scroll_animation", (!on).then(|| toml_edit::value(false)));
     }
 
     pub fn set_scroll_column_width(&mut self, units: u32) {
@@ -125,5 +137,17 @@ mod tests {
         );
         doc.set_scroll_center_focused_column(CenterFocusedColumn::Never);
         assert!(!doc.source().contains("scroll_center_focused_column"));
+    }
+
+    #[test]
+    fn scroll_animation_round_trips_and_on_removes_the_key() {
+        let mut doc = Doc::parse("version = 1\n");
+        assert!(doc.scroll_animation());
+        doc.set_scroll_animation(false);
+        let source = doc.source();
+        assert!(source.contains("scroll_animation = false"), "{source}");
+        assert!(!Doc::parse(&source).scroll_animation());
+        doc.set_scroll_animation(true);
+        assert!(!doc.source().contains("scroll_animation"));
     }
 }

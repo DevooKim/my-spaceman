@@ -12,6 +12,8 @@ mod option_click;
 mod presenter;
 pub mod secure_input;
 pub(crate) mod spaces;
+// My Spaceman
+pub mod strip_overhang;
 mod swipes;
 pub mod switcher_tap;
 pub mod symbolic_hotkeys;

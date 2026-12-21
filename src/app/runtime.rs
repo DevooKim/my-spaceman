@@ -96,6 +96,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) exact_spacing_workspaces: HashSet<WorkspaceId>,
     /// My Spaceman: when the last Scroll slide ended (`super::slide`).
     pub(super) last_slide: Option<Instant>,
+    /// My Spaceman: where each Scroll strip put tiles past a free display edge (MY-139).
+    pub(super) strip_overhang: super::strip_overhang::StripOverhang,
     pub(super) persisted_workspace_state: crate::workspace::WorkspaceState,
     last_state_error: Option<String>,
     /// Title-free placements that survive application relaunches and reboots.
@@ -271,6 +273,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.clear_scratchpad();
                 self.clear_all_pending_launches();
                 self.space_transition.departed_layouts.clear();
+                // My Spaceman: Scroll tiles past a free display edge come wholly on screen.
+                self.bring_strip_overhang_on_screen();
                 let failed = self.restore_all();
                 self.journal_restore("restore all", requested, failed);
                 // Pause, quit and restart all restore first; the layout they
@@ -510,6 +514,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             released_set_aside_tiles: HashSet::new(),
             exact_spacing_workspaces: WorkspaceId::all_slots().filter(|_| has_spacing).collect(),
             last_slide: None,
+            strip_overhang: super::strip_overhang::StripOverhang::default(),
             persisted_workspace_state,
             last_state_error: None,
             memory: MemoryState::default(),

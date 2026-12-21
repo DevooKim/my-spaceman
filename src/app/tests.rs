@@ -75,6 +75,7 @@ mod utility_floats;
 mod window_overlay;
 mod workspace_order;
 mod workspace_steps;
+use crate::macos::strip_overhang::{StripFrames, placed_by_strip};
 use crate::{BindingState, Slot, SlotId};
 
 use super::*;
@@ -144,6 +145,7 @@ struct FakeBackend {
     pauses: Vec<Duration>,
     /// My Spaceman: every position a slide gave a window, in order.
     slides: Vec<(crate::PhysicalWindowId, (i32, i32))>,
+    strip_frames: StripFrames, // My Spaceman: where the strips put windows past a free edge.
     /// Windows whose position writes went through the parking path.
     parked_writes: Vec<crate::PhysicalWindowId>,
     /// Off-screen windows classified as ignored chrome (e.g. Emacs posframe or non-dialog layer-3 overlay).
@@ -339,6 +341,10 @@ impl WorkspaceBackend for FakeBackend {
         }
     }
 
+    fn strip_frames(&mut self, frames: &StripFrames) {
+        self.strip_frames.clone_from(frames);
+    }
+
     fn confirms_no_windows(&mut self, app: &AppInstanceId) -> bool {
         self.close_probes.push(app.clone());
         self.apps_confirming_no_windows.contains(app)
@@ -418,6 +424,7 @@ impl WorkspaceBackend for FakeBackend {
                     };
                     window.frame = frame;
                     outputs.screen_union().contains_center(frame)
+                        || placed_by_strip(&self.strip_frames, &window.id, frame)
                 });
                 if focused
                     .as_ref()

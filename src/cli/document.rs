@@ -115,6 +115,9 @@ pub(crate) struct SettingsDoc {
     /// My Spaceman.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_center_focused_column: Option<CenterFocusedColumn>,
+    /// My Spaceman.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_animation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +179,7 @@ impl SettingsDoc {
             && self.scroll_visible_columns.is_none()
             && self.scroll_column_width.is_none()
             && self.scroll_center_focused_column.is_none()
+            && self.scroll_animation.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -339,6 +343,10 @@ impl SettingsDoc {
         self.scroll_center_focused_column.unwrap_or_default()
     }
 
+    pub(crate) fn effective_scroll_animation(&self) -> bool {
+        self.scroll_animation.unwrap_or(true)
+    }
+
     pub(crate) fn effective_scroll_column_width(&self) -> f64 {
         self.scroll_column_width
             .0
@@ -409,6 +417,7 @@ pub(crate) struct EffectiveSettings {
     pub scroll_visible_columns: Option<i64>,
     pub scroll_column_width: f64,
     pub scroll_center_focused_column: &'static str,
+    pub scroll_animation: bool,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -545,6 +554,7 @@ impl ConfigDoc {
                 .settings
                 .effective_scroll_center_focused_column()
                 .as_str(),
+            scroll_animation: self.settings.effective_scroll_animation(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),

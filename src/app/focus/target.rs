@@ -357,7 +357,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Err("Target window could not be focused".into());
         }
         if let Some(slide) = &slide {
-            self.play_slide(slide);
+            self.play_slide(slide, &std::sync::atomic::AtomicBool::new(false));
         }
         self.scroll_after_focus(target, strip_before, outputs);
         if let Some(workspace) = self.workspaces.workspace_of(target) {

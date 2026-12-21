@@ -41,6 +41,9 @@ pub(super) trait WorkspaceBackend {
     fn slide(&mut self, _positions: &[(crate::PhysicalWindowId, (i32, i32))]) {}
     /// My Spaceman: end the slide once its last positions are written, or a short wait is up.
     fn slide_end(&mut self) {}
+    /// My Spaceman: where the Scroll strips now put windows past a free display edge; a
+    /// snapshot keeps a window found there though its center is off every display (MY-139).
+    fn strip_frames(&mut self, _frames: &macos::strip_overhang::StripFrames) {}
     fn snapshot(
         &mut self,
         cycle: u64,
@@ -326,6 +329,10 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         // The layout's frames follow; a position still in flight would land over them.
         self.slider.wait_idle(Duration::from_millis(250));
         self.slider.end_session();
+    }
+
+    fn strip_frames(&mut self, frames: &macos::strip_overhang::StripFrames) {
+        macos::strip_overhang::set_strip_frames(frames.clone());
     }
 
     fn snapshot(

@@ -71,6 +71,8 @@ struct AppSettings {
     scroll_column_width: u32,
     /// My Spaceman: `scroll_center_focused_column`.
     scroll_center_focused_column: CenterFocusedColumn,
+    /// My Spaceman: `scroll_animation`.
+    scroll_animation: bool,
     spacing: Spacing,
 }
 
@@ -94,6 +96,7 @@ impl Default for AppSettings {
             scroll_visible_columns: None,
             scroll_column_width: ScrollSettings::default().column_width,
             scroll_center_focused_column: CenterFocusedColumn::Never,
+            scroll_animation: true,
             spacing: Spacing::default(),
         }
     }
@@ -209,6 +212,9 @@ struct RawSettings {
     /// My Spaceman: `"never"`, `"always"` or `"on_overflow"`.
     #[serde(default)]
     scroll_center_focused_column: CenterFocusedColumn,
+    /// My Spaceman: whether a Scroll strip slides to its new places (MY-139).
+    #[serde(default = "default_scroll_animation")]
+    scroll_animation: bool,
     #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
@@ -242,6 +248,7 @@ impl Default for RawSettings {
             scroll_visible_columns: None,
             scroll_column_width: None,
             scroll_center_focused_column: CenterFocusedColumn::Never,
+            scroll_animation: true,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -316,6 +323,10 @@ const fn default_trackpad_swipe() -> bool {
 }
 
 const fn default_trackpad_swipe_suppress_scroll() -> bool {
+    true
+}
+
+const fn default_scroll_animation() -> bool {
     true
 }
 
@@ -495,6 +506,7 @@ impl Config {
                 scroll_visible_columns,
                 scroll_column_width,
                 scroll_center_focused_column: raw.settings.scroll_center_focused_column,
+                scroll_animation: raw.settings.scroll_animation,
                 spacing: raw.settings.spacing()?,
             },
             labs: raw.labs.into(),
@@ -566,6 +578,12 @@ impl Config {
         self.settings.scroll_center_focused_column
     }
 
+    /// My Spaceman: whether a Scroll strip slides to its new places (`scroll_animation`).
+    #[must_use]
+    pub const fn scroll_animation(&self) -> bool {
+        self.settings.scroll_animation
+    }
+
     /// My Spaceman: [`ScrollSettings`] as `config.toml` sets them, for a display no other
     /// display borders.
     #[must_use]
@@ -574,6 +592,7 @@ impl Config {
             columns: self.settings.scroll_visible_columns,
             column_width: self.settings.scroll_column_width,
             center: self.settings.scroll_center_focused_column,
+            animate: self.settings.scroll_animation,
             ..ScrollSettings::default()
         }
     }

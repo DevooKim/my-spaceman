@@ -6,11 +6,6 @@
 use super::super::{Axis, LayoutTree, Node, collect_slots, place};
 use crate::{Rect, SlotId, column_width::STRIP_UNIT};
 
-/// How far inside the display a column partly in view keeps its window's center. Nearly
-/// everything that reads a window's frame (observation, display attribution, recovery) takes the
-/// display holding its center as the window's own.
-const CENTER_MARGIN: i64 = 16;
-
 /// What the display shows of a strip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Viewport {
@@ -20,8 +15,6 @@ pub(crate) struct Viewport {
     pub offset: i32,
     /// Where a column partly in view may stay there.
     partial: Partial,
-    /// Each column's widest known window minimum, in canvas points; empty when none is known.
-    min_widths: Vec<i32>,
 }
 
 /// How far a [`Viewport`] scrolls to the focused column (My Spaceman, MY-137).
@@ -39,15 +32,13 @@ pub(crate) enum Centering {
     OnOverflow,
 }
 
-/// Where a column partly in view stays in place, half past the display's edge: never at an
-/// edge another display shares, and only while its window's center stays inside `inside`.
-/// Anywhere else it counts as out of view.
+/// Where a column partly in view stays in place, past the display's edge however little of it
+/// shows (MY-139): at a free edge, never at one another display shares, where its window would
+/// show on the neighbor. Past a shared edge it counts as out of view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Partial {
     pub free_left: bool,
     pub free_right: bool,
-    /// The display's usable rect.
-    pub inside: Rect,
 }
 
 impl Viewport {
@@ -62,7 +53,6 @@ impl Viewport {
         focus: Option<usize>,
         centering: Centering,
         partial: Partial,
-        min_widths: Vec<i32>,
     ) -> Self {
         let unit = i64::from(STRIP_UNIT);
         let total: i64 = widths.iter().map(|&width| i64::from(width)).sum();
@@ -100,7 +90,6 @@ impl Viewport {
             widths,
             offset: i32::try_from(offset).unwrap_or(0),
             partial,
-            min_widths,
         }
     }
 
@@ -121,32 +110,19 @@ impl Viewport {
                     width: i32::try_from(right - left).unwrap_or(i32::MAX),
                     ..canvas
                 };
-                (frame, self.shows(index, left, right, x, canvas))
+                (frame, self.shows(left, right, canvas))
             })
             .collect()
     }
 
-    /// Whether the column from `left` to `right` (from the canvas's left edge; at `x` on
-    /// screen) shows on the display.
-    fn shows(&self, index: usize, left: i64, right: i64, x: i64, canvas: Rect) -> bool {
+    /// Whether the column from `left` to `right` (from the canvas's left edge) shows on the
+    /// display: any part of it inside, and no part past a shared edge.
+    fn shows(&self, left: i64, right: i64, canvas: Rect) -> bool {
         let edge = i64::from(canvas.width);
-        if left >= 0 && right <= edge {
-            return true;
-        }
         if right <= 0 || left >= edge {
             return false;
         }
-        let free = if left < 0 {
-            self.partial.free_left
-        } else {
-            self.partial.free_right
-        };
-        // A window that refuses to shrink to its cell grows rightward from its left edge.
-        let width = (right - left).max(self.min_widths.get(index).copied().map_or(0, i64::from));
-        let center = x + width / 2;
-        let inside = self.partial.inside;
-        free && center >= i64::from(inside.x) + CENTER_MARGIN
-            && center < i64::from(inside.x) + i64::from(inside.width) - CENTER_MARGIN
+        (left >= 0 || self.partial.free_left) && (right <= edge || self.partial.free_right)
     }
 }
 

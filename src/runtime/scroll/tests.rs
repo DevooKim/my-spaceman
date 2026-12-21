@@ -171,12 +171,12 @@ fn mixed_widths_scroll_the_least_that_shows_the_focused_column_whole() {
         xs(&engine, &settings),
         [(1, 0, 600), (2, 0, 600), (3, 600, 600)]
     );
-    // Back left to the first: the strip moves back 400 points. The last column would show
-    // more than half past the right edge, so it waits behind the focused tile.
+    // Back left to the first: the strip moves back 400 points. The last column shows its
+    // first 200 points past the free right edge.
     engine.scroll_to(&window(1), &settings);
     assert_eq!(
         xs(&engine, &settings),
-        [(1, 0, 400), (2, 400, 600), (3, 0, 400)]
+        [(1, 0, 400), (2, 400, 600), (3, 1000, 600)]
     );
     let strip: Vec<i32> = engine
         .strip_placements(&settings)
@@ -229,14 +229,18 @@ fn a_column_partly_in_view_stays_past_a_free_edge_but_not_a_shared_one() {
 }
 
 #[test]
-fn a_column_partly_in_view_keeps_its_window_center_on_the_display() {
+fn a_column_reaching_the_display_stays_on_the_strip_however_little_shows() {
     let settings = settings();
-    let mut engine = engine(2, &settings);
-    // 2/3 and 2/3: the second would show 400 of its 800 points, its center on the edge.
+    let mut engine = engine(3, &settings);
+    // 2/3, 2/3, 1/2: the second shows 400 of its 800 points, its center on the edge; the third
+    // starts past the edge and waits behind the focused tile.
     change(&mut engine, 1, ColumnWidthChange::Next, &settings);
     change(&mut engine, 2, ColumnWidthChange::Next, &settings);
     engine.scroll_to(&window(1), &settings);
-    assert_eq!(xs(&engine, &settings), [(1, 0, 800), (2, 0, 800)]);
+    assert_eq!(
+        xs(&engine, &settings),
+        [(1, 0, 800), (2, 800, 800), (3, 0, 800)]
+    );
 }
 
 #[test]
@@ -464,10 +468,10 @@ fn a_partly_visible_column_follows_the_free_edge_rule_when_centered() {
     change(&mut engine, 1, ColumnWidthChange::Prev, &settings);
     change(&mut engine, 2, ColumnWidthChange::Next, &settings);
     engine.scroll_to(&window(1), &settings);
-    // Column 1 (400) centered at 400..800; column 2 (800) starts at 800, ending 1600: its center
-    // 1200 is on the display's edge, so it is not in view and waits behind the focused tile.
-    assert_eq!(xs(&engine, &settings), [(1, 400, 400), (2, 400, 400)]);
-    // Past a shared edge it would wait as well.
+    // Column 1 (400) centered at 400..800; column 2 (800) runs from 800 to 1600, half of it
+    // in view, and stays there past the free edge.
+    assert_eq!(xs(&engine, &settings), [(1, 400, 400), (2, 800, 800)]);
+    // Past a shared edge it waits behind the focused tile.
     let shared = settings.with_scroll(ScrollSettings {
         shared_right: true,
         center: CenterFocusedColumn::Always,

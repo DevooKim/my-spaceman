@@ -9,7 +9,7 @@ fn scroll() -> Config {
 }
 
 /// The 1280-point main display with another display to its right.
-fn beside_another() -> macos::DisplayOutputs {
+pub(super) fn beside_another() -> macos::DisplayOutputs {
     macos::DisplayOutputs::new(vec![
         macos::DisplayOutput {
             id: "main-id".into(),
@@ -71,12 +71,13 @@ fn columns_keep_their_own_widths_and_scroll_the_least_each_way() {
     let half = |x| rect(x, 0, 640, 800);
     assert_eq!(frames(&rt), [half(640), half(0), half(640)]);
 
-    // A third of the display for the last column, written at once. The strip never shows
-    // empty space past its end, so it moves back by the width the column gave up.
+    // A third of the display for the last column. The strip never shows empty space past its
+    // end, so it moves back by the width the column gave up, and the first column comes back
+    // into view past the free left edge, its center off the display.
     width(&mut rt, ColumnWidthChange::Prev).unwrap();
     assert_eq!(
         frames(&rt),
-        [rect(853, 0, 427, 800), half(213), rect(853, 0, 427, 800)]
+        [rect(-426, 0, 639, 800), half(213), rect(853, 0, 427, 800)]
     );
 
     // Left to the middle column, whole in view: nothing scrolls.
@@ -84,8 +85,8 @@ fn columns_keep_their_own_widths_and_scroll_the_least_each_way() {
     observe(&mut rt, &windows[1], &windows);
     assert_eq!(frames(&rt)[1..], [half(213), rect(853, 0, 427, 800)]);
 
-    // Left again: the strip moves back to its start; the last column, more than half past
-    // the right edge, waits behind the focused tile.
+    // Left again: the strip moves back to its start; the last column, wholly past the right
+    // edge, waits behind the focused tile.
     assert_eq!(focus(&mut rt, Direction::Left), windows[0]);
     observe(&mut rt, &windows[0], &windows);
     assert_eq!(frames(&rt), [half(0), half(640), half(0)]);
@@ -98,7 +99,7 @@ fn columns_keep_their_own_widths_and_scroll_the_least_each_way() {
     observe(&mut rt, &windows[2], &windows);
     assert_eq!(
         frames(&rt),
-        [rect(853, 0, 427, 800), half(213), rect(853, 0, 427, 800)]
+        [rect(-426, 0, 639, 800), half(213), rect(853, 0, 427, 800)]
     );
 }
 
@@ -250,8 +251,8 @@ fn a_focus_command_slides_a_strip_of_mixed_widths() {
     assert_eq!(last(&windows[0]), Some((0, 0)));
     assert_eq!(last(&windows[1]), Some((426, 0)));
     assert_eq!(last(&windows[2]), Some((1066, 0)));
-    // The last column, now more than half past the edge, waits behind the focused tile.
+    // The last column, now mostly past the free right edge, stays at its place.
     assert_eq!(rt.backend.frames[&windows[0]], rect(0, 0, 426, 800));
     assert_eq!(rt.backend.frames[&windows[1]], rect(426, 0, 640, 800));
-    assert_eq!(rt.backend.frames[&windows[2]], rect(0, 0, 426, 800));
+    assert_eq!(rt.backend.frames[&windows[2]], rect(1066, 0, 640, 800));
 }

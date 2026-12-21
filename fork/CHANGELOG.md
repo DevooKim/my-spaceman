@@ -1,5 +1,21 @@
 # My Spaceman changelog
 
+## 0.10.0 (upstream 0.3.11)
+
+- Scroll layout: every column that reaches the display stays at its place on the strip, past a free
+  display edge however little of it shows, as in niri; the right edge no longer shows bare desktop
+  (MY-139). Past an edge another display shares it still waits behind the focused window. Such a
+  window stays a tile of its workspace, parks with a recovery frame wholly on its display, and is
+  moved wholly on screen before a pause, quit or restart. Clicking it scrolls it into view.
+- A Scroll column is at least as wide as its window's known minimum width, so a window that
+  refuses to be as narrow as its column no longer hangs past the display's edge with desktop
+  showing on the other side; the columns after it start where it ends. The minimum is learned and
+  the strip laid out again in the same command.
+- Every change of a Scroll strip slides: width changes, `resize` on a column, the `column`
+  commands, moves, stacking, and scrolls from a click, `Command+Tab` or a window opening or
+  closing. A growing window takes its size before the slide, a shrinking one after.
+  `scroll_animation = false` (Settings › Layout › `Animate scrolling`) writes changes at once.
+
 ## 0.9.0 (upstream 0.3.11)
 
 - Scroll layout: `column` commands (MY-137). `column focus first|last` (`⌥Home` / `⌥End`),
