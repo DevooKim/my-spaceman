@@ -264,7 +264,10 @@ pub const BUILT_IN_ACTION_DEFAULTS: &[(&str, bool, Key)] = &[
     ("resize shrink", false, Key::Character('-')),
     ("resize grow", false, Key::Character('=')),
     ("float", true, Key::Code(0x31)),
-    ("fullscreen", true, Key::Character('f')),
+    // My Spaceman: `⌥⇧F` went from `fullscreen` to `column-width full` (MY-136).
+    ("column-width full", true, Key::Character('f')),
+    ("column-width next", false, Key::Character('.')),
+    ("column-width prev", false, Key::Character(',')),
 ];
 
 /// Returns the built-in `(shift, Key)` default for `command`, if any.
@@ -370,9 +373,11 @@ pub enum Command {
     ResizeTo(Axis, i32),
     Balance,
     Retile,
+    /// My Spaceman: change the focused Scroll column's width.
+    ColumnWidth(crate::column_width::ColumnWidthChange),
 }
 
-pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|retile|none";
+pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|retile|none";
 
 /// `[shortcuts]` as written.
 #[derive(Deserialize)]
@@ -607,6 +612,9 @@ pub fn parse_command(source: &str) -> Result<Option<Command>, String> {
         }
         ["balance"] => Command::Balance,
         ["retile"] => Command::Retile,
+        ["column-width", change] => {
+            Command::ColumnWidth(crate::column_width::ColumnWidthChange::parse(change)?)
+        }
         _ => {
             return Err(format!(
                 "unknown command {trimmed:?}; expected {COMMAND_USAGE}"
@@ -684,6 +692,10 @@ impl Command {
             }
             Self::Balance => "balance layout".into(),
             Self::Retile => "retile".into(),
+            Self::ColumnWidth(change) => match change.as_str() {
+                Some(change) => format!("column width {change}"),
+                None => "column width".into(),
+            },
         }
     }
 }

@@ -13,8 +13,8 @@ use spaceman::{
 use super::{
     Outcome,
     document::{
-        ConfigDoc, EffectiveSettings, LabsDoc, RuleView, SettingsDoc, ShortcutsDoc, WorkspaceDoc,
-        resolve_config_path, to_json_pretty,
+        ConfigDoc, EffectiveSettings, LabsDoc, RuleView, ScrollColumnWidth, SettingsDoc,
+        ShortcutsDoc, WorkspaceDoc, resolve_config_path, to_json_pretty,
     },
     help,
     workspaces::split_json_flag,
@@ -79,6 +79,7 @@ enum SettingKey {
     FloatMaxSize,
     FloatClampToTile,
     ScrollVisibleColumns,
+    ScrollColumnWidth,
     Outer,
     Spacing(SpacingKey),
 }
@@ -104,6 +105,7 @@ impl SettingKey {
             "float_max_size" => Ok(Self::FloatMaxSize),
             "float_clamp_to_tile" => Ok(Self::FloatClampToTile),
             "scroll_visible_columns" => Ok(Self::ScrollVisibleColumns),
+            "scroll_column_width" => Ok(Self::ScrollColumnWidth),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -112,7 +114,8 @@ impl SettingKey {
                      trackpad_swipe_fingers, trackpad_swipe_threshold, \
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
                      per_display_workspaces, float_new_windows, float_size_percent, float_max_size, \
-                     float_clamp_to_tile, scroll_visible_columns, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
+                     float_clamp_to_tile, scroll_visible_columns, scroll_column_width, gaps.inner, gaps.outer, \
+                     gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
             }),
@@ -139,6 +142,7 @@ impl SettingKey {
             Self::FloatMaxSize => "float_max_size",
             Self::FloatClampToTile => "float_clamp_to_tile",
             Self::ScrollVisibleColumns => "scroll_visible_columns",
+            Self::ScrollColumnWidth => "scroll_column_width",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -222,8 +226,12 @@ impl SettingKey {
                 let on = settings.effective_float_clamp_to_tile();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
-            Self::ScrollVisibleColumns => {
-                let value = settings.effective_scroll_visible_columns();
+            Self::ScrollVisibleColumns => match settings.effective_scroll_visible_columns() {
+                Some(value) => (value.to_string(), serde_json::Value::from(value)),
+                None => ("off".to_owned(), serde_json::Value::Null),
+            },
+            Self::ScrollColumnWidth => {
+                let value = settings.effective_scroll_column_width();
                 (value.to_string(), serde_json::Value::from(value))
             }
             Self::Outer => {
@@ -258,6 +266,7 @@ impl SettingKey {
             Self::FloatMaxSize => settings.float_max_size.is_some(),
             Self::FloatClampToTile => settings.float_clamp_to_tile.is_some(),
             Self::ScrollVisibleColumns => settings.scroll_visible_columns.is_some(),
+            Self::ScrollColumnWidth => settings.scroll_column_width.0.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -284,6 +293,7 @@ impl SettingKey {
             Self::FloatMaxSize => settings.float_max_size = None,
             Self::FloatClampToTile => settings.float_clamp_to_tile = None,
             Self::ScrollVisibleColumns => settings.scroll_visible_columns = None,
+            Self::ScrollColumnWidth => settings.scroll_column_width = ScrollColumnWidth(None),
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -449,7 +459,9 @@ enum SettingValue {
     FloatSizePercent([i64; 2]),
     FloatMaxSize([i64; 2]),
     FloatClampToTile(bool),
-    ScrollVisibleColumns(i64),
+    /// My Spaceman: `None` is `off`, which removes the key.
+    ScrollVisibleColumns(Option<i64>),
+    ScrollColumnWidth(f64),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -539,6 +551,9 @@ impl SettingValue {
             SettingKey::FloatClampToTile => {
                 parse_switch(Key::Setting(key), raw_value).map(Self::FloatClampToTile)
             }
+            SettingKey::ScrollVisibleColumns if raw_value == "off" => {
+                Ok(Self::ScrollVisibleColumns(None))
+            }
             SettingKey::ScrollVisibleColumns => {
                 let parsed: i64 = raw_value.parse().map_err(|_| {
                     format!(
@@ -546,7 +561,16 @@ impl SettingValue {
                     )
                 })?;
                 spaceman::config::check_scroll_visible_columns(parsed)?;
-                Ok(Self::ScrollVisibleColumns(parsed))
+                Ok(Self::ScrollVisibleColumns(Some(parsed)))
+            }
+            SettingKey::ScrollColumnWidth => {
+                let parsed: f64 = raw_value.parse().map_err(|_| {
+                    format!(
+                        "invalid value for scroll_column_width: expected a number, got {raw_value:?}"
+                    )
+                })?;
+                spaceman::config::check_scroll_column_width(parsed)?;
+                Ok(Self::ScrollColumnWidth(parsed))
             }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
@@ -698,9 +722,22 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 )
             }
             SettingValue::ScrollVisibleColumns(parsed) => {
-                doc.settings.scroll_visible_columns = Some(parsed);
+                doc.settings.scroll_visible_columns = parsed;
+                match parsed {
+                    Some(parsed) => (
+                        format!("set scroll_visible_columns = {parsed}"),
+                        serde_json::Value::from(parsed),
+                    ),
+                    None => (
+                        "set scroll_visible_columns = off".to_owned(),
+                        serde_json::Value::Null,
+                    ),
+                }
+            }
+            SettingValue::ScrollColumnWidth(parsed) => {
+                doc.settings.scroll_column_width = ScrollColumnWidth(Some(parsed));
                 (
-                    format!("set scroll_visible_columns = {parsed}"),
+                    format!("set scroll_column_width = {parsed}"),
                     serde_json::Value::from(parsed),
                 )
             }

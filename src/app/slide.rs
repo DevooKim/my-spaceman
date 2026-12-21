@@ -78,7 +78,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let engine = self.workspaces.engine_mut(workspace);
         let before = engine.strip_placements(&settings)?;
         let shown_before = engine.tiles_in_view(&settings)?;
-        engine.scroll_to(target, settings.scroll_columns);
+        engine.scroll_to(target, &settings);
         let after = engine.strip_placements(&settings)?;
         let shown_after = engine.tiles_in_view(&settings)?;
         if before == after {

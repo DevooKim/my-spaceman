@@ -19,6 +19,12 @@ fn try_it_ui() -> Ui {
     ui
 }
 
+/// Gives `fullscreen` back the chord ⌥⇧F, which has no built-in default.
+fn bind_fullscreen(ui: &mut Ui) {
+    ui.edit(|doc| doc.set_shortcut("fullscreen", None, Some(chord("alt+shift+f"))));
+    assert_eq!(ui.error, None);
+}
+
 fn set_base_modifier(ui: &mut Ui, modifier: Modifiers) {
     ui.edit(|doc| doc.set_shortcut_modifier(modifier));
     assert_eq!(ui.error, None);
@@ -252,15 +258,22 @@ fn the_default_chords_are_heard_by_key_code() {
             Some(chord("alt+2")),
             Some(chord("alt+1")),
             Some(chord("alt+shift+space")),
-            Some(chord("alt+shift+f")),
+            None,
         ]
     );
+    // Fullscreen has no default chord, so the tour skips its three lessons.
+    let mut demo = Demo::default();
+    for mv in [Move::There, Move::Back, Move::Float, Move::Float] {
+        demo.press(mv);
+    }
+    assert!(demo.skip_unbound(&chords));
+    assert!(demo.complete());
     let presses = presses(&chords, us);
-    assert!(presses.iter().all(|press| hearable(*press)));
+    assert!(presses[..3].iter().all(|press| hearable(*press)));
     assert_eq!(heard(&presses, 19, OPTION), Some(Move::There));
     assert_eq!(heard(&presses, 18, OPTION), Some(Move::Back));
     assert_eq!(heard(&presses, 49, OPTION | SHIFT), Some(Move::Float));
-    assert_eq!(heard(&presses, 3, OPTION | SHIFT), Some(Move::Fullscreen));
+    assert_eq!(heard(&presses, 3, OPTION | SHIFT), None);
     // Option-Shift-2 moves a window; Option-Space, Option-F and Option-3 are not moves.
     assert_eq!(heard(&presses, 19, OPTION | SHIFT), None);
     assert_eq!(heard(&presses, 49, OPTION), None);
@@ -289,14 +302,10 @@ fn a_custom_base_modifier_moves_every_chord_and_the_window_hears_what_the_tap_ca
             Some(chord("ctrl+2")),
             Some(chord("ctrl+1")),
             Some(chord("ctrl+shift+space")),
-            Some(chord("ctrl+shift+f")),
+            None,
         ]
     );
     assert_eq!(asked(&chords, chord("ctrl+2")), Some(Move::There));
-    assert_eq!(
-        asked(&chords, chord("ctrl+shift+f")),
-        Some(Move::Fullscreen)
-    );
     assert_eq!(
         asked(&chords, chord("alt+2")),
         None,
@@ -346,10 +355,6 @@ fn a_custom_base_modifier_moves_every_chord_and_the_window_hears_what_the_tap_ca
     );
     let presses = super::presses(&super::chords(&ui), us);
     assert_eq!(heard(&presses, 19, CONTROL | OPTION), Some(Move::There));
-    assert_eq!(
-        heard(&presses, 3, CONTROL | OPTION | SHIFT),
-        Some(Move::Fullscreen)
-    );
     assert_eq!(heard(&presses, 19, OPTION), None);
 }
 
@@ -366,7 +371,7 @@ fn the_modifier_picker_saves_the_base_modifier_and_the_prompt_asks_for_the_new_c
             Some(chord("ctrl+alt+2")),
             Some(chord("ctrl+alt+1")),
             Some(chord("ctrl+alt+shift+space")),
-            Some(chord("ctrl+alt+shift+f")),
+            None,
         ]
     );
     // The lessons learned so far stay learned.
@@ -604,6 +609,7 @@ fn unbound_chords_skip_uncompletable_lessons_instead_of_dead_ending() {
 
     // Through the live Ui path: unbinding float skips lessons 2 & 3 on press and never stalls.
     let mut ui = try_it_ui();
+    bind_fullscreen(&mut ui);
     ui.edit(|doc| doc.set_shortcut("float", Some(chord("alt+shift+space")), None));
     assert_eq!(chords(&ui)[Move::Float.index()], None);
     assert_eq!(onboarding::press(&mut ui, Move::There, 0.0), Some(LEARNED));
