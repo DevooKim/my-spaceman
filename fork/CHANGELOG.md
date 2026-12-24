@@ -1,5 +1,12 @@
 # My Spaceman changelog
 
+## 0.11.2 (upstream 0.3.11)
+
+- 0.11.1 found the apps with a window on screen by process ID alone, a lookup that can miss a
+  running app for a moment; the app would then count as exited and its windows could lose their
+  places in the layout (MY-143). A missed app is looked for in macOS's list of running apps, as
+  before 0.11.1.
+
 ## 0.11.1 (upstream 0.3.11)
 
 - Less CPU while nothing changes (MY-143). The Focus border's panel gained a display-check timer

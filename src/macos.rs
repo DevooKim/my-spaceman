@@ -26,9 +26,12 @@ mod tabs;
 mod tests;
 mod window_attributes;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::LazyCell,
+    collections::{HashMap, HashSet},
+};
 
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::CFArray;
@@ -186,6 +189,33 @@ pub fn snapshot_in_output(
     snapshot_in_output_while(cycle, output, || true)
 }
 
+/// My Spaceman (MY-143): the applications of the processes in `onscreen`, in launch order as
+/// `NSWorkspace.runningApplications` lists them. Finding them there asks LaunchServices for the
+/// process ID of every application again each time: 15 ms with 170 running. So that list is read
+/// only for a process `by_pid` misses, which can be a live one (#735), and an application left
+/// out of a snapshot counts as exited.
+fn onscreen_applications<W>(
+    onscreen: &HashMap<i32, W>,
+    by_pid: impl Fn(i32) -> Option<Retained<NSRunningApplication>>,
+) -> Vec<(i32, Retained<NSRunningApplication>, &W)> {
+    let listed = LazyCell::new(|| {
+        let running = NSWorkspace::sharedWorkspace().runningApplications();
+        (0..running.count())
+            .map(|index| running.objectAtIndex(index))
+            .map(|application| (application.processIdentifier(), application))
+            .collect::<HashMap<_, _>>()
+    });
+    let mut applications: Vec<_> = onscreen
+        .iter()
+        .filter(|(pid, _)| **pid > 0)
+        .filter_map(|(pid, windows)| {
+            let application = by_pid(*pid).or_else(|| listed.get(pid).cloned())?;
+            Some((*pid, application, windows))
+        })
+        .collect();
+    applications
+}
+
 fn snapshot_in_output_while(
     cycle: u64,
     output: Rect,
@@ -198,21 +228,11 @@ fn snapshot_in_output_while(
         let onscreen = onscreen_windows().ok_or(SnapshotError::WindowListUnavailable)?;
 
         let screen_locked = is_screen_locked();
-        // My Spaceman (MY-143): the processes with a window on screen, in launch order as
-        // `NSWorkspace.runningApplications` lists them. Finding them there asks LaunchServices
-        // for the process ID of every application again each time: 15 ms with 170 running.
-        let mut running: Vec<_> = onscreen
-            .iter()
-            .filter(|(pid, _)| **pid > 0)
-            .filter_map(|(pid, windows)| {
-                let application =
-                    NSRunningApplication::runningApplicationWithProcessIdentifier(*pid)?;
-                Some((launch_time(&application, *pid), *pid, application, windows))
-            })
-            .collect();
-        running.sort_unstable_by_key(|(launched_at, pid, ..)| (*launched_at, *pid));
         let mut applications = Vec::new();
-        for (_, pid, application, windows) in running {
+        for (pid, application, windows) in onscreen_applications(
+            &onscreen,
+            NSRunningApplication::runningApplicationWithProcessIdentifier,
+        ) {
             if !keep_going() {
                 return Err(SnapshotError::Cancelled);
             }

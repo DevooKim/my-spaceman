@@ -1,4 +1,9 @@
-use std::thread;
+use std::{
+    collections::{HashMap, HashSet},
+    thread,
+};
+
+use objc2_app_kit::NSWorkspace;
 
 use crate::{AppInstanceId, DisplaySelector, PhysicalWindowId, Rect};
 
@@ -15,8 +20,25 @@ use super::{
         is_file_panel_identifier, is_ignored, needs_zoom_button,
     },
     events::running_application_instances,
-    frontmost_application, is_process_incarnation_running, process_start_time, same_launch,
+    frontmost_application, is_process_incarnation_running, onscreen_applications,
+    process_start_time, same_launch,
 };
+
+/// MY-143: the lookup by process ID can miss a live application (#735), and one left out of a
+/// snapshot loses its tiles.
+#[test]
+fn an_application_the_lookup_by_process_id_misses_is_still_found() {
+    let running = NSWorkspace::sharedWorkspace().runningApplications();
+    let onscreen: HashMap<i32, ()> = (0..running.count())
+        .map(|index| (running.objectAtIndex(index).processIdentifier(), ()))
+        .filter(|(pid, ())| *pid > 0)
+        .collect();
+    let found: HashSet<i32> = onscreen_applications(&onscreen, |_| None)
+        .into_iter()
+        .map(|(pid, ..)| pid)
+        .collect();
+    assert_eq!(found, onscreen.into_keys().collect());
+}
 
 /// Title bars measured on macOS 27.2 with `AXFullScreenButton`, `AXZoomButton`
 /// and `AXCloseButton`.
