@@ -6,6 +6,8 @@ set -eu
 #   --wait-idle  hold the restart until the keyboard and mouse have been idle for SECS seconds
 #                and the screen is unlocked with displays awake, because restarting restores
 #                and re-tiles every window
+# My Spaceman: a bundle built here is deleted once installed, so Spotlight finds one app; one passed
+# with --bundle is kept.
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 source_bundle=
 wait_idle=
@@ -53,8 +55,12 @@ paths_overlap() {
   return 1
 }
 
-# build-app.sh prints the built bundle path on its last line.
-[ -n "$source_bundle" ] || source_bundle=$("$root/scripts/build-app.sh" | tail -n 1)
+built_bundle=
+if [ -z "$source_bundle" ]; then
+  # build-app.sh prints the built bundle path on its last line.
+  built_bundle=$("$root/scripts/build-app.sh" | tail -n 1)
+  source_bundle=$built_bundle
+fi
 [ -d "$source_bundle/Contents" ] || { echo "no Spaceman.app at $source_bundle" >&2; exit 1; }
 install_root="/Applications"
 installed_bundle="$install_root/My Spaceman.app"
@@ -66,7 +72,9 @@ open_installed() {
   opened=false
   open_error=
   for _ in $(seq 1 10); do
-    if open_error=$(open "$installed_bundle" 2>&1 >/dev/null); then
+    # My Spaceman: `open` hands its environment to the app, and a terminal or agent session that
+    # knows its processes by a variable there could close the app along with itself.
+    if open_error=$(env -i open "$installed_bundle" 2>&1 >/dev/null); then
       opened=true
       break
     fi
@@ -273,5 +281,6 @@ mkdir -p "$cli_root"
 rm -f "$cli_root/pane"
 ln -sf "$installed_bundle/Contents/MacOS/spaceman" "$cli_root/spaceman"
 open_installed
+[ -z "$built_bundle" ] || rm -rf "$built_bundle"
 
 printf '%s\n' "$installed_bundle"
