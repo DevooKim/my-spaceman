@@ -30,7 +30,9 @@ const GEMINI: &str = "com.google.GeminiMacOS";
 const LOAN: Duration = Duration::from_millis(150);
 
 /// Where the user left the pointer, while it is lent.
-static LENT_FROM: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+type LentFrom = Mutex<Option<(i32, i32)>>;
+
+static LENT_FROM: LentFrom = Mutex::new(None);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -53,6 +55,7 @@ pub(in crate::macos) fn lent_from() -> Option<(i32, i32)> {
 pub(super) fn with_pointer_lent(id: &PhysicalWindowId, focus: impl FnOnce() -> bool) -> bool {
     match loan(id) {
         Some((from, to)) => lend(
+            &LENT_FROM,
             from,
             to,
             focus,
@@ -88,6 +91,7 @@ fn loan(id: &PhysicalWindowId) -> Option<((i32, i32), (i32, i32))> {
 }
 
 fn lend(
+    lent_from: &LentFrom,
     from: (i32, i32),
     to: (i32, i32),
     focus: impl FnOnce() -> bool,
@@ -95,7 +99,7 @@ fn lend(
     wait: impl FnOnce(),
     pointer: impl FnOnce() -> Option<(i32, i32)>,
 ) -> bool {
-    let set = |point| *LENT_FROM.lock().unwrap_or_else(PoisonError::into_inner) = point;
+    let set = |point| *lent_from.lock().unwrap_or_else(PoisonError::into_inner) = point;
     set(Some(from));
     let lent = warp(to);
     let focused = focus();
@@ -141,20 +145,22 @@ mod tests {
 
     #[test]
     fn a_lent_pointer_goes_back_with_the_movement_made_meanwhile() {
-        let calls = RefCell::new(Vec::new());
+        let (lent_from, calls) = (LentFrom::default(), RefCell::new(Vec::new()));
         let call = |name: &str, point| calls.borrow_mut().push((name.to_owned(), point));
+        let seen = || *lent_from.lock().unwrap();
         let focused = lend(
+            &lent_from,
             FROM,
             TO,
             || {
-                call("focus", lent_from());
+                call("focus", seen());
                 true
             },
             |point| {
                 call("warp", Some(point));
                 true
             },
-            || call("wait", lent_from()),
+            || call("wait", seen()),
             || Some((TO.0 - 30, TO.1 + 4)),
         );
         assert!(focused);
@@ -167,26 +173,27 @@ mod tests {
                 ("warp".into(), Some((FROM.0 - 30, FROM.1 + 4))),
             ]
         );
-        assert_eq!(lent_from(), None);
+        assert_eq!(seen(), None);
     }
 
     #[test]
     fn a_pointer_that_could_not_be_lent_is_left_alone() {
-        let warps = RefCell::new(Vec::new());
+        let (lent_from, warps) = (LentFrom::default(), RefCell::new(Vec::new()));
         // A held mouse button refuses the warp.
         let refuse = |point| {
             warps.borrow_mut().push(point);
             false
         };
         assert!(lend(
+            &lent_from,
             FROM,
             TO,
             || true,
             refuse,
             || panic!("waited"),
-            || { panic!("moved it back") }
+            || panic!("moved it back"),
         ));
         assert_eq!(*warps.borrow(), [TO]);
-        assert_eq!(lent_from(), None);
+        assert_eq!(*lent_from.lock().unwrap(), None);
     }
 }
