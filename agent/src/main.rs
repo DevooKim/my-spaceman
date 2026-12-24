@@ -106,7 +106,8 @@ pub struct Ui {
     pub(crate) default_floats: Vec<String>,
     pub(crate) default_floats_at: Option<f64>,
     /// What Settings › Rules' title filter sheet has typed in it. It starts empty or with the
-    /// rule's own filter from config.toml, never with a window's title.
+    /// rule's own filter from config.toml, never with a window's title; My Spaceman: picking one
+    /// of the sheet's open windows puts that title here.
     pub(crate) title_filter: rune::TextEdit,
     /// Every connected display, as Settings › Workspaces offers them.
     pub(crate) displays: Vec<panes::workspaces::ConnectedDisplay>,
@@ -130,6 +131,8 @@ pub struct Ui {
     pub(crate) shortcut_saved_at: Option<f64>,
     /// Scenes render fixed data and ignore the live agent and file.
     pub(crate) fixture: bool,
+    /// My Spaceman (MY-141): wakes `poll` when the title filter sheet's open-window titles land.
+    pub(crate) waker: Option<Waker>,
 }
 
 impl Ui {
@@ -175,6 +178,7 @@ impl Ui {
             shortcut_capture: panes::shortcuts::Capture::Idle,
             shortcut_saved_at: None,
             fixture: false,
+            waker: None,
         }
     }
 
@@ -510,6 +514,10 @@ impl Ui {
 }
 
 fn setup(ui: &mut Ui, waker: Waker) {
+    // My Spaceman (MY-141)
+    if !ui.fixture {
+        ui.waker = Some(waker.clone());
+    }
     if !ui.fixture
         && let Some(bridge) = &ui.bridge
     {
@@ -525,6 +533,8 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     changed |= panes::shortcuts::recorder::poll(ui, clock, tx);
     changed |= panes::workspaces::poll_displays(ui, clock);
     changed |= map::poll_default_floats(ui, clock);
+    // My Spaceman (MY-141)
+    changed |= map::poll_open_titles(ui);
     changed |= ui.activity.poll(
         ui.pane == Pane::Activity
             && ui.tour.is_none()

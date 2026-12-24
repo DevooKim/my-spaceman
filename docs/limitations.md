@@ -47,8 +47,8 @@ Spaceman is an experimental public preview rather than a broadly qualified relea
   attributes background holds to `loginwindow` or the frontmost app; locking and unlocking the
   screen clears stuck holds). Modifiers containing `ctrl` or `cmd` continue working
   ([Configuration › Shortcuts](configuration.md#shortcuts)).
-- Settings covers `General`, `Layout`, `Rules` (every-window rules, `title_contains` filters, and
-  built-in float overrides), `Workspaces`, `Shortcuts`, `Activity`, and `Labs`. Exact `title` rules,
+- Settings covers `General`, `Layout`, `Rules` (every-window rules, `title_contains` and exact
+  `title` filters, and built-in float overrides), `Workspaces`, `Shortcuts`, `Activity`, and `Labs`.
   `ignore` rules, `tile` rules for non-default-floating apps, `settings.workspace_order`,
   `settings.trackpad_swipe_suppress_scroll`, and `[shortcuts] option_click_keep_visible` are edited
   in `config.toml`.

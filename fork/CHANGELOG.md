@@ -1,5 +1,14 @@
 # My Spaceman changelog
 
+## 0.11.0 (upstream 0.3.11)
+
+- Settings › Rules: the title filter sheet chooses `Contains` (writes `title_contains`) or `Exact`
+  (writes `title`; saving removes the other key), and a rule with an exact `title` now opens in it
+  from its menu, renamed `Title filter…` (MY-141). The sheet also lists the titles of the app's open
+  windows (up to 12), read through Accessibility each time it opens; picking one fills the field.
+  Those titles stay in memory while the sheet is open and are never logged or saved; only the
+  text left in the field is saved, as the rule.
+
 ## 0.10.0 (upstream 0.3.11)
 
 - Scroll layout: every column that reaches the display stays at its place on the strip, past a free

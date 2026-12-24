@@ -55,6 +55,12 @@ more windows) and are excluded from `workspace-state.json`, `parked-windows.json
 `agent.log`, `spaceman ctl debug`, `spaceman doctor`, `spaceman hud`, snapshots, fixtures, the
 Workspace HUD, Window Overlay, and the `⌘Tab` switcher.
 
+My Spaceman: the one exception is Settings › Rules' title filter sheet, which lists the titles of
+its app's open windows so you can pick one. They are read through Accessibility once each time
+the sheet opens, for that one app, off the main thread, kept only in memory while the sheet is
+open, and never logged, sent over `control.sock`, or written to disk; only the text you leave in
+the field is saved, as the rule in `config.toml`.
+
 Local files live under mode-`0700` `~/Library/Application Support/Spaceman/` (JSON state files use
 atomic replacement; review before sharing):
 

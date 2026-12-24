@@ -141,10 +141,14 @@ eligible windows tile.
   `Pause` restores them.
 
 In Settings › Rules, drag app icons between workspace cards and `Floating`, click `+` / `Add app`
-(adding a second rule for an app opens `Title contains…` without pre-filling live window titles and
-inserts it ahead of the app-wide rule), or right-click a rule to edit `Title contains…`, switch to
-`Float` or `Pin on all workspaces`, or remove it. `Floating by default` lists running built-in
-utility floats so you can override them with `Tile` or `Pin on all workspaces`.
+(adding a second rule for an app opens its title filter sheet and inserts the rule ahead of the
+app-wide rule), or right-click a rule to edit `Title filter…`, switch to `Float` or `Pin on all
+workspaces`, or remove it. My Spaceman: the sheet's field starts empty or with the rule's filter;
+`Match` chooses `Contains` (writes `title_contains`) or `Exact` (writes `title`, removing the other
+key), and an empty field means every window. `Open windows` lists the titles of that app's open
+windows (up to 12, read when the sheet opens); picking one fills the field. `Floating by default`
+lists running built-in utility floats so you can override them with `Tile` or `Pin on all
+workspaces`.
 
 Title matching runs live in memory; only your filter string is saved in `config.toml` (see
 [Security and Privacy](security-and-privacy.md)). Windows not matched by `route` or `ignore` may

@@ -118,6 +118,7 @@ use cached_doc::CachedDoc;
 
 // My Spaceman
 pub use float_sizes::{FloatSide, FloatSize, FloatSizeEntry, size_label};
+pub use fork_title_match::{TitleFilter, TitleMatch};
 pub use workspace_settings::{Cap, WorkspaceOverride};
 
 #[derive(Clone)]
@@ -517,6 +518,8 @@ mod comments;
 mod filters;
 // My Spaceman
 mod float_sizes;
+// My Spaceman (MY-141)
+mod fork_title_match;
 // My Spaceman
 mod scroll;
 mod settings;

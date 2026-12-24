@@ -310,7 +310,13 @@ fn patch(doc: &Doc, bundle_id: &str) -> spaceman::config::DispositionPatch {
 #[test]
 fn the_add_menu_lists_apps_that_already_have_rules() {
     let mut ui = rules_ui();
-    ui.edit(|doc| doc.add_rule(SAFARI, Some("Work"), Place::Workspace(WorkspaceId::ONE)));
+    ui.edit(|doc| {
+        doc.add_rule(
+            SAFARI,
+            Some((TitleMatch::Contains, "Work")),
+            Place::Workspace(WorkspaceId::ONE),
+        )
+    });
 
     // Slack and Notes have every-window rules in the fixture, and Safari now has a
     // title_contains rule. All three used to be filtered out of every other workspace's menu.
@@ -403,9 +409,35 @@ fn a_second_rule_for_an_app_takes_a_title_filter_that_starts_blank() {
     ui.title_filter = rune::TextEdit::new("Docs");
     ui.commit_filter();
     assert!(ui.sheet.is_none());
-    let docs = ui.doc.rule_matching(SAFARI, Some("docs"), None).unwrap();
+    let docs = ui
+        .doc
+        .rule_matching(SAFARI, Some((TitleMatch::Contains, "docs")), None)
+        .unwrap();
     assert_eq!(docs.place, two);
-    assert!(ui.doc.rule_matching(SAFARI, Some("Claude"), None).is_none());
+    assert!(
+        ui.doc
+            .rule_matching(SAFARI, Some((TitleMatch::Contains, "Claude")), None)
+            .is_none()
+    );
+
+    // My Spaceman: Exact writes `title` in place of `title_contains`, and reopens as Exact.
+    ui.edit_filter(&docs);
+    ui.set_title_match(TitleMatch::Exact);
+    ui.commit_filter();
+    let docs = ui
+        .doc
+        .rule_matching(SAFARI, Some((TitleMatch::Exact, "Docs")), None)
+        .unwrap();
+    assert_eq!((docs.title_contains.as_deref(), docs.place), (None, two));
+    ui.edit_filter(&docs);
+    let Some(Sheet::Filter(draft)) = &ui.sheet else {
+        panic!("an exact rule opens the sheet");
+    };
+    assert_eq!(
+        (draft.kind, ui.title_filter.text.as_str()),
+        (TitleMatch::Exact, "Docs")
+    );
+    ui.close_sheet();
 
     // Clearing it would collide with the every-window rule: the sheet stays, the file too.
     ui.edit_filter(&docs);
