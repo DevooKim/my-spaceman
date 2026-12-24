@@ -1,5 +1,12 @@
 # My Spaceman changelog
 
+## 0.12.1 (upstream 0.3.11)
+
+- Focusing Gemini no longer throws its window to another display and back (MY-144). Gemini centers
+  its window on the display the pointer is on each time it becomes active. When Spaceman focuses it
+  from another display, the pointer now waits at the edge of Gemini's display while it activates,
+  then goes back to where it was.
+
 ## 0.12.0 (upstream 0.3.11)
 
 - Settings: a `Release notes` link in the sidebar's foot opens a sheet of every version's notes,

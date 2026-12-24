@@ -27,6 +27,7 @@ use super::{
 };
 
 mod focus;
+mod fork_pointer_loan;
 mod frame;
 
 /// Whether `id` is a live, visible-alpha, non-minimized, non-fullscreen, movable,
@@ -96,6 +97,7 @@ mod managed;
 mod single_window;
 
 pub use focus::{focus_window, raise_window};
+pub(super) use fork_pointer_loan::lent_from;
 use frame::apply_element;
 pub use managed::apply_managed;
 #[cfg(test)]

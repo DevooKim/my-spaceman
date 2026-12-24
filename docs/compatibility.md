@@ -78,6 +78,12 @@ still pinned if you pinned it. Your own choices still win: a `float` or `tile` r
 every window, `float_new_windows`, and Toggle Float, Pin or a move on the waiting window apply at
 once.
 
+My Spaceman: Gemini (`com.google.GeminiMacOS`) centers its window on the pointer's display each time
+it becomes active. When Spaceman focuses it while the pointer is on another display, the pointer
+waits at the right edge of Gemini's display until Gemini is active, then goes back to where it was,
+and the window stays on its tile. Activated any other way with the pointer elsewhere (from the Dock
+of another display, or Spotlight), the window still moves there until its tile takes it back.
+
 ## Native Tabs and Multiple Displays
 
 Native tabs in Safari, Finder, Terminal, Chrome, and other apps preserve their tile slot, order, and
