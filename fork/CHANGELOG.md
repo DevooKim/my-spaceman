@@ -1,5 +1,11 @@
 # My Spaceman changelog
 
+## 0.11.3 (upstream 0.3.11)
+
+- 0.11.2 was merged without the line that puts the apps with a window on screen in launch order, so
+  windows found together could be tiled in a different order each time (MY-143). They are in launch
+  order again. 0.11.2 was never installed.
+
 ## 0.11.2 (upstream 0.3.11)
 
 - 0.11.1 found the apps with a window on screen by process ID alone, a lookup that can miss a

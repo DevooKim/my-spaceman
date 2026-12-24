@@ -20,9 +20,23 @@ use super::{
         is_file_panel_identifier, is_ignored, needs_zoom_button,
     },
     events::running_application_instances,
-    frontmost_application, is_process_incarnation_running, onscreen_applications,
+    frontmost_application, is_process_incarnation_running, launch_time, onscreen_applications,
     process_start_time, same_launch,
 };
+
+/// MY-143: windows found together are tiled in this order.
+#[test]
+fn applications_on_screen_are_listed_in_launch_order() {
+    let running = NSWorkspace::sharedWorkspace().runningApplications();
+    let onscreen: HashMap<i32, ()> = (0..running.count())
+        .map(|index| (running.objectAtIndex(index).processIdentifier(), ()))
+        .collect();
+    let launched: Vec<_> = onscreen_applications(&onscreen, |_| None)
+        .into_iter()
+        .map(|(pid, application, ())| (launch_time(&application, pid), pid))
+        .collect();
+    assert!(launched.is_sorted(), "{launched:?}");
+}
 
 /// MY-143: the lookup by process ID can miss a live application (#735), and one left out of a
 /// snapshot loses its tiles.
