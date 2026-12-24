@@ -118,6 +118,9 @@ fn dynamic_patterns_translate_all_formatted_strings() {
 /// Collects every visible text, tooltip, and placeholder in `el` before translation, and
 /// returns the ones that `ko::translate` did not translate (fell back to English).
 fn collect_untranslated(el: &El, out: &mut BTreeSet<String>) {
+    if crate::fork_release_notes::verbatim(el) {
+        return;
+    }
     if let Some(spec) = &el.text
         && !spec.content.is_empty()
         && ko::translate(&spec.content).is_none()

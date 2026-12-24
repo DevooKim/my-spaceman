@@ -9,8 +9,8 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
 - Keep fork changes small and marked so `git merge upstream/dev` stays easy: identity in `src/fork.rs` and
   `scripts/build-app.sh`, never in `app/Info.plist` or Cargo versions. Mark fork-only config keys, docs, and
   comments with `My Spaceman`, and put new fork code in its own files (`src/config/float_size.rs`) where possible.
-- Bump `fork/VERSION` and add a `fork/CHANGELOG.md` entry in every PR that changes behavior; upstream's version
-  changes only through upstream merges.
+- Bump `fork/VERSION` and add a `fork/CHANGELOG.md` entry in every PR that changes behavior, plus a user-facing
+  Korean entry in `fork/RELEASE_NOTES.ko.md`, which Settings shows; upstream's version changes only through upstream merges.
 - Build and install: `scripts/install-app.sh` builds, signs with the self-signed `my-spaceman Dev` identity in the
   login keychain, installs `/Applications/My Spaceman.app` (bundle ID `io.devookim.MySpaceman`), links
   `~/.local/bin/spaceman`, and restores every window before swapping. There is no Developer ID certificate or full

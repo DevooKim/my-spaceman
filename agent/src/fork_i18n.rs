@@ -87,6 +87,10 @@ pub fn apply(ui: &Ui, mut window: El, layer: &mut [El]) -> El {
 /// Walks `el` and translates visible text, tooltips (`help`), accessibility labels (`label`),
 /// and text-input placeholders into Korean. Strings without a translation remain in English.
 pub(crate) fn translate_el(el: &mut El) {
+    // Release notes are not UI chrome: the table must never rewrite a stray match in them.
+    if crate::fork_release_notes::verbatim(el) {
+        return;
+    }
     if let Some(spec) = &mut el.text
         && spec.spans.is_empty()
         && let Some(translated) = ko::translate(&spec.content)

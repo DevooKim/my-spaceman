@@ -1,5 +1,12 @@
 # My Spaceman changelog
 
+## 0.12.0 (upstream 0.3.11)
+
+- Settings: a `Release notes` link in the sidebar's foot opens a sheet of every version's notes,
+  newest first and scrolling, with the running version marked `Installed` (MY-142). English
+  Settings shows this file; Korean Settings shows `fork/RELEASE_NOTES.ko.md`, written from 0.12.0
+  on. Both are embedded at build time, so nothing is read or fetched at run time.
+
 ## 0.11.0 (upstream 0.3.11)
 
 - Settings › Rules: the title filter sheet chooses `Contains` (writes `title_contains`) or `Exact`

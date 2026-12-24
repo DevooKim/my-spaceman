@@ -24,6 +24,7 @@ const SCENE_GROUPS: &[&[Scene]] = &[
     hud::SCENES,
     window_overlay::SCENES,
     switcher::SCENES,
+    crate::fork_release_notes::SCENES, // My Spaceman (MY-142)
 ];
 
 pub fn attach(app: App<Ui>) -> App<Ui> {

@@ -28,7 +28,10 @@ across builds; an ad hoc signature (`SPACEMAN_CODESIGN_IDENTITY=-`) changes with
 ## Versions
 
 - **Fork version** (`fork/VERSION`, semver): bump it in each PR that changes behavior, and add an
-  entry to `fork/CHANGELOG.md`. Patch for fixes, minor for features, major for breaking config.
+  entry to `fork/CHANGELOG.md` and a user-facing Korean entry to `fork/RELEASE_NOTES.ko.md`.
+  Patch for fixes, minor for features, major for breaking config. Settings › `Release notes` (the
+  link in the sidebar's foot) shows the Korean file in Korean Settings, written from 0.12.0 on, and
+  `fork/CHANGELOG.md` otherwise; both are embedded in the build.
 - **Upstream version** (`Cargo.toml`, `agent/Cargo.toml`, `app/Info.plist`): only changes by merging
   upstream. Never edit it by hand. Record each upstream merge in `fork/CHANGELOG.md`.
 

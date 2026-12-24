@@ -16,6 +16,8 @@ mod drag_overlay;
 mod focus_overlay;
 // My Spaceman
 mod fork_i18n;
+// My Spaceman (MY-142)
+mod fork_release_notes;
 mod ghost_overlay;
 #[cfg(target_os = "macos")]
 mod host;
@@ -47,6 +49,8 @@ pub enum Sheet {
     Hud(hud::HudPreview),
     /// Settings › Rules' title filter, for a rule being added or one on the map.
     Filter(map::FilterDraft),
+    /// My Spaceman (MY-142): the sidebar foot's release notes.
+    ReleaseNotes,
 }
 
 /// The one anchored menu that is open.
