@@ -3,9 +3,17 @@ use spaceman::{
     config::{Config, DispositionPatch, WindowDisposition},
 };
 
-use super::super::{Doc, Place};
+use super::super::{Doc, Place, TitleFilter, TitleMatch};
 
 const SAFARI: &str = "com.apple.Safari";
+
+fn contains(text: &str) -> Option<TitleFilter<'_>> {
+    Some((TitleMatch::Contains, text))
+}
+
+fn exact(text: &str) -> Option<TitleFilter<'_>> {
+    Some((TitleMatch::Exact, text))
+}
 
 fn ws(number: u8) -> WorkspaceId {
     WorkspaceId::new(number).unwrap()
@@ -42,8 +50,8 @@ fn patch(doc: &Doc, title: &str) -> DispositionPatch {
 fn a_title_contains_rule_writes_valid_toml_ahead_of_the_every_window_rule() {
     let mut doc = Doc::parse("version = 1\n");
     doc.add_rule(SAFARI, None, Place::Workspace(ws(3)));
-    doc.add_rule(SAFARI, Some("Work"), Place::Workspace(ws(1)));
-    doc.add_rule(SAFARI, Some("Claude"), Place::Workspace(ws(2)));
+    doc.add_rule(SAFARI, contains("Work"), Place::Workspace(ws(1)));
+    doc.add_rule(SAFARI, contains("Claude"), Place::Workspace(ws(2)));
 
     let source = doc.source();
     assert_eq!(
@@ -86,8 +94,8 @@ fn a_title_contains_rule_writes_valid_toml_ahead_of_the_every_window_rule() {
 #[test]
 fn the_same_app_and_filter_moves_its_rule_instead_of_doubling_it() {
     let mut doc = Doc::parse("version = 1\n");
-    doc.add_rule(SAFARI, Some("Work"), Place::Workspace(ws(1)));
-    doc.add_rule(SAFARI, Some("work"), Place::Workspace(ws(4)));
+    doc.add_rule(SAFARI, contains("Work"), Place::Workspace(ws(1)));
+    doc.add_rule(SAFARI, contains("work"), Place::Workspace(ws(4)));
     doc.add_rule(SAFARI, None, Place::Float);
     doc.add_rule(SAFARI, None, Place::Pin);
 
@@ -124,7 +132,7 @@ fn moving_the_every_window_rule_keeps_comments_and_other_tables() {
         "workspace = 9\n",
         "monitor = \"main\"\n",
     ));
-    doc.add_rule(SAFARI, Some("Claude"), Place::Workspace(ws(2)));
+    doc.add_rule(SAFARI, contains("Claude"), Place::Workspace(ws(2)));
 
     assert_eq!(
         doc.source(),
@@ -179,7 +187,7 @@ fn setting_and_clearing_a_filter_edits_the_rule_in_place() {
     ));
     // The second rule could never match: give it a filter and it goes ahead of the first.
     let second = doc.rules()[1].clone();
-    doc.set_title_contains_matching(&second, Some("Picture in Picture"))
+    doc.set_title_filter_matching(&second, contains("Picture in Picture"))
         .unwrap();
     assert_eq!(
         doc.source(),
@@ -201,10 +209,10 @@ fn setting_and_clearing_a_filter_edits_the_rule_in_place() {
     );
 
     // A rule the file no longer has is a conflict, not a guess.
-    assert!(doc.set_title_contains_matching(&second, None).is_err());
+    assert!(doc.set_title_filter_matching(&second, None).is_err());
 
     let filtered = doc.rules()[0].clone();
-    doc.set_title_contains_matching(&filtered, None).unwrap();
+    doc.set_title_filter_matching(&filtered, None).unwrap();
     assert!(doc.rules().iter().all(|rule| rule.app_wide()));
     assert!(!doc.source().contains("title_contains"));
     Config::parse(&doc.source()).unwrap();
@@ -219,7 +227,7 @@ fn inline_rules_take_filters_and_keep_their_order_rule() {
         "  { bundle_id = \"com.apple.mail\", action = \"float\" },\n",
         "]\n",
     ));
-    doc.add_rule(SAFARI, Some("Work"), Place::Workspace(ws(2)));
+    doc.add_rule(SAFARI, contains("Work"), Place::Workspace(ws(2)));
 
     let rules = doc.rules();
     assert_eq!(rules.len(), 3);
@@ -238,7 +246,7 @@ fn inline_rules_take_filters_and_keep_their_order_rule() {
     );
 
     let filtered = rules[1].clone();
-    doc.set_title_contains_matching(&filtered, Some("Docs"))
+    doc.set_title_filter_matching(&filtered, contains("Docs"))
         .unwrap();
     assert_eq!(doc.rules()[1].title_contains.as_deref(), Some("Docs"));
     Config::parse(&doc.source()).unwrap();
@@ -248,7 +256,7 @@ fn inline_rules_take_filters_and_keep_their_order_rule() {
 fn a_filter_with_quotes_and_unicode_round_trips() {
     let mut doc = Doc::parse("version = 1\n");
     let filter = "Work — \"Q4\" \\ plan";
-    doc.add_rule(SAFARI, Some(filter), Place::Workspace(ws(1)));
+    doc.add_rule(SAFARI, contains(filter), Place::Workspace(ws(1)));
     let reloaded = Doc::parse(&doc.source());
     assert!(reloaded.error.is_none(), "{:?}", reloaded.error);
     assert_eq!(reloaded.rules()[0].title_contains.as_deref(), Some(filter));

@@ -270,6 +270,12 @@ fn settings_scenes_korean_coverage_and_fallback_audit() {
                 | "Studio Display 2"
                 | "LG UltraFine 5K"
                 | "Docs"
+                // My Spaceman (MY-141): the title filter sheet's invented open-window titles.
+                | "Docs — Quarterly plan"
+                | "Work — Project board"
+                | "A long article title that runs well past the width of this sheet and keeps on going"
+                | "Reading list"
+                | "Start Page"
                 | "Update failed: could not replace the app bundle"
         ) {
             return true;

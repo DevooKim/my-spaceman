@@ -5,6 +5,8 @@ pub(crate) mod classify;
 mod display_link;
 mod displays;
 mod events;
+// My Spaceman (MY-141): the one narrow live window-title read, for Settings' title filter sheet.
+pub mod fork_window_titles;
 mod keys;
 mod observe;
 mod option_click;

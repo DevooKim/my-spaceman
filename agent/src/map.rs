@@ -10,6 +10,8 @@
 mod defaults;
 mod drag;
 mod filter;
+// My Spaceman (MY-141)
+mod fork_title_picker;
 #[cfg(test)]
 mod tests;
 
@@ -20,16 +22,18 @@ use spaceman::WorkspaceId;
 pub use defaults::{fixture_default_floats, poll as poll_default_floats};
 pub use drag::Drag;
 pub use filter::{FilterDraft, sheet as filter_sheet};
+pub use fork_title_picker::poll as poll_open_titles;
 
 use crate::{
     Menu, Pane, Ui,
     apps::{self, App},
     controls::{self, METRICS, Paint},
     playground::{Scene, reset_fixture},
-    rules::{Doc, Place, Rule},
+    rules::{Doc, Place, Rule, TitleMatch},
     view::scroll_body,
 };
 use defaults::DefaultFloat;
+use fork_title_picker::OpenTitles;
 
 const COLS: usize = 5;
 const TILE_H: f32 = 100.0;
@@ -82,6 +86,22 @@ pub(crate) const SCENES: &[Scene] = &[
         ui.edit(|doc| doc.add_rule(filter::SAFARI, None, Place::Workspace(WorkspaceId::FOUR)));
         filter::fixture_sheet(ui, "");
     }),
+    // My Spaceman: an exact rule from its chip menu, then the open windows still being read and
+    // none to show. Every title is invented.
+    ("rules-filter-exact", |ui| {
+        fixture(ui);
+        filter::fixture_exact_sheet(ui);
+    }),
+    ("rules-filter-loading", |ui| {
+        fixture(ui);
+        filter::fixture_sheet(ui, "");
+        fork_title_picker::fixture_state(ui, OpenTitles::Loading(Default::default()));
+    }),
+    ("rules-filter-none", |ui| {
+        fixture(ui);
+        filter::fixture_sheet(ui, "");
+        fork_title_picker::fixture_state(ui, OpenTitles::None);
+    }),
     // A built-in float's choices, beside one a rule tiles.
     ("rules-default", |ui| {
         fixture(ui);
@@ -95,12 +115,12 @@ fn fixture(ui: &mut Ui) {
     ui.edit(|doc| {
         doc.add_rule(
             filter::SAFARI,
-            Some("Work"),
+            Some((TitleMatch::Contains, "Work")),
             Place::Workspace(WorkspaceId::ONE),
         );
         doc.add_rule(
             filter::SAFARI,
-            Some("Claude"),
+            Some((TitleMatch::Contains, "Claude")),
             Place::Workspace(WorkspaceId::TWO),
         );
     });
@@ -576,11 +596,11 @@ impl MapView<'_> {
         let mut menu = rune_kit::context_menu(format!("rule-{index}-menu"), item, point)
             .on_close(|ui: &mut Ui| ui.menu = None);
         if point.is_some() {
-            // An exact `title` rule keeps its matcher; config.toml edits that.
-            if rule.bundle_id.is_some() && rule.title.is_none() {
+            // My Spaceman: the sheet edits exact `title` rules too.
+            if rule.bundle_id.is_some() {
                 let editing = rule.clone();
                 menu = menu.item(
-                    MenuItem::new("Title contains…")
+                    MenuItem::new("Title filter…")
                         .on_select(move |ui: &mut Ui| ui.edit_filter(&editing)),
                 );
             }

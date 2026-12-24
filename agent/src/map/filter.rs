@@ -1,18 +1,20 @@
-//! Which of an app's windows a rule is for: the sheet that sets a rule's `title_contains` filter,
-//! and the Add menu that opens it. An app can have a rule for every window and any number for
-//! the windows a filter picks out, so Safari's Work windows open on one workspace and its
-//! Claude windows on another.
+//! Which of an app's windows a rule is for: the sheet that sets a rule's `title_contains` (or, My
+//! Spaceman, exact `title`) filter, and the Add menu that opens it. An app can have a rule for
+//! every window and any number for the windows a filter picks out, so Safari's Work windows open
+//! on one workspace and its Claude windows on another.
 //!
-//! The field starts empty, or with the filter the rule already has in config.toml. Nothing here
-//! reads, suggests or stores a live window title.
+//! The field starts empty, or with the filter the rule already has in config.toml. My Spaceman:
+//! the sheet also offers the app's open windows' titles to pick from (`fork_title_picker`, which
+//! holds the privacy rules for them); nothing here reads or stores one.
 
 use rune::{El, TextEdit, Tx};
 use rune_kit::TextInput;
 
+use super::fork_title_picker::{self, OpenTitles};
 use crate::{
     Sheet, Ui, apps,
     controls::{self, ButtonKind, ModalWidth, Paint},
-    rules::{Doc, Place, Rule},
+    rules::{Doc, Place, Rule, TitleFilter, TitleMatch},
 };
 
 pub(super) const SAFARI: &str = "com.apple.Safari";
@@ -26,12 +28,16 @@ pub struct FilterDraft {
     pub place: Place,
     /// The rule on the map being changed; `None` adds a rule.
     pub editing: Option<Rule>,
+    /// My Spaceman: whether the field writes `title_contains` or `title`.
+    pub kind: TitleMatch,
+    /// My Spaceman: the app's open windows' titles, read as the sheet opened.
+    pub titles: OpenTitles,
 }
 
 impl FilterDraft {
     /// The rule that already answers for these windows. A second one could never match, so the
     /// sheet won't add it.
-    fn taken(&self, doc: &Doc, filter: Option<&str>) -> Option<Rule> {
+    fn taken(&self, doc: &Doc, filter: Option<TitleFilter<'_>>) -> Option<Rule> {
         let except = self.editing.as_ref().map(|rule| rule.index);
         doc.rule_matching(&self.bundle_id, filter, except)
     }
@@ -45,10 +51,10 @@ pub(super) fn ruled_apps(doc: &Doc) -> Vec<String> {
         .collect()
 }
 
-/// What the field holds: the filter, or `None` for every window.
-fn typed(ui: &Ui) -> Option<&str> {
+/// What the field holds: the filter, or `None` for every window whichever `kind` is chosen.
+fn typed(ui: &Ui, kind: TitleMatch) -> Option<TitleFilter<'_>> {
     let filter = ui.title_filter.text.trim();
-    (!filter.is_empty()).then_some(filter)
+    (!filter.is_empty()).then_some((kind, filter))
 }
 
 impl Ui {
@@ -74,14 +80,7 @@ impl Ui {
             .iter()
             .any(|id| spaceman::config::same_bundle_id(id, bundle_id))
         {
-            self.open_filter(
-                FilterDraft {
-                    bundle_id: bundle_id.to_owned(),
-                    place,
-                    editing: None,
-                },
-                "",
-            );
+            self.open_filter(bundle_id.to_owned(), place, None);
         } else {
             let bundle_id = bundle_id.to_owned();
             self.edit(move |doc| doc.add_rule(&bundle_id, None, place));
@@ -93,22 +92,31 @@ impl Ui {
         let Some(bundle_id) = rule.bundle_id.clone() else {
             return;
         };
-        let filter = rule.title_contains.clone().unwrap_or_default();
-        self.open_filter(
-            FilterDraft {
-                bundle_id,
-                place: rule.place,
-                editing: Some(rule.clone()),
-            },
-            &filter,
-        );
+        self.open_filter(bundle_id, rule.place, Some(rule.clone()));
     }
 
-    fn open_filter(&mut self, draft: FilterDraft, filter: &str) {
+    /// Opens the sheet with the rule's own filter, and (My Spaceman) starts reading the app's
+    /// open windows' titles, each time it opens.
+    fn open_filter(&mut self, bundle_id: String, place: Place, editing: Option<Rule>) {
         self.menu = None;
         self.drag = None;
+        let (kind, filter) = editing
+            .as_ref()
+            .and_then(Rule::title_match)
+            .unwrap_or((TitleMatch::Contains, ""));
         self.title_filter = TextEdit::new(filter);
-        self.sheet = Some(Sheet::Filter(draft));
+        let titles = if self.fixture {
+            fork_title_picker::fixture()
+        } else {
+            fork_title_picker::read(&bundle_id, self.waker.clone())
+        };
+        self.sheet = Some(Sheet::Filter(FilterDraft {
+            bundle_id,
+            place,
+            editing,
+            kind,
+            titles,
+        }));
     }
 
     /// Saves the sheet: a new rule, or the edited rule's filter set or cleared. Nothing is
@@ -117,19 +125,20 @@ impl Ui {
         let Some(Sheet::Filter(draft)) = self.sheet.clone() else {
             return;
         };
-        let filter = typed(self).map(str::to_owned);
-        if draft.taken(&self.doc, filter.as_deref()).is_some() {
+        let text = typed(self, draft.kind).map(|(_, text)| text.to_owned());
+        let filter = text.as_deref().map(|text| (draft.kind, text));
+        if draft.taken(&self.doc, filter).is_some() {
             return;
         }
         self.sheet = None;
         self.title_filter = TextEdit::default();
         match draft.editing {
             Some(rule) => {
-                if rule.title_contains != filter {
-                    self.try_edit(|doc| doc.set_title_contains_matching(&rule, filter.as_deref()));
+                if !rule.has_title_filter(filter, false) {
+                    self.try_edit(|doc| doc.set_title_filter_matching(&rule, filter));
                 }
             }
-            None => self.edit(|doc| doc.add_rule(&draft.bundle_id, filter.as_deref(), draft.place)),
+            None => self.edit(|doc| doc.add_rule(&draft.bundle_id, filter, draft.place)),
         }
     }
 }
@@ -151,7 +160,7 @@ pub fn sheet(ui: &Ui, draft: &FilterDraft, p: Paint, layer: &mut Vec<El>) {
         || apps::fallback_name(&draft.bundle_id),
         |app| app.name.clone(),
     );
-    let filter = typed(ui);
+    let filter = typed(ui, draft.kind);
     let taken = draft.taken(&ui.doc, filter).is_some();
     // The row says what the rule covers as it stands.
     let covers = match (taken, filter.is_some()) {
@@ -161,7 +170,7 @@ pub fn sheet(ui: &Ui, draft: &FilterDraft, p: Paint, layer: &mut Vec<El>) {
         (false, true) => "Only matching windows",
     };
     let field = TextInput::new(&ui.title_filter)
-        .label("Title contains")
+        .label("Title")
         .placeholder("Any title")
         .width(Some(FIELD_W))
         .on_edit(|ui: &mut Ui| &mut ui.title_filter)
@@ -171,7 +180,7 @@ pub fn sheet(ui: &Ui, draft: &FilterDraft, p: Paint, layer: &mut Vec<El>) {
     let row = controls::setting_row(
         p,
         "title-contains",
-        "Title contains",
+        "Title",
         Some((covers.to_owned(), p.muted())),
         field,
     );
@@ -185,7 +194,15 @@ pub fn sheet(ui: &Ui, draft: &FilterDraft, p: Paint, layer: &mut Vec<El>) {
         "filter-sheet",
         &heading(&name, draft.place),
         ModalWidth::Narrow,
-        vec![controls::card(p, "card", vec![row])],
+        // My Spaceman: the contains/exact choice, and the open windows to pick a title from.
+        vec![
+            controls::card(
+                p,
+                "card",
+                vec![row, fork_title_picker::match_row(p, draft.kind)],
+            ),
+            fork_title_picker::open_windows(p, &draft.titles),
+        ],
         vec![
             controls::button(
                 p,
@@ -207,6 +224,16 @@ pub fn sheet(ui: &Ui, draft: &FilterDraft, p: Paint, layer: &mut Vec<El>) {
         ],
     );
     controls::modal_sheet(p, "filter", panel, Ui::close_sheet, layer);
+}
+
+/// My Spaceman: Safari's exact-title float rule, opened from its chip menu, for stills.
+pub(super) fn fixture_exact_sheet(ui: &mut Ui) {
+    let exact = Some((TitleMatch::Exact, "Claude"));
+    ui.apps.get(SAFARI);
+    ui.edit(|doc| doc.add_rule(SAFARI, exact, Place::Float));
+    if let Some(rule) = ui.doc.rule_matching(SAFARI, exact, None) {
+        ui.edit_filter(&rule);
+    }
 }
 
 /// Safari being added to workspace 3 with `filter` typed, for stills.

@@ -86,7 +86,9 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   focused app's own `Move Tab to New Window` menu item on `move-tab`. Never require disabling SIP.
 - Window titles and `AXDocument` paths may be stored locally in mode-`0600` `window-memory.json` solely for
   multi-window relaunch matching and must never enter logs, `spaceman doctor`, debug output, HUD/switcher/overlay UI,
-  fixtures, snapshots, or control responses.
+  fixtures, snapshots, or control responses. My Spaceman's one exception: Settings › Rules' title filter sheet reads
+  its app's open-window titles off the main thread when it opens and holds them in memory only while open
+  (`agent/src/map/fork_title_picker.rs`).
 - No telemetry or unreviewed network access. `src/updater.rs` is the sole network path (release builds only,
   release-service manifest and `files/` only, User-Agent only).
 - Keep `control.sock` and `control.lock` at mode `0600` under Application Support with bounded requests and
