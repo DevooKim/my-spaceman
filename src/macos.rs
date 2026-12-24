@@ -213,6 +213,7 @@ fn onscreen_applications<W>(
             Some((*pid, application, windows))
         })
         .collect();
+    applications.sort_by_cached_key(|(pid, application, _)| (launch_time(application, *pid), *pid));
     applications
 }
 
