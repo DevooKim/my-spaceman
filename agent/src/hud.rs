@@ -198,9 +198,9 @@ impl HudOverlay {
             } else {
                 u64::MAX
             };
-            tx.wake_after(Duration::from_millis(remaining_ms.min(check)));
+            overlay::poll_later(tx, Duration::from_millis(remaining_ms.min(check)));
         } else if self.flow.is_up() && self.display.is_some() {
-            tx.wake_after(Duration::from_millis(DISPLAY_CHECK_MS));
+            overlay::check_display_later(tx);
         }
     }
 

@@ -1,5 +1,15 @@
 # My Spaceman changelog
 
+## 0.11.1 (upstream 0.3.11)
+
+- Less CPU while nothing changes (MY-143). The Focus border's panel gained a display-check timer
+  with every update and kept them all, so it soon drew at the display's rate at rest. The Focus
+  border, focus dimming, split and drag previews, workspace HUD, `Command+Tab` switcher and Window
+  Overlay now keep one timer each, checking four times a second.
+- A cycle no longer describes thousands of hidden windows a background process keeps, such as the
+  4,005 of macOS's input source indicator on one Mac (22 ms to 2.5 ms a listing, twice a cycle),
+  and looks up only the apps with a window on screen, not every running one (15 ms to 1.6 ms).
+
 ## 0.11.0 (upstream 0.3.11)
 
 - Settings › Rules: the title filter sheet chooses `Contains` (writes `title_contains`) or `Exact`
