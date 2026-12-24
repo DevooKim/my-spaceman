@@ -22,6 +22,7 @@ class InstallApp(unittest.TestCase):
         screen_locked_cmd=None,
         idle_cmd=None,
         log_restart_tick=False,
+        built=False,
     ):
         with tempfile.TemporaryDirectory(prefix="spaceman-install-") as temporary:
             root = Path(temporary)
@@ -70,7 +71,9 @@ ioreg() {
 }
 ditto() { cp -R "$1" "$2"; }
 codesign() { :; }
+env() { [ "$1" = -i ] || exit 92; shift; clean_env=1; "$@"; }
 open() {
+  [ "${clean_env:-0}" = 1 ] || printf 'opened-with-our-environment\n' >> "$CASE/events"
   if pgrep -x spaceman-agent >/dev/null; then
     printf 'opened-before-exit\n' >> "$CASE/events"
     return 1
@@ -79,11 +82,17 @@ open() {
   if [ "$MODE" = paused ]; then printf done > "$CASE/done"; fi
 }
 '''
-            test_script = root / "install.sh"
+            test_script = root / "scripts/install.sh"
+            test_script.parent.mkdir()
             test_script.write_text(prelude + script)
+            builder = root / "scripts/build-app.sh"
+            builder.write_text('#!/bin/sh\nprintf "building\\n%s\\n" "$CASE/built/Spaceman.app"\n')
+            builder.chmod(0o755)
             os.mkfifo(root / "done")
             done = os.open(root / "done", os.O_RDWR | os.O_NONBLOCK)
-            args = ["sh", str(test_script), "--bundle", str(source)]
+            args = ["sh", str(test_script)]
+            if not built:
+                args.extend(["--bundle", str(source)])
             if wait_idle is not None:
                 args.extend(["--wait-idle", str(wait_idle)])
             env = {
@@ -110,6 +119,7 @@ open() {
                 recovered = bool(select.select([done], [], [], 1)[0])
                 events = (root / "events").read_text().splitlines()
                 version = (installed / "version").read_text()
+                self.source_kept = source.exists()
                 return process.returncode, recovered, events, version, stderr.decode(), stdout.decode()
             finally:
                 try:
@@ -126,6 +136,21 @@ open() {
         self.assertTrue(recovered)
         self.assertEqual(version, "new")
         self.assertEqual(events, ["restart", "open 125 new", "resume"])
+
+    def test_only_a_bundle_it_built_is_deleted_once_installed(self):
+        for built in [True, False]:
+            with self.subTest(built=built):
+                code, _, events, version, error, _ = self.install(5, built=built)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(version, "new")
+                self.assertEqual(events, ["restart", "open 5 new", "resume"])
+                self.assertEqual(self.source_kept, not built)
+
+    def test_a_bundle_it_built_is_kept_when_installation_aborts(self):
+        code, _, _, version, _, _ = self.install(301, built=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(version, "old")
+        self.assertTrue(self.source_kept)
 
     def test_timeout_reopens_old_bundle_after_exit(self):
         for exit_tick in [301, 450]:

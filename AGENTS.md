@@ -13,7 +13,8 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   Korean entry in `fork/RELEASE_NOTES.ko.md`, which Settings shows; upstream's version changes only through upstream merges.
 - Build and install: `scripts/install-app.sh` builds, signs with the self-signed `my-spaceman Dev` identity in the
   login keychain, installs `/Applications/My Spaceman.app` (bundle ID `io.devookim.MySpaceman`), links
-  `~/.local/bin/spaceman`, and restores every window before swapping. There is no Developer ID certificate or full
+  `~/.local/bin/spaceman`, restores every window before swapping, and deletes the bundle it built; with `--bundle`,
+  delete that one yourself, or Spotlight shows two apps. There is no Developer ID certificate or full
   Xcode here. The stable identity keeps Accessibility granted across builds; never sign the installed app ad hoc
   (`SPACEMAN_CODESIGN_IDENTITY=-`), which loses the grant. Check `spaceman ctl status` for `"mode":"automatic"`.
 - Use Rust 1.100.0 through rustup: prefix commands with `PATH=/opt/homebrew/opt/rustup/bin:$PATH`, since
