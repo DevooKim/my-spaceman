@@ -97,7 +97,7 @@ mod managed;
 mod single_window;
 
 pub use focus::{focus_window, raise_window};
-pub(super) use fork_pointer_loan::lent_from;
+pub(super) use fork_pointer_loan::pointer_as_left;
 use frame::apply_element;
 pub use managed::apply_managed;
 #[cfg(test)]
@@ -425,6 +425,12 @@ unsafe extern "C" {
 /// input for 250 ms afterwards. Never warps while a mouse button is held.
 #[must_use]
 pub fn warp_pointer(point: (i32, i32)) -> bool {
+    // My Spaceman (MY-144)
+    fork_pointer_loan::keep_pointer();
+    move_pointer(point)
+}
+
+fn move_pointer(point: (i32, i32)) -> bool {
     let target = CGPoint::new(f64::from(point.0), f64::from(point.1));
     warp_sequence(
         super::any_mouse_button_down,

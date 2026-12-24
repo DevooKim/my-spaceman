@@ -436,8 +436,8 @@ pub fn recent_input() -> RecentInput {
 
 #[must_use]
 pub fn mouse_position() -> Option<(i32, i32)> {
-    // My Spaceman (MY-144): where the user left it, while Gemini has it.
-    apply::lent_from().or_else(pointer_position)
+    // My Spaceman (MY-144): where the user left it, also while Gemini has it.
+    apply::pointer_as_left(pointer_position)
 }
 
 fn pointer_position() -> Option<(i32, i32)> {
