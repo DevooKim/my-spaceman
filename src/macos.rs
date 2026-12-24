@@ -5,6 +5,8 @@ pub(crate) mod classify;
 mod display_link;
 mod displays;
 mod events;
+// My Spaceman (MY-143)
+mod fork_window_list;
 // My Spaceman (MY-141): the one narrow live window-title read, for Settings' title filter sheet.
 pub mod fork_window_titles;
 mod keys;
@@ -24,9 +26,12 @@ mod tabs;
 mod tests;
 mod window_attributes;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::LazyCell,
+    collections::{HashMap, HashSet},
+};
 
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::CFArray;
@@ -184,6 +189,34 @@ pub fn snapshot_in_output(
     snapshot_in_output_while(cycle, output, || true)
 }
 
+/// My Spaceman (MY-143): the applications of the processes in `onscreen`, in launch order as
+/// `NSWorkspace.runningApplications` lists them. Finding them there asks LaunchServices for the
+/// process ID of every application again each time: 15 ms with 170 running. So that list is read
+/// only for a process `by_pid` misses, which can be a live one (#735), and an application left
+/// out of a snapshot counts as exited.
+fn onscreen_applications<W>(
+    onscreen: &HashMap<i32, W>,
+    by_pid: impl Fn(i32) -> Option<Retained<NSRunningApplication>>,
+) -> Vec<(i32, Retained<NSRunningApplication>, &W)> {
+    let listed = LazyCell::new(|| {
+        let running = NSWorkspace::sharedWorkspace().runningApplications();
+        (0..running.count())
+            .map(|index| running.objectAtIndex(index))
+            .map(|application| (application.processIdentifier(), application))
+            .collect::<HashMap<_, _>>()
+    });
+    let mut applications: Vec<_> = onscreen
+        .iter()
+        .filter(|(pid, _)| **pid > 0)
+        .filter_map(|(pid, windows)| {
+            let application = by_pid(*pid).or_else(|| listed.get(pid).cloned())?;
+            Some((*pid, application, windows))
+        })
+        .collect();
+    applications.sort_by_cached_key(|(pid, application, _)| (launch_time(application, *pid), *pid));
+    applications
+}
+
 fn snapshot_in_output_while(
     cycle: u64,
     output: Rect,
@@ -195,20 +228,15 @@ fn snapshot_in_output_while(
         }
         let onscreen = onscreen_windows().ok_or(SnapshotError::WindowListUnavailable)?;
 
-        let running = NSWorkspace::sharedWorkspace().runningApplications();
         let screen_locked = is_screen_locked();
-        let mut observed_pids = HashSet::new();
         let mut applications = Vec::new();
-        for index in 0..running.count() {
-            let application = running.objectAtIndex(index);
-            let pid = application.processIdentifier();
-            let Some(windows) = onscreen.get(&pid) else {
-                continue;
-            };
+        for (pid, application, windows) in onscreen_applications(
+            &onscreen,
+            NSRunningApplication::runningApplicationWithProcessIdentifier,
+        ) {
             if !keep_going() {
                 return Err(SnapshotError::Cancelled);
             }
-            observed_pids.insert(pid);
             applications.extend(observe_application(
                 &application,
                 pid,
@@ -216,25 +244,6 @@ fn snapshot_in_output_while(
                 output,
                 screen_locked,
             ));
-        }
-        let mut extra_pids: Vec<_> = onscreen
-            .keys()
-            .copied()
-            .filter(|pid| *pid > 0 && !observed_pids.contains(pid))
-            .collect();
-        extra_pids.sort_unstable();
-        for pid in extra_pids {
-            if !keep_going() {
-                return Err(SnapshotError::Cancelled);
-            }
-            if let Some(application) =
-                NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-                && let Some(windows) = onscreen.get(&pid)
-                && let Some(observed) =
-                    observe_application(&application, pid, windows, output, screen_locked)
-            {
-                applications.push(observed);
-            }
         }
 
         Ok((

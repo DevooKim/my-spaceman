@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use rune::{DisplayTarget, NativeDisplayId};
+use rune::{DisplayTarget, NativeDisplayId, Tx, WakeKey};
 use spaceman::{Rect, app::HUD_MAX_DISPLAYS};
 
 /// Every multi-display overlay pool holds up to `HUD_MAX_DISPLAYS` (8) panels so secondary
@@ -15,6 +15,21 @@ pub const PANEL_POOL_SIZE: usize = HUD_MAX_DISPLAYS;
 /// connected so unplugging a monitor never strands a panel onto the main display.
 pub const DISPLAY_CHECK_MS: u64 = 250;
 pub const DISPLAY_CHECK: Duration = Duration::from_millis(DISPLAY_CHECK_MS);
+
+const POLL_KEY: WakeKey = WakeKey::new(0);
+
+/// My Spaceman (MY-143): runs the panel's poll after `delay`, replacing the run already armed.
+/// `Tx::wake_after` adds a timer instead, and a poll that arms its next run from each one keeps
+/// every timer an update ever added: the Focus border gained one per focus change until they came
+/// due closer together than frames, and its resting panel drew at the display's rate from then on.
+pub fn poll_later(tx: &mut Tx, delay: Duration) {
+    tx.wake_after_key(POLL_KEY, delay);
+}
+
+/// Checks the panel's display again after [`DISPLAY_CHECK`].
+pub fn check_display_later(tx: &mut Tx) {
+    poll_later(tx, DISPLAY_CHECK);
+}
 
 /// Brief reveal fade (>= 33 ms) used in place of `show()` so AppKit marks the panel visible
 /// before Rune's occlusion check runs (avoiding its 250 ms retry), while the panel's own

@@ -23,7 +23,7 @@ use spaceman::{
     macos::CLICK_THROUGH_OVERLAY_LEVEL,
 };
 
-use crate::overlay::{self, DIM_PANEL_NAMES, DISPLAY_CHECK, PanelAction, REVEAL_FADE};
+use crate::overlay::{self, DIM_PANEL_NAMES, PanelAction, REVEAL_FADE};
 
 /// Matches macOS window corners (`window_overlay::dim::RADIUS` and `drag_overlay::RADIUS`).
 pub const RADIUS: f32 = 12.0;
@@ -293,7 +293,7 @@ impl FocusOverlayDriver {
                 watch_topology,
             );
             if watch_topology && (!was_watching || action != PanelAction::Noop) {
-                tx.wake_after(DISPLAY_CHECK);
+                overlay::check_display_later(tx);
             }
             match action {
                 PanelAction::Noop => false,
@@ -416,7 +416,7 @@ fn topology_poll(state: &mut BorderState, _clock: f64, tx: &mut Tx) -> bool {
         check();
     }
     if state.watch_topology {
-        tx.wake_after(DISPLAY_CHECK);
+        overlay::check_display_later(tx);
     }
     false
 }
@@ -447,6 +447,7 @@ fn dim_view(_state: &DimState, _cx: &mut Cx<DimState>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
     use spaceman::Rect;
 
     fn sample(display_id: &str, screen: Rect, frame: Rect) -> UiFocusBorder {
@@ -573,6 +574,31 @@ mod tests {
             state.apply(None, &[1], false, false),
             PanelAction::Hide { instant: true }
         );
+    }
+
+    /// MY-143: every frame of the border's travel polls, and each poll left a timer behind, so
+    /// after one focus change the resting border went on drawing at the display's rate.
+    #[test]
+    fn a_border_at_rest_wakes_only_to_check_its_display() {
+        let state = BorderState {
+            watch_topology: true,
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, border_view, (800.0, 600.0), Env::new(true, 2.0));
+        rt.poll = Some(topology_poll);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        // At rest a panel draws only when a wake comes due.
+        let until = rt.clock() + 2.1;
+        let mut wakes = 0;
+        while let Some(wait) = rt.next_wake()
+            && rt.clock() + wait.as_secs_f64() <= until
+        {
+            rt.frame(wait.as_secs_f64());
+            wakes += 1;
+        }
+        assert_eq!(wakes, 8, "one check every {:?}", overlay::DISPLAY_CHECK);
     }
 
     #[test]

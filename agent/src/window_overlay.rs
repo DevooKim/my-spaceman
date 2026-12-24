@@ -37,7 +37,7 @@ pub(crate) use stage::{OverlayPreview, SCENES, stage};
 use crate::{
     apps,
     hud::Icons,
-    overlay::{self, DISPLAY_CHECK, PanelAction, REVEAL_FADE, WINDOW_OVERLAY_PANEL_NAMES},
+    overlay::{self, PanelAction, REVEAL_FADE, WINDOW_OVERLAY_PANEL_NAMES},
 };
 /// Long enough for the card's exit to play before the panel goes.
 const LEAVE_FADE: Duration = Duration::from_millis(130);
@@ -572,7 +572,7 @@ impl Panels {
                     state.icons.extend(icons);
                     state.names.extend(names);
                     state.reduce_motion = reduce_motion;
-                    tx.wake_after(DISPLAY_CHECK);
+                    overlay::check_display_later(tx);
                 }),
                 None if was.is_some() => {
                     let connected_ids = connected_ids.clone();
@@ -602,7 +602,7 @@ fn overlay_poll(state: &mut OverlayState, _clock: f64, tx: &mut Tx) -> bool {
         state.dismiss_disconnected();
         return true;
     }
-    tx.wake_after(DISPLAY_CHECK);
+    overlay::check_display_later(tx);
     false
 }
 

@@ -12,7 +12,7 @@ use rune::{
 };
 use spaceman::app::UiDragOutline;
 
-use crate::overlay::{self, DISPLAY_CHECK, PanelAction, REVEAL_FADE};
+use crate::overlay::{self, PanelAction, REVEAL_FADE};
 
 /// Matches macOS window corners (`window_overlay::dim::RADIUS`).
 pub const RADIUS: f32 = 12.0;
@@ -174,7 +174,7 @@ impl DragOverlayDriver {
                         tx.instant();
                     }
                     handle.fade_in(REVEAL_FADE);
-                    tx.wake_after(DISPLAY_CHECK);
+                    overlay::check_display_later(tx);
                     true
                 }
                 PanelAction::Update {
@@ -189,7 +189,7 @@ impl DragOverlayDriver {
                     if instant {
                         tx.instant();
                     }
-                    tx.wake_after(DISPLAY_CHECK);
+                    overlay::check_display_later(tx);
                     true
                 }
                 PanelAction::Hide { instant } => {
@@ -211,7 +211,7 @@ fn overlay_poll(state: &mut OverlayState, _clock: f64, tx: &mut Tx) -> bool {
         return false;
     }
     if state.visible && state.display.is_some() {
-        tx.wake_after(DISPLAY_CHECK);
+        overlay::check_display_later(tx);
     }
     false
 }

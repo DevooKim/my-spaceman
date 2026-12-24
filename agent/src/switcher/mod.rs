@@ -39,7 +39,7 @@ pub(crate) use stage::{SCENES, SwitcherPreview, stage};
 use crate::{
     apps,
     hud::Icons,
-    overlay::{self, DISPLAY_CHECK, REVEAL_FADE},
+    overlay::{self, REVEAL_FADE},
 };
 
 /// Generous fixed panel size, centred on the active display (still below a 1440 × 900 laptop
@@ -339,7 +339,7 @@ impl SwitcherDriver {
                 handle.fade_in(REVEAL_FADE);
                 tx.wake_after(Duration::from_millis(FRESH_MS));
             } else {
-                tx.wake_after(DISPLAY_CHECK);
+                overlay::check_display_later(tx);
             }
         });
     }
@@ -447,7 +447,7 @@ fn overlay_poll(overlay: &mut SwitcherOverlay, _clock: f64, tx: &mut Tx) -> bool
         overlay.handle_display_disconnected();
         return true;
     }
-    tx.wake_after(DISPLAY_CHECK);
+    overlay::check_display_later(tx);
     if overlay.fresh {
         overlay.fresh = false;
         return true;
