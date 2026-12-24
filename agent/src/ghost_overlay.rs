@@ -42,7 +42,7 @@ pub(crate) use stage::{GhostPreview, multi_scene, single_scene, stage};
 use crate::{
     apps,
     hud::Icons,
-    overlay::{self, DISPLAY_CHECK, GHOST_PANEL_NAMES, PanelAction, REVEAL_FADE},
+    overlay::{self, GHOST_PANEL_NAMES, PanelAction, REVEAL_FADE},
 };
 
 /// What a reserved ghost slot is waiting on. Title-free by construction.
@@ -448,7 +448,7 @@ impl GhostOverlayDriver {
                 let was_watching = state.watch_topology;
                 let action = state.apply(payload, &panel_connected, reduce_motion, watch);
                 if watch && (!was_watching || action != PanelAction::Noop) {
-                    tx.wake_after(DISPLAY_CHECK);
+                    overlay::check_display_later(tx);
                 }
                 match action {
                     PanelAction::Noop => false,
@@ -510,7 +510,7 @@ fn topology_poll(state: &mut PanelState, _clock: f64, tx: &mut Tx) -> bool {
         check();
     }
     if state.watch_topology {
-        tx.wake_after(DISPLAY_CHECK);
+        overlay::check_display_later(tx);
     }
     false
 }

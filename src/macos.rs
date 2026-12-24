@@ -5,6 +5,8 @@ pub(crate) mod classify;
 mod display_link;
 mod displays;
 mod events;
+// My Spaceman (MY-143)
+mod fork_window_list;
 // My Spaceman (MY-141): the one narrow live window-title read, for Settings' title filter sheet.
 pub mod fork_window_titles;
 mod keys;
@@ -195,20 +197,25 @@ fn snapshot_in_output_while(
         }
         let onscreen = onscreen_windows().ok_or(SnapshotError::WindowListUnavailable)?;
 
-        let running = NSWorkspace::sharedWorkspace().runningApplications();
         let screen_locked = is_screen_locked();
-        let mut observed_pids = HashSet::new();
+        // My Spaceman (MY-143): the processes with a window on screen, in launch order as
+        // `NSWorkspace.runningApplications` lists them. Finding them there asks LaunchServices
+        // for the process ID of every application again each time: 15 ms with 170 running.
+        let mut running: Vec<_> = onscreen
+            .iter()
+            .filter(|(pid, _)| **pid > 0)
+            .filter_map(|(pid, windows)| {
+                let application =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(*pid)?;
+                Some((launch_time(&application, *pid), *pid, application, windows))
+            })
+            .collect();
+        running.sort_unstable_by_key(|(launched_at, pid, ..)| (*launched_at, *pid));
         let mut applications = Vec::new();
-        for index in 0..running.count() {
-            let application = running.objectAtIndex(index);
-            let pid = application.processIdentifier();
-            let Some(windows) = onscreen.get(&pid) else {
-                continue;
-            };
+        for (_, pid, application, windows) in running {
             if !keep_going() {
                 return Err(SnapshotError::Cancelled);
             }
-            observed_pids.insert(pid);
             applications.extend(observe_application(
                 &application,
                 pid,
@@ -216,25 +223,6 @@ fn snapshot_in_output_while(
                 output,
                 screen_locked,
             ));
-        }
-        let mut extra_pids: Vec<_> = onscreen
-            .keys()
-            .copied()
-            .filter(|pid| *pid > 0 && !observed_pids.contains(pid))
-            .collect();
-        extra_pids.sort_unstable();
-        for pid in extra_pids {
-            if !keep_going() {
-                return Err(SnapshotError::Cancelled);
-            }
-            if let Some(application) =
-                NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-                && let Some(windows) = onscreen.get(&pid)
-                && let Some(observed) =
-                    observe_application(&application, pid, windows, output, screen_locked)
-            {
-                applications.push(observed);
-            }
         }
 
         Ok((
