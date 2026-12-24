@@ -168,7 +168,9 @@ Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
   that repeats a label.
 - Say a thing once: the version, the update check and the state's one action live in the
   sidebar foot; General's Updates card repeats an action only with the explanation it needs
-  (`Download update`, `Review switch`, or a failed install's reason).
+  (`Download update`, `Review switch`, or a failed install's reason). My Spaceman: the foot also
+  holds a `Release notes` link (`p.meta()`, `p.muted()`) that opens a `ModalWidth::Medium` sheet
+  of every version's notes (`fork_release_notes`).
 - Exception: the native menu bar menu (`src/status_item.rs`) follows the macOS title-case
   convention ("Launch at Login", "Check for Updates...").
 

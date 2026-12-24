@@ -104,6 +104,8 @@ fn sidebar(ui: &Ui, p: Paint) -> El {
                 .pl(SIDEBAR_PX),
         )
         .child(crate::updates::sidebar(ui, p))
+        // My Spaceman (MY-142)
+        .child(crate::fork_release_notes::link(p))
 }
 
 /// Slots tile the item column, each reaching halfway into the gaps around its item, so a press

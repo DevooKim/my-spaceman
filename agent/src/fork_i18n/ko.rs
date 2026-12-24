@@ -151,6 +151,9 @@ pub(crate) const TABLE: &[(&str, &str)] = &[
         "각 디스플레이의 캡슐에 할당된 워크스페이스를 표시합니다",
     ),
     ("Done", "완료"),
+    // Release notes sheet (MY-142)
+    ("Release notes", "릴리즈 노트"),
+    ("Installed", "설치됨"),
     // Layout pane
     ("Layout preview", "레이아웃 미리보기"),
     ("Three windows", "창 3개"),
