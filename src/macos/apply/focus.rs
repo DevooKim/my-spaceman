@@ -9,7 +9,10 @@ use objc2_core_foundation::{CFBoolean, CFString};
 
 use crate::PhysicalWindowId;
 
-use super::{WindowAccessError, evict_managed_app, single_window, with_managed_window_result};
+use super::{
+    WindowAccessError, evict_managed_app, fork_pointer_loan::with_pointer_lent, single_window,
+    with_managed_window_result,
+};
 use crate::macos::{
     ax::{application_element, set_attribute, window_frame},
     frontmost_application, process_incarnation_matches, running_application,
@@ -28,12 +31,15 @@ const FRONTMOST_REASSERTS: u32 = 3;
 /// the application stays behind after one single-window retry (#268), falls back
 /// automatically to `AXFrontmost` + AppKit's `activateWithOptions` (#92).
 pub fn focus_window(id: &PhysicalWindowId) -> bool {
-    focus_window_with(
-        || focus_single_window_once(id),
-        || focus_app_once(id),
-        || frontmost_application().is_some_and(|app| app.pid == id.app.pid),
-        std::thread::sleep,
-    )
+    // My Spaceman (MY-144): Gemini would move its window to the pointer's display.
+    with_pointer_lent(id, || {
+        focus_window_with(
+            || focus_single_window_once(id),
+            || focus_app_once(id),
+            || frontmost_application().is_some_and(|app| app.pid == id.app.pid),
+            std::thread::sleep,
+        )
+    })
 }
 
 pub fn raise_window(id: &PhysicalWindowId) -> bool {

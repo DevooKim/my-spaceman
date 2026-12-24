@@ -436,6 +436,11 @@ pub fn recent_input() -> RecentInput {
 
 #[must_use]
 pub fn mouse_position() -> Option<(i32, i32)> {
+    // My Spaceman (MY-144): where the user left it, also while Gemini has it.
+    apply::pointer_as_left(pointer_position)
+}
+
+fn pointer_position() -> Option<(i32, i32)> {
     let event = CGEvent::new(None)?;
     let point = CGEvent::location(Some(&event));
     Some((point.x.round() as i32, point.y.round() as i32))

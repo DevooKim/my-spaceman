@@ -176,7 +176,9 @@ commands (`switch`, `back-and-forth`, `move-workspace`, `focus`, `move` onto a v
   empty target display).
 
 Spaceman never warps the pointer on passive observation cycles, external app activations, `⌘Tab`,
-clicks, swipes, drags, or while a mouse button is held.
+clicks, swipes, drags, or while a mouse button is held. My Spaceman: whatever this setting,
+focusing Gemini borrows the pointer for a moment when it is on another display (see
+[Compatibility › Self-Moving Windows and Parking](compatibility.md#self-moving-windows-and-parking)).
 
 ## Trackpad Swipe
 
