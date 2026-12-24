@@ -104,9 +104,12 @@ fn the_same_app_and_filter_moves_its_rule_instead_of_doubling_it() {
     assert_eq!(rules[0].title_contains.as_deref(), Some("Work"));
     assert_eq!(rules[0].place, Place::Workspace(ws(4)));
     assert_eq!(rules[1].place, Place::Pin);
-    assert!(doc.rule_matching(SAFARI, Some("WORK"), None).is_some());
-    assert!(doc.rule_matching(SAFARI, Some("WORK"), Some(0)).is_none());
-    assert!(doc.rule_matching(SAFARI, Some("Wor"), None).is_none());
+    assert!(doc.rule_matching(SAFARI, contains("WORK"), None).is_some());
+    assert!(
+        doc.rule_matching(SAFARI, contains("WORK"), Some(0))
+            .is_none()
+    );
+    assert!(doc.rule_matching(SAFARI, contains("Wor"), None).is_none());
     Config::parse(&doc.source()).unwrap();
 }
 
@@ -289,14 +292,22 @@ fn mixed_case_bundle_id_reuses_orders_and_edits_rules_in_place() {
     assert!(doc.rule_matching("COM.APPLE.SAFARI", None, None).is_some());
 
     // Adding a filtered rule with different casing settles ahead of the existing app-wide rule.
-    doc.add_rule("com.apple.safari", Some("Work"), Place::Workspace(ws(1)));
+    doc.add_rule(
+        "com.apple.safari",
+        contains("Work"),
+        Place::Workspace(ws(1)),
+    );
     let rules = doc.rules();
     assert_eq!(rules.len(), 2);
     assert_eq!(rules[0].title_contains.as_deref(), Some("Work"));
     assert!(rules[1].app_wide());
 
     // Re-adding or updating with different casing updates in place rather than duplicating.
-    doc.add_rule("COM.APPLE.SAFARI", Some("work"), Place::Workspace(ws(2)));
+    doc.add_rule(
+        "COM.APPLE.SAFARI",
+        contains("work"),
+        Place::Workspace(ws(2)),
+    );
     assert_eq!(doc.rules().len(), 2);
     assert_eq!(doc.rules()[0].place, Place::Workspace(ws(2)));
 
@@ -307,4 +318,139 @@ fn mixed_case_bundle_id_reuses_orders_and_edits_rules_in_place() {
     doc.set_app_place("com.apple.safari", None);
     assert_eq!(doc.rules().len(), 1);
     assert_eq!(doc.rules()[0].title_contains.as_deref(), Some("Work"));
+}
+
+// My Spaceman (MY-141): exact `title` filters beside `title_contains`.
+
+#[test]
+fn an_exact_rule_writes_title_and_settles_ahead_of_the_every_window_rule() {
+    let mut doc = Doc::parse("version = 1\n");
+    doc.add_rule(SAFARI, None, Place::Workspace(ws(3)));
+    doc.add_rule(SAFARI, exact("Claude"), Place::Workspace(ws(2)));
+
+    let source = doc.source();
+    assert_eq!(
+        source,
+        concat!(
+            "version = 1\n\n",
+            "[[rules]]\n",
+            "bundle_id = \"com.apple.Safari\"\n",
+            "title = \"Claude\"\n",
+            "action = \"route\"\n",
+            "workspace = 2\n\n",
+            "[[rules]]\n",
+            "bundle_id = \"com.apple.Safari\"\n",
+            "action = \"route\"\n",
+            "workspace = 3\n",
+        )
+    );
+    assert_eq!(Doc::parse(&source).source(), source);
+    assert_eq!(doc.rules()[0].title_match(), exact("Claude"));
+    assert_eq!(
+        patch(&doc, "Claude"),
+        DispositionPatch::from(WindowDisposition::Route(ws(2)))
+    );
+    // Exact: a longer title falls through to the every-window rule.
+    assert_eq!(
+        patch(&doc, "Claude — chat"),
+        DispositionPatch::from(WindowDisposition::Route(ws(3)))
+    );
+}
+
+#[test]
+fn the_same_text_under_the_other_kind_is_a_different_rule() {
+    let mut doc = Doc::parse("version = 1\n");
+    doc.add_rule(SAFARI, contains("Claude"), Place::Workspace(ws(1)));
+    doc.add_rule(SAFARI, exact("Claude"), Place::Workspace(ws(2)));
+    doc.add_rule(SAFARI, exact("Claude"), Place::Float);
+
+    let rules = doc.rules();
+    assert_eq!(rules.len(), 2, "{}", doc.source());
+    assert_eq!(rules[0].title_match(), contains("Claude"));
+    assert_eq!(rules[1].title_match(), exact("Claude"));
+    assert_eq!(
+        rules[1].place,
+        Place::Float,
+        "re-adding moves, never doubles"
+    );
+    assert_eq!(
+        doc.rule_matching(SAFARI, contains("claude"), None)
+            .unwrap()
+            .index,
+        0
+    );
+    assert_eq!(
+        doc.rule_matching(SAFARI, exact("Claude"), None)
+            .unwrap()
+            .index,
+        1
+    );
+    // An exact title matches case and all, as config.toml does.
+    assert!(doc.rule_matching(SAFARI, exact("claude"), None).is_none());
+    assert!(doc.rule_matching(SAFARI, None, None).is_none());
+    Config::parse(&doc.source()).unwrap();
+}
+
+#[test]
+fn switching_the_kind_swaps_the_key_and_clearing_removes_both() {
+    for source in [
+        concat!(
+            "version = 1\n\n",
+            "[[rules]]\n",
+            "bundle_id = \"com.apple.Safari\"\n",
+            "title_contains = \"Work\"\n",
+            "action = \"float\"\n",
+        ),
+        concat!(
+            "version = 1\n",
+            "rules = [\n",
+            "  { bundle_id = \"com.apple.Safari\", title_contains = \"Work\", action = \"float\" },\n",
+            "]\n",
+        ),
+    ] {
+        let mut doc = Doc::parse(source);
+        let rule = doc.rules()[0].clone();
+        doc.set_title_filter_matching(&rule, exact("Work — inbox"))
+            .unwrap();
+        let rule = doc.rules()[0].clone();
+        assert_eq!(rule.title_match(), exact("Work — inbox"));
+        assert_eq!(rule.title_contains, None, "{}", doc.source());
+        assert!(
+            doc.source().contains("title = \"Work — inbox\""),
+            "{}",
+            doc.source()
+        );
+        Config::parse(&doc.source()).unwrap();
+
+        doc.set_title_filter_matching(&rule, contains("Work"))
+            .unwrap();
+        let rule = doc.rules()[0].clone();
+        assert_eq!(rule.title_match(), contains("Work"));
+        assert_eq!(rule.title, None, "{}", doc.source());
+
+        doc.set_title_filter_matching(&rule, None).unwrap();
+        assert!(doc.rules()[0].app_wide(), "{}", doc.source());
+        Config::parse(&doc.source()).unwrap();
+    }
+}
+
+#[test]
+fn a_rule_with_both_keys_shows_exact_and_saving_drops_title_contains() {
+    let mut doc = Doc::parse(concat!(
+        "version = 1\n\n",
+        "[[rules]]\n",
+        "bundle_id = \"com.apple.Safari\"\n",
+        "title = \"Claude\"\n",
+        "title_contains = \"Cl\"\n",
+        "action = \"float\"\n",
+    ));
+    let rule = doc.rules()[0].clone();
+    assert_eq!(rule.title_match(), exact("Claude"));
+    // Not the sheet's exact rule yet: it still has a second key to drop.
+    assert!(!rule.has_title_filter(exact("Claude"), false));
+    doc.set_title_filter_matching(&rule, exact("Claude"))
+        .unwrap();
+    let rule = doc.rules()[0].clone();
+    assert!(rule.has_title_filter(exact("Claude"), false));
+    assert!(!doc.source().contains("title_contains"), "{}", doc.source());
 }
