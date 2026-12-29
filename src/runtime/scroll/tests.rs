@@ -326,6 +326,26 @@ fn widths_follow_columns_through_reorder_stack_and_expel() {
 }
 
 #[test]
+fn widths_come_back_with_a_returning_macos_space() {
+    let settings = settings();
+    let mut engine = engine(2, &settings);
+    change(&mut engine, 2, ColumnWidthChange::Prev, &settings);
+    let snapshot = engine.space_snapshot().unwrap();
+    // The Space leaves the screen: its tiles are released, then adopted again on return.
+    engine.take_all_slots(settings.layout, settings.canvas());
+    let ticket = engine.begin_cycle();
+    let observation = crate::NativeObservation {
+        cycle: ticket.cycle,
+        mouse_down: false,
+        applications: Vec::new(),
+    };
+    engine
+        .accept_space_restore(ticket, &observation, &settings, snapshot)
+        .unwrap();
+    assert_eq!(widths(&engine, &settings), [600, 400]);
+}
+
+#[test]
 fn the_offset_survives_a_change_of_display_size() {
     let settings = settings();
     let mut engine = engine(3, &settings);

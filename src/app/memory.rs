@@ -576,7 +576,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let Some(window) = slot.bound_window() else {
                     continue;
                 };
-                if let Some(tile) = engine.layout().remember_tile(slot.id, &slot_bundles) {
+                if let Some(tile) = engine.remember_tile(slot.id, &slot_bundles) {
                     tile_placements.insert(window.clone(), tile);
                 }
             }

@@ -213,6 +213,7 @@ impl Workspaces {
             fullscreen_layout: trimmed(&fullscreen_flags, |enabled| *enabled),
             maximized: Vec::new(),
             display_pools: self.saved_display_pools(),
+            scroll_columns: saved_columns(base_engines),
         }
     }
 
@@ -231,6 +232,7 @@ impl Workspaces {
             fullscreen_layout,
             maximized,
             display_pools,
+            mut scroll_columns,
         } = state;
         for (index, saved) in slots.into_iter().take(WorkspaceId::COUNT).enumerate() {
             let workspace = WorkspaceId::from_index(index);
@@ -250,6 +252,10 @@ impl Workspaces {
                 )
             });
             self.engine_mut(workspace).restore_layout(layout);
+            if let Some(columns) = scroll_columns.get_mut(index) {
+                self.engine_mut(workspace)
+                    .restore_columns(std::mem::take(columns));
+            }
         }
         let mut restored_named_lanes = HashSet::new();
         for (selector, workspace) in active {
@@ -746,6 +752,14 @@ fn sorted<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
     let mut items: Vec<_> = items.into_iter().collect();
     items.sort();
     items
+}
+
+/// My Spaceman: each engine's Scroll columns to save, up to the last that has any (MY-146).
+fn saved_columns<'a>(
+    engines: impl IntoIterator<Item = &'a Engine>,
+) -> Vec<Vec<crate::runtime::StripColumn>> {
+    let columns: Vec<_> = engines.into_iter().map(Engine::saved_columns).collect();
+    trimmed(&columns, |columns| !columns.is_empty())
 }
 
 fn trimmed<T: Clone>(items: &[T], keep: impl Fn(&T) -> bool) -> Vec<T> {

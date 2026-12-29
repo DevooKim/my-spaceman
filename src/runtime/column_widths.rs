@@ -1,28 +1,80 @@
-//! My Spaceman: each Scroll column's own width (MY-136), kept only in memory: after a restart
-//! every column is back at `scroll_column_width`.
+//! My Spaceman: each Scroll column's own width (MY-136). `workspace-state.json` keeps them
+//! through a restart, and a remembered tile takes its column's along through its app's relaunch
+//! (MY-146).
 //!
 //! A column is known by its tiles. After the tree changes, each column takes the width of the
 //! column it shares the most tiles with (the nearer one on a tie), so a column keeps its width
 //! when a tile is stacked into it or expelled from it and when columns are reordered, and a
 //! tile expelled into its own column starts at the default width.
 
-use crate::SlotId;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct ColumnWidths {
-    columns: Vec<Column>,
+use crate::{
+    SlotId,
+    column_width::{MIN_COLUMN_WIDTH, STRIP_UNIT},
+};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ColumnWidths {
+    columns: Vec<StripColumn>,
 }
 
-#[derive(Clone, Debug)]
-struct Column {
+/// One column and what it keeps, as saved in `workspace-state.json`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct StripColumn {
     slots: Vec<SlotId>,
     /// None while the column has the default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     width: Option<u32>,
     /// The width `column-width full` goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     before_full: Option<u32>,
 }
 
+/// A width read from a file, within what a column may have.
+fn in_range(width: u32) -> u32 {
+    width.clamp(MIN_COLUMN_WIDTH, STRIP_UNIT)
+}
+
 impl ColumnWidths {
+    /// The columns with something to save.
+    pub(super) fn saved(&self) -> Vec<StripColumn> {
+        self.columns
+            .iter()
+            .filter(|column| column.width.is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// [`Self::saved`] read back.
+    pub(super) fn restored(mut columns: Vec<StripColumn>) -> Self {
+        for column in &mut columns {
+            column.width = column.width.map(in_range);
+            column.before_full = column.before_full.map(in_range);
+        }
+        Self { columns }
+    }
+
+    /// The own width of the column holding `slot`.
+    pub(super) fn width_of(&self, slot: SlotId) -> Option<u32> {
+        self.columns
+            .iter()
+            .find(|column| column.slots.contains(&slot))?
+            .width
+    }
+
+    /// `slot` came back to the strip, its column `width` wide when it left. A column that has a
+    /// width of its own, from tiles that stayed in it, keeps that.
+    pub(super) fn recall(&mut self, slot: SlotId, width: u32) {
+        if let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.slots.contains(&slot))
+        {
+            column.width.get_or_insert(in_range(width));
+        }
+    }
+
     /// For each of `columns` (each a column's tiles), the remembered column it continues.
     fn matched(&self, columns: &[Vec<SlotId>]) -> Vec<Option<usize>> {
         let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
@@ -85,7 +137,7 @@ impl ColumnWidths {
                 let (width, before_full) = known.map_or((None, None), |known| {
                     (self.columns[known].width, self.columns[known].before_full)
                 });
-                Column {
+                StripColumn {
                     slots: slots.clone(),
                     width,
                     before_full,

@@ -57,6 +57,9 @@ pub(crate) struct SavedDisplayPool {
     pub(crate) last_focused: Vec<Option<crate::SlotId>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) fullscreen_layout: Vec<bool>,
+    /// My Spaceman: each workspace's Scroll columns with a width of their own (MY-146).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) scroll_columns: Vec<Vec<crate::runtime::StripColumn>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -89,6 +92,10 @@ pub(crate) struct WorkspaceState {
     /// Extra per-display workspace sets `1–10` when `settings.per_display_workspaces` is on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) display_pools: Vec<SavedDisplayPool>,
+    /// My Spaceman: each workspace's Scroll columns with a width of their own (MY-146). They
+    /// only size columns, so an entry for a tile that is gone is ignored, not an error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) scroll_columns: Vec<Vec<crate::runtime::StripColumn>>,
 }
 
 impl WorkspaceState {

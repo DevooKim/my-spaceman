@@ -90,6 +90,66 @@ fn sync_and_settle(
     rt.cycle(displays.clone(), &cancelled).unwrap();
 }
 
+/// My Spaceman (MY-146): a Scroll column comes back at its own width when its app relaunches.
+#[test]
+fn a_relaunched_scroll_column_returns_at_its_own_width() {
+    let main_v1 = app_window(10, 1, 100);
+    let sidebar = app_window(20, 1, 200);
+    let displays = outputs(); // 1000x800 main display
+    let cancelled = AtomicBool::new(false);
+    let config = Config::parse("version = 1\n[settings]\nlayout = \"scroll\"").unwrap();
+    let mut rt = runtime_with_config(
+        FakeBackend {
+            frames: HashMap::from([
+                (main_v1.clone(), rect(0, 0, 500, 800)),
+                (sidebar.clone(), rect(500, 0, 500, 800)),
+            ]),
+            focused: Some(main_v1.clone()),
+            ..FakeBackend::default()
+        },
+        config,
+    );
+    rt.restore_window_memory(WindowMemory::default());
+    rt.memory.started_at = Some(rt.backend.now() - crate::app::memory::RECALL_WINDOW);
+    let pair_v1 = [
+        ("com.example.Main", &main_v1),
+        ("com.example.Sidebar", &sidebar),
+    ];
+    sync_and_settle(&mut rt, &pair_v1, &main_v1, &displays);
+    rt.column_width_focused(
+        crate::column_width::ColumnWidthChange::Prev,
+        displays.clone(),
+        &cancelled,
+    )
+    .unwrap();
+    assert_eq!(rt.backend.frames[&main_v1], rect(0, 0, 333, 800));
+    sync_and_settle(&mut rt, &pair_v1, &main_v1, &displays);
+    rt.memory.memory.validate().unwrap();
+
+    // Main quits and is back within the relaunch window.
+    rt.backend.frames.remove(&main_v1);
+    rt.backend.focused = Some(sidebar.clone());
+    rt.backend.running_apps = Some(HashSet::from([sidebar.app.clone()]));
+    rt.backend.observation = Some(multi_app_observation(
+        &[("com.example.Sidebar", &sidebar)],
+        &rt.backend.frames,
+        Some(&sidebar),
+    ));
+    rt.cycle(displays.clone(), &cancelled).unwrap();
+    rt.backend.advance(Duration::from_secs(5));
+    let main_v2 = app_window(11, 2, 101);
+    rt.backend
+        .frames
+        .insert(main_v2.clone(), rect(120, 80, 480, 360));
+    let pair_v2 = [
+        ("com.example.Main", &main_v2),
+        ("com.example.Sidebar", &sidebar),
+    ];
+    sync_and_settle(&mut rt, &pair_v2, &main_v2, &displays);
+    assert_eq!(rt.backend.frames[&main_v2], rect(0, 0, 333, 800));
+    assert_eq!(rt.backend.frames[&sidebar], rect(333, 0, 500, 800));
+}
+
 /// #825: a main window resized to 70% width next to a 30% sidebar returns at
 /// 70/30 when closed and reopened within the relaunch window, rather than
 /// resetting to 50/50.

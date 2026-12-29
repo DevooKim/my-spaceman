@@ -404,6 +404,7 @@ impl Workspaces {
                 floating,
                 last_focused: focused_vec[..last_focused_len].to_vec(),
                 fullscreen_layout: deck_vec[..deck_len].to_vec(),
+                scroll_columns: super::saved_columns(workspaces.iter().map(|&ws| self.engine(ws))),
             });
         }
         pools.sort_by(|left, right| left.selector.cmp(&right.selector));
@@ -454,7 +455,7 @@ impl Workspaces {
         for pool in 1..=WorkspaceId::EXTRA_DISPLAY_POOLS {
             self.disable_pool(pool);
         }
-        for (offset, saved_pool) in pools
+        for (offset, mut saved_pool) in pools
             .into_iter()
             .take(WorkspaceId::EXTRA_DISPLAY_POOLS)
             .enumerate()
@@ -493,6 +494,10 @@ impl Workspaces {
                     )
                 });
                 self.engine_mut(workspace).restore_layout(layout);
+                if let Some(columns) = saved_pool.scroll_columns.get_mut(index) {
+                    self.engine_mut(workspace)
+                        .restore_columns(std::mem::take(columns));
+                }
             }
             if saved_named.is_none()
                 && let Some(number) = saved_pool.active.number()

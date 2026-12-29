@@ -8,6 +8,8 @@ pub(crate) struct EngineSpaceSnapshot {
     pub(crate) layout: LayoutTree,
     pub(crate) insertion_focus: Option<crate::SlotId>,
     pub(crate) focus_order: Vec<crate::SlotId>,
+    /// My Spaceman: the Scroll columns' widths (MY-146).
+    pub(crate) widths: column_widths::ColumnWidths,
 }
 
 impl EngineSpaceSnapshot {
@@ -63,6 +65,7 @@ impl Engine {
             layout: self.layout.clone(),
             insertion_focus: self.insertion_focus,
             focus_order: self.focus_order.clone(),
+            widths: self.scroll.widths.clone(),
         })
     }
 
@@ -160,6 +163,8 @@ impl Engine {
             .filter(|&id| self.model.slot(id).is_some());
         self.focus_order = snapshot.focus_order;
         self.prune_focus_order();
+        self.scroll.widths = snapshot.widths;
+        self.remember_columns();
         debug_assert!(self.model.validate().is_ok());
         debug_assert!(self.layout.validate(&self.model.workspace.slots).is_ok());
 

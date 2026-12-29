@@ -196,7 +196,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         missing
             .into_iter()
             .map(|(slot, window)| {
-                let tile = engine.layout().remember_tile(slot, &slot_bundles);
+                let tile = engine.remember_tile(slot, &slot_bundles);
                 (window, tile)
             })
             .collect()

@@ -5,6 +5,7 @@ mod column_widths;
 mod columns;
 mod scroll;
 mod space_snapshot;
+pub(crate) use column_widths::StripColumn;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;
 
 use crate::{
@@ -139,6 +140,13 @@ impl Engine {
                     })
                     .collect()
             };
+        // My Spaceman: a tile recalled into the strip now brings its column's width (MY-146).
+        let tiled = self.layout.slots();
+        let recalled_widths: Vec<(crate::SlotId, u32)> = slot_recalled
+            .iter()
+            .filter(|(slot, _)| !tiled.contains(slot))
+            .filter_map(|(slot, tile)| Some((*slot, tile.column_width?)))
+            .collect();
         let shown = self.fit.as_ref().and_then(|fit| fit.tree.as_ref());
         if self.layout.sync_shown_with_recalled(
             self.layout.root_axis(),
@@ -155,6 +163,9 @@ impl Engine {
                 .insertion_focus
                 .filter(|&id| result.model.slot(id).is_some());
             self.remember_columns();
+            for (slot, width) in recalled_widths {
+                self.scroll.widths.recall(slot, width);
+            }
         }
         result.placements = placements_for(self.display_layout(), &result.model, settings);
         self.evidence.record(observation, &result);
@@ -388,6 +399,10 @@ impl Engine {
             self.sync_layout(anchor, mode, output);
         }
         self.invalidate_layout();
+        // My Spaceman (MY-146).
+        if let Some(width) = recalled.and_then(|tile| tile.column_width) {
+            self.scroll.widths.recall(slot_id, width);
+        }
     }
 
     /// The slot a newly adopted window is inserted next to.
