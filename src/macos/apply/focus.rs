@@ -42,6 +42,18 @@ pub fn focus_window(id: &PhysicalWindowId) -> bool {
     })
 }
 
+/// My Spaceman (MY-149): give `id` the keyboard and leave its window under the ones over it, for
+/// [`focus_window`] to raise. SkyLight alone never raises a window; without it nothing happens.
+pub fn focus_under(id: &PhysicalWindowId) {
+    with_pointer_lent(id, || {
+        autoreleasepool(|_| {
+            process_incarnation_matches(&id.app)
+                && prepare_single_window(id).is_ok()
+                && single_window::activate_single_window(id.app.pid, id.window_id)
+        })
+    });
+}
+
 pub fn raise_window(id: &PhysicalWindowId) -> bool {
     raise_window_with_focus(id, false).is_ok()
 }

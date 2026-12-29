@@ -93,6 +93,18 @@ fn strip_bounds(
 }
 
 impl Slide {
+    /// Whether `window` comes into view already in its place, as a column does from the side of
+    /// a pinned one or of a neighboring display: only the windows sliding off it show the
+    /// change, so it is raised after them (MY-149).
+    pub(super) fn uncovers(&self, window: &PhysicalWindowId) -> bool {
+        let place = |progress| {
+            self.positions(progress)
+                .into_iter()
+                .find_map(|(moving, position)| (moving == *window).then_some(position))
+        };
+        place(0.0).is_some_and(|start| place(1.0) == Some(start))
+    }
+
     /// Each window's position `progress` (0 to 1) of the way through.
     fn positions(&self, progress: f64) -> Vec<(PhysicalWindowId, (i32, i32))> {
         // Ease out: quick to start, so the key press is answered at once, and gentle to land.
@@ -441,6 +453,7 @@ mod tests {
         let slide = slide(&[]);
         assert_eq!(xs(&slide, 0.0), [0, 600, 1199]);
         assert_eq!(xs(&slide, 1.0), [-599, 0, 600]);
+        assert!(!slide.uncovers(&window(3)));
         let middle = xs(&slide, 0.5);
         assert!(middle[1] < 300, "eases out: {middle:?}");
         assert!(middle[0] < 0 && middle[2] < 1199 && middle[2] > 600);
@@ -459,5 +472,6 @@ mod tests {
         // free left edge.
         assert_eq!(xs(&slide, 0.0), [0, 600, 600]);
         assert_eq!(xs(&slide, 1.0), [-599, 0, 600]);
+        assert!(slide.uncovers(&window(3)) && !slide.uncovers(&window(2)));
     }
 }

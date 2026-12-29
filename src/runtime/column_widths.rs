@@ -110,16 +110,14 @@ impl ColumnWidths {
             .is_some_and(|column| column.pinned.is_some())
     }
 
-    /// Pin the column at `index` of `columns` to `side` in place of any other, or unpin it when
-    /// it is pinned there. Returns whether it is pinned now.
-    pub(super) fn toggle_pin(&mut self, columns: &[Vec<SlotId>], index: usize, side: Side) -> bool {
+    /// Pin the column at `index` of `columns` to `side` in place of any other, or with None
+    /// unpin it.
+    pub(super) fn pin(&mut self, columns: &[Vec<SlotId>], index: usize, side: Option<Side>) {
         self.remember(columns);
-        let pinned = self.columns[index].pinned != Some(side);
         for column in &mut self.columns {
             column.pinned = None;
         }
-        self.columns[index].pinned = pinned.then_some(side);
-        pinned
+        self.columns[index].pinned = side;
     }
 
     /// For each of `columns` (each a column's tiles), the remembered column it continues.

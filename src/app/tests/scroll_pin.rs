@@ -3,7 +3,7 @@
 use super::scroll_layout::{observe, single_display};
 use super::scroll_widths::opened;
 use super::*;
-use crate::column_command::{ColumnCommand, Side};
+use crate::column_command::ColumnCommand;
 
 type Runtime = WorkspaceRuntime<FakeBackend>;
 
@@ -19,9 +19,9 @@ fn config() -> Config {
     .unwrap()
 }
 
-fn pin(rt: &mut Runtime, side: Side) {
+fn pin(rt: &mut Runtime) {
     rt.column_command(
-        ColumnCommand::Pin(side),
+        ColumnCommand::Pin,
         single_display(),
         &AtomicBool::new(false),
     )
@@ -33,7 +33,7 @@ fn pin(rt: &mut Runtime, side: Side) {
 fn first_pinned() -> (Runtime, Vec<crate::PhysicalWindowId>) {
     let (mut rt, windows) = opened(config(), 4, &single_display());
     observe(&mut rt, &windows[0], &windows);
-    pin(&mut rt, Side::Left);
+    pin(&mut rt);
     (rt, windows)
 }
 
@@ -87,17 +87,22 @@ fn keys_walk_the_strip_beside_the_pinned_column_and_reach_it_past_the_end() {
 }
 
 #[test]
-fn a_strip_beside_a_right_pin_slides_up_to_it() {
-    let (mut rt, windows) = first_pinned();
-    pin(&mut rt, Side::Right);
+fn a_strip_beside_a_right_pin_slides_up_to_it_both_ways() {
+    let (mut rt, windows) = opened(config(), 4, &single_display());
+    pin(&mut rt);
+    assert_eq!(rt.pin_notice, Some("Column pinned to the right"));
     rt.backend.slides.clear();
-    assert_eq!(step(&mut rt, Direction::Left, &windows), windows[3]);
+    rt.backend.slide_tops.clear();
     assert_eq!(step(&mut rt, Direction::Left, &windows), windows[2]);
-    assert_eq!(step(&mut rt, Direction::Right, &windows), windows[3]);
-    assert_eq!(frames(&rt, &windows), [RIGHT, LEFT, LEFT, LEFT]);
-    assert!(!rt.backend.slides.is_empty());
+    assert_eq!(step(&mut rt, Direction::Left, &windows), windows[1]);
+    assert_eq!(step(&mut rt, Direction::Right, &windows), windows[2]);
+    assert_eq!(frames(&rt, &windows), [LEFT, LEFT, LEFT, RIGHT]);
+    // The column from the free edge slides in over the one before it. The one from the pinned
+    // side is in its place already, so the one before it slides off it, still on top.
+    let top = Some(windows[1].clone());
+    assert_eq!(rt.backend.slide_tops, [top.clone(), top]);
     for (window, (x, _)) in &rt.backend.slides {
-        let place = if *window == windows[0] {
+        let place = if *window == windows[3] {
             642..=642
         } else {
             -633..=4
@@ -131,17 +136,19 @@ fn no_window_trades_places_with_the_pinned_one() {
 }
 
 #[test]
-fn a_pin_changes_sides_and_lets_go() {
+fn a_pin_lets_go_and_gives_way_to_another() {
     let (mut rt, windows) = first_pinned();
-    pin(&mut rt, Side::Right);
-    assert_eq!(rt.backend.frames[&windows[0]], RIGHT);
-    assert_eq!(rt.backend.frames[&windows[3]], LEFT);
-
-    pin(&mut rt, Side::Right);
+    pin(&mut rt);
     assert_eq!(rt.pin_notice, Some("Column unpinned"));
-    // The strip's last column now, it scrolls out of view like any other.
+    // It scrolls out of view like any other.
+    observe(&mut rt, &windows[2], &windows);
+    assert_eq!(frames(&rt, &windows), [RIGHT, LEFT, RIGHT, RIGHT]);
+
+    let (mut rt, windows) = first_pinned();
+    assert_eq!(step(&mut rt, Direction::Right, &windows), windows[3]);
+    pin(&mut rt);
     observe(&mut rt, &windows[1], &windows);
-    assert_eq!(frames(&rt, &windows), [LEFT, LEFT, RIGHT, LEFT]);
+    assert_eq!(frames(&rt, &windows), [LEFT, LEFT, LEFT, RIGHT]);
 }
 
 #[test]

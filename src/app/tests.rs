@@ -146,6 +146,8 @@ struct FakeBackend {
     pauses: Vec<Duration>,
     /// My Spaceman: every position a slide gave a window, in order.
     slides: Vec<(crate::PhysicalWindowId, (i32, i32))>,
+    /// My Spaceman: the focused window, on top of the others, as each slide began.
+    slide_tops: Vec<Option<crate::PhysicalWindowId>>,
     strip_frames: StripFrames, // My Spaceman: where the strips put windows past a free edge.
     /// Windows whose position writes went through the parking path.
     parked_writes: Vec<crate::PhysicalWindowId>,
@@ -331,6 +333,10 @@ impl WorkspaceBackend for FakeBackend {
     fn pause(&mut self, duration: Duration) {
         self.pauses.push(duration);
         self.advance(duration);
+    }
+
+    fn slide_begin(&mut self, _windows: &[crate::PhysicalWindowId]) {
+        self.slide_tops.push(self.focused.clone());
     }
 
     fn slide(&mut self, positions: &[(crate::PhysicalWindowId, (i32, i32))]) {

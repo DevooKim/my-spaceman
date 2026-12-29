@@ -353,11 +353,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .and_then(|workspace| self.scroll_frames(workspace, outputs))
             .map(|(_, placements)| placements);
         let slide = self.prepare_slide(target, outputs);
+        let uncovers = slide.as_ref().is_some_and(|slide| slide.uncovers(target));
+        let never = AtomicBool::new(false);
+        if let Some(slide) = slide.as_ref().filter(|_| uncovers) {
+            // The keyboard does not wait for the slide.
+            self.backend.focus_under(target);
+            self.play_slide(slide, &never);
+        }
         if !self.request_focus(target, left) {
             return Err("Target window could not be focused".into());
         }
-        if let Some(slide) = &slide {
-            self.play_slide(slide, &std::sync::atomic::AtomicBool::new(false));
+        if let Some(slide) = slide.as_ref().filter(|_| !uncovers) {
+            self.play_slide(slide, &never);
         }
         // A slide leaves the columns that left view at the display's edge, so their frames are
         // written even when the strip shows one column and every tile's frame stands.

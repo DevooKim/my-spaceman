@@ -124,9 +124,13 @@ fn a_relaunched_scroll_column_returns_at_its_own_width_and_pinned() {
     )
     .unwrap();
     assert_eq!(rt.backend.frames[&main_v1], rect(0, 0, 333, 800));
-    let pin = crate::column_command::ColumnCommand::Pin(crate::column_command::Side::Right);
-    rt.column_command(pin, displays.clone(), &cancelled)
-        .unwrap();
+    // Moved to the right of the sidebar, it is pinned there.
+    use crate::column_command::{ColumnCommand, ColumnMove, Side};
+    let right = ColumnCommand::Move(ColumnMove::Side(Side::Right));
+    for command in [right, ColumnCommand::Pin] {
+        rt.column_command(command, displays.clone(), &cancelled)
+            .unwrap();
+    }
     assert_eq!(rt.backend.frames[&main_v1], rect(666, 0, 334, 800));
     sync_and_settle(&mut rt, &pair_v1, &main_v1, &displays);
     rt.memory.memory.validate().unwrap();

@@ -82,23 +82,32 @@ impl Engine {
         true
     }
 
-    /// `column pin`: pin `window`'s column to `side`, in place of any other, or unpin it when it
-    /// is pinned there. Returns whether it is pinned now, or None where rows, not columns, share
-    /// the display.
+    /// `column pin`: unpin `window`'s column, or pin it to the side of the display it is on, the
+    /// left one from the middle, in place of any other. Returns the side it is pinned to now, or
+    /// None where rows, not columns, share the display.
     pub(crate) fn toggle_column_pin(
         &mut self,
         window: &PhysicalWindowId,
-        side: Side,
         settings: &Settings,
-    ) -> Option<bool> {
+    ) -> Option<Option<Side>> {
         let slot = self.slot_for_window(window)?;
         if self.root_axis() == Axis::Vertical {
             return None;
         }
         let columns = self.display_layout().strip_column_slots();
         let index = columns.iter().position(|column| column.contains(&slot))?;
-        let pinned = self.scroll.widths.toggle_pin(&columns, index, side);
-        if pinned {
+        let side = if self.scroll.widths.is_pinned(slot) {
+            None
+        } else {
+            let placements = self.placements(settings);
+            let frame = placements.iter().find(|tile| tile.slot == slot)?.frame;
+            let display = settings.usable();
+            // Twice each center, as whole points.
+            let right = 2 * frame.x + frame.width > 2 * display.x + display.width;
+            Some(if right { Side::Right } else { Side::Left })
+        };
+        self.scroll.widths.pin(&columns, index, side);
+        if side.is_some() {
             // The strip goes on from its tile focused last.
             self.scroll.in_view = self
                 .focus_order
@@ -108,7 +117,7 @@ impl Engine {
         }
         self.invalidate();
         self.scroll_to(window, settings);
-        Some(pinned)
+        Some(side)
     }
 
     /// Center `window`'s column once, as far as the strip allows. False when it already is, or

@@ -448,8 +448,7 @@ pub(crate) const TABLE: &[(&str, &str)] = &[
     ("Move column to end", "열을 맨 뒤로 이동"),
     ("Consume or expel left", "왼쪽 열에 합치기 또는 빼내기"),
     ("Consume or expel right", "오른쪽 열에 합치기 또는 빼내기"),
-    ("Pin column left", "열을 왼쪽에 고정"),
-    ("Pin column right", "열을 오른쪽에 고정"),
+    ("Pin column", "열 고정"),
     ("Retile", "다시 타일링"),
     (
         "Move window to or from the scratchpad",
