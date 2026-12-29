@@ -6,6 +6,7 @@ mod columns;
 mod scroll;
 mod space_snapshot;
 pub(crate) use column_widths::StripColumn;
+pub(crate) use scroll::PinnedColumn;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;
 
 use crate::{
@@ -140,18 +141,25 @@ impl Engine {
                     })
                     .collect()
             };
-        // My Spaceman: a tile recalled into the strip now brings its column's width (MY-146).
+        // My Spaceman: a tile recalled into the strip now brings what its column kept (MY-146),
+        // and a new column never opens beside a pinned one (MY-147).
         let tiled = self.layout.slots();
-        let recalled_widths: Vec<(crate::SlotId, u32)> = slot_recalled
-            .iter()
-            .filter(|(slot, _)| !tiled.contains(slot))
-            .filter_map(|(slot, tile)| Some((*slot, tile.column_width?)))
-            .collect();
+        let recalled_columns: Vec<(crate::SlotId, &crate::window_memory::RememberedTile)> =
+            slot_recalled
+                .iter()
+                .filter(|(slot, _)| !tiled.contains(slot))
+                .map(|(&slot, &tile)| (slot, tile))
+                .collect();
+        let anchor = if settings.layout == LayoutMode::Scroll {
+            self.insertion_focus.map(|slot| self.column_anchor(slot))
+        } else {
+            self.insertion_focus
+        };
         let shown = self.fit.as_ref().and_then(|fit| fit.tree.as_ref());
         if self.layout.sync_shown_with_recalled(
             self.layout.root_axis(),
             &result.model.workspace.slots,
-            self.insertion_focus,
+            anchor,
             settings.layout,
             settings.canvas(),
             shown,
@@ -163,8 +171,8 @@ impl Engine {
                 .insertion_focus
                 .filter(|&id| result.model.slot(id).is_some());
             self.remember_columns();
-            for (slot, width) in recalled_widths {
-                self.scroll.widths.recall(slot, width);
+            for (slot, tile) in recalled_columns {
+                self.scroll.widths.recall(slot, tile);
             }
         }
         result.placements = placements_for(self.display_layout(), &result.model, settings);
@@ -400,8 +408,8 @@ impl Engine {
         }
         self.invalidate_layout();
         // My Spaceman (MY-146).
-        if let Some(width) = recalled.and_then(|tile| tile.column_width) {
-            self.scroll.widths.recall(slot_id, width);
+        if let Some(tile) = recalled {
+            self.scroll.widths.recall(slot_id, tile);
         }
     }
 

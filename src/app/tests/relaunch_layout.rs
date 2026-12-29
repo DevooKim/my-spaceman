@@ -90,9 +90,10 @@ fn sync_and_settle(
     rt.cycle(displays.clone(), &cancelled).unwrap();
 }
 
-/// My Spaceman (MY-146): a Scroll column comes back at its own width when its app relaunches.
+/// My Spaceman (MY-146, MY-147): a Scroll column comes back at its own width, and pinned, when
+/// its app relaunches.
 #[test]
-fn a_relaunched_scroll_column_returns_at_its_own_width() {
+fn a_relaunched_scroll_column_returns_at_its_own_width_and_pinned() {
     let main_v1 = app_window(10, 1, 100);
     let sidebar = app_window(20, 1, 200);
     let displays = outputs(); // 1000x800 main display
@@ -123,6 +124,10 @@ fn a_relaunched_scroll_column_returns_at_its_own_width() {
     )
     .unwrap();
     assert_eq!(rt.backend.frames[&main_v1], rect(0, 0, 333, 800));
+    let pin = crate::column_command::ColumnCommand::Pin(crate::column_command::Side::Right);
+    rt.column_command(pin, displays.clone(), &cancelled)
+        .unwrap();
+    assert_eq!(rt.backend.frames[&main_v1], rect(666, 0, 334, 800));
     sync_and_settle(&mut rt, &pair_v1, &main_v1, &displays);
     rt.memory.memory.validate().unwrap();
 
@@ -146,8 +151,8 @@ fn a_relaunched_scroll_column_returns_at_its_own_width() {
         ("com.example.Sidebar", &sidebar),
     ];
     sync_and_settle(&mut rt, &pair_v2, &main_v2, &displays);
-    assert_eq!(rt.backend.frames[&main_v2], rect(0, 0, 333, 800));
-    assert_eq!(rt.backend.frames[&sidebar], rect(333, 0, 500, 800));
+    assert_eq!(rt.backend.frames[&main_v2], rect(666, 0, 334, 800));
+    assert_eq!(rt.backend.frames[&sidebar], rect(0, 0, 500, 800));
 }
 
 /// #825: a main window resized to 70% width next to a 30% sidebar returns at

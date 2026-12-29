@@ -7,8 +7,8 @@
 //! ([`StripShot`]) and after it ([`crate::runtime::Engine::strip_placements`]). Sizes are written
 //! around it ([`WorkspaceRuntime::slide_since`]), and the frames the layout owns are written once
 //! the slide ends. A window in transit keeps at least a sliver on its own display and never
-//! crosses onto a neighboring one ([`ScrollingDisplayBounds`]). `scroll_animation = false` writes
-//! every change at once.
+//! crosses onto a neighboring one ([`ScrollingDisplayBounds`]), nor over a pinned column
+//! (MY-147). `scroll_animation = false` writes every change at once.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,8 +18,8 @@ use std::{
 
 use super::{WorkspaceBackend, runtime::WorkspaceRuntime};
 use crate::{
-    PhysicalWindowId, Placement, Rect, SlotId, WorkspaceId, macos,
-    macos::strip_overhang::placed_at, motion::ScrollingDisplayBounds,
+    PhysicalWindowId, Placement, Rect, SlotId, WorkspaceId, column_command::Side, macos,
+    macos::strip_overhang::placed_at, motion::ScrollingDisplayBounds, runtime::PinnedColumn,
 };
 
 /// How long a slide takes.
@@ -41,13 +41,55 @@ struct Travel {
     to: Rect,
     /// The frame it had on the display before the slide, for a tile that was in view.
     waits_at: Option<Rect>,
+    /// Whether it is in the pinned column, which the strip's bounds do not hold.
+    pinned: bool,
 }
 
 /// A change of a strip's places, ready to play.
 #[derive(Debug)]
 pub(super) struct Slide {
+    /// Where the strip's windows may be on the way.
     bounds: ScrollingDisplayBounds,
     travels: Vec<Travel>,
+}
+
+/// What of `display` a strip slides in, given the pinned column beside it before and after.
+/// While the same one stays pinned that is what it leaves. As one is pinned or unpinned it
+/// changes places with the others, so they slide across the whole display.
+fn strip_bounds(
+    display: ScrollingDisplayBounds,
+    before: Option<&PinnedColumn>,
+    after: Option<&PinnedColumn>,
+) -> ScrollingDisplayBounds {
+    let (Some(before), Some(after)) = (before, after) else {
+        return display;
+    };
+    if before.side != after.side || before.tiles != after.tiles {
+        return display;
+    }
+    let frame = display.frame;
+    match after.side {
+        Side::Left => {
+            let x = before.edge.min(after.edge);
+            ScrollingDisplayBounds {
+                frame: Rect {
+                    x,
+                    width: frame.x + frame.width - x,
+                    ..frame
+                },
+                adjacent_left: true,
+                ..display
+            }
+        }
+        Side::Right => ScrollingDisplayBounds {
+            frame: Rect {
+                width: before.edge.max(after.edge) - frame.x,
+                ..frame
+            },
+            adjacent_right: true,
+            ..display
+        },
+    }
 }
 
 impl Slide {
@@ -59,13 +101,13 @@ impl Slide {
         self.travels
             .iter()
             .map(|travel| {
-                let x = between(travel.from.x, travel.to.x);
+                let mut x = between(travel.from.x, travel.to.x);
+                if !travel.pinned {
+                    x = self.bounds.clamp_column_x(x, travel.to.width, PEEK);
+                }
                 (
                     travel.window.clone(),
-                    (
-                        self.bounds.clamp_column_x(x, travel.to.width, PEEK),
-                        between(travel.from.y, travel.to.y),
-                    ),
+                    (x, between(travel.from.y, travel.to.y)),
                 )
             })
             .collect()
@@ -83,6 +125,7 @@ pub(super) struct StripShot {
     shown: HashSet<SlotId>,
     /// Each tile's frame on the display.
     frames: Vec<Placement>,
+    pinned: Option<PinnedColumn>,
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -105,6 +148,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             strip: engine.strip_placements(&settings)?,
             shown: engine.tiles_in_view(&settings)?,
             frames: engine.placements(&settings),
+            pinned: engine.pinned_column(&settings),
         })
     }
 
@@ -187,10 +231,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if shot.strip == after && shot.shown == shown_after {
             return None;
         }
-        let bounds = ScrollingDisplayBounds {
-            frame: shot.output,
-            adjacent_left: settings.scroll.shared_left,
-            adjacent_right: settings.scroll.shared_right,
+        let pinned = engine.pinned_column(&settings);
+        let bounds = strip_bounds(
+            ScrollingDisplayBounds {
+                frame: shot.output,
+                adjacent_left: settings.scroll.shared_left,
+                adjacent_right: settings.scroll.shared_right,
+            },
+            shot.pinned.as_ref(),
+            pinned.as_ref(),
+        );
+        let is_pinned = |slot| {
+            pinned
+                .as_ref()
+                .is_some_and(|pinned| pinned.tiles.contains(&slot))
         };
         let frame_of = |slot| {
             shot.frames
@@ -248,6 +302,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 from: from.frame,
                 to: to.frame,
                 waits_at: was_shown.then(|| frame_of(to.slot)).flatten(),
+                pinned: is_pinned(to.slot),
             });
         }
         if travels
@@ -261,13 +316,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let cover = travels
                 .iter()
                 .find(|travel| travel.waits_at == Some(frame))
-                .map(|travel| (travel.from, travel.to));
-            if let Some((from, to)) = cover {
+                .map(|travel| (travel.from, travel.to, travel.pinned));
+            if let Some((from, to, pinned)) = cover {
                 travels.push(Travel {
                     window,
                     from,
                     to,
                     waits_at: None,
+                    pinned,
                 });
             }
         }
@@ -352,18 +408,21 @@ mod tests {
                     from: rect(0),
                     to: rect(-600),
                     waits_at: None,
+                    pinned: false,
                 },
                 Travel {
                     window: window(2),
                     from: rect(600),
                     to: rect(0),
                     waits_at: None,
+                    pinned: false,
                 },
                 Travel {
                     window: window(3),
                     from: rect(1200),
                     to: rect(600),
                     waits_at: None,
+                    pinned: false,
                 },
             ],
         }

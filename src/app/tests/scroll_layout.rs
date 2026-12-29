@@ -132,7 +132,7 @@ fn moving_down_stacks_into_the_neighboring_column_and_keeps_the_strip() {
     let tiles = rt.navigation_tiles(&single_display());
     assert!(tiles.iter().all(|tile| tile.frame.x >= 0));
     assert!(
-        rt.direction_tiles(&single_display())
+        rt.direction_tiles(&single_display(), &windows[3])
             .iter()
             .any(|tile| tile.frame.x < 0)
     );

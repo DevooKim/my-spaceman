@@ -24,6 +24,7 @@ reports `Hotkeys unavailable`.
 | `Option+Home` / `Option+End` | My Spaceman: focus the first or last Scroll column (`column focus first` / `last`) |
 | `Control+Option+Home` / `Control+Option+End` | My Spaceman: move the focused Scroll column to the start or end of the strip (`column move first` / `last`) |
 | `Control+Option+Shift+Left` / `Right` | My Spaceman: swap the focused Scroll column, with its stacked windows and width, with its neighbor (`column move left` / `right`) |
+| `Option+Shift+,` / `Option+Shift+.` | My Spaceman: pin the focused Scroll column to the left or right side of the display, where it stays while the others scroll, or unpin it (`column pin left` / `right`) |
 | `Option+Shift+Space` | Float the focused window above the tiles, or tile it again |
 | 3- or 4-finger swipe left/right | Step to the next or previous occupied workspace on the display under the pointer |
 
@@ -258,6 +259,7 @@ links `~/.local/bin/spaceman`, and direct ZIP installs bundle
 | `spaceman ctl column move left\|right\|first\|last` | My Spaceman: move the focused Scroll column, with every window stacked in it and its width |
 | `spaceman ctl column move-to WORKSPACE` | My Spaceman: send the focused Scroll column's windows to a workspace together; a Scroll workspace gets them as one stacked column of the same width |
 | `spaceman ctl column consume-or-expel left\|right` | My Spaceman: a window alone in its column joins the neighbor on that side; a stacked window leaves for a column of its own there |
+| `spaceman ctl column pin left\|right` | My Spaceman: pin the focused Scroll column to that side of the display, or unpin it when it is pinned there ([Configuration › Layouts](configuration.md#new-window-layout)) |
 | `spaceman ctl balance` / `retile` | Equalize the immediate split (respecting minimums) / force an immediate observation and retile |
 | `spaceman ctl scratchpad toggle\|mark` | Summon/hide or mark/unmark a scratchpad window (`[labs] scratchpad`) |
 | `spaceman ctl pause` / `resume` | Pause (restoring parked windows) or resume automatic tiling |

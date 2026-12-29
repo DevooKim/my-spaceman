@@ -184,16 +184,22 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             (crate::Axis::Horizontal, Direction::Down | Direction::Up)
                 | (crate::Axis::Vertical, Direction::Left | Direction::Right)
         );
-        let tiles = self.direction_tiles(&outputs);
+        let tiles = self.direction_tiles(&outputs, &window);
         let local_tiles = tiles
             .iter()
             .filter(|tile| tile.workspace == workspace)
             .cloned()
             .collect::<Vec<_>>();
         if let Some(target) = crate::navigation::target(&local_tiles, &window, direction) {
+            let output = output_for(&self.workspaces, workspace, &outputs);
+            // My Spaceman: a pinned Scroll column keeps its place and its windows (MY-147).
+            let settings = self.layout_settings(workspace, output);
+            let engine = self.workspaces.engine(workspace);
+            if engine.pin_parts(&window, &target.window, &settings) {
+                return Ok(self.status(0, &outputs));
+            }
             // My Spaceman: a Scroll strip slides to its new places (MY-139).
-            let shot =
-                self.strip_shot(workspace, output_for(&self.workspaces, workspace, &outputs));
+            let shot = self.strip_shot(workspace, output);
             if !self
                 .workspaces
                 .engine_mut(workspace)

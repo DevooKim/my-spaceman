@@ -273,7 +273,7 @@ pub const BUILT_IN_ACTION_DEFAULTS: &[(&str, bool, Key)] = &[
 
 /// My Spaceman: the `column` commands' built-in chords (MY-137), `(command, shift, control, key)`:
 /// the base modifier, plus Shift and Control where set. Home, End and the arrows are free in
-/// [`BUILT_IN_ACTION_DEFAULTS`].
+/// [`BUILT_IN_ACTION_DEFAULTS`], and so are `<` and `>` (Shift with `,` and `.`).
 pub const BUILT_IN_COLUMN_DEFAULTS: &[(&str, bool, bool, Key)] = &[
     ("column focus first", false, false, Key::Code(0x73)),
     ("column focus last", false, false, Key::Code(0x77)),
@@ -281,6 +281,8 @@ pub const BUILT_IN_COLUMN_DEFAULTS: &[(&str, bool, bool, Key)] = &[
     ("column move right", true, true, Key::Code(0x7c)),
     ("column move first", false, true, Key::Code(0x73)),
     ("column move last", false, true, Key::Code(0x77)),
+    ("column pin left", true, false, Key::Character(',')),
+    ("column pin right", true, false, Key::Character('.')),
 ];
 
 /// The modifiers of a [`BUILT_IN_COLUMN_DEFAULTS`] chord under `base`. None when `base` holds
@@ -460,7 +462,7 @@ pub enum Command {
     Column(ColumnCommand),
 }
 
-pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|column center|focus first|last|move left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|retile|none";
+pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|column center|focus first|last|move left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|pin left|right|retile|none";
 
 /// `[shortcuts]` as written.
 #[derive(Deserialize)]

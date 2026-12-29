@@ -958,15 +958,19 @@ mod tests {
             chords
         };
         let (home, end, left, right) = (0x73, 0x77, 0x7b, 0x7c);
+        let (comma, period) = (0x2b, 0x2f);
         let first = ColumnCommand::Focus(ColumnEnd::First);
         let last = ColumnCommand::Focus(ColumnEnd::Last);
         let move_to = |end| ColumnCommand::Move(ColumnMove::End(end));
         let step = |side| ColumnCommand::Move(ColumnMove::Side(side));
+        let pin = ColumnCommand::Pin;
         let option = OPTION_KEY;
         let control = CONTROL_KEY;
         let shift = SHIFT_KEY;
-        // ⌥Home/End focus the ends; ⌃⌥Home/End and ⌃⌥⇧←/→ move columns.
+        // ⌥Home/End focus the ends; ⌃⌥Home/End and ⌃⌥⇧←/→ move columns; ⌥⇧,/. pin one.
         let mut expected = vec![
+            (pin(Side::Left), comma, option | shift),
+            (pin(Side::Right), period, option | shift),
             (first.clone(), home, option),
             (move_to(ColumnEnd::First), home, option | control),
             (last.clone(), end, option),
@@ -981,6 +985,8 @@ mod tests {
         assert_eq!(
             chords("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"),
             [
+                (pin(Side::Left), comma, option | control | shift),
+                (pin(Side::Right), period, option | control | shift),
                 (first.clone(), home, option | control),
                 (last.clone(), end, option | control),
                 (step(Side::Left), left, option | control | shift),
@@ -996,11 +1002,11 @@ mod tests {
     }
 
     #[test]
-    fn full_plan_contains_all_forty_five_registrations() {
+    fn full_plan_contains_all_forty_seven_registrations() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &layout()).unwrap();
-        assert_eq!(plan.registrations.len(), 45);
-        assert!(plan.registrations.capacity() >= 45);
+        assert_eq!(plan.registrations.len(), 47);
+        assert!(plan.registrations.capacity() >= 47);
         let move_ws = plan
             .registrations
             .iter()
@@ -1715,7 +1721,7 @@ modifier = "ctrl+alt"
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &us).unwrap();
         assert_eq!(chords(&plan, "focus right"), vec![(63, OPTION_KEY)]);
-        assert_eq!(plan.registrations.len(), 45);
+        assert_eq!(plan.registrations.len(), 47);
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 

@@ -1,5 +1,18 @@
 # My Spaceman changelog
 
+## 0.14.0 (upstream 0.3.11)
+
+- Scroll layout: `column pin left|right` (`⌥⇧,` / `⌥⇧.`) pins the focused column to that side of the
+  display, where it stays while the other columns scroll in what it leaves; the same command again
+  unpins it (MY-147). One column per workspace, up to 2/3 of the display wide. The others never
+  cross or cover it, a neighbor's minimum width narrows it, and directional focus reaches it past
+  the strip's end. The pin is saved with the column's width. A toast says what the command did.
+- Scroll layout: flipping the strip to rows and back (`⌥/`) no longer resets every column's width.
+- Fixed: focusing a column already in view could scroll the strip when a window in another column
+  had a known minimum width. The distance was measured on an empty display.
+- Fixed: a focus shortcut between columns that each fill the display left the window that scrolled
+  out at the display's edge until the next cycle (`recover stranded tiled` in the log).
+
 ## 0.13.0 (upstream 0.3.11)
 
 - Scroll layout: a column keeps its width through a restart, which used to put every column back

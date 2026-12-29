@@ -175,14 +175,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// split, else the root (#494).
     pub(in crate::app) fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
         let engine = self.workspaces.engine(workspace);
+        let focused = || {
+            engine.insertion_focus().or_else(|| {
+                self.workspaces
+                    .preferred_focus(workspace)
+                    .and_then(|window| engine.slot_for_window(&window))
+            })
+        };
         match self.config.layout_for(workspace) {
-            crate::config::LayoutMode::Dwindle | crate::config::LayoutMode::Scroll => {
-                engine.insertion_focus().or_else(|| {
-                    self.workspaces
-                        .preferred_focus(workspace)
-                        .and_then(|window| engine.slot_for_window(&window))
-                })
-            }
+            crate::config::LayoutMode::Dwindle => focused(),
+            // My Spaceman: never beside a pinned column (MY-147).
+            crate::config::LayoutMode::Scroll => focused().map(|slot| engine.column_anchor(slot)),
             crate::config::LayoutMode::Columns => engine.insertion_focus(),
         }
     }

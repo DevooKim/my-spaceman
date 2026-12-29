@@ -108,7 +108,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         direction: Direction,
         outputs: &macos::DisplayOutputs,
     ) -> Option<FocusDestination> {
-        let tiles = self.direction_tiles(outputs);
+        let tiles = self.direction_tiles(outputs, focused);
         let mut candidates = self.empty_display_targets(outputs, &tiles);
         candidates.extend(tiles);
         let frames = self.backend.window_server_frames().unwrap_or_default();
@@ -359,6 +359,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let Some(slide) = &slide {
             self.play_slide(slide, &std::sync::atomic::AtomicBool::new(false));
         }
+        // A slide leaves the columns that left view at the display's edge, so their frames are
+        // written even when the strip shows one column and every tile's frame stands.
+        let strip_before = strip_before.filter(|_| slide.is_none());
         self.scroll_after_focus(target, strip_before, outputs);
         if let Some(workspace) = self.workspaces.workspace_of(target) {
             self.remember_fullscreen_focus(workspace, target)?;

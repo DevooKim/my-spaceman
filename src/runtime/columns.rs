@@ -2,7 +2,7 @@
 
 use super::Engine;
 use crate::{
-    PhysicalWindowId, Settings, SlotId,
+    Axis, PhysicalWindowId, Settings, SlotId,
     column_command::{ColumnEnd, ColumnMove, Side},
     config::LayoutMode,
     layout_tree::Centering,
@@ -30,9 +30,12 @@ impl Engine {
     }
 
     /// The window `column focus first|last` focuses: the tile of that end column focused most
-    /// recently, else its topmost one.
+    /// recently, else its topmost one. A pinned column is not part of the strip.
     pub(crate) fn column_edge_window(&self, end: ColumnEnd) -> Option<PhysicalWindowId> {
-        let columns = self.display_layout().strip_column_slots();
+        let mut columns = self.display_layout().strip_column_slots();
+        if let Some(pin) = self.scroll.widths.pinned(&columns) {
+            columns.remove(pin.column);
+        }
         let column = match end {
             ColumnEnd::First => columns.first(),
             ColumnEnd::Last => columns.last(),
@@ -79,14 +82,43 @@ impl Engine {
         true
     }
 
+    /// `column pin`: pin `window`'s column to `side`, in place of any other, or unpin it when it
+    /// is pinned there. Returns whether it is pinned now, or None where rows, not columns, share
+    /// the display.
+    pub(crate) fn toggle_column_pin(
+        &mut self,
+        window: &PhysicalWindowId,
+        side: Side,
+        settings: &Settings,
+    ) -> Option<bool> {
+        let slot = self.slot_for_window(window)?;
+        if self.root_axis() == Axis::Vertical {
+            return None;
+        }
+        let columns = self.display_layout().strip_column_slots();
+        let index = columns.iter().position(|column| column.contains(&slot))?;
+        let pinned = self.scroll.widths.toggle_pin(&columns, index, side);
+        if pinned {
+            // The strip goes on from its tile focused last.
+            self.scroll.in_view = self
+                .focus_order
+                .iter()
+                .copied()
+                .find(|slot| !columns[index].contains(slot));
+        }
+        self.invalidate();
+        self.scroll_to(window, settings);
+        Some(pinned)
+    }
+
     /// Center `window`'s column once, as far as the strip allows. False when it already is, or
-    /// the strip is narrower than the display.
+    /// the strip is narrower than the display or beside a pinned column.
     pub(crate) fn center_column(&mut self, window: &PhysicalWindowId, settings: &Settings) -> bool {
         let Some(slot) = self.slot_for_window(window) else {
             return false;
         };
         self.remember_columns();
-        self.scroll.focus = Some(slot);
+        self.note_focus(slot);
         let layout = self.display_layout();
         let Some(view) = self.viewport_centered(layout, settings, Centering::Clamped) else {
             return false;

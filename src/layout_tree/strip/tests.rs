@@ -30,6 +30,7 @@ fn centered(widths: &[u32], offset: u32, focus: Option<usize>, centering: Center
             free_left: true,
             free_right: true,
         },
+        None,
     )
 }
 
@@ -116,6 +117,7 @@ fn a_column_reaching_the_display_shows_past_a_free_edge_however_little_is_in_vie
                 free_left,
                 free_right,
             },
+            None,
         );
         tree.slots_in_view(CANVAS, &viewport)
     };

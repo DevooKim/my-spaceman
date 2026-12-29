@@ -100,6 +100,9 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) strip_overhang: super::strip_overhang::StripOverhang,
     pub(super) persisted_workspace_state: crate::workspace::WorkspaceState,
     last_state_error: Option<String>,
+    /// My Spaceman: what `column pin` just did, for a toast: with a column or two it changes
+    /// nothing on screen (MY-147).
+    pub(super) pin_notice: Option<&'static str>,
     /// Title-free placements that survive application relaunches and reboots.
     pub(super) memory: MemoryState,
     pub(super) journal: JournalState,
@@ -517,6 +520,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             strip_overhang: super::strip_overhang::StripOverhang::default(),
             persisted_workspace_state,
             last_state_error: None,
+            pin_notice: None,
             memory: MemoryState::default(),
             journal: JournalState::default(),
             displays: super::displays::DisplayWatch::default(),
@@ -647,29 +651,37 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.navigation_tiles_for(&self.visible_workspaces(outputs))
     }
 
-    /// My Spaceman: [`Self::navigation_tiles`] for directional focus and moves, where a Scroll
-    /// workspace's tiles sit on its whole strip, columns out of view included, not at the
-    /// frames that hide them. Never where a window is.
-    pub(super) fn direction_tiles(&self, outputs: &macos::DisplayOutputs) -> Vec<NavigationTile> {
-        self.tiles_for(&self.visible_workspaces(outputs), true)
+    /// My Spaceman: [`Self::navigation_tiles`] for directional focus and moves from `from`,
+    /// where a Scroll workspace's tiles sit on its whole strip, columns out of view included,
+    /// not at the frames that hide them. Never where a window is.
+    pub(super) fn direction_tiles(
+        &self,
+        outputs: &macos::DisplayOutputs,
+        from: &crate::PhysicalWindowId,
+    ) -> Vec<NavigationTile> {
+        self.tiles_for(&self.visible_workspaces(outputs), Some(from))
     }
 
     pub(super) fn navigation_tiles_for(
         &self,
         visible: &[ResolvedWorkspace],
     ) -> Vec<NavigationTile> {
-        self.tiles_for(visible, false)
+        self.tiles_for(visible, None)
     }
 
-    fn tiles_for(&self, visible: &[ResolvedWorkspace], strip: bool) -> Vec<NavigationTile> {
+    fn tiles_for(
+        &self,
+        visible: &[ResolvedWorkspace],
+        strip_from: Option<&crate::PhysicalWindowId>,
+    ) -> Vec<NavigationTile> {
         let mut tiles = Vec::new();
         for resolved in visible {
             let settings = self.layout_settings(resolved.workspace, resolved.output);
             let engine = self.workspaces.engine(resolved.workspace);
             let deck = self.workspaces.deck(resolved.workspace);
-            let strip = (strip && !deck.is_monocle())
-                .then(|| engine.strip_placements(&settings))
-                .flatten();
+            let strip = strip_from
+                .filter(|_| !deck.is_monocle())
+                .and_then(|from| engine.direction_placements(&settings, from));
             let mut placements = strip.unwrap_or_else(|| engine.placements(&settings));
             deck.place(&mut placements, settings.single());
             let display = Some(settings.usable());

@@ -1,17 +1,20 @@
-//! My Spaceman: each Scroll column's own width (MY-136). `workspace-state.json` keeps them
-//! through a restart, and a remembered tile takes its column's along through its app's relaunch
-//! (MY-146).
+//! My Spaceman: each Scroll column's own width (MY-136), and which column is pinned to a side of
+//! the display (MY-147). `workspace-state.json` keeps them through a restart, and a remembered
+//! tile takes its column's along through its app's relaunch (MY-146).
 //!
 //! A column is known by its tiles. After the tree changes, each column takes the width of the
 //! column it shares the most tiles with (the nearer one on a tie), so a column keeps its width
 //! when a tile is stacked into it or expelled from it and when columns are reordered, and a
-//! tile expelled into its own column starts at the default width.
+//! tile expelled into its own column starts at the default width. A pin follows the same way.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     SlotId,
+    column_command::Side,
     column_width::{MIN_COLUMN_WIDTH, STRIP_UNIT},
+    layout_tree::Pin,
+    window_memory::RememberedTile,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -29,6 +32,9 @@ pub(crate) struct StripColumn {
     /// The width `column-width full` goes back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before_full: Option<u32>,
+    /// The side of the display it is pinned to. At most one column is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned: Option<Side>,
 }
 
 /// A width read from a file, within what a column may have.
@@ -41,7 +47,7 @@ impl ColumnWidths {
     pub(super) fn saved(&self) -> Vec<StripColumn> {
         self.columns
             .iter()
-            .filter(|column| column.width.is_some())
+            .filter(|column| column.width.is_some() || column.pinned.is_some())
             .cloned()
             .collect()
     }
@@ -55,24 +61,65 @@ impl ColumnWidths {
         Self { columns }
     }
 
-    /// The own width of the column holding `slot`.
-    pub(super) fn width_of(&self, slot: SlotId) -> Option<u32> {
+    fn holding(&self, slot: SlotId) -> Option<&StripColumn> {
         self.columns
             .iter()
-            .find(|column| column.slots.contains(&slot))?
-            .width
+            .find(|column| column.slots.contains(&slot))
     }
 
-    /// `slot` came back to the strip, its column `width` wide when it left. A column that has a
-    /// width of its own, from tiles that stayed in it, keeps that.
-    pub(super) fn recall(&mut self, slot: SlotId, width: u32) {
-        if let Some(column) = self
+    /// Note on `tile`, the remembered place of `slot`, what its column keeps.
+    pub(super) fn note_on(&self, slot: SlotId, tile: &mut RememberedTile) {
+        if let Some(column) = self.holding(slot) {
+            tile.column_width = column.width;
+            tile.column_pin = column.pinned;
+        }
+    }
+
+    /// `slot` came back to the strip at its remembered place `tile`. Its column has the width it
+    /// had when `slot` left, unless tiles that stayed in it gave it one, and is pinned as it was,
+    /// unless another column is by now.
+    pub(super) fn recall(&mut self, slot: SlotId, tile: &RememberedTile) {
+        let any_pinned = self.columns.iter().any(|column| column.pinned.is_some());
+        let Some(column) = self
             .columns
             .iter_mut()
             .find(|column| column.slots.contains(&slot))
-        {
-            column.width.get_or_insert(in_range(width));
+        else {
+            return;
+        };
+        column.width = column.width.or(tile.column_width.map(in_range));
+        if !any_pinned {
+            column.pinned = tile.column_pin;
         }
+    }
+
+    /// The pinned column among `columns` (each a column's tiles).
+    pub(super) fn pinned(&self, columns: &[Vec<SlotId>]) -> Option<Pin> {
+        self.matched(columns)
+            .into_iter()
+            .enumerate()
+            .find_map(|(column, known)| {
+                let side = self.columns[known?].pinned?;
+                Some(Pin { column, side })
+            })
+    }
+
+    /// Whether `slot` is in the pinned column.
+    pub(super) fn is_pinned(&self, slot: SlotId) -> bool {
+        self.holding(slot)
+            .is_some_and(|column| column.pinned.is_some())
+    }
+
+    /// Pin the column at `index` of `columns` to `side` in place of any other, or unpin it when
+    /// it is pinned there. Returns whether it is pinned now.
+    pub(super) fn toggle_pin(&mut self, columns: &[Vec<SlotId>], index: usize, side: Side) -> bool {
+        self.remember(columns);
+        let pinned = self.columns[index].pinned != Some(side);
+        for column in &mut self.columns {
+            column.pinned = None;
+        }
+        self.columns[index].pinned = pinned.then_some(side);
+        pinned
     }
 
     /// For each of `columns` (each a column's tiles), the remembered column it continues.
@@ -127,6 +174,14 @@ impl ColumnWidths {
             })
     }
 
+    /// Forget every tile but `tiles`.
+    pub(super) fn retain(&mut self, tiles: &[SlotId]) {
+        for column in &mut self.columns {
+            column.slots.retain(|slot| tiles.contains(slot));
+        }
+        self.columns.retain(|column| !column.slots.is_empty());
+    }
+
     /// Take `columns` as the strip now stands, each keeping the width of the column it continues.
     pub(super) fn remember(&mut self, columns: &[Vec<SlotId>]) {
         let matched = self.matched(columns);
@@ -134,13 +189,15 @@ impl ColumnWidths {
             .iter()
             .zip(matched)
             .map(|(slots, known)| {
-                let (width, before_full) = known.map_or((None, None), |known| {
-                    (self.columns[known].width, self.columns[known].before_full)
+                let (width, before_full, pinned) = known.map_or((None, None, None), |known| {
+                    let column = &self.columns[known];
+                    (column.width, column.before_full, column.pinned)
                 });
                 StripColumn {
                     slots: slots.clone(),
                     width,
                     before_full,
+                    pinned,
                 }
             })
             .collect();

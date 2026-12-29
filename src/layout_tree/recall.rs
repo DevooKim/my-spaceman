@@ -39,6 +39,7 @@ impl LayoutTree {
         (!splits.is_empty()).then_some(RememberedTile {
             splits,
             column_width: None,
+            column_pin: None,
         })
     }
 
