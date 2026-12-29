@@ -1,5 +1,10 @@
 # My Spaceman changelog
 
+## 0.14.1 (upstream 0.3.11)
+
+- Settings: the menus that add a running app (Rules, Layout, Workspaces) list menu-bar apps too
+  (MY-150). An app without a Dock icon was missing, though its windows tile like any other's.
+
 ## 0.14.0 (upstream 0.3.11)
 
 - Scroll layout: `column pin left|right` (`⌥⇧,` / `⌥⇧.`) pins the focused column to that side of the

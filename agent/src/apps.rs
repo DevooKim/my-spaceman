@@ -167,7 +167,7 @@ impl Catalog {
     }
 }
 
-/// A running app with a Dock icon.
+/// A running app with a Dock icon, or (My Spaceman, MY-150) a menu-bar app the user installed.
 #[derive(Clone)]
 pub struct Running {
     pub bundle_id: String,
@@ -181,7 +181,17 @@ pub fn running() -> Vec<Running> {
         let apps = NSWorkspace::sharedWorkspace().runningApplications();
         let mut running: Vec<Running> = apps
             .iter()
-            .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+            .filter(|app| {
+                let policy = app.activationPolicy();
+                policy == NSApplicationActivationPolicy::Regular
+                    || policy == NSApplicationActivationPolicy::Accessory
+                        && app
+                            .bundleURL()
+                            .and_then(|url| url.path())
+                            .is_some_and(|path| {
+                                crate::fork_menu_bar_apps::is_user_app(path.to_string().as_ref())
+                            })
+            })
             .filter_map(|app| {
                 Some(Running {
                     bundle_id: app.bundleIdentifier()?.to_string(),

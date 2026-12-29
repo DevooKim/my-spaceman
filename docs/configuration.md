@@ -148,7 +148,9 @@ workspaces`, or remove it. My Spaceman: the sheet's field starts empty or with t
 key), and an empty field means every window. `Open windows` lists the titles of that app's open
 windows (up to 12, read when the sheet opens); picking one fills the field. `Floating by default`
 lists running built-in utility floats so you can override them with `Tile` or `Pin on all
-workspaces`.
+workspaces`. My Spaceman: the menus that add a running app, here and under Layout and Workspaces,
+list menu-bar apps too, whether or not one of their windows is open; macOS's own agents and helpers
+inside other apps stay out.
 
 Title matching runs live in memory; only your filter string is saved in `config.toml` (see
 [Security and Privacy](security-and-privacy.md)). Windows not matched by `route` or `ignore` may
