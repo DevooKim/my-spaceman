@@ -235,12 +235,12 @@ workspace and applies immediately to future windows without rearranging existing
   From two columns on, the display is a window onto the strip: a strip narrower than the display
   stays at its left edge, and the strip scrolls just far enough to show the whole focused column,
   whether focus moves by shortcut, click, or `Command+Tab`, never past either end. A column with
-  any part on the display stays at its place on the strip, past the display's edge however little of
-  it shows, as long as no other display shares that edge; past a shared edge it counts as out of view,
-  since its window would show on the neighbor. Clicking such a column focuses it and scrolls it
-  whole into view. A column is at least as wide as the widest minimum width its windows are known
-  to have (learned the first time a window refuses a narrower frame, and fitted at once): the
-  columns after it start where that window really ends, and the focused column whole in view
+  any part on the display stays at its place on the strip, past the display's edge however little
+  of it shows, as long as no other display shares that edge; past a shared edge it counts as out
+  of view, since its window would show on the neighbor. Clicking such a column focuses it and
+  scrolls it whole into view. A column is at least as wide as the widest minimum width its windows
+  are known to have (learned the first time a window refuses a narrower frame, and fitted at once):
+  the columns after it start where that window really ends, and the focused column whole in view
   means the whole window. The column's own width is kept, and it returns to it once the window
   accepts it. With
   `settings.scroll_visible_columns` set (1 through 5; Settings › Layout › `Columns in view`), columns
@@ -291,14 +291,29 @@ workspace and applies immediately to future windows without rearranging existing
   | `column move first\|last` | Move the focused column to the start or end of the strip |
   | `column move-to WORKSPACE` | Send the whole column to workspace `1`–`10` or `A`–`Z`. Into a Scroll workspace its windows arrive as one stacked column of the same width (where columns keep their own widths); into any other layout they arrive as that layout's ordinary new tiles. A window of the column moves as `move` does, so a workspace on screen on another display takes focus there |
   | `column consume-or-expel left\|right` | See above |
+  | `column pin left\|right` | Pin the focused column to that side of the display, or unpin it when it is pinned there; see below |
 
   After each of these the strip scrolls to keep the focused column in view and slides to its new
   places. Default shortcuts, with the base modifier `[shortcuts] modifier` (`Option`) held
   by each: `Home` and `End` focus the first and last column, `Control+Home` and `Control+End` move
-  the column to the start and end, and `Control+Shift+Left` and `Control+Shift+Right` move it one
-  place; with `Control` already in the base modifier, moving to an end has no default (it would
-  be the chord of focusing it). `column center`, `column move-to` and `column consume-or-expel`
-  have no default shortcut.
+  the column to the start and end, `Control+Shift+Left` and `Control+Shift+Right` move it one
+  place, and `Shift+,` and `Shift+.` pin it to the left and right; with `Control` already in the
+  base modifier, moving to an end has no default (it would be the chord of focusing it). `column
+  center`, `column move-to` and `column consume-or-expel` have no default shortcut.
+
+  A **pinned column** (`column pin`, My Spaceman) stays at its side of the display while the other
+  columns scroll in what it leaves. A workspace has at most one: pinning another replaces it, and
+  the pin lasts as long as a column's width does, through restarts and relaunches. The strip's
+  columns never cross or cover it, and no move takes a column past it. Directional focus reaches it
+  past the strip's end on its side, and leads from it to the column in view beside it; focusing it
+  leaves the strip where it is. `column focus first|last` pass over it, and a window opened while it
+  has focus opens beside the strip's column in view. It is up to 2/3 of the display wide, so
+  `column-width full` does nothing on it, and on a column beside it fills the rest. When a window
+  beside it has a minimum width that needs more, the pinned column gives way; when it cannot, the
+  focused window covers part of it. A strip's column always meets the pinned one, so centering does
+  not apply beside it and desktop can show past the strip's last column. A column alone on its
+  workspace fills the display, pinned or not. It is not the same as `pin`, which floats a window
+  over the tiles of every workspace.
 
 `[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
 windows tile on that workspace; every other app's open floating there at their native size, as
@@ -416,7 +431,7 @@ option_click_keep_visible = true      # default: true; Option-click won't hide t
   `back-and-forth`, `move-workspace [next|prev|DISPLAY]`, `focus left|down|up|right|next|prev|recent`,
   `move-direction left|down|up|right`, `layout`, `fullscreen`, `float`, `pin`, `resize shrink|grow`,
   `resize width|height POINTS`, `balance`, `column-width next|prev|full` and `column center|focus first|last|move
-  left|right|first|last|move-to WORKSPACE|consume-or-expel left|right` (My Spaceman), and `retile`
+  left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|pin left|right` (My Spaceman), and `retile`
   (see [Controls › CLI](controls.md#cli)).
   Bindings claim chords ahead of built-ins; with `defaults = false`, at least one command must be
   bound. Duplicate chords or unknown keys/commands are config errors; bindings for disabled

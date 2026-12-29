@@ -1,20 +1,33 @@
 //! My Spaceman: the part of a strip the display shows. The strip is a row of column widths in
 //! [`STRIP_UNIT`]s of the canvas width, and the display a window onto it at `offset` units from
 //! its left end. Every edge is computed from the strip's start, so neighboring columns meet
-//! exactly.
+//! exactly. A pinned column is not part of the strip: it takes one side of the display, and the
+//! strip shows in the rest.
 
 use super::super::{Axis, LayoutTree, Node, collect_slots, place};
-use crate::{Rect, SlotId, column_width::STRIP_UNIT};
+use crate::{Rect, SlotId, column_command::Side, column_width::STRIP_UNIT};
 
 /// What the display shows of a strip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Viewport {
     /// Each column's width, in [`STRIP_UNIT`]s.
     widths: Vec<u32>,
-    /// The strip position at the canvas's left edge, in [`STRIP_UNIT`]s.
+    /// The strip position at the left edge of the strip's part of the canvas, in
+    /// [`STRIP_UNIT`]s.
     pub offset: i32,
+    /// The column kept whole in view.
+    focus: Option<usize>,
     /// Where a column partly in view may stay there.
     partial: Partial,
+    pin: Option<Pin>,
+}
+
+/// The column pinned to a side of the display (`column pin`, MY-147).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Pin {
+    /// Its place among the tree's columns.
+    pub column: usize,
+    pub side: Side,
 }
 
 /// How far a [`Viewport`] scrolls to the focused column (My Spaceman, MY-137).
@@ -46,6 +59,11 @@ impl Viewport {
     /// `focus` column whole into view, and never past either end of a strip wider than the
     /// display. Without a focus, the column at the left edge comes whole into view. `centering`
     /// (My Spaceman, MY-137) puts the focus column mid-display instead.
+    ///
+    /// Beside a `pin` a column always meets the pinned one, so no desktop shows between them:
+    /// the strip scrolls on to the next column's edge, past its own end if it must, and
+    /// `centering` does not apply. A focus column wider than what the pin leaves covers part
+    /// of the pinned column rather than running off the display.
     #[must_use]
     pub(crate) fn new(
         widths: Vec<u32>,
@@ -53,76 +71,147 @@ impl Viewport {
         focus: Option<usize>,
         centering: Centering,
         partial: Partial,
+        pin: Option<Pin>,
     ) -> Self {
-        let unit = i64::from(STRIP_UNIT);
-        let total: i64 = widths.iter().map(|&width| i64::from(width)).sum();
-        let last = (total - unit).max(0);
-        let held = i64::from(offset).clamp(0, last);
-        let mut start = 0_i64;
-        let spans: Vec<(i64, i64)> = widths
+        let pin = pin.filter(|pin| pin.column < widths.len());
+        let side = pin.map(|pin| pin.side);
+        let pinned = pin.map_or(0, |pin| i64::from(widths[pin.column]));
+        let view = i64::from(STRIP_UNIT) - pinned;
+        let mut total = 0_i64;
+        // Each column's span on the strip; the pinned one has none.
+        let spans: Vec<Option<(i64, i64)>> = widths
             .iter()
-            .map(|&width| {
-                let span = (start, start + i64::from(width));
-                start += i64::from(width);
-                span
+            .enumerate()
+            .map(|(index, &width)| {
+                if pin.is_some_and(|pin| pin.column == index) {
+                    return None;
+                }
+                let start = total;
+                total += i64::from(width);
+                Some((start, total))
             })
             .collect();
+        let last = (total - view).max(0);
+        let held = i64::from(offset).clamp(0, last);
         let focus = focus
-            .filter(|&focus| focus < spans.len())
-            .or_else(|| spans.iter().position(|&(_, end)| end > held));
+            .filter(|&focus| spans.get(focus).is_some_and(Option::is_some))
+            .or_else(|| {
+                spans
+                    .iter()
+                    .position(|span| span.is_some_and(|(_, end)| end > held))
+            });
         let mut offset = held;
-        if let Some(&(start, end)) = focus.and_then(|focus| spans.get(focus)) {
-            if start < offset {
+        if let Some((start, end)) = focus.and_then(|focus| spans[focus]) {
+            let oversized = end - start > view;
+            if oversized && side == Some(Side::Left) {
+                offset = end - view;
+            } else if oversized || start < offset {
                 offset = start;
-            } else if end > offset + unit {
-                offset = end - unit;
+            } else if end > offset + view {
+                offset = end - view;
             }
-            let middle = (start + end - unit) / 2;
-            match centering {
-                Centering::Least => {}
-                Centering::Always => offset = middle,
-                Centering::Clamped => offset = middle.clamp(0, last),
-                Centering::OnOverflow if offset != held => offset = middle.clamp(0, last),
-                Centering::OnOverflow => {}
+            let middle = (start + end - view) / 2;
+            let columns = spans.iter().flatten();
+            match (side, centering) {
+                (Some(_), _) if oversized => {}
+                (Some(Side::Left), _) => {
+                    offset = columns
+                        .map(|&(start, _)| start)
+                        .find(|&start| start >= offset)
+                        .unwrap_or(offset);
+                }
+                (Some(Side::Right), _) if total > view => {
+                    offset = columns
+                        .map(|&(_, end)| end - view)
+                        .take_while(|&end| end <= offset)
+                        .last()
+                        .unwrap_or(offset);
+                }
+                (Some(Side::Right), _) | (None, Centering::Least) => {}
+                (None, Centering::Always) => offset = middle,
+                (None, Centering::Clamped) => offset = middle.clamp(0, last),
+                (None, Centering::OnOverflow) if offset != held => {
+                    offset = middle.clamp(0, last);
+                }
+                (None, Centering::OnOverflow) => {}
             }
         }
         Self {
             widths,
             offset: i32::try_from(offset).unwrap_or(0),
-            partial,
+            focus,
+            partial: Partial {
+                free_left: partial.free_left && side != Some(Side::Left),
+                free_right: partial.free_right && side != Some(Side::Right),
+            },
+            pin,
+        }
+    }
+
+    /// Where the strip's part of the canvas starts and ends, in [`STRIP_UNIT`]s.
+    fn strip_part(&self) -> (i64, i64) {
+        let unit = i64::from(STRIP_UNIT);
+        match self.pin {
+            Some(pin) => {
+                let pinned = i64::from(self.widths[pin.column]);
+                match pin.side {
+                    Side::Left => (pinned, unit),
+                    Side::Right => (0, unit - pinned),
+                }
+            }
+            None => (0, unit),
         }
     }
 
     /// Each column's left and right edge on `canvas`, then whether it shows there.
     fn columns(&self, canvas: Rect, count: usize) -> Vec<(Rect, bool)> {
         let px = |units: i64| i64::from(canvas.width) * units / i64::from(STRIP_UNIT);
-        let offset = i64::from(self.offset);
-        let mut start = 0_i64;
+        let (near, far) = self.strip_part();
+        let mut next = near - i64::from(self.offset);
         (0..count)
             .map(|index| {
                 // A missing width (a column the caller did not measure) still gets a place.
                 let width = i64::from(self.widths.get(index).copied().unwrap_or(STRIP_UNIT / 2));
-                let (left, right) = (px(start - offset), px(start + width - offset));
-                start += width;
+                let pinned = self.pin.filter(|pin| pin.column == index);
+                let start = match pinned.map(|pin| pin.side) {
+                    Some(Side::Left) => 0,
+                    Some(Side::Right) => far,
+                    None => {
+                        let start = next;
+                        next += width;
+                        start
+                    }
+                };
+                let (left, right) = (px(start), px(start + width));
                 let x = i64::from(canvas.x) + left;
                 let frame = Rect {
                     x: i32::try_from(x).unwrap_or(i32::MAX),
                     width: i32::try_from(right - left).unwrap_or(i32::MAX),
                     ..canvas
                 };
-                (frame, self.shows(left, right, canvas))
+                let shown = pinned.is_some()
+                    || self.focus == Some(index)
+                    || self.shows((left, right), (px(near), px(far)));
+                (frame, shown)
             })
             .collect()
     }
 
-    /// Whether the column from `left` to `right` (from the canvas's left edge) shows on the
-    /// display: any part of it inside, and no part past a shared edge.
-    fn shows(&self, left: i64, right: i64, canvas: Rect) -> bool {
-        let edge = i64::from(canvas.width);
-        if right <= 0 || left >= edge {
+    /// Whether a column spanning `column` shows in the strip's part of the display, `part` (both
+    /// left and right edges from the canvas's left edge): any of it inside, and none past an
+    /// edge shared with another display or the pinned column.
+    fn shows(&self, column: (i64, i64), part: (i64, i64)) -> bool {
+        if column.1 <= part.0 || column.0 >= part.1 {
             return false;
         }
-        (left >= 0 || self.partial.free_left) && (right <= edge || self.partial.free_right)
+        (column.0 >= part.0 || self.partial.free_left)
+            && (column.1 <= part.1 || self.partial.free_right)
+    }
+
+    /// The pinned column and its cell on `canvas`.
+    pub(crate) fn pinned_cell(&self, canvas: Rect) -> Option<(Pin, Rect)> {
+        let pin = self.pin?;
+        Some((pin, self.columns(canvas, pin.column + 1)[pin.column].0))
     }
 }
 

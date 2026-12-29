@@ -56,11 +56,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.focus.note_shown_focus(target.clone(), workspace);
         }
         if let Some(workspace) = self.workspaces.workspace_of(target) {
-            // My Spaceman: a Scroll workspace scrolls to the tile a command focuses. How far
-            // is measured in display widths, so any display's settings do.
-            let settings = Settings::for_output(crate::Rect::default())
-                .with_layout(self.config.layout_for(workspace))
-                .with_scroll(self.config.scroll_settings());
+            // My Spaceman: a Scroll workspace scrolls to the tile a command focuses, on the
+            // display showing it: its windows' minimum widths are a share of that one's.
+            let output = self
+                .displays
+                .known_outputs()
+                .map(|outputs| output_for(&self.workspaces, workspace, outputs))
+                .unwrap_or_default();
+            let settings = self.layout_settings(workspace, output);
             let engine = self.workspaces.engine_mut(workspace);
             engine.remember_insertion_focus(target);
             engine.scroll_to(target, &settings);

@@ -1,8 +1,9 @@
 //! My Spaceman: the `column` commands of a Scroll workspace (MY-137): centering, focusing and
-//! moving columns, sending one to another workspace, and consuming or expelling a tile sideways.
+//! moving columns, sending one to another workspace, consuming or expelling a tile sideways, and
+//! pinning a column to a side of the display (MY-147).
 
 use super::*;
-use crate::column_command::ColumnCommand;
+use crate::column_command::{ColumnCommand, Side};
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(in crate::app) fn column_command(
@@ -28,6 +29,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             ColumnCommand::Move(to) => engine.move_column(&window, to, &settings),
             ColumnCommand::ConsumeOrExpel(side) => {
                 engine.consume_or_expel(&window, side, &settings)
+            }
+            ColumnCommand::Pin(side) => {
+                let pinned = engine.toggle_column_pin(&window, side, &settings);
+                self.pin_notice = pinned.map(|pinned| match side {
+                    _ if !pinned => "Column unpinned",
+                    Side::Left => "Column pinned to the left",
+                    Side::Right => "Column pinned to the right",
+                });
+                pinned.is_some()
             }
             ColumnCommand::Focus(end) => {
                 let Some(target) = engine.column_edge_window(end).filter(|t| *t != window) else {

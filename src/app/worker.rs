@@ -67,6 +67,10 @@ pub(super) fn spawn_worker(
                 bridge.publish_toast(UiHudToast::paused(message));
                 bridge.publish_undo_kept(kept);
             }
+            // My Spaceman (MY-147).
+            if let Some(notice) = runtime.pin_notice.take() {
+                bridge.publish_toast(UiHudToast::resumed(notice));
+            }
             let elapsed = started.elapsed();
             if elapsed >= SLOW_WORKER_COMMAND {
                 log_event!(

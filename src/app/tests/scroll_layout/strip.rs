@@ -185,6 +185,20 @@ fn a_window_wider_than_its_column_widens_the_column_as_soon_as_it_refuses() {
 }
 
 #[test]
+fn a_known_minimum_width_does_not_scroll_a_column_already_in_view() {
+    let (mut rt, windows) = overhanging(scroll(""));
+    rt.backend.minimum_widths.insert(windows[0].clone(), 700);
+    width(&mut rt, ColumnWidthChange::Prev);
+    let places = [rect(0, 0, 700, 800), rect(700, 0, 426, 800)];
+    assert_eq!(rt.backend.frames[&windows[0]], places[0]);
+    assert_eq!(rt.backend.frames[&windows[1]], places[1]);
+    focus(&mut rt, Direction::Right);
+    assert_eq!(rt.backend.focused.as_ref(), Some(&windows[1]));
+    assert_eq!(rt.backend.frames[&windows[0]], places[0]);
+    assert_eq!(rt.backend.frames[&windows[1]], places[1]);
+}
+
+#[test]
 fn a_click_on_a_column_partly_in_view_slides_it_whole_into_view() {
     let (mut rt, windows) = overhanging(scroll(""));
     rt.backend.slides.clear();

@@ -1,10 +1,14 @@
 //! My Spaceman: the `column` commands of a Scroll workspace (MY-137): centering the focused
-//! column, focusing and moving columns, and taking a tile into or out of a column sideways.
+//! column, focusing and moving columns, taking a tile into or out of a column sideways, and
+//! pinning a column to a side of the display (MY-147).
+
+use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceId;
 
 /// A side of the strip.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     Left,
     Right,
@@ -38,10 +42,13 @@ pub enum ColumnCommand {
     MoveTo(WorkspaceId),
     /// `column consume-or-expel left|right`.
     ConsumeOrExpel(Side),
+    /// `column pin left|right`: hold the column at that side of the display while the others
+    /// scroll beside it, or let go of it when it is held there already.
+    Pin(Side),
 }
 
 /// The `column` commands in `spaceman ctl` syntax, for usage text.
-pub const COLUMN_USAGE: &str = "column center|column focus first|last|column move left|right|first|last|column move-to WORKSPACE|column consume-or-expel left|right";
+pub const COLUMN_USAGE: &str = "column center|column focus first|last|column move left|right|first|last|column move-to WORKSPACE|column consume-or-expel left|right|column pin left|right";
 
 impl ColumnCommand {
     /// Parses what follows `column`.
@@ -65,6 +72,7 @@ impl ColumnCommand {
             ["move", name] => end(name).map(|end| Self::Move(ColumnMove::End(end))),
             ["move-to", workspace] => WorkspaceId::parse(workspace).map(Self::MoveTo),
             ["consume-or-expel", name] => side(name).map(Self::ConsumeOrExpel),
+            ["pin", name] => side(name).map(Self::Pin),
             _ => Err(format!("expected {COLUMN_USAGE}")),
         }
     }
@@ -87,6 +95,7 @@ impl ColumnCommand {
             Self::Move(ColumnMove::End(at)) => format!("column move {}", end(*at)),
             Self::MoveTo(workspace) => format!("column move-to {workspace}"),
             Self::ConsumeOrExpel(at) => format!("column consume-or-expel {}", side(*at)),
+            Self::Pin(at) => format!("column pin {}", side(*at)),
         }
     }
 
@@ -113,6 +122,8 @@ impl ColumnCommand {
             Self::MoveTo(workspace) => format!("move column to workspace {workspace}"),
             Self::ConsumeOrExpel(Side::Left) => "consume or expel left".into(),
             Self::ConsumeOrExpel(Side::Right) => "consume or expel right".into(),
+            Self::Pin(Side::Left) => "pin column left".into(),
+            Self::Pin(Side::Right) => "pin column right".into(),
         }
     }
 }
@@ -135,6 +146,8 @@ mod tests {
             ColumnCommand::MoveTo(workspace),
             ColumnCommand::ConsumeOrExpel(Side::Left),
             ColumnCommand::ConsumeOrExpel(Side::Right),
+            ColumnCommand::Pin(Side::Left),
+            ColumnCommand::Pin(Side::Right),
         ] {
             let source = command.source();
             let words = source.split_whitespace().skip(1).collect::<Vec<_>>();
@@ -144,6 +157,8 @@ mod tests {
             &["focus", "left"][..],
             &["move", "up"],
             &["consume-or-expel", "first"],
+            &["pin", "first"],
+            &["pin"],
             &["move-to"],
             &[],
         ] {

@@ -175,6 +175,9 @@ pub const LAYOUT_ACTIONS: &[Action] = &[
         "Consume or expel right",
         "column consume-or-expel right",
     ),
+    // My Spaceman (MY-147).
+    action("column-pin-left", "Pin column left", "column pin left"),
+    action("column-pin-right", "Pin column right", "column pin right"),
     action("retile", "Retile", "retile"),
 ];
 

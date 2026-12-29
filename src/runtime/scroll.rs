@@ -1,6 +1,7 @@
 //! My Spaceman: where a Scroll workspace's strip is scrolled to
-//! ([`crate::layout_tree::Viewport`]) and its columns' widths ([`ColumnWidths`]). The widths are
-//! saved (MY-146); the position is not: a restart shows the strip from the focused column again.
+//! ([`crate::layout_tree::Viewport`]), its columns' widths and its pinned column
+//! ([`ColumnWidths`]). Widths and pin are saved (MY-146); the position is not: a restart shows
+//! the strip from the focused column again.
 
 use super::{
     Engine, Placement,
@@ -8,12 +9,16 @@ use super::{
     placed,
 };
 use crate::{
-    PhysicalWindowId, Rect, Settings, SlotId,
-    column_width::{ColumnWidthChange, STRIP_UNIT},
+    Axis, PhysicalWindowId, Rect, Settings, SlotId,
+    column_command::{ColumnEnd, ColumnMove, Side},
+    column_width::{ColumnWidthChange, MIN_COLUMN_WIDTH, STRIP_UNIT},
     config::CenterFocusedColumn,
     config::LayoutMode,
     layout_tree::{Centering, LayoutTree, Partial, Viewport},
 };
+
+/// The least of the display a pinned column leaves the strip beside it (MY-147).
+const MIN_STRIP_WIDTH: u32 = STRIP_UNIT / 3;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Scroll {
@@ -21,9 +26,44 @@ pub(super) struct Scroll {
     /// measures is checked again. Negative while `scroll_center_focused_column = "always"`
     /// centers a first column.
     pub(super) offset: i32,
-    /// The tile whose column stays in view and that covers the columns out of view.
+    /// The focused tile, which covers the columns out of view.
     pub(super) focus: Option<SlotId>,
+    /// The tile whose column stays in view: the focused one, or while that is pinned, the
+    /// strip's tile focused last (MY-147).
+    pub(super) in_view: Option<SlotId>,
     pub(super) widths: ColumnWidths,
+}
+
+/// The pinned column beside a strip (MY-147).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PinnedColumn {
+    pub(crate) side: Side,
+    pub(crate) tiles: Vec<SlotId>,
+    pub(crate) cell: Rect,
+}
+
+/// Narrow the column at `pinned` until the strip beside it has [`MIN_STRIP_WIDTH`], or what its
+/// widest window needs at least, and the strip's columns to what that leaves. False, changing
+/// nothing, when the pinned column's own window leaves the strip no room.
+fn fit_pinned(widths: &mut [u32], minimums: &[u32], pinned: usize) -> bool {
+    let beside = minimums
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| index != pinned)
+        .map(|(_, &minimum)| minimum)
+        .fold(MIN_STRIP_WIDTH, u32::max);
+    let width = widths[pinned]
+        .min(STRIP_UNIT.saturating_sub(beside))
+        .max(minimums[pinned])
+        .max(MIN_COLUMN_WIDTH);
+    if width > STRIP_UNIT - MIN_COLUMN_WIDTH {
+        return false;
+    }
+    for other in widths.iter_mut() {
+        *other = (*other).min(STRIP_UNIT - width);
+    }
+    widths[pinned] = width;
+    true
 }
 
 /// Each column's width while `settings` lay out a strip of `columns`, or None while the tree
@@ -85,25 +125,22 @@ impl Engine {
         let mut widths = strip_widths(settings, &columns, &self.scroll.widths)?;
         let focus = self
             .scroll
-            .focus
+            .in_view
             .and_then(|slot| columns.iter().position(|column| column.contains(&slot)));
         let partial = Partial {
             free_left: !settings.scroll.shared_left,
             free_right: !settings.scroll.shared_right,
         };
+        let minimums = self.column_minimums(&columns, settings);
+        let pin = self
+            .scroll
+            .widths
+            .pinned(&columns)
+            .filter(|pin| fit_pinned(&mut widths, &minimums, pin.column));
         // MY-139: a column is as wide as its widest window's known minimum, so the next column
         // starts where that window really ends. Its own width stays as it was.
-        if let Some(minimums) = self.fit.as_ref().map(|fit| &fit.minimums) {
-            let canvas = i64::from(settings.canvas().width.max(1));
-            for (width, column) in widths.iter_mut().zip(&columns) {
-                let cell = column
-                    .iter()
-                    .filter_map(|slot| minimums.get(slot).map(|&(width, _)| i64::from(width)))
-                    .max()
-                    .unwrap_or(0);
-                let units = (cell * i64::from(STRIP_UNIT) + canvas - 1) / canvas;
-                *width = (*width).max(u32::try_from(units).unwrap_or(u32::MAX));
-            }
+        for (width, &minimum) in widths.iter_mut().zip(&minimums) {
+            *width = (*width).max(minimum);
         }
         Some(Viewport::new(
             widths,
@@ -111,7 +148,26 @@ impl Engine {
             focus,
             centering,
             partial,
+            pin,
         ))
+    }
+
+    /// For each of `columns`, the widest known minimum of its windows, in strip units.
+    fn column_minimums(&self, columns: &[Vec<SlotId>], settings: &Settings) -> Vec<u32> {
+        let minimums = self.fit.as_ref().map(|fit| &fit.minimums);
+        let canvas = i64::from(settings.canvas().width.max(1));
+        columns
+            .iter()
+            .map(|column| {
+                let cell = column
+                    .iter()
+                    .filter_map(|slot| minimums?.get(slot).map(|&(width, _)| i64::from(width)))
+                    .max()
+                    .unwrap_or(0);
+                let units = (cell * i64::from(STRIP_UNIT) + canvas - 1) / canvas;
+                u32::try_from(units).unwrap_or(u32::MAX)
+            })
+            .collect()
     }
 
     /// Whether `minimums` (each tile's cell minimum) widen or narrow a column of this strip
@@ -162,34 +218,154 @@ impl Engine {
         ))
     }
 
-    /// The strip's columns with a width of their own, for `workspace-state.json` (MY-146).
+    /// [`Self::strip_placements`] as a directional key pressed at `from` walks them. From a
+    /// strip's tile, the pinned column lies past the strip's end on its side, so the keys walk
+    /// the whole strip before they reach it. From the pinned column or another workspace it lies
+    /// where it is, beside the columns in view.
+    pub(crate) fn direction_placements(
+        &self,
+        settings: &Settings,
+        from: &PhysicalWindowId,
+    ) -> Option<Vec<Placement>> {
+        let mut placements = self.strip_placements(settings)?;
+        if let Some(pinned) = self.pinned_column(settings)
+            && self
+                .slot_for_window(from)
+                .is_some_and(|slot| !pinned.tiles.contains(&slot))
+        {
+            let strip = placements
+                .iter()
+                .filter(|placement| !pinned.tiles.contains(&placement.slot))
+                .map(|placement| placement.frame);
+            let end = match pinned.side {
+                Side::Left => strip.map(|frame| frame.x).min(),
+                Side::Right => strip.map(|frame| frame.x + frame.width).max(),
+            }?;
+            for placement in &mut placements {
+                if pinned.tiles.contains(&placement.slot) {
+                    placement.frame.x = match pinned.side {
+                        Side::Left => end - placement.frame.width,
+                        Side::Right => end,
+                    };
+                }
+            }
+        }
+        Some(placements)
+    }
+
+    /// The pinned column where `settings` lay it out, or None without one beside a strip.
+    pub(crate) fn pinned_column(&self, settings: &Settings) -> Option<PinnedColumn> {
+        let layout = self.display_layout();
+        let (pin, cell) = self
+            .viewport(layout, settings)?
+            .pinned_cell(settings.canvas())?;
+        Some(PinnedColumn {
+            side: pin.side,
+            tiles: layout.strip_column_slots().swap_remove(pin.column),
+            cell,
+        })
+    }
+
+    /// Whether the pinned column is between `window` and `target`, holding one of them: it keeps
+    /// its place and its windows, so the two never trade places.
+    pub(crate) fn pin_parts(
+        &self,
+        window: &PhysicalWindowId,
+        target: &PhysicalWindowId,
+        settings: &Settings,
+    ) -> bool {
+        self.pinned_column(settings).is_some_and(|pinned| {
+            let holds = |window| {
+                self.slot_for_window(window)
+                    .is_some_and(|slot| pinned.tiles.contains(&slot))
+            };
+            holds(window) != holds(target)
+        })
+    }
+
+    /// The tile a new column opens beside when the tile focused last is `focused`: that one, or
+    /// while its column is pinned, the strip's tile in view.
+    pub(crate) fn column_anchor(&self, focused: SlotId) -> SlotId {
+        if self.scroll.widths.is_pinned(focused) {
+            self.scroll.in_view.unwrap_or(focused)
+        } else {
+            focused
+        }
+    }
+
+    /// Put the pinned column back at its end of the strip after a tile was moved, dropped or
+    /// opened past it.
+    fn settle_pin(&mut self) {
+        let columns = self.display_layout().strip_column_slots();
+        let Some(pin) = self.scroll.widths.pinned(&columns) else {
+            return;
+        };
+        let (end, place) = match pin.side {
+            Side::Left => (ColumnEnd::First, 0),
+            Side::Right => (ColumnEnd::Last, columns.len() - 1),
+        };
+        if pin.column == place {
+            return;
+        }
+        let slot = columns[pin.column][0];
+        let stage = self.ghost_stage.as_mut();
+        let (staged, staged_fit) = stage.map_or((None, None), |stage| {
+            (Some(&mut stage.layout), stage.fit.as_mut())
+        });
+        let fitted = [self.fit.as_mut(), staged_fit]
+            .into_iter()
+            .flatten()
+            .filter_map(|fit| fit.tree.as_mut());
+        for tree in fitted.chain(staged).chain([&mut self.layout]) {
+            tree.move_column(slot, ColumnMove::End(end));
+        }
+        self.remember_columns();
+    }
+
+    /// `slot` has focus: it covers the columns out of view, and its column stays in view. While
+    /// it is pinned the strip stays as it is instead.
+    pub(super) fn note_focus(&mut self, slot: SlotId) {
+        self.scroll.focus = Some(slot);
+        if !self.scroll.widths.is_pinned(slot) {
+            self.scroll.in_view = Some(slot);
+        }
+    }
+
+    /// The strip's columns that keep a width or a pin, for `workspace-state.json` (MY-146).
     pub(crate) fn saved_columns(&self) -> Vec<StripColumn> {
         self.scroll.widths.saved()
     }
 
-    /// Give the restored strip's columns their saved widths back. A column whose tiles are not
-    /// here anymore is dropped.
+    /// Give the restored strip's columns what they kept. A column whose tiles are not here
+    /// anymore is dropped.
     pub(crate) fn restore_columns(&mut self, columns: Vec<StripColumn>) {
         self.scroll.widths = ColumnWidths::restored(columns);
         self.remember_columns();
     }
 
-    /// `slot`'s place in the layout ([`LayoutTree::remember_tile`]), with its column's own width.
+    /// `slot`'s place in the layout ([`LayoutTree::remember_tile`]), with what its column keeps.
     pub(crate) fn remember_tile(
         &self,
         slot: SlotId,
         slot_bundles: &std::collections::HashMap<SlotId, &str>,
     ) -> Option<crate::window_memory::RememberedTile> {
         let mut tile = self.layout.remember_tile(slot, slot_bundles)?;
-        tile.column_width = self.scroll.widths.width_of(slot);
+        self.scroll.widths.note_on(slot, &mut tile);
         Some(tile)
     }
 
     /// Take the strip's columns as they now stand, each keeping its width
-    /// ([`ColumnWidths::remember`]).
+    /// ([`ColumnWidths::remember`]). Flipped to rows (`layout`) the tree is no strip: what its
+    /// columns kept waits for it to flip back.
     pub(super) fn remember_columns(&mut self) {
-        let columns = self.display_layout().strip_column_slots();
-        self.scroll.widths.remember(&columns);
+        let layout = self.display_layout();
+        if layout.root_axis() == Axis::Vertical {
+            let tiles = layout.slots();
+            self.scroll.widths.retain(&tiles);
+        } else {
+            let columns = layout.strip_column_slots();
+            self.scroll.widths.remember(&columns);
+        }
     }
 
     /// Move `window` up or down past the end of its column
@@ -241,7 +417,10 @@ impl Engine {
         };
         let moved = self.scroll.focus != Some(slot);
         self.remember_columns();
-        self.scroll.focus = Some(slot);
+        if settings.layout == LayoutMode::Scroll {
+            self.settle_pin();
+        }
+        self.note_focus(slot);
         // My Spaceman: `scroll_center_focused_column`.
         let centering = match settings.scroll.center {
             CenterFocusedColumn::Always => Centering::Always,
@@ -271,14 +450,29 @@ impl Engine {
         if matches!(change, ColumnWidthChange::Step(_)) && columns[index].len() > 1 {
             return None;
         }
+        // A pinned column leaves the strip room, so it never takes the whole display (MY-147).
+        let pinned = self
+            .scroll
+            .widths
+            .pinned(&columns)
+            .is_some_and(|pin| pin.column == index);
+        if pinned && change == ColumnWidthChange::Full {
+            return Some(false);
+        }
+        let widest = if pinned {
+            STRIP_UNIT - MIN_STRIP_WIDTH
+        } else {
+            STRIP_UNIT
+        };
         let default = settings.scroll.column_width;
         let (width, before_full) = self.scroll.widths.get(&columns, index);
-        let width = width.unwrap_or(default);
+        let width = width.unwrap_or(default).min(widest);
         let (changed, before_full) = change.apply(width, before_full, default);
+        let changed = changed.min(widest);
         self.scroll
             .widths
             .set(&columns, index, changed, before_full);
-        self.scroll.focus = Some(slot);
+        self.note_focus(slot);
         if changed == width {
             return Some(false);
         }

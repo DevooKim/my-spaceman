@@ -3,6 +3,8 @@ use crate::{
     AppInstanceId, BindingState, Direction, ResizeDirection, Slot, config::ScrollSettings,
 };
 
+mod pin;
+
 fn window(id: u64) -> PhysicalWindowId {
     PhysicalWindowId {
         app: AppInstanceId {

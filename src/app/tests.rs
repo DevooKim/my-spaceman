@@ -53,6 +53,7 @@ mod scratchpad;
 // My Spaceman
 mod scroll_columns;
 mod scroll_layout;
+mod scroll_pin;
 mod scroll_widths;
 mod settle_grace;
 mod settled_omission;

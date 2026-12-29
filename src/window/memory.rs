@@ -97,6 +97,9 @@ pub struct RememberedTile {
     /// My Spaceman: its Scroll column's own width, in strip units (MY-146).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_width: Option<u32>,
+    /// My Spaceman: the side its Scroll column was pinned to (MY-147).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_pin: Option<crate::column_command::Side>,
 }
 
 impl RememberedTile {
@@ -1139,6 +1142,7 @@ mod tests {
                 auto_axis: false,
             }],
             column_width: None,
+            column_pin: None,
         };
         let mut memory = WindowMemory::default();
         assert!(memory.record(

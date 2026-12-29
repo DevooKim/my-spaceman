@@ -10,12 +10,13 @@
 //! at that tile's frame. The focused window is frontmost, so it covers them. A column with any
 //! part on the display stays at its place on the strip, past a free display edge however little
 //! shows (MY-139); `crate::app` treats such a window as a tile of its workspace though its center
-//! is off the display.
+//! is off the display. A pinned column ([`Pin`], MY-147) stays at one side of the display and the
+//! others scroll in what it leaves.
 
 mod columns;
 mod view;
 
-pub(crate) use view::{Centering, Partial, Viewport};
+pub(crate) use view::{Centering, Partial, Pin, Viewport};
 
 use super::{Axis, Child, LayoutTree, Node, average_weight};
 use crate::{Direction, SlotId};
