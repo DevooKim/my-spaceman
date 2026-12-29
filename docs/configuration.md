@@ -228,14 +228,15 @@ workspace and applies immediately to future windows without rearranging existing
   through 1/3, 1/2 and 2/3, `column-width full` (`Option+Shift+F`) toggles it between the whole
   display and its earlier width, and `resize grow|shrink` on a window alone in its column change
   the column's width by 5% (`resize width POINTS` sets it; on a stacked window they still size it
-  within its column). Widths are kept in memory only: after a restart every column is back at
-  `scroll_column_width`. A column keeps its width when windows are stacked into or out of it and
-  when columns move; a window taken out of a stack opens at `scroll_column_width`. From two
-  columns on, the display is a window onto the strip: a strip narrower than the display stays at
-  its left edge, and the strip scrolls just far enough to show the whole focused column, whether
-  focus moves by shortcut, click, or `Command+Tab`, never past either end. A column with any part
-  on the display stays at its place on the strip, past the display's edge however little of it
-  shows, as long as no other display shares that edge; past a shared edge it counts as out of view,
+  within its column). A column's width lasts through a restart, and through its app quitting and
+  opening again where that returns the window to its place beside other tiles (see [Remembered
+  Placements](#remembered-placements)). A column keeps its width when windows are stacked into or
+  out of it and when columns move; a window taken out of a stack opens at `scroll_column_width`.
+  From two columns on, the display is a window onto the strip: a strip narrower than the display
+  stays at its left edge, and the strip scrolls just far enough to show the whole focused column,
+  whether focus moves by shortcut, click, or `Command+Tab`, never past either end. A column with
+  any part on the display stays at its place on the strip, past the display's edge however little of
+  it shows, as long as no other display shares that edge; past a shared edge it counts as out of view,
   since its window would show on the neighbor. Clicking such a column focuses it and scrolls it
   whole into view. A column is at least as wide as the widest minimum width its windows are known
   to have (learned the first time a window refuses a narrower frame, and fitted at once): the
@@ -514,7 +515,8 @@ in four cases:
   opening on the active workspace.
 
 `ignore` rules skip recall, and `route` rules always pick the workspace (while still restoring saved
-split neighbors/weights or floating frames on that workspace). Eligible windows match remembered
+split neighbors/weights or floating frames on that workspace). My Spaceman: a tile returning to a
+Scroll workspace brings its column's width too. Eligible windows match remembered
 entries by exact `AXDocument` path, exact or fuzzy normalized title, frame within 8 px, size within
 8 px, and finally creation order. Apps that reopen windows at Spaceman's 1-pixel corner parking spot
 have those windows cascaded back onto the display first so recall and tiling can adopt them.

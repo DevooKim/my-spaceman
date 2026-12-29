@@ -1,9 +1,12 @@
 //! My Spaceman: where a Scroll workspace's strip is scrolled to
-//! ([`crate::layout_tree::Viewport`]) and its columns' widths ([`ColumnWidths`]). Kept only in
-//! memory: a restart shows the strip from the focused column again, every column at the
-//! default width.
+//! ([`crate::layout_tree::Viewport`]) and its columns' widths ([`ColumnWidths`]). The widths are
+//! saved (MY-146); the position is not: a restart shows the strip from the focused column again.
 
-use super::{Engine, Placement, column_widths::ColumnWidths, placed};
+use super::{
+    Engine, Placement,
+    column_widths::{ColumnWidths, StripColumn},
+    placed,
+};
 use crate::{
     PhysicalWindowId, Rect, Settings, SlotId,
     column_width::{ColumnWidthChange, STRIP_UNIT},
@@ -157,6 +160,29 @@ impl Engine {
             &self.model,
             settings,
         ))
+    }
+
+    /// The strip's columns with a width of their own, for `workspace-state.json` (MY-146).
+    pub(crate) fn saved_columns(&self) -> Vec<StripColumn> {
+        self.scroll.widths.saved()
+    }
+
+    /// Give the restored strip's columns their saved widths back. A column whose tiles are not
+    /// here anymore is dropped.
+    pub(crate) fn restore_columns(&mut self, columns: Vec<StripColumn>) {
+        self.scroll.widths = ColumnWidths::restored(columns);
+        self.remember_columns();
+    }
+
+    /// `slot`'s place in the layout ([`LayoutTree::remember_tile`]), with its column's own width.
+    pub(crate) fn remember_tile(
+        &self,
+        slot: SlotId,
+        slot_bundles: &std::collections::HashMap<SlotId, &str>,
+    ) -> Option<crate::window_memory::RememberedTile> {
+        let mut tile = self.layout.remember_tile(slot, slot_bundles)?;
+        tile.column_width = self.scroll.widths.width_of(slot);
+        Some(tile)
     }
 
     /// Take the strip's columns as they now stand, each keeping its width

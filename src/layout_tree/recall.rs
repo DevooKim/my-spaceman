@@ -36,7 +36,10 @@ impl LayoutTree {
             return None;
         }
         splits.truncate(MAX_SPLIT_DEPTH);
-        (!splits.is_empty()).then_some(RememberedTile { splits })
+        (!splits.is_empty()).then_some(RememberedTile {
+            splits,
+            column_width: None,
+        })
     }
 
     /// Inserts `slot` into `self` at its remembered split position and weight

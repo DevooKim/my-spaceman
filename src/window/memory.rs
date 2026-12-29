@@ -94,6 +94,9 @@ pub struct RememberedSplit {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RememberedTile {
     pub splits: Vec<RememberedSplit>,
+    /// My Spaceman: its Scroll column's own width, in strip units (MY-146).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_width: Option<u32>,
 }
 
 impl RememberedTile {
@@ -1135,6 +1138,7 @@ mod tests {
                 }],
                 auto_axis: false,
             }],
+            column_width: None,
         };
         let mut memory = WindowMemory::default();
         assert!(memory.record(

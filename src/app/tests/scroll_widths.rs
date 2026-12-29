@@ -219,6 +219,36 @@ fn widths_stay_with_their_columns_through_stack_and_expel() {
 }
 
 #[test]
+fn widths_outlive_a_restart_and_older_or_damaged_state_still_loads() {
+    let (mut rt, windows) = opened(scroll(), 2, &single_display());
+    width(&mut rt, ColumnWidthChange::Prev).unwrap();
+    let saved = serde_json::to_value(rt.backend.workspace_state.as_ref().unwrap()).unwrap();
+    let restarted = |saved: serde_json::Value| {
+        let mut rt = WorkspaceRuntime::with_backend_config_state(
+            ManagementScope::Both,
+            FakeBackend::default(),
+            HashMap::new(),
+            scroll(),
+            Some(serde_json::from_value(saved).unwrap()),
+        );
+        observe(&mut rt, &windows[1], &windows);
+        rt.backend.frames[&windows[1]]
+    };
+    assert_eq!(restarted(saved.clone()), rect(640, 0, 426, 800));
+
+    // Written by upstream or an earlier build: every column at the default width.
+    let mut older = saved.clone();
+    older.as_object_mut().unwrap().remove("scroll_columns");
+    assert_eq!(restarted(older), rect(640, 0, 640, 800));
+
+    // A width out of range is brought into it, and an entry for no tile here is ignored.
+    let mut damaged = saved;
+    damaged["scroll_columns"] =
+        serde_json::json!([[{"slots": [77], "width": 1200}, {"slots": [2], "width": 99_999}]]);
+    assert_eq!(restarted(damaged), rect(0, 0, 1280, 800));
+}
+
+#[test]
 fn a_focus_command_slides_a_strip_of_mixed_widths() {
     let (mut rt, windows) = opened(scroll(), 3, &single_display());
     // The first column a third wide, then back to the last.

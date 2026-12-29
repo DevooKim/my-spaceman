@@ -1,5 +1,13 @@
 # My Spaceman changelog
 
+## 0.13.0 (upstream 0.3.11)
+
+- Scroll layout: a column keeps its width through a restart, which used to put every column back
+  at `scroll_column_width` (MY-146). It also keeps it when its app quits and opens again, or its
+  window returns from native fullscreen, to its place beside other tiles, and when a macOS Space
+  comes back on screen. `workspace-state.json` gains `scroll_columns` and a remembered tile in
+  `window-memory.json` gains `column_width`; files without them load as before.
+
 ## 0.12.1 (upstream 0.3.11)
 
 - Focusing Gemini no longer throws its window to another display and back (MY-144). Gemini centers

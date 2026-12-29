@@ -735,6 +735,11 @@ fn per_display_workspace_pools_format_and_persist_cleanly() {
     });
     workspaces.own_floating(ext_float.clone(), ext_ws4);
     workspaces.switch(ext_ws2);
+    // My Spaceman: a Scroll column's own width (MY-146).
+    let columns = serde_json::json!([{"slots": [1], "width": 1200}]);
+    workspaces
+        .engine_mut(ext_ws2)
+        .restore_columns(serde_json::from_value(columns.clone()).unwrap());
 
     let state = workspaces.state();
     state.validate().unwrap();
@@ -748,6 +753,8 @@ fn per_display_workspace_pools_format_and_persist_cleanly() {
     assert_eq!(restored.workspace_of(&ext_win), Some(ext_ws2));
     assert_eq!(restored.floating_workspace_of(&ext_float), Some(ext_ws4));
     assert_eq!(restored.active_for(&ext), Some(ext_ws2));
+    let restored_columns = restored.engine(ext_ws2).saved_columns();
+    assert_eq!(serde_json::to_value(restored_columns).unwrap(), columns);
 
     // If per_display_workspaces was turned off while stopped, saved pool windows merge into
     // Main's 1..=10 so no parked window is left unowned.
