@@ -10,6 +10,8 @@
 - Scroll layout: flipping the strip to rows and back (`⌥/`) no longer resets every column's width.
 - Fixed: focusing a column already in view could scroll the strip when a window in another column
   had a known minimum width. The distance was measured on an empty display.
+- Fixed: a focus shortcut between columns that each fill the display left the window that scrolled
+  out at the display's edge until the next cycle (`recover stranded tiled` in the log).
 
 ## 0.13.0 (upstream 0.3.11)
 

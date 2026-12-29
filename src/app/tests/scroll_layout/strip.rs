@@ -199,6 +199,22 @@ fn a_known_minimum_width_does_not_scroll_a_column_already_in_view() {
 }
 
 #[test]
+fn a_full_width_column_waits_behind_the_next_one_as_soon_as_focus_leaves_it() {
+    let (mut rt, windows) = opened(scroll(""), 2, &single_display());
+    width(&mut rt, ColumnWidthChange::Full);
+    focus(&mut rt, Direction::Left);
+    width(&mut rt, ColumnWidthChange::Full);
+    for direction in [Direction::Right, Direction::Left] {
+        rt.backend.slides.clear();
+        focus(&mut rt, direction);
+        assert!(!rt.backend.slides.is_empty());
+        for window in &windows {
+            assert_eq!(rt.backend.frames[window], rect(0, 0, 1280, 800));
+        }
+    }
+}
+
+#[test]
 fn a_click_on_a_column_partly_in_view_slides_it_whole_into_view() {
     let (mut rt, windows) = overhanging(scroll(""));
     rt.backend.slides.clear();

@@ -7,11 +7,16 @@ use crate::column_command::{ColumnCommand, Side};
 
 type Runtime = WorkspaceRuntime<FakeBackend>;
 
-const LEFT: crate::Rect = rect(0, 0, 640, 800);
-const RIGHT: crate::Rect = rect(640, 0, 640, 800);
+// Halves of the display, 4 points around and between them.
+const LEFT: crate::Rect = rect(4, 4, 634, 792);
+const RIGHT: crate::Rect = rect(642, 4, 634, 792);
 
 fn config() -> Config {
-    Config::parse("version = 1\n[settings]\nlayout = \"scroll\"").unwrap()
+    Config::parse(
+        "version = 1\n[settings]\nlayout = \"scroll\"\n\
+         [settings.gaps]\ninner = 4\ntop = 4\nbottom = 4\nleft = 4\nright = 4",
+    )
+    .unwrap()
 }
 
 fn pin(rt: &mut Runtime, side: Side) {
@@ -32,7 +37,8 @@ fn first_pinned() -> (Runtime, Vec<crate::PhysicalWindowId>) {
     (rt, windows)
 }
 
-/// Moves focus with a directional key, a cycle seeing it, and returns the window focused.
+/// Moves focus with a directional key, a cycle seeing it, and returns the window focused. The
+/// key leaves every window where it belongs, nothing for the cycle to put right.
 fn step(
     rt: &mut Runtime,
     direction: Direction,
@@ -41,7 +47,9 @@ fn step(
     rt.focus_relative(direction, single_display(), &AtomicBool::new(false))
         .unwrap();
     let focused = rt.backend.focused.clone().unwrap();
+    let placed = frames(rt, windows);
     observe(rt, &focused, windows);
+    assert_eq!(placed, frames(rt, windows), "focus {direction:?}");
     focused
 }
 
@@ -68,14 +76,34 @@ fn keys_walk_the_strip_beside_the_pinned_column_and_reach_it_past_the_end() {
     assert!(!rt.backend.slides.is_empty());
     for (window, (x, _)) in &rt.backend.slides {
         let place = if *window == windows[0] {
-            0..=0
+            4..=4
         } else {
-            640..=1279
+            642..=1279
         };
         assert!(place.contains(x), "{window:?} slid to {x}");
     }
     assert_eq!(step(&mut rt, Direction::Left, &windows), windows[0]);
     assert_eq!(frames(&rt, &windows), [LEFT, RIGHT, LEFT, LEFT]);
+}
+
+#[test]
+fn a_strip_beside_a_right_pin_slides_up_to_it() {
+    let (mut rt, windows) = first_pinned();
+    pin(&mut rt, Side::Right);
+    rt.backend.slides.clear();
+    assert_eq!(step(&mut rt, Direction::Left, &windows), windows[3]);
+    assert_eq!(step(&mut rt, Direction::Left, &windows), windows[2]);
+    assert_eq!(step(&mut rt, Direction::Right, &windows), windows[3]);
+    assert_eq!(frames(&rt, &windows), [RIGHT, LEFT, LEFT, LEFT]);
+    assert!(!rt.backend.slides.is_empty());
+    for (window, (x, _)) in &rt.backend.slides {
+        let place = if *window == windows[0] {
+            642..=642
+        } else {
+            -633..=4
+        };
+        assert!(place.contains(x), "{window:?} slid to {x}");
+    }
 }
 
 #[test]
@@ -97,9 +125,9 @@ fn no_window_trades_places_with_the_pinned_one() {
         .unwrap();
     assert_eq!(order(&rt), windows);
     assert_eq!(rt.backend.frames[&windows[0]], LEFT);
-    let half = |y| rect(640, y, 640, 400);
-    assert_eq!(rt.backend.frames[&windows[1]], half(0));
-    assert_eq!(rt.backend.frames[&windows[2]], half(400));
+    let half = |y| rect(642, y, 634, 394);
+    assert_eq!(rt.backend.frames[&windows[1]], half(4));
+    assert_eq!(rt.backend.frames[&windows[2]], half(402));
 }
 
 #[test]
@@ -143,9 +171,9 @@ fn a_pin_outlives_a_restart() {
         config(),
         Some(serde_json::from_str(&saved).unwrap()),
     );
+    // As after a click or `Command+Tab`, which only a cycle sees.
     for index in [2, 1, 3] {
         observe(&mut rt, &windows[index], &windows);
-        assert_eq!(rt.backend.frames[&windows[0]], LEFT);
-        assert_eq!(rt.backend.frames[&windows[index]], RIGHT);
+        assert_eq!(frames(&rt, &windows), [LEFT, RIGHT, RIGHT, RIGHT]);
     }
 }

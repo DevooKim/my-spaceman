@@ -67,26 +67,24 @@ fn strip_bounds(
     if before.side != after.side || before.tiles != after.tiles {
         return display;
     }
-    let pinned = if before.cell.width < after.cell.width {
-        before.cell
-    } else {
-        after.cell
-    };
-    let (left, right) = (display.frame.x, display.frame.x + display.frame.width);
+    let frame = display.frame;
     match after.side {
-        Side::Left => ScrollingDisplayBounds {
-            frame: Rect {
-                x: pinned.x + pinned.width,
-                width: right - pinned.x - pinned.width,
-                ..display.frame
-            },
-            adjacent_left: true,
-            ..display
-        },
+        Side::Left => {
+            let x = before.edge.min(after.edge);
+            ScrollingDisplayBounds {
+                frame: Rect {
+                    x,
+                    width: frame.x + frame.width - x,
+                    ..frame
+                },
+                adjacent_left: true,
+                ..display
+            }
+        }
         Side::Right => ScrollingDisplayBounds {
             frame: Rect {
-                width: pinned.x - left,
-                ..display.frame
+                width: before.edge.max(after.edge) - frame.x,
+                ..frame
             },
             adjacent_right: true,
             ..display

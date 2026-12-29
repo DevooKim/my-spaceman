@@ -306,14 +306,15 @@ workspace and applies immediately to future windows without rearranging existing
   the pin lasts as long as a column's width does, through restarts and relaunches. The strip's
   columns never cross or cover it, and no move takes a column past it. Directional focus reaches it
   past the strip's end on its side, and leads from it to the column in view beside it; focusing it
-  leaves the strip where it is. `column focus first|last` pass over it, and a window opened while it
-  has focus opens beside the strip's column in view. It is up to 2/3 of the display wide, so
-  `column-width full` does nothing on it, and on a column beside it fills the rest. When a window
-  beside it has a minimum width that needs more, the pinned column gives way; when it cannot, the
-  focused window covers part of it. A strip's column always meets the pinned one, so centering does
-  not apply beside it and desktop can show past the strip's last column. A column alone on its
-  workspace fills the display, pinned or not. It is not the same as `pin`, which floats a window
-  over the tiles of every workspace.
+  leaves the strip where it is. A column that comes into view from the pinned side appears in its
+  place at once instead of sliding. `column focus first|last` pass over it, and a window opened
+  while it has focus opens beside the strip's column in view. It is up to 2/3 of the display wide,
+  so `column-width full` does nothing on it, and on a column beside it fills the rest. When a
+  window beside it has a minimum width that needs more, the pinned column gives way; when it
+  cannot, the focused window covers part of it. A strip's column always meets the pinned one, so
+  centering does not apply beside it and desktop can show past the strip's last column. A column
+  alone on its workspace fills the display, pinned or not. It is not the same as `pin`, which
+  floats a window over the tiles of every workspace.
 
 `[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
 windows tile on that workspace; every other app's open floating there at their native size, as

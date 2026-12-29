@@ -39,7 +39,8 @@ pub(super) struct Scroll {
 pub(crate) struct PinnedColumn {
     pub(crate) side: Side,
     pub(crate) tiles: Vec<SlotId>,
-    pub(crate) cell: Rect,
+    /// Where the windows of the strip beside it start, or end when it is pinned to the right.
+    pub(crate) edge: i32,
 }
 
 /// Narrow the column at `pinned` until the strip beside it has [`MIN_STRIP_WIDTH`], or what its
@@ -259,10 +260,14 @@ impl Engine {
         let (pin, cell) = self
             .viewport(layout, settings)?
             .pinned_cell(settings.canvas())?;
+        let frame = settings.spacing.tile(cell);
         Some(PinnedColumn {
             side: pin.side,
             tiles: layout.strip_column_slots().swap_remove(pin.column),
-            cell,
+            edge: match pin.side {
+                Side::Left => frame.x + frame.width + settings.spacing.inner,
+                Side::Right => frame.x - settings.spacing.inner,
+            },
         })
     }
 
