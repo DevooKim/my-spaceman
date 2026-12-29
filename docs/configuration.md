@@ -261,10 +261,11 @@ workspace and applies immediately to future windows without rearranging existing
   that grows takes its new size before it moves and one that shrinks after, so no desktop shows
   between columns. A window in transit keeps a sliver on its own display and never crosses onto
   a neighboring one, nor over a pinned column: a column a shortcut brings into view from that side
-  is uncovered in its place as the ones over it slide away (a click or `Command+Tab` raises it at
-  once). A pause or quit waits for one slide at most. `settings.scroll_animation = false`
-  (My Spaceman; Settings › Layout › `Animate scrolling`) writes every change at once. Directional
-  focus and moves walk the whole strip, columns out of view
+  is uncovered in its place as the ones over it slide away, in half the time between windows of
+  one app, where the keyboard has to wait for it (a click or `Command+Tab` raises it at once). A
+  pause or quit waits for one slide at most. `settings.scroll_animation = false` (My Spaceman;
+  Settings › Layout › `Animate scrolling`) writes every change at once. Directional focus and moves
+  walk the whole strip, columns out of view
   included. Moving a window up or down past the end of its column stacks it into the column to its
   left (to its right from the first column), and moving a stacked window past the end of its stack
   opens its own column to the right; the split axis never flips. `column consume-or-expel

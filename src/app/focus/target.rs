@@ -356,15 +356,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let uncovers = slide.as_ref().is_some_and(|slide| slide.uncovers(target));
         let never = AtomicBool::new(false);
         if let Some(slide) = slide.as_ref().filter(|_| uncovers) {
-            // The keyboard does not wait for the slide.
-            self.backend.focus_under(target);
-            self.play_slide(slide, &never);
+            // The keyboard goes ahead; where it has to wait for the slide, that is a brief one.
+            let ahead = self.backend.focus_under(target);
+            self.play_slide(slide, !ahead, &never);
         }
         if !self.request_focus(target, left) {
             return Err("Target window could not be focused".into());
         }
         if let Some(slide) = slide.as_ref().filter(|_| !uncovers) {
-            self.play_slide(slide, &never);
+            self.play_slide(slide, false, &never);
         }
         // A slide leaves the columns that left view at the display's edge, so their frames are
         // written even when the strip shows one column and every tile's frame stands.

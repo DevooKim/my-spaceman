@@ -24,8 +24,9 @@ use crate::{
 
 /// How long a slide takes.
 const SLIDE: Duration = Duration::from_millis(180);
-/// How long a slide takes when it starts right after another, as while a key repeats.
-const SLIDE_REPEATED: Duration = Duration::from_millis(90);
+/// How long a slide takes when something waits for it: the next one, as while a key repeats, or
+/// the keyboard ([`WorkspaceBackend::focus_under`]).
+const SLIDE_BRIEF: Duration = Duration::from_millis(90);
 /// A slide starting this soon after the last one ended counts as repeated.
 const REPEAT_WINDOW: Duration = Duration::from_millis(150);
 /// The time between two positions of a slide.
@@ -199,7 +200,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// places. The caller then writes the layout's frames.
     pub(super) fn slide_strip(&mut self, shot: Option<StripShot>, cancelled: &AtomicBool) {
         if let Some(slide) = shot.and_then(|shot| self.slide_since(&shot, None)) {
-            self.play_slide(&slide, cancelled);
+            self.play_slide(&slide, false, cancelled);
         }
     }
 
@@ -214,7 +215,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let Some(slide) = self.slide_since(shot, Some(observed)) else {
             return HashSet::new();
         };
-        self.play_slide(&slide, cancelled);
+        self.play_slide(&slide, false, cancelled);
         slide
             .travels
             .into_iter()
@@ -350,7 +351,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// pause or quit never waits for it). The windows end at the strip's new places; the
     /// caller then writes the layout's frames, which also sends the columns that left view
     /// behind the focused tile.
-    pub(super) fn play_slide(&mut self, slide: &Slide, cancelled: &AtomicBool) {
+    pub(super) fn play_slide(&mut self, slide: &Slide, brief: bool, cancelled: &AtomicBool) {
         if slide.travels.is_empty() {
             return;
         }
@@ -358,7 +359,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let repeated = self
             .last_slide
             .is_some_and(|ended| started.saturating_duration_since(ended) < REPEAT_WINDOW);
-        let duration = if repeated { SLIDE_REPEATED } else { SLIDE };
+        let duration = if brief || repeated {
+            SLIDE_BRIEF
+        } else {
+            SLIDE
+        };
         let frames = (duration.as_millis() / FRAME.as_millis()).max(1) as u32;
         let windows: Vec<_> = slide
             .travels

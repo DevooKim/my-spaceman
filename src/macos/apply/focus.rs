@@ -43,15 +43,19 @@ pub fn focus_window(id: &PhysicalWindowId) -> bool {
 }
 
 /// My Spaceman (MY-149): give `id` the keyboard and leave its window under the ones over it, for
-/// [`focus_window`] to raise. SkyLight alone never raises a window; without it nothing happens.
-pub fn focus_under(id: &PhysicalWindowId) {
+/// [`focus_window`] to raise. False without SkyLight, and when its app is in front already: a
+/// window that takes the keyboard from another of its app is raised with it.
+pub fn focus_under(id: &PhysicalWindowId) -> bool {
+    if frontmost_application().is_some_and(|app| app.pid == id.app.pid) {
+        return false;
+    }
     with_pointer_lent(id, || {
         autoreleasepool(|_| {
             process_incarnation_matches(&id.app)
                 && prepare_single_window(id).is_ok()
                 && single_window::activate_single_window(id.app.pid, id.window_id)
         })
-    });
+    })
 }
 
 pub fn raise_window(id: &PhysicalWindowId) -> bool {

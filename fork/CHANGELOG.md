@@ -1,5 +1,14 @@
 # My Spaceman changelog
 
+## 0.15.0 (upstream 0.3.11)
+
+- Scroll layout: `column pin` (`⌥⇧.`) replaces `column pin left|right` and `⌥⇧,` (MY-148). It pins the
+  focused column to the side of the display it is on, the left one from the middle, or unpins it.
+- Scroll layout: a focus shortcut toward a pinned column slides like one away from it (MY-149). A
+  column coming from that side, or from the edge of a neighboring display, was raised in its place
+  at once and hid the slide. Now it is raised once the others have slid off it. The keyboard goes
+  ahead of the slide; between windows of one app it cannot, so that slide takes half the time.
+
 ## 0.14.1 (upstream 0.3.11)
 
 - Settings: the menus that add a running app (Rules, Layout, Workspaces) list menu-bar apps too

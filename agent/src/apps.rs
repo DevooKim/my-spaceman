@@ -9,6 +9,9 @@ use std::{
 
 use rune::Pixels;
 
+// My Spaceman (MY-150)
+mod fork_menu_bar;
+
 /// Icons draw at this many pixels square, enough for every small icon (up to 32 pt) at 2x.
 const ICON_PX: u32 = 64;
 
@@ -189,7 +192,7 @@ pub fn running() -> Vec<Running> {
                             .bundleURL()
                             .and_then(|url| url.path())
                             .is_some_and(|path| {
-                                crate::fork_menu_bar_apps::is_user_app(path.to_string().as_ref())
+                                fork_menu_bar::is_user_app(path.to_string().as_ref())
                             })
             })
             .filter_map(|app| {

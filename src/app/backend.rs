@@ -212,8 +212,10 @@ pub(super) trait WorkspaceBackend {
     fn raise_window(&mut self, window: &crate::PhysicalWindowId) -> bool;
     fn focus_window(&mut self, window: &crate::PhysicalWindowId) -> bool;
     /// My Spaceman: give `window` the keyboard and leave it under the windows over it, until
-    /// [`Self::focus_window`] raises it (MY-149). Best effort.
-    fn focus_under(&mut self, _window: &crate::PhysicalWindowId) {}
+    /// [`Self::focus_window`] raises it (MY-149). False, with nothing done, where it cannot.
+    fn focus_under(&mut self, _window: &crate::PhysicalWindowId) -> bool {
+        false
+    }
     /// Whether the key `window` currently holds more than one native tab.
     fn window_has_multiple_tabs(&mut self, _window: &crate::PhysicalWindowId) -> bool {
         false
@@ -510,8 +512,8 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         macos::focus_window(window)
     }
 
-    fn focus_under(&mut self, window: &crate::PhysicalWindowId) {
-        macos::focus_under(window);
+    fn focus_under(&mut self, window: &crate::PhysicalWindowId) -> bool {
+        macos::focus_under(window)
     }
 
     fn window_has_multiple_tabs(&mut self, window: &crate::PhysicalWindowId) -> bool {
