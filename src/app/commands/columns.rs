@@ -30,12 +30,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             ColumnCommand::ConsumeOrExpel(side) => {
                 engine.consume_or_expel(&window, side, &settings)
             }
-            ColumnCommand::Pin(side) => {
-                let pinned = engine.toggle_column_pin(&window, side, &settings);
-                self.pin_notice = pinned.map(|pinned| match side {
-                    _ if !pinned => "Column unpinned",
-                    Side::Left => "Column pinned to the left",
-                    Side::Right => "Column pinned to the right",
+            ColumnCommand::Pin => {
+                let pinned = engine.toggle_column_pin(&window, &settings);
+                self.pin_notice = pinned.map(|side| match side {
+                    None => "Column unpinned",
+                    Some(Side::Left) => "Column pinned to the left",
+                    Some(Side::Right) => "Column pinned to the right",
                 });
                 pinned.is_some()
             }

@@ -98,7 +98,7 @@ Accessibility permission and global shortcuts are available, automatic tiling st
 | `⌥⇧Space` | Float or retile the focused window |
 | `⌥,` `⌥.` · `⌥⇧F` | My Spaceman, Scroll layout: narrower or wider column width preset (1/3, 1/2, 2/3) · toggle the focused column full width |
 | `⌥Home` `⌥End` · `⌃⌥Home` `⌃⌥End` · `⌃⌥⇧←` `⌃⌥⇧→` | My Spaceman, Scroll layout: focus the first or last column · move the focused column to the start or end · swap it with its left or right neighbor |
-| `⌥⇧,` `⌥⇧.` | My Spaceman, Scroll layout: pin the focused column to the left or right side of the display while the others scroll, or unpin it |
+| `⌥⇧.` | My Spaceman, Scroll layout: pin the focused column to the side of the display it is on while the others scroll, or unpin it |
 | 3-finger swipe left/right | Step to the next or previous occupied workspace on the display under the pointer |
 
 Every shortcut can be rebound in Settings › Shortcuts (`⌘,`) or `[shortcuts]` in `config.toml`, and

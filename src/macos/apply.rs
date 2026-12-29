@@ -96,7 +96,7 @@ pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
 mod managed;
 mod single_window;
 
-pub use focus::{focus_window, raise_window};
+pub use focus::{focus_under, focus_window, raise_window};
 pub(super) use fork_pointer_loan::pointer_as_left;
 use frame::apply_element;
 pub use managed::apply_managed;

@@ -4,15 +4,47 @@
 use super::*;
 use crate::column_command::{ColumnEnd, ColumnMove, Side};
 
-/// [`engine`] with tile `id` focused and its column pinned to `side`.
-fn pinned(tiles: u64, id: u64, side: Side, settings: &Settings) -> Engine {
+/// [`engine`] scrolled to tile `id`, on `side` of the display: reached from the strip's end, a
+/// column is on the left, and from its start on the right.
+fn at(tiles: u64, id: u64, side: Side, settings: &Settings) -> Engine {
     let mut engine = engine(tiles, settings);
+    if side == Side::Left {
+        engine.scroll_to(&window(tiles), settings);
+    }
     engine.scroll_to(&window(id), settings);
+    engine
+}
+
+/// [`at`], its column pinned there.
+fn pinned(tiles: u64, id: u64, side: Side, settings: &Settings) -> Engine {
+    let mut engine = at(tiles, id, side, settings);
     assert_eq!(
-        engine.toggle_column_pin(&window(id), side, settings),
-        Some(true)
+        engine.toggle_column_pin(&window(id), settings),
+        Some(Some(side))
     );
     engine
+}
+
+#[test]
+fn a_column_is_pinned_to_the_side_it_is_on() {
+    // The last three of five columns, a third of the display each. The middle one, and one that
+    // fills the display, are on neither side and go to the left, however odd gaps round.
+    let mut thirds = equal(3);
+    thirds.spacing.inner = 5;
+    for (id, side) in [(3, Side::Left), (4, Side::Left), (5, Side::Right)] {
+        let mut engine = at(5, id, Side::Left, &thirds);
+        let mut toggle = || engine.toggle_column_pin(&window(id), &thirds);
+        assert_eq!(toggle(), Some(Some(side)), "{id}");
+        assert_eq!(toggle(), Some(None), "{id}");
+    }
+    let mut full = settings();
+    full.spacing.inner = 5;
+    let mut engine = engine(2, &full);
+    change(&mut engine, 2, ColumnWidthChange::Full, &full);
+    assert_eq!(
+        engine.toggle_column_pin(&window(2), &full),
+        Some(Some(Side::Left))
+    );
 }
 
 #[test]
@@ -36,10 +68,7 @@ fn a_pinned_column_stays_while_the_others_scroll_beside_it() {
         [(1, 0, 600), (2, 600, 600), (3, 0, 600), (4, 0, 600)]
     );
     // Unpinned it is the strip's first column, and scrolls away like any other.
-    assert_eq!(
-        engine.toggle_column_pin(&window(1), Side::Left, &settings),
-        Some(false)
-    );
+    assert_eq!(engine.toggle_column_pin(&window(1), &settings), Some(None));
     engine.scroll_to(&window(3), &settings);
     assert_eq!(
         xs(&engine, &settings),
@@ -160,19 +189,16 @@ fn equal_columns_share_the_display_with_the_pinned_one() {
 #[test]
 fn a_strip_flipped_to_rows_and_back_keeps_its_pin_and_widths() {
     let settings = settings();
-    let mut engine = pinned(3, 1, Side::Right, &settings);
-    change(&mut engine, 3, ColumnWidthChange::Prev, &settings);
-    engine.scroll_to(&window(3), &settings);
+    let mut engine = pinned(3, 3, Side::Right, &settings);
+    change(&mut engine, 1, ColumnWidthChange::Prev, &settings);
+    engine.scroll_to(&window(1), &settings);
     let strip = xs(&engine, &settings);
     engine.toggle_axis();
-    engine.scroll_to(&window(3), &settings);
+    engine.scroll_to(&window(1), &settings);
     assert_eq!(engine.pinned_column(&settings), None);
-    assert_eq!(
-        engine.toggle_column_pin(&window(3), Side::Left, &settings),
-        None
-    );
+    assert_eq!(engine.toggle_column_pin(&window(1), &settings), None);
     engine.toggle_axis();
-    engine.scroll_to(&window(3), &settings);
+    engine.scroll_to(&window(1), &settings);
     assert_eq!(xs(&engine, &settings), strip);
 }
 

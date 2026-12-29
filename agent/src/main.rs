@@ -16,8 +16,6 @@ mod drag_overlay;
 mod focus_overlay;
 // My Spaceman
 mod fork_i18n;
-// My Spaceman (MY-150)
-mod fork_menu_bar_apps;
 // My Spaceman (MY-142)
 mod fork_release_notes;
 mod ghost_overlay;

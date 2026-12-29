@@ -45,7 +45,7 @@ use crate::{AppInstanceId, AppObservation, NativeObservation, PhysicalWindowId, 
 
 pub use apply::{
     ApplyOutcome, ApplyResult, WindowAccessError, WindowLookup, WindowRuleProbe, apply,
-    apply_managed, apply_while, focus_window, frame, is_rescuable_offscreen_window,
+    apply_managed, apply_while, focus_under, focus_window, frame, is_rescuable_offscreen_window,
     keeps_failed_handle, raise_window, set_parked_position, set_position_only, set_restore_frame,
     warp_pointer, window_rule_probe,
 };
