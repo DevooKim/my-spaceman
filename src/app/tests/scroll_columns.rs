@@ -86,19 +86,26 @@ fn always_centers_each_focus_and_on_overflow_only_a_column_that_was_not_whole() 
 }
 
 #[test]
-fn column_center_centers_the_focused_column_once() {
-    let (mut rt, windows) = opened(config(""), 4, &single_display());
-    focus(&mut rt, &windows[1], &windows);
-    assert_eq!((x(&rt, &windows[1]), x(&rt, &windows[2])), (0, 640));
-    column(&mut rt, ColumnCommand::Center).unwrap();
-    assert_eq!(x(&rt, &windows[1]), 320);
-    // It stays centered through the next cycle.
-    focus(&mut rt, &windows[1], &windows);
-    assert_eq!(x(&rt, &windows[1]), 320);
-    // At the strip's start the least-scroll rule keeps the first column left aligned.
+fn column_center_holds_any_column_in_the_middle_and_lets_go() {
+    let (mut rt, windows) = opened(config(""), 2, &single_display());
+    // Two halves fill the display. The first, centered, leaves the second partly in view.
     focus(&mut rt, &windows[0], &windows);
+    for _ in 0..2 {
+        rt.backend.slides.clear();
+        column(&mut rt, ColumnCommand::Center).unwrap();
+        assert!(!rt.backend.slides.is_empty());
+        // It stays through the next cycle.
+        focus(&mut rt, &windows[0], &windows);
+        assert_eq!((x(&rt, &windows[0]), x(&rt, &windows[1])), (320, 960));
+        // The same command puts the strip back.
+        column(&mut rt, ColumnCommand::Center).unwrap();
+        assert_eq!((x(&rt, &windows[0]), x(&rt, &windows[1])), (0, 640));
+    }
+    // So does focus on the other column.
     column(&mut rt, ColumnCommand::Center).unwrap();
-    assert_eq!(x(&rt, &windows[0]), 0);
+    rt.focus_relative(Direction::Right, single_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!((x(&rt, &windows[0]), x(&rt, &windows[1])), (0, 640));
 }
 
 #[test]

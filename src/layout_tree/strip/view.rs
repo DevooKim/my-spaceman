@@ -38,10 +38,11 @@ pub(crate) enum Centering {
     Least,
     /// Mid-display, even where that shows empty space past an end of the strip.
     Always,
-    /// Mid-display, but never past an end of a strip wider than the display.
-    Clamped,
-    /// Mid-display when the column was not whole in view from where the view stood, as
-    /// [`Self::Clamped`]; else where the view stands.
+    /// [`Self::Always`], and beside a pinned column in the middle of what that leaves
+    /// (`column center`, MY-151).
+    Held,
+    /// Mid-display when the column was not whole in view from where the view stood, but never
+    /// past an end of a strip wider than the display; else where the view stands.
     OnOverflow,
 }
 
@@ -61,8 +62,8 @@ impl Viewport {
     /// (My Spaceman, MY-137) puts the focus column mid-display instead.
     ///
     /// Beside a `pin` a column always meets the pinned one, so no desktop shows between them:
-    /// the strip scrolls on to the next column's edge, past its own end if it must, and
-    /// `centering` does not apply. A focus column wider than what the pin leaves covers part
+    /// the strip scrolls on to the next column's edge, past its own end if it must, and only
+    /// [`Centering::Held`] applies. A focus column wider than what the pin leaves covers part
     /// of the pinned column rather than running off the display.
     #[must_use]
     pub(crate) fn new(
@@ -114,6 +115,7 @@ impl Viewport {
             let columns = spans.iter().flatten();
             match (side, centering) {
                 (Some(_), _) if oversized => {}
+                (_, Centering::Held) | (None, Centering::Always) => offset = middle,
                 (Some(Side::Left), _) => {
                     offset = columns
                         .map(|&(start, _)| start)
@@ -128,8 +130,6 @@ impl Viewport {
                         .unwrap_or(offset);
                 }
                 (Some(Side::Right), _) | (None, Centering::Least) => {}
-                (None, Centering::Always) => offset = middle,
-                (None, Centering::Clamped) => offset = middle.clamp(0, last),
                 (None, Centering::OnOverflow) if offset != held => {
                     offset = middle.clamp(0, last);
                 }

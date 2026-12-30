@@ -230,7 +230,11 @@ workspace and applies immediately to future windows without rearranging existing
   through 1/3, 1/2 and 2/3, `column-width full` (`Option+Shift+F`) toggles it between the whole
   display and its earlier width, and `resize grow|shrink` on a window alone in its column change
   the column's width by 5% (`resize width POINTS` sets it; on a stacked window they still size it
-  within its column). A column's width lasts through a restart, and through its app quitting and
+  within its column). `balance` gives every column the same width, the widest with which all of
+  them fit on the display: 1/2 for two, 1/3 for three. From four on they keep 1/3 each and the
+  strip scrolls, and a window whose minimum width is larger gets that while the others share the
+  rest. In a stack it evens the windows' heights first, and the columns once those are even. A
+  column's width lasts through a restart, and through its app quitting and
   opening again where that returns the window to its place beside other tiles (see [Remembered
   Placements](#remembered-placements)). A column keeps its width when windows are stacked into or
   out of it and when columns move; a window taken out of a stack opens at `scroll_column_width`.
@@ -284,13 +288,15 @@ workspace and applies immediately to future windows without rearranging existing
   set with no more columns than that, is not a strip and stays as it is); `"on_overflow"` centers
   it only when it was not whole in view and otherwise leaves the strip where it is, short of
   empty space past either end. A column partly in view follows the rule above wherever it falls.
-  `column center` centers the focused column once in any mode, short of empty space past either
-  end, so a strip narrower than the display stays at its left edge. The `column` commands work
-  in a Scroll workspace, in both width modes, and say so in the status line elsewhere:
+  `column center` puts the focused column in the middle of the display in any mode, the first and
+  the last one too, with empty space past the strip's end where there is no column. It stays there
+  until another column comes into view, or until the command is given again, which puts the strip
+  back where it stood. The `column` commands work in a Scroll workspace, in both width modes, and
+  say so in the status line elsewhere:
 
   | Command | Does |
   | --- | --- |
-  | `column center` | Center the focused column once |
+  | `column center` | Put the focused column in the middle of the display, or the strip back; see above |
   | `column focus first\|last` | Focus the first or last column: the tile focused last in it, else its topmost |
   | `column move left\|right` | Swap the focused column, every window stacked in it and its width, with its neighbor; nothing at the strip's end |
   | `column move first\|last` | Move the focused column to the start or end of the strip |
@@ -316,10 +322,11 @@ workspace and applies immediately to future windows without rearranging existing
   the strip's column in view. It is up to 2/3 of the display wide, so `column-width full` does
   nothing on it, and on a column beside it fills the rest. When a window beside it has a minimum
   width that needs more, the pinned column gives way; when it cannot, the focused window covers
-  part of it. A strip's column always meets the pinned one, so centering does not apply beside it
-  and desktop can show past the strip's last column. A column alone on its workspace fills the
-  display, pinned or not. It is not the same as `pin`, which floats a window over the tiles of
-  every workspace.
+  part of it. A strip's column always meets the pinned one, so `scroll_center_focused_column` does
+  not apply beside it and desktop can show past the strip's last column; `column center` puts a
+  column in the middle of what the pinned one leaves, and never moves the pinned one itself. A
+  column alone on its workspace fills the display, pinned or not. It is not the same as `pin`,
+  which floats a window over the tiles of every workspace.
 
 `[[workspace_settings]]` `tile_only` (My Spaceman) lists the bundle IDs of the only apps whose new
 windows tile on that workspace; every other app's open floating there at their native size, as

@@ -1,5 +1,6 @@
 //! My Spaceman: keyboard edits of the focused Scroll column's own width (MY-136):
-//! `column-width next|prev|full`, and `resize grow|shrink|width` on a column.
+//! `column-width next|prev|full`, and `resize grow|shrink|width` on a column; and of every
+//! column's, `balance` (MY-152).
 
 use super::*;
 use crate::column_width::{ColumnWidthChange, STRIP_UNIT};
@@ -12,12 +13,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
-        self.change_column_width(|_| change, &outputs, cancelled)?
-            .ok_or_else(|| {
-                "Column widths change only in a Scroll workspace whose columns keep their own \
-                 widths (scroll_visible_columns unset)"
-                    .into()
-            })
+        self.edit_columns(
+            |engine, window, settings| engine.change_column_width(window, change, settings),
+            &outputs,
+            cancelled,
+        )?
+        .ok_or_else(|| {
+            "Column widths change only in a Scroll workspace whose columns keep their own \
+             widths (scroll_visible_columns unset)"
+                .into()
+        })
     }
 
     /// `resize grow|shrink` (`Some(direction)`) or `resize width POINTS` on a Scroll column with
@@ -30,27 +35,65 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<Option<CycleStatus>, WorkerError> {
-        let scroll = self
-            .current_focus()
-            .and_then(|window| self.workspaces.workspace_of(&window))
-            .is_some_and(|workspace| {
-                self.config.layout_for(workspace) == crate::config::LayoutMode::Scroll
-            });
-        if !scroll || self.config.scroll_visible_columns().is_some() {
+        if !self.columns_keep_widths() {
             return Ok(None);
         }
-        let change = |settings: &Settings| match direction {
-            Some(direction) => ColumnWidthChange::Step(direction),
-            None => ColumnWidthChange::To(cell_units(settings, points)),
-        };
-        self.change_column_width(change, outputs, cancelled)
+        self.edit_columns(
+            |engine, window, settings| {
+                let change = match direction {
+                    Some(direction) => ColumnWidthChange::Step(direction),
+                    None => ColumnWidthChange::To(cell_units(settings, points)),
+                };
+                engine.change_column_width(window, change, settings)
+            },
+            outputs,
+            cancelled,
+        )
     }
 
-    /// Change the focused column's width and write the workspace at once. None when it has no
-    /// width of its own to change.
-    fn change_column_width(
+    /// `balance` on the focused tile's Scroll strip ([`crate::Engine::balance_columns`]). None
+    /// when its columns have no widths of their own.
+    pub(in crate::app) fn balance_columns(
         &mut self,
-        change: impl FnOnce(&Settings) -> ColumnWidthChange,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<CycleStatus>, WorkerError> {
+        if !self.columns_keep_widths() {
+            return Ok(None);
+        }
+        let known = self.minimum_sizes.clone();
+        let balance = |runtime: &mut Self| {
+            runtime.edit_columns(
+                |engine, _, settings| engine.balance_columns(settings),
+                outputs,
+                cancelled,
+            )
+        };
+        let status = balance(self)?;
+        // The first write can show that a window needs more: the others share what that leaves.
+        if self.minimum_sizes == known || cancelled.load(Ordering::Acquire) {
+            Ok(status)
+        } else {
+            balance(self)
+        }
+    }
+
+    /// Whether the focused tile is in a Scroll workspace whose columns keep their own widths.
+    fn columns_keep_widths(&mut self) -> bool {
+        self.config.scroll_visible_columns().is_none()
+            && self
+                .current_focus()
+                .and_then(|window| self.workspaces.workspace_of(&window))
+                .is_some_and(|workspace| {
+                    self.config.layout_for(workspace) == crate::config::LayoutMode::Scroll
+                })
+    }
+
+    /// Change column widths with `edit`, given the focused window, and write the workspace at
+    /// once. `edit` says whether it changed anything, or None where there is no width to change.
+    fn edit_columns(
+        &mut self,
+        edit: impl FnOnce(&mut crate::Engine, &crate::PhysicalWindowId, &Settings) -> Option<bool>,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<Option<CycleStatus>, WorkerError> {
@@ -60,11 +103,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let settings = self.layout_settings(workspace, output);
         // My Spaceman: the strip slides to its new places (MY-139).
         let shot = self.strip_shot(workspace, output);
-        let Some(changed) = self.workspaces.engine_mut(workspace).change_column_width(
-            &window,
-            change(&settings),
-            &settings,
-        ) else {
+        let engine = self.workspaces.engine_mut(workspace);
+        let Some(changed) = edit(engine, &window, &settings) else {
             return Ok(None);
         };
         if !changed {

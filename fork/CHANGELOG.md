@@ -1,5 +1,15 @@
 # My Spaceman changelog
 
+## 0.15.1 (upstream 0.3.11)
+
+- Fixed: `column center` did nothing on the first and the last Scroll column, or while the whole
+  strip fit on the display (MY-151). It now puts any column in the middle, beside a pinned one in the
+  middle of what that leaves, and holds it there until another comes into view. The same command
+  again puts the strip back.
+- Fixed: `balance` did nothing to Scroll columns, which have widths and no shares of a split (MY-152).
+  It now gives them one width, all of them on the display up to three and 1/3 each from four on. In a
+  stack it evens the heights first.
+
 ## 0.15.0 (upstream 0.3.11)
 
 - Scroll layout: `column pin` (`⌥⇧.`) replaces `column pin left|right` and `⌥⇧,` (MY-148). It pins the

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Axis, PhysicalWindowId, Rect, Settings, SlotId,
     column_command::{ColumnEnd, ColumnMove, Side},
-    column_width::{ColumnWidthChange, MIN_COLUMN_WIDTH, STRIP_UNIT},
+    column_width::{COLUMN_WIDTH_PRESETS, ColumnWidthChange, MIN_COLUMN_WIDTH, STRIP_UNIT},
     config::CenterFocusedColumn,
     config::LayoutMode,
     layout_tree::{Centering, LayoutTree, Partial, Viewport},
@@ -23,9 +23,12 @@ const MIN_STRIP_WIDTH: u32 = STRIP_UNIT / 3;
 #[derive(Clone, Debug, Default)]
 pub(super) struct Scroll {
     /// The strip position at the display's left edge, in [`STRIP_UNIT`]s, before the strip it
-    /// measures is checked again. Negative while `scroll_center_focused_column = "always"`
-    /// centers a first column.
+    /// measures is checked again. Negative while `column center` or
+    /// `scroll_center_focused_column = "always"` centers a first column.
     pub(super) offset: i32,
+    /// Where the strip stood when `column center` put the column in view in the middle, which
+    /// holds it there until another comes into view (MY-151).
+    pub(super) centered: Option<i32>,
     /// The focused tile, which covers the columns out of view.
     pub(super) focus: Option<SlotId>,
     /// The tile whose column stays in view: the focused one, or while that is pinned, the
@@ -106,21 +109,17 @@ pub(super) fn fitted(
 
 impl Engine {
     /// The view the display has of the strip, scrolled from where it stands the least that
-    /// brings the focused column whole into view (centered under `always`).
-    fn viewport(&self, layout: &LayoutTree, settings: &Settings) -> Option<Viewport> {
-        let centering = match settings.scroll.center {
-            CenterFocusedColumn::Always => Centering::Always,
-            _ => Centering::Least,
-        };
-        self.viewport_centered(layout, settings, centering)
+    /// brings the focused column whole into view (centered under `always` and `column center`).
+    pub(super) fn viewport(&self, layout: &LayoutTree, settings: &Settings) -> Option<Viewport> {
+        self.viewport_after(layout, settings, false)
     }
 
-    /// [`Self::viewport`], with `centering` applied to the focused column.
-    pub(super) fn viewport_centered(
+    /// [`Self::viewport`], once focus has `moved` to the column in view from another.
+    fn viewport_after(
         &self,
         layout: &LayoutTree,
         settings: &Settings,
-        centering: Centering,
+        moved: bool,
     ) -> Option<Viewport> {
         let columns = layout.strip_column_slots();
         let mut widths = strip_widths(settings, &columns, &self.scroll.widths)?;
@@ -128,6 +127,13 @@ impl Engine {
             .scroll
             .in_view
             .and_then(|slot| columns.iter().position(|column| column.contains(&slot)));
+        // My Spaceman: `column center`, then `scroll_center_focused_column`.
+        let centering = match settings.scroll.center {
+            _ if self.scroll.centered.is_some() && focus.is_some() => Centering::Held,
+            CenterFocusedColumn::Always => Centering::Always,
+            CenterFocusedColumn::OnOverflow if moved => Centering::OnOverflow,
+            _ => Centering::Least,
+        };
         let partial = Partial {
             free_left: !settings.scroll.shared_left,
             free_right: !settings.scroll.shared_right,
@@ -331,8 +337,12 @@ impl Engine {
     /// it is pinned the strip stays as it is instead.
     pub(super) fn note_focus(&mut self, slot: SlotId) {
         self.scroll.focus = Some(slot);
-        if !self.scroll.widths.is_pinned(slot) {
-            self.scroll.in_view = Some(slot);
+        if self.scroll.widths.is_pinned(slot) {
+            return;
+        }
+        let shown = self.scroll.in_view.replace(slot);
+        if !shown.is_some_and(|shown| self.scroll.widths.together(shown, slot)) {
+            self.scroll.centered = None;
         }
     }
 
@@ -426,15 +436,43 @@ impl Engine {
             self.settle_pin();
         }
         self.note_focus(slot);
-        // My Spaceman: `scroll_center_focused_column`.
-        let centering = match settings.scroll.center {
-            CenterFocusedColumn::Always => Centering::Always,
-            CenterFocusedColumn::OnOverflow if moved => Centering::OnOverflow,
-            _ => Centering::Least,
-        };
-        if let Some(viewport) = self.viewport_centered(self.display_layout(), settings, centering) {
+        if let Some(viewport) = self.viewport_after(self.display_layout(), settings, moved) {
             self.scroll.offset = viewport.offset;
         }
+    }
+
+    /// `balance` on a strip (MY-152): give its columns one width, the widest with which all of
+    /// them fit on the display beside those whose windows need more, and no less than the
+    /// narrowest preset. Returns whether the strip changed, or None without one whose columns
+    /// keep their own widths.
+    pub(crate) fn balance_columns(&mut self, settings: &Settings) -> Option<bool> {
+        if settings.scroll.columns.is_some() {
+            return None;
+        }
+        let before = self.viewport(self.display_layout(), settings)?;
+        let columns = self.display_layout().strip_column_slots();
+        let minimums = self.column_minimums(&columns, settings);
+        let fit = |width: &u32| {
+            let needed = minimums.iter().map(|minimum| minimum.max(width));
+            needed.copied().map(u64::from).sum::<u64>() <= u64::from(STRIP_UNIT)
+        };
+        let narrowest = COLUMN_WIDTH_PRESETS[0];
+        let share = STRIP_UNIT / u32::try_from(columns.len()).unwrap_or(u32::MAX);
+        let width = (narrowest..=share).rev().find(fit).unwrap_or(narrowest);
+        for (index, &minimum) in minimums.iter().enumerate() {
+            let width = minimum.clamp(width, STRIP_UNIT);
+            self.scroll.widths.set(&columns, index, width, None);
+        }
+        // From the strip's start, so that columns and not parts of them meet the display's edges.
+        self.scroll.offset = 0;
+        self.scroll.centered = None;
+        let after = self.viewport(self.display_layout(), settings)?;
+        self.scroll.offset = after.offset;
+        let changed = after != before;
+        if changed {
+            self.invalidate();
+        }
+        Some(changed)
     }
 
     /// Change the width of `window`'s column. None when the column has no width of its own to

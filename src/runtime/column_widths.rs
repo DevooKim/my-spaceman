@@ -67,6 +67,12 @@ impl ColumnWidths {
             .find(|column| column.slots.contains(&slot))
     }
 
+    /// Whether `first` and `second` are in one column.
+    pub(super) fn together(&self, first: SlotId, second: SlotId) -> bool {
+        self.holding(first)
+            .is_some_and(|column| column.slots.contains(&second))
+    }
+
     /// Note on `tile`, the remembered place of `slot`, what its column keeps.
     pub(super) fn note_on(&self, slot: SlotId, tile: &mut RememberedTile) {
         if let Some(column) = self.holding(slot) {

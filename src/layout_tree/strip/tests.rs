@@ -221,16 +221,6 @@ fn always_centers_the_focused_column_even_past_the_strip_ends() {
 }
 
 #[test]
-fn a_clamped_center_stops_at_the_strip_ends_and_leaves_a_narrow_strip_left_aligned() {
-    let offset =
-        |widths: &[u32], focus| centered(widths, 0, Some(focus), Centering::Clamped).offset;
-    assert_eq!(offset(&MIXED, 2), 2400);
-    assert_eq!(offset(&MIXED, 0), 0);
-    assert_eq!(offset(&MIXED, 4), 4800);
-    assert_eq!(offset(&[HALF / 2, HALF / 2], 1), 0);
-}
-
-#[test]
 fn on_overflow_centers_only_a_column_that_was_not_whole_in_view() {
     let offset =
         |from: u32, focus| centered(&MIXED, from, Some(focus), Centering::OnOverflow).offset;

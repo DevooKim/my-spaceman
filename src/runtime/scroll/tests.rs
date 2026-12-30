@@ -448,37 +448,105 @@ fn on_overflow_centers_a_column_that_was_not_whole_in_view_and_stops_at_the_ends
 }
 
 #[test]
-fn center_command_centers_once_in_any_mode_and_leaves_a_narrow_strip_left_aligned() {
-    let settings = centering(CenterFocusedColumn::Never);
-    let mut engine = mixed(&settings);
-    engine.scroll_to(&window(3), &settings);
-    assert!(engine.center_column(&window(3), &settings));
-    assert_eq!(on_strip(&engine, &settings, 3), (200, 800));
-    // It stays centered while focus stays: the least-scroll rule keeps what is whole.
-    engine.scroll_to(&window(3), &settings);
-    assert_eq!(on_strip(&engine, &settings, 3), (200, 800));
-    // Already centered.
-    assert!(!engine.center_column(&window(3), &settings));
-    // At a strip end it goes only as far as the strip does.
-    assert!(engine.center_column(&window(4), &settings));
-    assert_eq!(on_strip(&engine, &settings, 4), (600, 600));
-    assert!(engine.center_column(&window(1), &settings));
-    assert_eq!(on_strip(&engine, &settings, 1), (0, 400));
-
-    // Two thirds-wide columns are narrower than the display: left aligned, unless `always`.
-    let mut narrow = engine_of_thirds(&settings);
-    assert!(!narrow.center_column(&window(1), &settings));
-    assert_eq!(on_strip(&narrow, &settings, 1), (0, 400));
-    let always = centering(CenterFocusedColumn::Always);
-    narrow.scroll_to(&window(1), &always);
-    assert_eq!(on_strip(&narrow, &always, 1), (400, 400));
+fn center_command_centers_any_column_and_puts_the_strip_back() {
+    for center in [CenterFocusedColumn::Never, CenterFocusedColumn::OnOverflow] {
+        let settings = centering(center);
+        // The first, one between and the last column, each from where a view of it stands.
+        for (id, stood, middle) in [
+            (1, (0, 400), (400, 400)),
+            (2, (0, 600), (300, 600)),
+            (4, (600, 600), (300, 600)),
+        ] {
+            let mut engine = mixed(&centering(CenterFocusedColumn::Never));
+            engine.scroll_to(&window(4), &settings);
+            engine.scroll_to(&window(id), &centering(CenterFocusedColumn::Never));
+            assert_eq!(on_strip(&engine, &settings, id), stood);
+            assert!(engine.center_column(&window(id), &settings));
+            assert_eq!(on_strip(&engine, &settings, id), middle);
+            // Held there while the column has focus, as it widens too.
+            engine.scroll_to(&window(id), &settings);
+            assert_eq!(on_strip(&engine, &settings, id), middle);
+            change(&mut engine, id, ColumnWidthChange::Full, &settings);
+            assert_eq!(on_strip(&engine, &settings, id), (0, 1200));
+            change(&mut engine, id, ColumnWidthChange::Full, &settings);
+            assert!(engine.center_column(&window(id), &settings));
+            assert_eq!(on_strip(&engine, &settings, id), stood);
+        }
+    }
 }
 
-fn engine_of_thirds(settings: &Settings) -> Engine {
-    let mut engine = engine(2, settings);
-    change(&mut engine, 1, ColumnWidthChange::Prev, settings);
-    change(&mut engine, 2, ColumnWidthChange::Prev, settings);
-    engine
+#[test]
+fn a_centered_column_lets_go_when_another_comes_into_view() {
+    let settings = settings();
+    // Two halves, whole on the display: the first centered leaves the second half in view.
+    let mut engine = engine(2, &settings);
+    engine.scroll_to(&window(1), &settings);
+    assert!(engine.center_column(&window(1), &settings));
+    assert_eq!(xs(&engine, &settings), [(1, 300, 600), (2, 900, 600)]);
+    engine.scroll_to(&window(2), &settings);
+    assert_eq!(xs(&engine, &settings), [(1, 0, 600), (2, 600, 600)]);
+    engine.scroll_to(&window(1), &settings);
+    assert_eq!(xs(&engine, &settings), [(1, 0, 600), (2, 600, 600)]);
+
+    // Its window closed, the column taking its place is not centered.
+    let mut engine = self::engine(3, &settings);
+    assert!(engine.center_column(&window(3), &settings));
+    engine.scroll.in_view = Some(SlotId(9));
+    assert_eq!(on_strip(&engine, &settings, 2).0, 0);
+}
+
+#[test]
+fn balance_shares_the_display_and_keeps_a_third_for_each_of_many_columns() {
+    let settings = settings();
+    let balance = |engine: &mut Engine| engine.balance_columns(&settings);
+    // Two thirds, a half and a half: a third each, all on the display from its left edge.
+    let mut three = engine(3, &settings);
+    change(&mut three, 1, ColumnWidthChange::Next, &settings);
+    three.scroll_to(&window(3), &settings);
+    assert_eq!(balance(&mut three), Some(true));
+    let thirds = [(1, 0, 400), (2, 400, 400), (3, 800, 400)];
+    assert_eq!(xs(&three, &settings), thirds);
+    assert_eq!(balance(&mut three), Some(false));
+    // A centered one goes back to its place with them.
+    assert!(three.center_column(&window(3), &settings));
+    assert_eq!(balance(&mut three), Some(true));
+    assert_eq!(xs(&three, &settings), thirds);
+
+    let mut two = engine(2, &settings);
+    change(&mut two, 2, ColumnWidthChange::Prev, &settings);
+    assert_eq!(balance(&mut two), Some(true));
+    assert_eq!(widths(&two, &settings), [600, 600]);
+
+    // Five keep a third each, whole columns in view with the focused one among them.
+    let mut five = engine(5, &settings);
+    five.scroll_to(&window(4), &settings);
+    assert_eq!(balance(&mut five), Some(true));
+    assert_eq!(widths(&five, &settings), [400; 5]);
+    assert_eq!(on_strip(&five, &settings, 2), (0, 400));
+
+    // Alone, or equal by `scroll_visible_columns`, there is nothing to balance.
+    assert_eq!(balance(&mut engine(1, &settings)), None);
+    assert_eq!(engine(3, &equal(2)).balance_columns(&equal(2)), None);
+}
+
+#[test]
+fn balance_gives_a_wide_window_what_it_needs_and_the_others_the_rest() {
+    let settings = settings();
+    let balanced = |minimums: &[(u64, i32)]| {
+        let mut engine = engine(2, &settings);
+        let minimums = minimums
+            .iter()
+            .map(|&(id, width)| (window(id), (width, 300)))
+            .collect();
+        engine.fit_minimums(&settings, &minimums);
+        engine.balance_columns(&settings);
+        widths(&engine, &settings)
+    };
+    assert_eq!(balanced(&[(1, 500)]), [600, 600]);
+    assert_eq!(balanced(&[(1, 780)]), [780, 420]);
+    // No room for a third beside it: the strip scrolls.
+    assert_eq!(balanced(&[(1, 900)]), [900, 400]);
+    assert_eq!(balanced(&[(1, 1500)]), [1500, 400]);
 }
 
 #[test]
