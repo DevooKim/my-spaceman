@@ -64,6 +64,10 @@ impl Engine {
         settings: &Settings,
         minimums: &WindowMinimums,
     ) -> bool {
+        // My Spaceman: a strip's columns have widths, not shares (`balance_columns`, MY-152).
+        if self.column_windows(window).len() < 2 && self.tiles_in_view(settings).is_some() {
+            return false;
+        }
         let canvas = settings.canvas();
         self.edit_weights(window, settings, minimums, |layout, slot, floors| {
             layout.balance_within(slot, canvas, floors)

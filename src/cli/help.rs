@@ -304,7 +304,7 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "                             Scroll: cycle the focused column through 1/3, 1/2, 2/3, or toggle it full width",
         "  column <center|focus first|last|move left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|pin>",
         "                             Scroll: center, focus or move the focused column, send it to a workspace, take a tile into or out of a column, or pin it to the side of the display it is on (again to unpin)",
-        "  balance                    Equalize the focused tile's immediate split",
+        "  balance                    Equalize the focused tile's immediate split (Scroll: a stack's heights, then the columns' widths)",
         "  retile                     Force a fresh observation and retile",
         "",
         "Labs (need [labs] scratchpad = true):",

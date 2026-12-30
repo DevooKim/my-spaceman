@@ -5,7 +5,6 @@ use crate::{
     Axis, PhysicalWindowId, Settings, SlotId,
     column_command::{ColumnEnd, ColumnMove, Side},
     config::LayoutMode,
-    layout_tree::Centering,
 };
 
 impl Engine {
@@ -114,28 +113,40 @@ impl Engine {
                 .iter()
                 .copied()
                 .find(|slot| !columns[index].contains(slot));
+            self.scroll.centered = None;
         }
         self.invalidate();
         self.scroll_to(window, settings);
         Some(side)
     }
 
-    /// Center `window`'s column once, as far as the strip allows. False when it already is, or
-    /// the strip is narrower than the display or beside a pinned column.
+    /// `column center`: put `window`'s column in the middle of the display, or of what a pinned
+    /// column leaves, until another comes into view; or when it is held there already, the strip
+    /// back where it stood. False when nothing moves: a pinned column stays at its side, and a
+    /// column alone, or sharing the display equally with the others, is on no strip.
     pub(crate) fn center_column(&mut self, window: &PhysicalWindowId, settings: &Settings) -> bool {
         let Some(slot) = self.slot_for_window(window) else {
             return false;
         };
         self.remember_columns();
-        self.note_focus(slot);
-        let layout = self.display_layout();
-        let Some(view) = self.viewport_centered(layout, settings, Centering::Clamped) else {
-            return false;
-        };
-        if view.offset == self.scroll.offset {
+        if self.scroll.widths.is_pinned(slot) {
             return false;
         }
-        self.scroll.offset = view.offset;
+        self.note_focus(slot);
+        let offset =
+            |engine: &Self| Some(engine.viewport(engine.display_layout(), settings)?.offset);
+        let Some(stood) = offset(self) else {
+            return false;
+        };
+        if let Some(before) = self.scroll.centered.take() {
+            self.scroll.offset = before;
+        } else {
+            self.scroll.centered = Some(stood);
+        }
+        self.scroll.offset = offset(self).unwrap_or(stood);
+        if self.scroll.offset == stood {
+            return false;
+        }
         self.invalidate();
         true
     }

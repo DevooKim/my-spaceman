@@ -170,6 +170,32 @@ fn a_wide_window_narrows_the_pinned_column_and_covers_it_only_when_it_must() {
 }
 
 #[test]
+fn a_column_is_centered_in_what_the_pinned_one_leaves() {
+    let settings = settings();
+    // Thirds beside a pinned third: 200 points on either side of the centered one.
+    for (side, pinned_id, x) in [(Side::Left, 1, 600), (Side::Right, 3, 200)] {
+        let mut engine = pinned(3, pinned_id, side, &settings);
+        assert_eq!(engine.balance_columns(&settings), Some(true));
+        let even = xs(&engine, &settings);
+        assert_eq!(even, [(1, 0, 400), (2, 400, 400), (3, 800, 400)]);
+        // The pinned one stays at its side.
+        assert!(!engine.center_column(&window(pinned_id), &settings));
+        assert_eq!(xs(&engine, &settings), even);
+        engine.scroll_to(&window(2), &settings);
+        assert!(engine.center_column(&window(2), &settings));
+        let at = |engine: &Engine, id: u64| xs(engine, &settings)[id as usize - 1].1;
+        assert_eq!(at(&engine, 2), x);
+        // Focus on the pinned column leaves it there; pinned itself, it is let go.
+        engine.scroll_to(&window(pinned_id), &settings);
+        assert_eq!(at(&engine, 2), x);
+        engine.scroll_to(&window(2), &settings);
+        engine.toggle_column_pin(&window(2), &settings);
+        engine.toggle_column_pin(&window(2), &settings);
+        assert!([0, 400, 800].contains(&at(&engine, 2)));
+    }
+}
+
+#[test]
 fn equal_columns_share_the_display_with_the_pinned_one() {
     let settings = equal(3);
     let mut engine = pinned(5, 1, Side::Left, &settings);

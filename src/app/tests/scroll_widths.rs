@@ -192,6 +192,61 @@ fn width_commands_change_the_focused_column_at_once() {
 }
 
 #[test]
+fn balance_evens_a_stack_then_the_columns() {
+    let (mut rt, windows) = opened(scroll(), 3, &single_display());
+    let cancelled = AtomicBool::new(false);
+    let balance = |rt: &mut WorkspaceRuntime<FakeBackend>| {
+        rt.balance_focused(single_display(), &AtomicBool::new(false))
+            .unwrap();
+        [0, 1, 2].map(|index: usize| rt.backend.frames[&windows[index]])
+    };
+    // The third column, alone in it: every column a third of the display, saved.
+    rt.backend.workspace_state = None;
+    rt.backend.slides.clear();
+    let thirds = [
+        rect(0, 0, 426, 800),
+        rect(426, 0, 427, 800),
+        rect(853, 0, 427, 800),
+    ];
+    assert_eq!(balance(&mut rt), thirds);
+    assert!(rt.backend.workspace_state.is_some());
+    assert!(!rt.backend.slides.is_empty());
+
+    // Stacked under the second and taller: first their heights, then the two columns.
+    rt.reorder_focused(Direction::Down, single_display(), &cancelled)
+        .unwrap();
+    observe(&mut rt, &windows[2], &windows);
+    rt.resize_focused(ResizeDirection::Grow, single_display(), &cancelled)
+        .unwrap();
+    assert_eq!(
+        balance(&mut rt),
+        [thirds[0], rect(426, 0, 427, 400), rect(426, 400, 427, 400)]
+    );
+    let halves = [
+        rect(0, 0, 640, 800),
+        rect(640, 0, 640, 400),
+        rect(640, 400, 640, 400),
+    ];
+    assert_eq!(balance(&mut rt), halves);
+    // Even already: nothing is written.
+    rt.backend.calls.clear();
+    assert_eq!(balance(&mut rt), halves);
+    assert!(rt.backend.calls.is_empty(), "{:?}", rt.backend.calls);
+}
+
+#[test]
+fn balance_shares_what_a_window_that_refuses_its_width_leaves() {
+    let (mut rt, windows) = opened(scroll(), 2, &single_display());
+    width(&mut rt, ColumnWidthChange::Prev).unwrap();
+    // Only writing the first column at half the display shows what its window needs.
+    rt.backend.minimum_widths.insert(windows[0].clone(), 800);
+    rt.balance_focused(single_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(rt.backend.frames[&windows[0]], rect(0, 0, 800, 800));
+    assert_eq!(rt.backend.frames[&windows[1]], rect(800, 0, 480, 800));
+}
+
+#[test]
 fn widths_stay_with_their_columns_through_stack_and_expel() {
     let (mut rt, windows) = opened(scroll(), 3, &single_display());
     let cancelled = AtomicBool::new(false);

@@ -102,37 +102,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
-        self.edit_focused_split(
+        let split = self.try_edit_focused_split(
             "balancing",
-            outputs,
+            &outputs,
             cancelled,
             |engine, window, settings, minimums| {
                 engine.balance_focused_parent(window, settings, minimums)
             },
-        )
-    }
-
-    /// Apply a keyboard edit of the focused tile's split layout, then relayout and persist when
-    /// it changed anything. Fullscreen Layout has no split to edit.
-    fn edit_focused_split(
-        &mut self,
-        verb: &str,
-        outputs: macos::DisplayOutputs,
-        cancelled: &AtomicBool,
-        edit: impl FnOnce(
-            &mut crate::Engine,
-            &crate::PhysicalWindowId,
-            &Settings,
-            &crate::runtime::WindowMinimums,
-        ) -> bool,
-    ) -> Result<CycleStatus, WorkerError> {
-        let status = self
-            .try_edit_focused_split(verb, &outputs, cancelled, edit)?
-            .map(|(_, status)| status);
+        )?;
+        // My Spaceman: on a Scroll strip, a stack first, and once that is even the columns.
+        let status = match split {
+            Some((_, status)) => Some(status),
+            None => self.balance_columns(&outputs, cancelled)?,
+        };
         Ok(status.unwrap_or_else(|| self.status(0, &outputs)))
     }
 
-    /// `edit_focused_split`, but `None` when the edit changed nothing and no layout was written.
+    /// Apply a keyboard edit of the focused tile's split layout, then relayout and persist.
+    /// `None` when it changed nothing and no layout was written. Fullscreen Layout has no split
+    /// to edit.
     fn try_edit_focused_split(
         &mut self,
         verb: &str,
