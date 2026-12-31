@@ -1,0 +1,184 @@
+namespace spaceman.app
+
+test "restart deadline cancels retry and resumes automatic after 45 seconds" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        let start = std.sys.Clock.now()
+        let pending = Option.Some(PendingRestart.new(start, true))
+        let exit_intent = Option.Some(ExitIntent.Restart)
+        let next_retry = Option.Some(start + spaceman.seconds(1))
+        let pending_automatic_start: bool = false
+        // Simulate a failed restore attempt waiting on the 1 s retry timer.
+        worker.request_restore(.Restore)
+        worker.defer_restore_retry()
+        assert worker.lifecycle == .RestoreRetryDue(.Restore)
+        // Before the 45 s deadline, the restart stays armed and retrying.
+        assert expire_pending_restart(
+            start + RESTART_RESTORE_DEADLINE - spaceman.millis(1),
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+            mut pending_automatic_start
+        ) == .None
+        assert exit_intent == .Some(.Restart)
+        assert next_retry.is_some()
+        assert !pending_automatic_start
+        assert worker.lifecycle == .RestoreRetryDue(.Restore)
+        // At the 45 s deadline, the restart cancels cleanly and resumes automatic tiling.
+        assert expire_pending_restart(
+            start + RESTART_RESTORE_DEADLINE,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+            mut pending_automatic_start
+        ) == .Some(CancelledRestart { resume_automatic: true })
+        assert pending == .None
+        assert exit_intent == .None
+        assert next_retry == .None
+        assert pending_automatic_start
+        assert worker.lifecycle == .Idle
+        assert !worker.is_restoring_or_pending()
+    }
+}
+
+test "restart deadline waits for in flight restore then resumes without quitting" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        let start = std.sys.Clock.now()
+        let pending = Option.Some(PendingRestart.new(start, true))
+        let exit_intent = Option.Some(ExitIntent.Restart)
+        let next_retry: Option<u64> = .None
+        let pending_automatic_start: bool = false
+        // A RestoreAll attempt is still executing on the worker thread at 45 s.
+        worker.request_restore(.Restore)
+        assert worker.lifecycle == WorkerLifecycle.Restoring { kind: .Restore, again: .None }
+        assert expire_pending_restart(
+            start + RESTART_RESTORE_DEADLINE,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+            mut pending_automatic_start
+        ) == .Some(CancelledRestart { resume_automatic: true })
+        assert exit_intent == .None
+        assert pending_automatic_start
+        assert worker.lifecycle == .CancellingRestore
+        assert worker.is_busy()
+        assert worker.is_cancelling_restore()
+        assert !worker.is_restoring()
+        assert worker.is_restoring_or_pending()
+        // When the in-flight restore finally returns (whether failed or succeeded),
+        // finish_restore transitions cleanly back to Idle so automatic mode can start.
+        worker.finish_restore()
+        assert worker.lifecycle == .Idle
+        assert !worker.is_busy()
+        assert !worker.is_restoring_or_pending()
+        assert pending_automatic_start
+    }
+}
+
+test "restart deadline keeps paused mode when started paused" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        let start = std.sys.Clock.now()
+        let pending = Option.Some(PendingRestart.new(start, false))
+        let exit_intent = Option.Some(ExitIntent.Restart)
+        let next_retry = Option.Some(start + spaceman.seconds(1))
+        let pending_automatic_start: bool = false
+        worker.request_restore(.Restore)
+        worker.defer_restore_retry()
+        assert expire_pending_restart(
+            start + RESTART_RESTORE_DEADLINE,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+            mut pending_automatic_start
+        ) == .Some(CancelledRestart { resume_automatic: false })
+        assert exit_intent == .None
+        assert next_retry == .None
+        assert !pending_automatic_start
+        assert worker.lifecycle == .Idle
+    }
+}
+
+test "update deadline cancels the update instead of relaunching mid restore" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        let start = std.sys.Clock.now()
+        let pending = Option.Some(PendingRestart.new(start, true))
+        let exit_intent = Option.Some(ExitIntent.Update)
+        let next_retry = Option.Some(start + spaceman.seconds(1))
+        let pending_automatic_start: bool = false
+        worker.request_restore(.Restore)
+        worker.defer_restore_retry()
+        assert expire_pending_restart(
+            start + RESTART_RESTORE_DEADLINE - spaceman.millis(1),
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+            mut pending_automatic_start
+        ) == .None
+        assert exit_intent == .Some(.Update)
+        assert expire_pending_restart(
+            start + RESTART_RESTORE_DEADLINE,
+            mut pending,
+            mut exit_intent,
+            mut next_retry,
+            mut worker,
+            mut pending_automatic_start
+        ) == .Some(CancelledRestart { resume_automatic: true })
+        // No exit is armed any more, so a late `Restored { failed: 0 }` can't install.
+        assert exit_intent == .None
+        assert next_retry == .None
+        assert pending_automatic_start
+        assert worker.lifecycle == .Idle
+    }
+}
+
+test "restart deadline never cancels quit or terminate" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        for intent in [ExitIntent.Quit, ExitIntent.Terminate] {
+            let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move commands)
+            let worker = WorkerDispatch.new(commands.sink())
+            defer WorkerDispatch.release(move worker)
+            let start = std.sys.Clock.now()
+            let pending = Option.Some(PendingRestart.new(start, true))
+            let exit_intent = Option.Some(intent)
+            let next_retry = Option.Some(start + spaceman.seconds(1))
+            let pending_automatic_start: bool = false
+            worker.request_restore(.Restore)
+            worker.defer_restore_retry()
+            assert expire_pending_restart(
+                start + RESTART_RESTORE_DEADLINE + spaceman.seconds(60),
+                mut pending,
+                mut exit_intent,
+                mut next_retry,
+                mut worker,
+                mut pending_automatic_start
+            ) == .None
+            // The quit deadline (`exit.blood`) owns these; this one steps aside.
+            assert pending == .None
+            assert exit_intent == .Some(intent)
+            assert next_retry.is_some()
+            assert !pending_automatic_start
+            assert worker.lifecycle == .RestoreRetryDue(.Restore)
+        }
+    }
+}

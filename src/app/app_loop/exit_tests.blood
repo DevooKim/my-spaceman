@@ -1,0 +1,132 @@
+namespace spaceman.app
+
+/// A worker whose first restore left windows parked, waiting to retry.
+fn retrying_worker(
+    commands: std.sync.Channel<WorkerCommand>
+) -> WorkerDispatch needs { spaceman.macos.Native } {
+    let worker = WorkerDispatch.new(commands.sink())
+    worker.request_restore(.Restore)
+    worker.defer_restore_retry()
+    move worker
+}
+
+test "a stalled quit or terminate exits at the deadline" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        for intent in [ExitIntent.Quit, ExitIntent.Terminate] {
+            let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move commands)
+            let worker = retrying_worker(commands)
+            defer WorkerDispatch.release(move worker)
+            let start = std.sys.Clock.now()
+            let pending = Option.Some(PendingQuit.new(start))
+            let before = start + QUIT_RESTORE_DEADLINE - spaceman.millis(1)
+            assert expire_pending_quit(before, mut pending, .Some(intent), worker) == .None
+            assert pending.is_some()
+            assert expire_pending_quit(
+                start + QUIT_RESTORE_DEADLINE,
+                mut pending,
+                .Some(intent),
+                worker
+            ) == .Some(.GaveUp)
+            assert pending == .None
+        }
+    }
+}
+
+test "a restore in flight at the deadline gets a bounded grace" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        worker.request_restore(.Restore)
+        assert worker.is_busy()
+        let start = std.sys.Clock.now()
+        let pending = Option.Some(PendingQuit.new(start))
+        let deadline = start + QUIT_RESTORE_DEADLINE
+        let intent = Option.Some(ExitIntent.Quit)
+        assert expire_pending_quit(deadline, mut pending, intent, worker) == .None
+        let late = deadline + QUIT_IN_FLIGHT_GRACE - spaceman.millis(1)
+        assert expire_pending_quit(late, mut pending, intent, worker) == .None
+        // The result arrives with windows still parked: exit now rather than retry.
+        let finished_commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move finished_commands)
+        let finished = retrying_worker(finished_commands)
+        defer WorkerDispatch.release(move finished)
+        assert expire_pending_quit(late, mut pending, intent, finished) == .Some(.GaveUp)
+        // A restore that never returns is abandoned once the grace ends.
+        let pending = Option.Some(PendingQuit.new(start))
+        assert expire_pending_quit(deadline + QUIT_IN_FLIGHT_GRACE, mut pending, intent, worker) == .Some(.Abandoned)
+        assert pending == .None
+    }
+}
+
+test "a gone worker lets quit and terminate exit immediately" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        for intent in [ExitIntent.Quit, ExitIntent.Terminate] {
+            let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move commands)
+            commands.close()
+            let worker = WorkerDispatch.new(commands.sink())
+            defer WorkerDispatch.release(move worker)
+            worker.request_restore(.Restore)
+            assert worker.is_gone()
+            assert !worker.is_busy()
+            let start = std.sys.Clock.now()
+            let pending = Option.Some(PendingQuit.new(start))
+            assert expire_pending_quit(start, mut pending, .Some(intent), worker) == .Some(.WorkerGone)
+            assert pending == .None
+        }
+    }
+}
+
+test "only quit and terminate exit past a gone worker" {
+    provide { spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        commands.close()
+        let gone = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move gone)
+        assert !gone.send_restore()
+        assert gone.is_gone()
+        let alive_commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move alive_commands)
+        let alive = retrying_worker(alive_commands)
+        defer WorkerDispatch.release(move alive)
+        for intent in [ExitIntent.Quit, ExitIntent.Terminate] {
+            assert exits_without_worker(.Some(intent), gone)
+            assert !exits_without_worker(.Some(intent), alive)
+        }
+        // A restart or update would relaunch with windows still parked: it stays blocked.
+        let items: Vec<Option<ExitIntent>> = [.Some(.Restart), .Some(.Update), .None]
+        for intent in items {
+            assert !exits_without_worker(intent, gone)
+        }
+    }
+}
+
+test "restart and update never take the quit deadline" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let items: Vec<Option<ExitIntent>> = [.Some(.Restart), .Some(.Update), .None]
+        for intent in items {
+            let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move commands)
+            let worker = retrying_worker(commands)
+            defer WorkerDispatch.release(move worker)
+            let start = std.sys.Clock.now()
+            let pending = Option.Some(PendingQuit.new(start))
+            assert expire_pending_quit(
+                start + QUIT_RESTORE_DEADLINE + QUIT_IN_FLIGHT_GRACE,
+                mut pending,
+                intent,
+                worker
+            ) == .None
+            assert pending == .None
+        }
+    }
+}
+
+test "the quit deadline is well inside logouts patience" {
+    // macOS cancels a logout an app holds for long; restart's 45 s is the outer bound.
+    assert QUIT_RESTORE_DEADLINE + QUIT_IN_FLIGHT_GRACE < RESTART_RESTORE_DEADLINE
+}

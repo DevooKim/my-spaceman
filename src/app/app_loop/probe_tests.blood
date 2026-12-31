@@ -1,0 +1,166 @@
+namespace spaceman.app
+
+/// No probe thread: nothing arrives, and requests go nowhere.
+fn Prober.inert() -> Prober {
+    let requests: std.sync.Channel<LoginRequest> = std.sync.Channel.unbounded()
+    let sender = requests.sink()
+    std.sync.Channel.release(move requests)
+    Prober { results: std.sync.Channel.unbounded(), requests: move sender }
+}
+
+/// A pass over an unchanged config, counting the login status `reads`.
+fn next(
+    mut state: ProbeState,
+    now: u64,
+    forced: bool,
+    mut reads: u32,
+    status: spaceman.login_item.Status
+) -> Option<Probe> {
+    state.next(now, forced, .None, .None, { => Option.Some(read(true)) }, { =>
+        reads += 1
+        Result.Ok(status)
+    })
+}
+
+fn no_login() -> Result<spaceman.login_item.Status, str> { spaceman.unreachable() }
+
+test "login status is read once per ttl" {
+    provide { std.sys.Clock.Live } {
+        let reads: u32 = 0
+        let state = ProbeState.default()
+        let start = std.sys.Clock.now()
+        let first = next(mut state, start, false, mut reads, .Disabled)
+        assert first is .Some(probe) && probe.launch_at_login == .Some(.Ok(.Disabled))
+        for second in 1..30 {
+            let at = start + spaceman.seconds(second)
+            let probe = next(mut state, at, false, mut reads, .Disabled)
+            assert probe == .None
+        }
+        assert reads == 1
+        let at = start + LOGIN_STATUS_TTL
+        let probe = next(mut state, at, false, mut reads, .Enabled)
+        assert reads == 2
+        assert probe is .Some(probe) && probe.launch_at_login == .Some(.Ok(.Enabled))
+    }
+}
+
+test "forced refresh reads and reports even when fresh" {
+    provide { std.sys.Clock.Live } {
+        let reads: u32 = 0
+        let state = ProbeState.default()
+        let start = std.sys.Clock.now()
+        let status = spaceman.login_item.Status.RequiresApproval
+        let _ = next(mut state, start, false, mut reads, status)
+        let probe = next(mut state, start, true, mut reads, status)
+        assert reads == 2
+        assert probe is .Some(probe) && probe.launch_at_login == .Some(.Ok(status))
+    }
+}
+
+test "config changes never carry a cached login status" {
+    provide { std.sys.Clock.Live } {
+        let reads: u32 = 0
+        let state = ProbeState.default()
+        let start = std.sys.Clock.now()
+        let _ = next(mut state, start, false, mut reads, .Disabled)
+        let stamp = Option.Some(0u64)
+        let probe = state.next(
+            start,
+            false,
+            .None,
+            stamp,
+            { => Option.Some(read(false)) },
+            { => no_login() }
+        )
+        let probe = spaceman.unwrap(probe)
+        assert probe.launch_at_login == .None
+        let cfg = spaceman.unwrap(probe.config)
+        assert !cfg.hud
+        assert cfg.shortcuts == spaceman.shortcuts.Shortcuts.default()
+        assert cfg.trackpad_swipe
+        assert cfg.swipe_fingers == .Three
+        assert cfg.swipe_threshold == spaceman.swipe.SwipeThreshold.SHORT
+        assert cfg.trackpad_swipe_suppress_scroll
+        assert cfg.menu_bar_icon == .Full
+        assert cfg.labs == spaceman.config.LabsConfig.default()
+        assert !cfg.pause_on_builtin_display
+        assert !probe.login_change_requested
+    }
+}
+
+test "explicit login mutation reports requested and refreshes ttl" {
+    provide { std.sys.Clock.Live } {
+        let state = ProbeState.default()
+        let start = std.sys.Clock.now()
+        let probe = spaceman.unwrap(state.next(
+            start,
+            false,
+            .Some(.Ok(.Enabled)),
+            .None,
+            { => Option.Some(read(true)) },
+            { => no_login() }
+        ))
+        assert probe.login_change_requested
+        assert probe.launch_at_login == .Some(.Ok(.Enabled))
+        // Follow-up tick within TTL skips redundant smd reads.
+        let follow = state.next(
+            start + spaceman.seconds(5),
+            false,
+            .None,
+            .None,
+            { => Option.Some(read(true)) },
+            { => no_login() }
+        )
+        assert follow == .None
+    }
+}
+
+test "failed login mutation preserves os baseline across ttl" {
+    provide { std.sys.Clock.Live } {
+        let state = ProbeState.default()
+        let start = std.sys.Clock.now()
+        let _ = state.next(
+            start,
+            false,
+            .None,
+            .None,
+            { => Option.Some(read(true)) },
+            { => Result.Ok(spaceman.login_item.Status.Disabled) }
+        )
+        let failed = spaceman.unwrap(state.next(
+            start + spaceman.seconds(1),
+            false,
+            .Some(.Err("smd error")),
+            .None,
+            { => Option.Some(read(true)) },
+            { => no_login() }
+        ))
+        assert failed.login_change_requested
+        assert failed.launch_at_login == .Some(.Err("smd error"))
+        // When TTL later expires and OS status is still Disabled, do not emit
+        // a background probe that would erase UiLaunchAtLogin::Failed.
+        let after_ttl = state.next(
+            start + spaceman.seconds(1) + LOGIN_STATUS_TTL,
+            false,
+            .None,
+            .None,
+            { => Option.Some(read(true)) },
+            { => Result.Ok(spaceman.login_item.Status.Disabled) }
+        )
+        assert after_ttl == .None
+    }
+}
+
+fn read(hud: bool) -> RuntimeSettingsSnapshot {
+    RuntimeSettingsSnapshot {
+        hud,
+        shortcuts: spaceman.shortcuts.Shortcuts.default(),
+        trackpad_swipe: true,
+        swipe_fingers: .Three,
+        swipe_threshold: if hud { spaceman.swipe.SwipeThreshold.NORMAL } else { spaceman.swipe.SwipeThreshold.SHORT },
+        trackpad_swipe_suppress_scroll: true,
+        menu_bar_icon: .Full,
+        labs: spaceman.config.LabsConfig.default(),
+        pause_on_builtin_display: false
+    }
+}

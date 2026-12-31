@@ -3,19 +3,37 @@ namespace spaceman.app
 @derive(Copy, Eq, Show)
 pub enum TickOutcome {
     Continue
-    /// Clean quit or restart after parked windows restored: exit the Rune event loop.
+    /// Clean quit or restart after parked windows restored: exit the event loop.
     Quit
     /// AppKit termination (`applicationShouldTerminate:`) finished restoring; reply `true`.
     TerminateAppKit
 }
 
-pub struct AppLoopInit {
-    pub actions: std.sync.Channel<spaceman.app.Action>
-    pub actions_sender: std.sync.Sink<spaceman.app.Action>
-    pub hotkey_wake: fn() -> ()
-    pub commands: std.sync.Sink<spaceman.app.WorkerCommand>
-    pub results: std.sync.Channel<spaceman.app.WorkerResult>
-    pub cancelled: std.sync.Atomic<bool>
+/// Everything the main thread's loop reaches, provided once by the host.
+pub layer AppLoop = {
+    spaceman.macos.Native,
+    spaceman.status_item.StatusItem,
+    spaceman.termination.Termination,
+    spaceman.permission_guide.PermissionGuide,
+    spaceman.input_supervisor.InputPort,
+    spaceman.input_supervisor.CommandTabSwitch,
+    MainWake,
+    spaceman.Log,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Threads
+}
+
+pub linear struct AppLoopInit {
+    pub actions: std.sync.Channel<Action>
+    pub actions_sender: std.sync.Sink<Action>
+    pub commands: std.sync.Sink<WorkerCommand>
+    pub results: std.sync.Channel<WorkerResult>
+    pub cancelled: std.sync.Shared<std.sync.Atomic<bool>>
     pub scope: ManagementScope
     pub events: spaceman.macos.WindowEventMonitor
     pub hotkey_workspaces: Vec<spaceman.WorkspaceId>
@@ -29,25 +47,39 @@ pub struct AppLoopInit {
     pub controls: std.sync.Channel<spaceman.control.Request>
     pub control_server: spaceman.control.Server
     pub bridge: UiBridge
-    pub callbacks: HostCallbacks
 }
 
-pub struct MainThreadAgent {
-    pub actions: std.sync.Channel<spaceman.app.Action>
-    pub actions_sender: std.sync.Sink<spaceman.app.Action>
-    pub hotkey_wake: fn() -> ()
+/// What the agent asks of the host that shows Spaceman's windows. The host drains them with
+/// [[MainThreadAgent.take_host_requests]] and says how each went when that matters.
+@derive(Eq, Show)
+pub enum HostRequest {
+    OpenSettings
+    OpenTarget(spaceman.deep_link.OpenTarget)
+    OpenSetup
+    OpenArrange
+    /// Save `settings.hud`, then [[MainThreadAgent.hud_saved]].
+    SaveHud(bool)
+}
+
+/// One per process, on the main thread. Linear: end it with [[MainThreadAgent.close]].
+pub linear struct MainThreadAgent {
+    pub actions: std.sync.Channel<Action>
+    pub actions_sender: std.sync.Sink<Action>
     pub worker: WorkerDispatch
-    pub results: std.sync.Channel<spaceman.app.WorkerResult>
-    pub cancelled: std.sync.Atomic<bool>
+    pub results: std.sync.Channel<WorkerResult>
+    pub cancelled: std.sync.Shared<std.sync.Atomic<bool>>
     pub scope: ManagementScope
     pub events: spaceman.macos.WindowEventMonitor
     pub controls: std.sync.Channel<spaceman.control.Request>
-    pub _control_server: Option<spaceman.control.Server>
+    /// Answers `spaceman ctl` as long as it lives.
+    pub control_server: Option<spaceman.control.Server>
     pub bridge: UiBridge
-    pub callbacks: HostCallbacks
-    /// The hotkeys and their table, the key tap, Secure Input, the holds on them, and the
+    pub host_requests: Vec<HostRequest>
+    /// The hotkeys and their table, Secure Input, the holds on them, and the
     /// Window overlay's chord.
     pub input: spaceman.input_supervisor.InputSupervisor
+    /// Option key presses, to notice hotkeys macOS stopped delivering, and Option going down.
+    pub keys: Option<spaceman.macos.KeyMonitor>
     pub accessibility: bool
     pub automatic: bool
     pub hud: bool
@@ -136,64 +168,550 @@ pub struct MainThreadAgent {
 pub fn MainThreadAgent.new(
     move init: AppLoopInit,
     move launch_status: Result<spaceman.login_item.Status, str>
-) -> MainThreadAgent needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.MainThreadAgent.new(move init, move launch_status) }
+) -> MainThreadAgent needs { AppLoop } {
+    let AppLoopInit {
+        actions, actions_sender, commands, results, cancelled, scope, events, hotkey_workspaces, settings, trusted,
+        setup_tour_open, paused_after_skip, controls, control_server, bridge
+    } = init
+    let builtin_display = BuiltinDisplayPolicy.default()
+    let topology: Option<spaceman.macos.DisplayTopology> = if settings.pause_on_builtin_display {
+        spaceman.macos.display_topology()
+    } else { .None }
+    let startup_tiling = TilingStartup.new(setup_tour_open, paused_after_skip)
+    let start_auto_paused = trusted
+        && !startup_tiling.prevents_startup()
+        && builtin_display.should_start_auto_paused(settings.pause_on_builtin_display, topology)
+    let input = spaceman.input_supervisor.InputSupervisor.new(
+        move hotkey_workspaces,
+        settings.shortcuts.clone(),
+        settings.labs.window_overlay
+    )
+    let hotkey_error: Option<str> = if !trusted {
+        .Some(spaceman.permission_guide.required_error())
+    } else if start_auto_paused || (paused_after_skip && !setup_tour_open) { .None } else { input.start().err() }
+    let automatic = input.has_shortcuts() && !startup_tiling.prevents_startup() && !start_auto_paused
+    let worker = WorkerDispatch.new(move commands)
+    spaceman.status_item.StatusItem.set_automatic(automatic)
+    if automatic {
+        show_status("Automatic tiling enabled")
+        let _ = worker.send_with_outputs({ move outputs => WorkerCommand.Action(.Retile, move outputs) })
+    } else {
+        show_status(
+            if hotkey_error is .Some(error) {
+                error
+            } else if setup_tour_open { SETUP_STATUS } else if start_auto_paused { PAUSED_STATUS } else { "Paused" }
+        )
+        let _ = worker.send_restore()
+    }
+    let now = std.sys.Clock.now()
+    let initial_refresh = now.saturating_sub(FALLBACK_REFRESH_INTERVAL)
+    let agent = MainThreadAgent {
+        actions,
+        actions_sender,
+        worker,
+        results,
+        cancelled,
+        scope,
+        events,
+        controls,
+        control_server: .Some(move control_server),
+        bridge,
+        host_requests: [],
+        input,
+        keys: .None,
+        accessibility: trusted,
+        automatic,
+        hud: settings.hud,
+        trackpad_swipe: settings.trackpad_swipe,
+        swipe_fingers: settings.swipe_fingers,
+        swipe_threshold: settings.swipe_threshold,
+        trackpad_swipe_suppress_scroll: settings.trackpad_swipe_suppress_scroll,
+        focus_follows_mouse: settings.labs.focus_follows_mouse,
+        hover: HoverTracker.default(),
+        window_overlay: WindowOverlay.default(),
+        last_drag_outline: .None,
+        latest_ghost_displays: [],
+        last_ghost_displays: [],
+        focus_border: settings.labs.focus_border,
+        dim_inactive_displays: settings.labs.dim_inactive_displays,
+        latest_focus_cues: UiFocusCues.default(),
+        published_focus_cues: UiFocusCues.default(),
+        worker_gesture_in_flight: false,
+        switch_in_flight: .None,
+        command_tab: CommandTab.new(settings.labs.command_tab),
+        swipe_scrub: settings.labs.swipe_scrub,
+        active_scrub: .None,
+        last_scrub_commit: .None,
+        pause_on_builtin_display: settings.pause_on_builtin_display,
+        builtin_display,
+        last_display_topology_check: now,
+        display_topology_dirty: false,
+        awaiting_accessibility: !trusted,
+        startup_tiling,
+        accessibility_requested: false,
+        last_accessibility_poll: initial_refresh,
+        return_from_settings: spaceman.permission_guide.ReturnFromSettings.default(),
+        exit_intent: .None,
+        pending_restart: .None,
+        pending_quit: .None,
+        next_restore_retry: .None,
+        active_workspaces: scope.initial_workspaces(),
+        last_error: hotkey_error,
+        debug_requests: DebugRequests.new(),
+        last_mc_probe: .None,
+        last_expose_active: false,
+        pending_inputs: InputQueue.default(),
+        retile_before_input: false,
+        space_hold_until: .None,
+        gesture_tracker: GestureTracker.default(),
+        last_refresh: initial_refresh,
+        observation_recheck: .None,
+        opening_until: .None,
+        cancelled_retry_until: .None,
+        last_activity: now,
+        last_frontmost_check: now,
+        last_ui_refresh: now,
+        config_stamp: spaceman.config.modified(),
+        launch_at_login: UiLaunchAtLogin.from_result(move launch_status),
+        probe: Prober.start(APPLICATION_REFRESH_INTERVAL),
+        ui_dirty: true,
+        mouse_was_down: spaceman.macos.mouse_down(),
+        frontmost_application: spaceman.macos.frontmost_application(),
+        activation_refresh_at: .None,
+        swipes: .None,
+        option_click_guard: .None,
+        updater: spaceman.updater.Updater.start(),
+        update_revision: 0,
+        resume_after_update: false,
+        pending_automatic_start: false,
+        setup: SetupRequests.default()
+    }
+    spaceman.status_item.StatusItem.set_update(agent.updater.status().ready_version())
+    if automatic {
+        agent.listen_for_input()
+        agent.sync_option_click_guard()
+    } else if start_auto_paused {
+        spaceman.Log.line("auto-paused tiling at startup: built-in display only")
+        agent.bridge.publish_toast(UiHudToast.paused(TOAST_PAUSED.clone()))
+    }
+    agent.publish_ui(false)
+    move agent
+}
 
-pub fn MainThreadAgent.set_callbacks(
+/// Unregisters the hotkeys, removes the taps and gives `⌘Tab` back.
+pub fn MainThreadAgent.close(move me: MainThreadAgent) needs { AppLoop } {
+    let _ = me.input.stop()
+    me.disarm_command_tab()
+    let MainThreadAgent {
+        actions, actions_sender, worker, results, cancelled, events, controls, control_server, bridge, keys,
+        command_tab, debug_requests, probe, swipes, option_click_guard, updater, ..
+    } = me
+    if move keys is .Some(keys) { keys.drop() }
+    if move swipes is .Some(swipes) { swipes.drop() }
+    if move option_click_guard is .Some(guard) { guard.drop() }
+    command_tab.close()
+    events.drop()
+    probe.close()
+    updater.close()
+    debug_requests.close()
+    std.sync.Channel.close_drain(move controls, { move request => request.drop() })
+    if move control_server is .Some(server) { server.close() }
+    worker.release()
+    bridge.release()
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move actions)
+    std.sync.Sink.release(move actions_sender)
+    std.sync.Shared.release_atomic(move cancelled)
+}
+
+/// What the host has yet to do, oldest first.
+pub fn MainThreadAgent.take_host_requests(mut me: MainThreadAgent) -> Vec<HostRequest> {
+    std.mem.take(mut me.host_requests)
+}
+
+/// Asks the host for `request`; it runs after the current tick.
+pub fn MainThreadAgent.request_host(mut me: MainThreadAgent, move request: HostRequest) {
+    me.host_requests.push(move request)
+}
+
+/// The host could not do `request`.
+pub fn MainThreadAgent.host_request_failed(
     mut me: MainThreadAgent,
-    move callbacks: HostCallbacks
-) { me.set_callbacks(move callbacks) }
+    request: HostRequest,
+    error: str
+) needs { AppLoop } {
+    match request {
+        .OpenSettings | .OpenTarget(_) => show_status("Could not open Settings: $error")
+        .OpenSetup => show_status("Could not open Setup: $error")
+        .OpenArrange => {
+            me.startup_tiling.mark_skipped()
+            show_status("Could not open Setup: $error")
+            me.ui_dirty = true
+        }
+        .SaveHud(_) => show_status("Could not change Workspace HUD: $error")
+    }
+}
 
-pub fn MainThreadAgent.listen_for_input(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock } { me.listen_for_input() }
+/// The host saved `settings.hud`. `config_stamp` is left for the probe: the save keeps any hand
+/// edit already on disk, and the probe's reading of it applies the rest (shortcuts, Labs) along
+/// with this value.
+pub fn MainThreadAgent.hud_saved(mut me: MainThreadAgent, enabled: bool) needs { AppLoop } {
+    me.hud = enabled
+    spaceman.status_item.StatusItem.set_hud(enabled)
+    me.publish_ui(true)
+}
 
-/// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey
+/// Stops the interruptible command in flight, or lets the next one run.
+pub fn MainThreadAgent.set_cancelled(me: MainThreadAgent, cancelled: bool) {
+    std.sync.Shared.with(me.cancelled, { flag => flag.store(cancelled, .Release) })
+}
+
+pub fn MainThreadAgent.listen_for_input(mut me: MainThreadAgent) needs { AppLoop } {
+    me.sync_swipe_monitor()
+    me.listen_to_keys()
+}
+
+/// Fast path woken directly by the main run loop's `CFRunLoopSource` ([[MainWake]]) when a hotkey
 /// fires: drains completed worker results (so a just-finished command frees the worker),
 /// handles queued actions, and dispatches pending input to the worker immediately instead of
-/// waiting for the 25 ms `NSTimer` tick.
-pub fn MainThreadAgent.drain_fast_actions(
-    mut me: MainThreadAgent
-) -> TickOutcome needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.drain_fast_actions() }
+/// waiting for the 25 ms timer tick.
+pub fn MainThreadAgent.drain_fast_actions(mut me: MainThreadAgent) -> TickOutcome needs { AppLoop } {
+    if me.exit_intent.is_some() { me.drain_actions() }
+    if me.drain_results() is .Some(outcome) { return outcome }
+    me.drain_actions()
+    if me.automatic { me.dispatch_pending_input() }
+    .Continue
+}
 
-pub fn MainThreadAgent.drain_results(
-    mut me: MainThreadAgent
-) -> Option<TickOutcome> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.drain_results() }
+pub fn MainThreadAgent.drain_results(mut me: MainThreadAgent) -> Option<TickOutcome> needs { AppLoop } {
+    loop {
+        let received = me.results.try_recv()
+        if received is .Err(error) {
+            if error == .Closed { me.worker_stopped() }
+            return .None
+        }
+        let outcome = me.handle_result(spaceman.unwrap_ok(move received))
+        if outcome.is_some() { return outcome }
+        let refused = me.worker.start_pending_restore() == .Some(false)
+        if refused && me.exit_intent.is_some() { me.cancel_unavailable_exit() }
+    }
+}
 
-pub fn MainThreadAgent.tick(
-    mut me: MainThreadAgent
-) -> TickOutcome needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.tick() }
+/// The worker thread ended by itself: nothing tiles or restores from here on.
+priv fn MainThreadAgent.worker_stopped(mut me: MainThreadAgent) needs { AppLoop } {
+    me.release_hotkeys()
+    me.pending_inputs.clear()
+    me.gesture_tracker.clear()
+    me.worker_gesture_in_flight = false
+    me.switch_in_flight = .None
+    me.reset_window_overlay()
+    me.set_drag_outline(.None)
+    me.clear_ghost_displays()
+    me.clear_focus_cues()
+    me.bridge.clear_switcher()
+    me.builtin_display.clear_auto_pause()
+    spaceman.status_item.StatusItem.set_automatic(false)
+    me.automatic = false
+    me.cancel_active_scrub()
+    me.sync_swipe_monitor()
+    me.sync_option_click_guard()
+    me.worker.reset_disconnected()
+    me.pending_restart = .None
+    me.pending_automatic_start = false
+    me.next_restore_retry = .None
+    me.fail_pending_debug("Worker stopped unexpectedly")
+    me.ui_dirty = true
+    if me.exit_intent.is_some() { me.cancel_unavailable_exit() } else { show_status("Worker stopped unexpectedly") }
+}
+
+/// Takes in what the worker finished. `Some` when that lets the process end.
+priv fn MainThreadAgent.handle_result(
+    mut me: MainThreadAgent,
+    move result: WorkerResult
+) -> Option<TickOutcome> needs { AppLoop } {
+    match move result {
+        .Status { result, switcher, focus_cues } => {
+            me.worker.finish_command()
+            me.worker_gesture_in_flight = false
+            let switch = me.switch_in_flight.take()
+            if me.automatic { me.cycle_finished(move result, move switcher, move focus_cues, switch) } else {
+                me.set_drag_outline(.None)
+                me.clear_ghost_displays()
+                me.clear_focus_cues()
+                if result is .Err(error) && record_paused_worker_error(mut me.last_error, error) { me.ui_dirty = true }
+            }
+            .None
+        }
+        .Debug(debug) => {
+            me.worker.finish_command()
+            me.respond_pending_debug(debug)
+            .None
+        }
+        .Inventory(inventory) => {
+            me.worker.finish_command()
+            me.bridge.publish_inventory(move inventory)
+            .None
+        }
+        .Restored { failed } => me.restored(failed)
+    }
+}
+
+/// A cycle or command ended while tiling is on. `switch` is the workspace it switched to.
+priv fn MainThreadAgent.cycle_finished(
+    mut me: MainThreadAgent,
+    move result: Result<CycleStatus, WorkerError>,
+    move switcher: Option<UiSwitcherSnapshot>,
+    move focus_cues: UiFocusCues,
+    switch: Option<spaceman.WorkspaceId>
+) needs { AppLoop } {
+    me.set_cancelled(false)
+    me.latest_focus_cues = focus_cues
+    if me.bridge.sync_switcher_result(me.command_tab_lab_enabled() || me.swipe_scrub, move switcher) {
+        me.clear_settled_scrub_commit()
+    }
+    me.refresh_switcher()
+    if result is .Err(.Message(error)) {
+        // Newer input routinely cancels background work; only
+        // genuine failures are worth a log line.
+        if !(me.last_error is .Some(last) && last == error) { spaceman.Log.line("worker error: $error") }
+        if switch is .Some(workspace) {
+            let dropped = me.pending_inputs.drop_switches_to(workspace)
+            if dropped > 0 {
+                spaceman.Log.line("switch to workspace $workspace failed; dropped $dropped queued switches to it")
+            }
+        }
+    }
+    let keep_shortcuts = me.is_shortcuts_not_applied_error()
+    let outcome: Result<u64, WorkerError> = match result {
+        .Ok(status) => .Ok(status.failed)
+        .Err(error) => .Err(error.clone())
+    }
+    let status_text = worker_status_update(mut me.last_error, keep_shortcuts, outcome)
+    let now = std.sys.Clock.now()
+    let cancelled = result is .Err(.Cancelled)
+    if cancelled { me.cancelled_retry_until = .Some(now + CANCELLED_CYCLE_RETRY) }
+    let cancelled_retry = cancelled_cycle_recheck(now, me.cancelled_retry_until)
+    if cancelled_retry is .Some(at) { me.recheck_by(at) } else { me.cancelled_retry_until = .None }
+    let live_drag = me.gesture_tracker.has_drop_preview() && spaceman.macos.mouse_down()
+    if result is .Ok(status) {
+        me.space_hold_until = status.space_hold_until
+        if status.close_recheck is .Some(at) { me.recheck_by(at) }
+        let missing = status.missing_frontmost_window
+        let opening = opening_recheck(std.sys.Clock.now(), me.opening_until, me.frontmost_application, missing)
+        if opening is .Some(at) { me.recheck_by(at) }
+        me.active_workspaces = status.active.clone()
+        if me.hud && status.hud is .Some(hud) { me.bridge.publish_hud(hud.clone()) }
+        me.set_drag_outline(if live_drag { status.drag_outline.clone() } else { .None })
+        me.set_ghost_displays(status.ghost_displays.clone())
+    } else {
+        if !live_drag { me.set_drag_outline(.None) }
+        if !cancelled { me.clear_ghost_displays() }
+    }
+    me.window_overlay_result(result)
+    me.sync_focus_cues()
+    me.ui_dirty = true
+    if result is .Ok(status) {
+        spaceman.status_item.StatusItem.set_workspace_layouts(status.layouts)
+        spaceman.status_item.StatusItem.set_workspace_menu(status.menu)
+    }
+    if status_text is .Some(text) { show_status(text) } else { spaceman.status_item.StatusItem.clear_status() }
+}
+
+/// The worker put the parked windows back, but for `failed` of them.
+priv fn MainThreadAgent.restored(mut me: MainThreadAgent, failed: u64) -> Option<TickOutcome> needs { AppLoop } {
+    if me.worker.is_cancelling_restore() {
+        me.finish_cancelled_restore()
+        return .None
+    }
+    if failed > 0 {
+        me.worker.defer_restore_retry()
+        me.next_restore_retry = .Some(std.sys.Clock.now() + RESTORE_RETRY_INTERVAL)
+        show_status("Restoring windows · $failed failed")
+        return .None
+    }
+    let .Some(intent) = me.exit_intent else {
+        me.worker.finish_restore()
+        show_status(me.paused_status())
+        me.ui_dirty = true
+        return .None
+    }
+    // Every parked window is back on screen: only now may the
+    // bundle be swapped and Spaceman relaunch into it.
+    if intent == .Update { return me.install_update() }
+    // A ready update may now be swapped in for the next launch.
+    me.install_update_on_quit()
+    me.worker.stop()
+    if intent == .Terminate { return .Some(.TerminateAppKit) }
+    spaceman.termination.Termination.allow_next()
+    .Some(.Quit)
+}
+
+/// Swaps in the staged update and lets the process end to relaunch into it.
+priv fn MainThreadAgent.install_update(mut me: MainThreadAgent) -> Option<TickOutcome> needs { AppLoop } {
+    match me.updater.install() {
+        .Ok(.Installed(version)) => {
+            spaceman.Log.line("update $version installed; relaunching")
+            me.worker.stop()
+            spaceman.termination.Termination.allow_next()
+            .Some(.Quit)
+        }
+        .Ok(.NeedsReopen { version, error }) => {
+            spaceman.Log.line("update $version installed; manual reopen required: $error")
+            let message = "${UPDATE_REOPEN_PREFIX}Spaceman $version is installed; quit and reopen Spaceman ($error)"
+            me.finish_update_without_exit(move message, false)
+            .None
+        }
+        .Err(error) => {
+            me.update_failed(error)
+            .None
+        }
+    }
+}
+
+pub fn MainThreadAgent.tick(mut me: MainThreadAgent) -> TickOutcome needs { AppLoop } {
+    if me.exit_intent.is_some() { me.drain_actions() }
+    let now = std.sys.Clock.now()
+    me.check_restart_deadline(now)
+    if me.check_quit_deadline(now) is .Some(outcome) { return outcome }
+    if me.drain_results() is .Some(outcome) { return outcome }
+    me.drain_controls()
+    me.drain_actions()
+    me.tick_input()
+    me.tick_command_tab()
+    me.tick_scrub()
+    if me.worker.is_restoring()
+        && !me.worker.is_busy()
+        && me.next_restore_retry is .Some(retry)
+        && std.sys.Clock.now() >= retry {
+        me.next_restore_retry = .None
+        if !me.worker.send_restore() {
+            if me.exit_intent.is_some() { me.cancel_unavailable_exit() } else {
+                show_status("Paused · worker unavailable")
+            }
+        }
+    }
+    me.send_wanted_inventory()
+    me.tick_builtin_display()
+    if me.automatic { me.tick_automatic() }
+    me.dispatch_pending_debug()
+    let revision = me.updater.revision()
+    if revision != me.update_revision {
+        me.update_revision = revision
+        let update_status = me.updater.status()
+        spaceman.status_item.StatusItem.set_update(update_status.ready_version())
+        if update_status != .Failed { me.clear_update_failed_error() }
+        me.ui_dirty = true
+    }
+    me.maybe_publish_ui()
+    .Continue
+}
 
 /// What the menu reports while tiling has not started.
-pub fn MainThreadAgent.paused_status(me: MainThreadAgent) -> view str { me.paused_status() }
+pub fn MainThreadAgent.paused_status(me: MainThreadAgent) -> str {
+    // A cycle's window-operation failure belongs to tiling, not to the
+    // paused state (#694).
+    if me.last_error is .Some(error) && !is_window_operations_failed_error(error) { return error.clone() }
+    if me.startup_tiling.held() { return SETUP_STATUS }
+    if me.builtin_display.auto_paused_for_builtin { PAUSED_STATUS } else { "Paused" }
+}
 
+/// Pauses tiling and has the worker put every window back, for a pause and for every exit.
 pub fn MainThreadAgent.stop_automatic_and_restore(
     mut me: MainThreadAgent,
     kind: RestoreKind
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.stop_automatic_and_restore(kind) }
+) needs { AppLoop } {
+    clear_window_operations_failed_error(mut me.last_error)
+    me.automatic = false
+    me.cancel_active_scrub()
+    me.sync_swipe_monitor()
+    me.sync_option_click_guard()
+    me.pending_automatic_start = false
+    let _ = me.setup.take_pending_manual_start()
+    me.builtin_display.clear_auto_pause()
+    me.set_cancelled(true)
+    me.release_hotkeys()
+    me.sync_command_tab()
+    me.pending_inputs.clear()
+    me.retile_before_input = false
+    me.space_hold_until = .None
+    me.gesture_tracker.clear()
+    me.worker_gesture_in_flight = false
+    me.reset_window_overlay()
+    me.set_drag_outline(.None)
+    me.clear_ghost_displays()
+    me.clear_focus_cues()
+    me.bridge.clear_switcher()
+    if me.exit_intent.is_some() { me.fail_pending_debug("Spaceman agent is stopping") }
+    me.ui_dirty = true
+    me.worker.request_restore(kind)
+    spaceman.status_item.StatusItem.set_automatic(false)
+}
 
-/// Leaves `ExitIntent::Update` without exiting after parked windows have
+/// Leaves `ExitIntent.Update` without exiting after parked windows have
 /// restored, recording `message` and optionally resuming automatic tiling.
 pub fn MainThreadAgent.finish_update_without_exit(
     mut me: MainThreadAgent,
     move message: str,
     resume: bool
-) { me.finish_update_without_exit(move message, resume) }
+) needs { AppLoop } {
+    me.worker.finish_restore()
+    me.exit_intent = .None
+    me.pending_restart = .None
+    let should_resume = me.resume_after_update && resume
+    me.resume_after_update = false
+    me.last_error = .Some(message.clone())
+    me.ui_dirty = true
+    show_status(message)
+    if should_resume { me.pending_automatic_start = true }
+}
 
-pub fn MainThreadAgent.clear_update_failed_error(mut me: MainThreadAgent) { me.clear_update_failed_error() }
+pub fn MainThreadAgent.clear_update_failed_error(mut me: MainThreadAgent) needs { AppLoop } {
+    if !is_update_failed_error(me.last_error) { return }
+    me.last_error = .None
+    me.ui_dirty = true
+    if me.automatic { spaceman.status_item.StatusItem.clear_status() } else { show_status(me.paused_status()) }
+}
 
 pub fn MainThreadAgent.queue_worker_input(
     mut me: MainThreadAgent,
     move input: QueuedInput
-) needs { spaceman.Log, std.sys.Clock } { me.queue_worker_input(move input) }
+) needs { AppLoop } {
+    // A rejection is already in the log and the menu status.
+    let _ = me.admit_worker_input(move input)
+}
 
 /// Queues `input`, or reports that the queue is full and returns that
 /// error so a `spaceman ctl` caller sees it too (#712).
 pub fn MainThreadAgent.admit_worker_input(
     mut me: MainThreadAgent,
     move input: QueuedInput
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock } { me.admit_worker_input(move input) }
+) -> Result<(), str> needs { AppLoop } {
+    // A mark records the screen as the user saw it, not after a busy worker settles (#715).
+    if input is .Action(.MarkWrong(.None)) {
+        input = .Action(.MarkWrong(WrongMoment.capture(me.active_workspaces)))
+    }
+    if input is .Action(action) {
+        me.hover.note_action(action)
+        if changes_workspace(action) { me.cancel_active_scrub() }
+    }
+    me.last_activity = std.sys.Clock.now()
+    me.ui_dirty = true
+    let queued_before = !me.pending_inputs.is_empty()
+    let admitted = me.pending_inputs.push(move input)
+    if admitted is .Err(error) {
+        spaceman.Log.line(error)
+        me.last_error = .Some(error.clone())
+        show_status(error)
+    } else {
+        std.sync.Shared.with(me.cancelled, { flag => me.worker.preempt_for_input(queued_before, flag) })
+    }
+    admitted
+}
 
-pub fn show_result(
-    move result: Result<CycleStatus, WorkerError>,
-    status_text: Option<view str>
-) { spaceman.app.show_result(move result, status_text) }
+/// While a first-run setup tour, or its Arrange preview, holds tiling.
+const SETUP_STATUS: str = "Setup in progress · tiling starts when you finish"
+
+/// Shows `status` in the menu.
+pub fn show_status(status: str) needs { spaceman.status_item.StatusItem } {
+    spaceman.status_item.StatusItem.set_status(status)
+}

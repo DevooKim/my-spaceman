@@ -2,49 +2,88 @@
 /// Settings read) and the menu bar status line, kept in step with each other.
 namespace spaceman.app
 
-pub fn is_update_failed_error(error: Option<view str>) -> bool { spaceman.app.is_update_failed_error(error) }
+pub fn is_update_failed_error(error: Option<str>) -> bool {
+    error is .Some(error) && error.starts_with(UPDATE_FAILED_PREFIX)
+}
 
-pub fn is_update_reopen_error(error: Option<view str>) -> bool { spaceman.app.is_update_reopen_error(error) }
+pub fn is_update_reopen_error(error: Option<str>) -> bool {
+    error is .Some(error) && error.starts_with(UPDATE_REOPEN_PREFIX)
+}
 
-pub fn is_retained_update_error(error: Option<view str>) -> bool { spaceman.app.is_retained_update_error(error) }
+pub fn is_retained_update_error(error: Option<str>) -> bool {
+    is_update_failed_error(error) || is_update_reopen_error(error)
+}
 
-pub fn is_shortcuts_not_applied_error(
-    error: Option<view str>
-) -> bool { spaceman.app.is_shortcuts_not_applied_error(error) }
+pub fn is_shortcuts_not_applied_error(error: Option<str>) -> bool {
+    error is .Some(error) && error.starts_with(NOT_APPLIED)
+}
 
 /// Updates `last_error` when automatic tiling starts and returns the status text
 /// to show in the menu bar. A failed update installation or manual-reopen notice
 /// is unrelated to tiling and survives automatic tiling start; an unapplied
 /// shortcut table also stays retained while the previous table remains active.
-pub fn automatic_started_status(
-    mut last_error: Option<str>,
-    automatic_status: str
-) -> view str { spaceman.app.automatic_started_status(mut last_error, automatic_status) }
+pub fn automatic_started_status(mut last_error: Option<str>, automatic_status: str) -> str {
+    if is_retained_update_error(last_error) && last_error is .Some(error) { return error.clone() }
+    if !is_shortcuts_not_applied_error(last_error) { last_error = .None }
+    automatic_status.clone()
+}
 
 /// Drops a retained missing-Accessibility error once Accessibility trust is granted,
 /// leaving unrelated diagnostics (`Update failed:`, `Shortcuts not applied:`, worker errors)
 /// intact.
 pub fn clear_accessibility_required_error(
     mut last_error: Option<str>
-) { spaceman.app.clear_accessibility_required_error(mut last_error) }
+) needs { spaceman.permission_guide.PermissionGuide } {
+    if last_error is .Some(error) && error == spaceman.permission_guide.required_error() { last_error = .None }
+}
 
 /// Drops a retained window-operation failure when tiling stops: it described the
 /// last tiling cycle, so neither the paused menu nor `ctl status` should keep it.
-pub fn clear_window_operations_failed_error(
-    mut last_error: Option<str>
-) { spaceman.app.clear_window_operations_failed_error(mut last_error) }
+pub fn clear_window_operations_failed_error(mut last_error: Option<str>) {
+    if last_error is .Some(error) && is_window_operations_failed_error(error) { last_error = .None }
+}
 
 /// Records a worker error that arrived after automatic tiling paused, ignoring
 /// routine cancellations caused by pausing or superseding input.
-pub fn record_paused_worker_error(
-    mut last_error: Option<str>,
-    move error: WorkerError
-) -> bool { spaceman.app.record_paused_worker_error(mut last_error, move error) }
+pub fn record_paused_worker_error(mut last_error: Option<str>, error: WorkerError) -> bool {
+    let .Message(message) = error else { return false }
+    last_error = .Some(message.clone())
+    true
+}
 
-/// Applies a worker cycle result to `last_error` and returns the status line for
-/// the menu bar (`None` hides the status item).
+/// Applies a worker cycle result (how many window operations failed) to `last_error` and
+/// returns the status line for the menu bar (`None` hides the status item).
 pub fn worker_status_update(
     mut last_error: Option<str>,
     keep_shortcuts: bool,
-    result: Result<u64, view WorkerError>
-) -> Option<str> { spaceman.app.worker_status_update(mut last_error, keep_shortcuts, result) }
+    result: Result<u64, WorkerError>
+) -> Option<str> {
+    match result {
+        .Err(.Cancelled) => {
+            // Routine cancellation is not a failure: keep any retained status
+            // error intact instead of overwriting it or flashing an error. A
+            // retained window-operation failure stays in the menu too, so the
+            // menu and `ctl status` agree (#694).
+            let retained = last_error is .Some(error)
+                && (is_retained_update_error(last_error) || is_window_operations_failed_error(error))
+            if retained { last_error.clone() } else { .None }
+        }
+        .Err(.Message(error)) => {
+            last_error = .Some(error.clone())
+            last_error.clone()
+        }
+        .Ok(failed) => {
+            let keep_update = is_retained_update_error(last_error)
+            let keep = keep_shortcuts || keep_update
+            if failed > 0 {
+                let status = window_operations_failed_status(failed)
+                // `ctl status` must report the same partial failure the menu
+                // shows (#694); a retained update or shortcut error wins.
+                if !keep { last_error = .Some(status.clone()) }
+                return .Some(status)
+            }
+            if !keep { last_error = .None }
+            if keep_update { last_error.clone() } else { .None }
+        }
+    }
+}

@@ -1,101 +1,174 @@
-/// The agent's side of the [`InputSupervisor`]: the native port it reads and acts through
-/// (Carbon, the passive key tap, Secure Input, the HUD toast, the menu bar, the journal), and
+/// The agent's side of the [[spaceman.input_supervisor.InputSupervisor]]: the native port it reads and acts through
+/// (Carbon, Secure Input, the HUD toast, the menu bar, the journal), the passive key tap, and
 /// what the agent does with its answers.
 namespace spaceman.app
 
-/// The system the [`InputSupervisor`] runs against on the main thread.
-pub struct CarbonPort {
-    pub actions: std.sync.Sink<spaceman.app.Action>
-    pub wake: fn() -> ()
-    pub bridge: UiBridge
-    /// The registered plan.
-    pub hotkeys: Option<spaceman.hotkeys.Hotkeys>
-    /// Option key presses, to notice hotkeys macOS stopped delivering, and Option going down.
-    pub keys: Option<spaceman.macos.KeyMonitor>
+/// The system the [[spaceman.input_supervisor.InputSupervisor]] runs against on the main thread.
+/// It keeps nothing itself, as a callback from inside AppKit provides a fresh copy: the hotkeys
+/// are the shim's, `bridge` shows the toasts, and `journal_failed` holds whether the last journal
+/// line could not be written.
+pub layer InputPort.Carbon(
+    bridge: view UiBridge,
+    journal_failed: view std.sync.Atomic<bool>
+): spaceman.input_supervisor.InputPort needs {
+    spaceman.macos.Native,
+    spaceman.status_item.StatusItem,
+    MainWake,
+    spaceman.Log,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs
+} {
+    fn plan(
+        workspaces: [spaceman.WorkspaceId],
+        shortcuts: spaceman.shortcuts.Shortcuts
+    ) -> Result<spaceman.hotkeys.HotkeyPlan, str> { spaceman.hotkeys.HotkeyPlan.current(workspaces, shortcuts) }
+    fn register(move plan: spaceman.hotkeys.HotkeyPlan) -> Result<spaceman.hotkeys.HotkeyTable, str> {
+        spaceman.hotkeys.Hotkeys.install(move plan)
+    }
+    fn release() { spaceman.hotkeys.Hotkeys.release() }
+    fn layout() -> Result<spaceman.keyboard_layout.LayoutFingerprint, str> {
+        spaceman.keyboard_layout.LayoutSnapshot.current_fingerprint().map_err({ move error => "$error" })
+    }
+    fn secure_input() -> bool { spaceman.macos.enabled() }
+    fn secure_input_holder() -> Option<spaceman.macos.Holder> { spaceman.macos.holder() }
+    fn modifiers() -> (spaceman.shortcuts.Modifiers, bool) {
+        (spaceman.macos.held_modifiers(), spaceman.macos.any_mouse_button_down())
+    }
+    fn log(line: str) { spaceman.Log.line(line) }
+    fn journal(move event: spaceman.journal.JournalEvent) { append_to_journal(move event, journal_failed) }
+    fn toast(message: str) { bridge.publish_toast(UiHudToast.paused(message.clone())) }
+    fn menu_line(line: Option<view str>) { spaceman.status_item.StatusItem.set_secure_input(line) }
 }
 
-pub fn CarbonPort.new(
-    move actions: std.sync.Sink<spaceman.app.Action>,
-    wake: () -> (),
-    move bridge: UiBridge
-) -> CarbonPort { spaceman.app.CarbonPort.new(move actions, wake, move bridge) }
+/// Appends to the arrangement journal from the main thread; these events are rare.
+priv fn append_to_journal(
+    move event: spaceman.journal.JournalEvent,
+    failed: std.sync.Atomic<bool>
+) needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let line = spaceman.journal.JournalLine { t: spaceman.journal.unix_millis(), event }
+    let result: Result<(), str> = match spaceman.journal.default_paths() {
+        .Some((path, rotated)) => spaceman.journal.append(path, rotated, line)
+        .None => .Err("HOME is unavailable")
+    }
+    // Log the first failure of a run, not every event.
+    let failed_before = failed.swap(result.is_err(), .Relaxed)
+    if result is .Err(error) && !failed_before { spaceman.Log.line("arrangement journal unavailable: $error") }
+}
 
-pub fn CarbonPort.plan(
-    me: CarbonPort,
-    workspaces: [spaceman.WorkspaceId],
-    shortcuts: spaceman.shortcuts.Shortcuts
-) -> Result<spaceman.hotkeys.HotkeyPlan, str> { me.plan(workspaces, shortcuts) }
+/// Queues what Carbon and the event taps heard since the last drain, keys first: the key tap
+/// hears a chord before Carbon delivers its hotkey.
+pub fn MainThreadAgent.collect_heard(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.keys is .Some(keys) { for event in keys.take_events() { me.queue_heard(.Key(event)) } }
+    for pressed in spaceman.hotkeys.take_pressed() { me.queue_heard(spaceman.hotkeys.pressed_action(pressed)) }
+    if me.swipes is .Some(swipes) { for event in swipes.take_events() { me.queue_heard(swipe_action(event)) } }
+    if me.command_tab.armed is .Some(armed) { for event in armed.take_events() { me.queue_heard(.SwitcherTap(event)) } }
+}
 
-pub fn CarbonPort.register(
-    mut me: CarbonPort,
-    move plan: spaceman.hotkeys.HotkeyPlan
-) -> Result<spaceman.hotkeys.HotkeyTable, str> { me.register(move plan) }
+pub fn MainThreadAgent.queue_heard(me: MainThreadAgent, move action: Action) needs { AppLoop } {
+    let _ = me.actions_sender.try_send(move action)
+}
 
-/// Unregisters the hotkeys, if any are registered.
-pub fn CarbonPort.release(mut me: CarbonPort) { me.release() }
-
-pub fn CarbonPort.layout(me: CarbonPort) -> Result<spaceman.keyboard_layout.LayoutFingerprint, str> { me.layout() }
-
-pub fn CarbonPort.listen(mut me: CarbonPort) needs { spaceman.Log } { me.listen() }
-
-pub fn CarbonPort.secure_input(me: CarbonPort) -> bool { me.secure_input() }
-
-pub fn CarbonPort.secure_input_holder(me: CarbonPort) -> Option<spaceman.macos.Holder> { me.secure_input_holder() }
-
-pub fn CarbonPort.modifiers(me: CarbonPort) -> (spaceman.shortcuts.Modifiers, bool) { me.modifiers() }
-
-pub fn CarbonPort.log(mut me: CarbonPort, move line: str) needs { spaceman.Log } { me.log(move line) }
-
-pub fn CarbonPort.journal(
-    mut me: CarbonPort,
-    move event: spaceman.journal.JournalEvent
-) needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } { me.journal(move event) }
-
-pub fn CarbonPort.toast(mut me: CarbonPort, move message: str) { me.toast(move message) }
-
-pub fn CarbonPort.menu_line(mut me: CarbonPort, line: Option<view str>) { me.menu_line(line) }
+/// Installs the passive key tap, once.
+pub fn MainThreadAgent.listen_to_keys(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.keys.is_some() { return }
+    match move spaceman.macos.KeyMonitor.install() {
+        .Ok(keys) => spaceman.fill(mut me.keys, move keys)
+        .Err(error) => spaceman.Log.line("hotkey delivery check unavailable: $error")
+    }
+}
 
 /// Carbon delivered hotkey `id`.
 pub fn MainThreadAgent.hotkey_delivered(
     mut me: MainThreadAgent,
     id: u32
-) needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock } { me.hotkey_delivered(id) }
+) needs { AppLoop } {
+    let spaceman.input_supervisor.Pressed { run, overlay } = me.input.hotkey(std.sys.Clock.now(), id, me.automatic)
+    me.window_overlay_changed(overlay)
+    let .Some(action) = run else { return }
+    me.queue_worker_input(.Action(move action))
+}
 
 /// What the passive key tap heard.
 pub fn MainThreadAgent.key_event(
     mut me: MainThreadAgent,
     event: spaceman.macos.KeyEvent
-) needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock } { me.key_event(event) }
+) needs { AppLoop } {
+    if event == .CommandUp { me.command_released() }
+    let secure_before = me.input.secure_input()
+    let overlay = me.input.key(std.sys.Clock.now(), event)
+    if me.input.secure_input() != secure_before { me.ui_dirty = true }
+    me.window_overlay_changed(overlay)
+}
 
 /// Reads Secure Input and the Window overlay's chord.
-pub fn MainThreadAgent.tick_input(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock } { me.tick_input() }
+pub fn MainThreadAgent.tick_input(mut me: MainThreadAgent) needs { AppLoop } {
+    let secure_before = me.input.secure_input()
+    let overlay = me.input.tick(std.sys.Clock.now(), me.automatic)
+    if me.input.secure_input() != secure_before { me.ui_dirty = true }
+    me.window_overlay_changed(overlay)
+}
 
 /// While tiling: registers the hotkeys again after a layout change or an undelivered press,
 /// and runs that press.
-pub fn MainThreadAgent.tick_hotkey_health(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.tick_hotkey_health() }
+pub fn MainThreadAgent.tick_hotkey_health(mut me: MainThreadAgent) needs { AppLoop } {
+    let upkeep = me.input.check_layout(std.sys.Clock.now())
+    me.upkeep(upkeep)
+    if !me.automatic { return }
+    let .Some(healed) = me.input.heal(std.sys.Clock.now()) else { return }
+    let spaceman.input_supervisor.Healed { upkeep, run } = healed
+    me.upkeep(move upkeep)
+    if me.automatic { me.queue_worker_input(.Action(move run)) }
+}
 
 /// Unregisters the hotkeys as tiling stops. A table saved during a hold is adopted for the
 /// next start, so its rejection no longer stands.
-pub fn MainThreadAgent.release_hotkeys(mut me: MainThreadAgent) { me.release_hotkeys() }
+pub fn MainThreadAgent.release_hotkeys(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.input.stop() && me.is_shortcuts_not_applied_error() {
+        me.last_error = .None
+        me.ui_dirty = true
+    }
+}
 
 /// Does what a change to the registration asks.
 pub fn MainThreadAgent.upkeep(
     mut me: MainThreadAgent,
     move upkeep: spaceman.input_supervisor.Upkeep
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.upkeep(move upkeep) }
+) needs { AppLoop } {
+    match upkeep {
+        .Kept => ()
+        .Registered => {
+            clear_hotkey_reinstall_error(mut me.last_error)
+            me.ui_dirty = true
+        }
+        .Applied => {
+            if me.is_shortcuts_not_applied_error() { me.last_error = .None }
+            me.ui_dirty = true
+        }
+        .Trouble(error) => {
+            me.last_error = .Some(error.clone())
+            me.ui_dirty = true
+            show_status(error)
+        }
+        .Lost(error) => {
+            me.last_error = .Some(error.clone())
+            me.stop_automatic_and_restore(.Restore)
+            show_status(error)
+        }
+        .Rejected(error) => me.shortcuts_not_applied(error)
+        .RejectedLost { error, rejected } => {
+            me.shortcuts_not_applied(rejected)
+            me.stop_automatic_and_restore(.Restore)
+            show_status("Hotkeys unavailable: $error")
+        }
+    }
+}
 
 /// Clears `last_error` after re-registering the active shortcut table,
 /// preserving retained diagnostics that re-registration does not resolve
 /// (`Update failed:` and `Shortcuts not applied:`).
-pub fn clear_hotkey_reinstall_error(
-    mut last_error: Option<str>
-) { spaceman.app.clear_hotkey_reinstall_error(mut last_error) }
-
-/// Appends to the arrangement journal from the main thread; these events are rare.
-pub fn journal(
-    move event: spaceman.journal.JournalEvent
-) needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } { spaceman.app.journal(move event) }
+pub fn clear_hotkey_reinstall_error(mut last_error: Option<str>) {
+    let keep = is_retained_update_error(last_error)
+        || is_shortcuts_not_applied_error(last_error)
+    if !keep { last_error = .None }
+}

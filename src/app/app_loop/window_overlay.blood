@@ -1,10 +1,8 @@
-/// `[labs] window_overlay`, the main thread's half: the [`InputSupervisor`] samples the chord
+/// `[labs] window_overlay`, the main thread's half: the [[spaceman.input_supervisor.InputSupervisor]] samples the chord
 /// each tick from the event system's modifier and button state (no Accessibility) and hides it
 /// on any key or hotkey; this asks the worker for what the overlay shows: once ahead of the
 /// reveal, so the overlay shows the moment the hold completes, and again whenever a result may
 /// have moved its windows.
-///
-/// [`InputSupervisor`]: crate::input_supervisor::InputSupervisor
 namespace spaceman.app
 
 @derive(Default)
@@ -20,17 +18,52 @@ pub struct WindowOverlay {
 /// result may have moved the overlay's windows.
 pub fn MainThreadAgent.window_overlay_result(
     mut me: MainThreadAgent,
-    result: Result<Option<view UiWindowOverlay>, ()>
-) needs { spaceman.Log, std.sys.Clock } { me.window_overlay_result(result) }
+    result: Result<CycleStatus, WorkerError>
+) needs { AppLoop } {
+    let .Ok(status) = result else {
+        if !me.pending_inputs.has_window_overlay_snapshot() { me.window_overlay.snapshot_pending = false }
+        return
+    }
+    let hold = me.input.overlay_hold()
+    if status.window_overlay is .Some(overlay) {
+        me.window_overlay.snapshot_pending = false
+        if hold.is_shown() {
+            me.bridge.publish_window_overlay(.Show(overlay.clone()))
+        } else if hold.is_armed() { me.window_overlay.warm = .Some(overlay.clone()) }
+    } else if hold.is_shown() || me.window_overlay.warm.take().is_some() { me.request_window_overlay() }
+}
 
 /// What the supervisor's sample or interruption changed.
 pub fn MainThreadAgent.window_overlay_changed(
     mut me: MainThreadAgent,
     change: Option<spaceman.window_overlay.HoldChange>
-) needs { spaceman.Log, std.sys.Clock } { me.window_overlay_changed(change) }
+) needs { AppLoop } {
+    match change {
+        .Some(.Warm) => me.request_window_overlay()
+        .Some(.Show) => match me.window_overlay.warm.take() {
+            .Some(overlay) => me.bridge.publish_window_overlay(.Show(overlay))
+            .None => me.request_window_overlay()
+        }
+        .Some(.Hide) => {
+            me.reset_window_overlay()
+            me.bridge.publish_window_overlay(.Hide)
+        }
+        .None => ()
+    }
+    let hold = me.input.overlay_hold()
+    if !hold.is_armed() && !hold.is_shown() {
+        // The hold went to a shortcut or was let go: what was read for it is stale.
+        me.reset_window_overlay()
+    }
+    me.sync_focus_cues()
+}
 
-pub fn MainThreadAgent.reset_window_overlay(mut me: MainThreadAgent) { me.reset_window_overlay() }
+pub fn MainThreadAgent.reset_window_overlay(mut me: MainThreadAgent) {
+    me.window_overlay.snapshot_pending = false
+    me.window_overlay.warm = .None
+}
 
-pub fn MainThreadAgent.request_window_overlay(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.request_window_overlay() }
+pub fn MainThreadAgent.request_window_overlay(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.window_overlay.snapshot_pending { return }
+    me.window_overlay.snapshot_pending = me.admit_worker_input(.Action(.WindowOverlay(.Snapshot))).is_ok()
+}

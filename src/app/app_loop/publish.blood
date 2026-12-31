@@ -4,42 +4,201 @@ namespace spaceman.app
 pub fn MainThreadAgent.set_drag_outline(
     mut me: MainThreadAgent,
     move outline: Option<UiDragOutline>
-) { me.set_drag_outline(move outline) }
+) needs { AppLoop } {
+    if me.last_drag_outline == outline { return }
+    me.last_drag_outline = outline.clone()
+    me.bridge.publish_drag_outline(move outline)
+    me.sync_focus_cues()
+}
 
 pub fn MainThreadAgent.set_ghost_displays(
     mut me: MainThreadAgent,
     move displays: Vec<UiGhostDisplay>
-) { me.set_ghost_displays(move displays) }
+) needs { AppLoop } {
+    me.latest_ghost_displays = displays
+    me.sync_ghost_displays()
+}
 
-pub fn MainThreadAgent.clear_ghost_displays(mut me: MainThreadAgent) { me.clear_ghost_displays() }
+pub fn MainThreadAgent.clear_ghost_displays(mut me: MainThreadAgent) needs { AppLoop } {
+    me.latest_ghost_displays.clear()
+    me.sync_ghost_displays()
+}
 
-pub fn MainThreadAgent.sync_ghost_displays(mut me: MainThreadAgent) { me.sync_ghost_displays() }
+pub fn MainThreadAgent.sync_ghost_displays(mut me: MainThreadAgent) needs { AppLoop } {
+    let suppressed = !me.automatic
+        || !me.accessibility
+        || me.exit_intent.is_some()
+        || me.command_tab_open()
+    let effective: Vec<UiGhostDisplay> = if suppressed { [] } else { me.latest_ghost_displays.clone() }
+    if me.last_ghost_displays == effective { return }
+    me.last_ghost_displays = effective.clone()
+    me.bridge.publish_ghost_displays(move effective)
+}
 
-pub fn MainThreadAgent.clear_focus_cues(mut me: MainThreadAgent) { me.clear_focus_cues() }
+pub fn MainThreadAgent.clear_focus_cues(mut me: MainThreadAgent) needs { AppLoop } {
+    me.latest_focus_cues = UiFocusCues.default()
+    me.sync_focus_cues()
+}
 
-pub fn MainThreadAgent.sync_focus_cues(mut me: MainThreadAgent) { me.sync_focus_cues() }
+pub fn MainThreadAgent.sync_focus_cues(mut me: MainThreadAgent) needs { AppLoop } {
+    let suppressed = !me.automatic
+        || me.exit_intent.is_some()
+        || me.input.overlay_hold().is_shown()
+        || me.command_tab_open()
+    let effective = if suppressed {
+        UiFocusCues.default()
+    } else {
+        let gesture_busy = me.gesture_tracker.is_dragging()
+            || me.worker_gesture_in_flight
+            || me.last_drag_outline.is_some()
+            || me.pending_inputs.has_gesture()
+        UiFocusCues {
+            border: if me.focus_border && !gesture_busy { me.latest_focus_cues.border.clone() } else { .None },
+            dimmed_displays: if me.dim_inactive_displays { me.latest_focus_cues.dimmed_displays.clone() } else { [] }
+        }
+    }
+    if me.published_focus_cues == effective { return }
+    me.published_focus_cues = effective.clone()
+    me.bridge.publish_focus_cues(move effective)
+}
 
 pub fn MainThreadAgent.apply_settings(
     mut me: MainThreadAgent,
     move settings: RuntimeSettingsSnapshot
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.apply_settings(move settings) }
+) needs { AppLoop } {
+    me.hud = settings.hud
+    spaceman.status_item.StatusItem.set_hud(settings.hud)
+    me.apply_shortcuts(settings.shortcuts.clone())
+    me.trackpad_swipe = settings.trackpad_swipe
+    me.swipe_fingers = settings.swipe_fingers
+    me.set_swipe_threshold(settings.swipe_threshold)
+    me.trackpad_swipe_suppress_scroll = settings.trackpad_swipe_suppress_scroll
+    if settings.labs.swipe_scrub && !me.swipe_scrub { me.events.invalidate() }
+    me.swipe_scrub = settings.labs.swipe_scrub
+    let focus_cues_changed = me.focus_border != settings.labs.focus_border
+        || me.dim_inactive_displays != settings.labs.dim_inactive_displays
+    me.focus_border = settings.labs.focus_border
+    me.dim_inactive_displays = settings.labs.dim_inactive_displays
+    if focus_cues_changed {
+        if me.focus_border || me.dim_inactive_displays { me.events.invalidate() }
+        me.sync_focus_cues()
+    }
+    me.sync_swipe_monitor()
+    spaceman.status_item.StatusItem.set_visible(settings.menu_bar_icon != .Off)
+    me.focus_follows_mouse = settings.labs.focus_follows_mouse
+    me.hover.interrupt()
+    me.input.set_overlay_lab(settings.labs.window_overlay)
+    me.set_command_tab_lab(settings.labs.command_tab)
+    if !me.command_tab_lab_enabled() && !me.swipe_scrub { me.bridge.clear_switcher() }
+    me.set_pause_on_builtin_display(settings.pause_on_builtin_display)
+}
 
-pub fn MainThreadAgent.maybe_publish_ui(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.maybe_publish_ui() }
+pub fn MainThreadAgent.maybe_publish_ui(mut me: MainThreadAgent) needs { AppLoop } {
+    let config_changed = false
+    let probe_received = false
+    while me.probe.results.try_recv() is .Ok(probe) {
+        probe_received = true
+        if probe.launch_at_login is .Some(status) {
+            if probe.login_change_requested { me.apply_launch_at_login(status) } else {
+                apply_login_probe(mut me.launch_at_login, status, { status =>
+                    spaceman.status_item.StatusItem.set_launch_at_login(status)
+                })
+            }
+        }
+        if probe.config_stamp != me.config_stamp {
+            config_changed = true
+            me.config_stamp = probe.config_stamp
+            if probe.config is .Some(settings) { me.apply_settings(settings) }
+        }
+    }
+    let periodic = std.sys.Clock.now().saturating_sub(me.last_ui_refresh) >= APPLICATION_REFRESH_INTERVAL
+    let accessibility_poll = !me.accessibility
+        && (me.accessibility_requested || spaceman.permission_guide.PermissionGuide.active())
+        && std.sys.Clock.now().saturating_sub(me.last_accessibility_poll) >= ACCESSIBILITY_POLL_INTERVAL
+    if !me.ui_dirty && !probe_received && !periodic && !accessibility_poll {
+        me.poll_return_from_settings()
+        return
+    }
+    if periodic {
+        me.last_ui_refresh = std.sys.Clock.now()
+        // Approval happens in System Settings; watch for it closely until then.
+        if me.launch_at_login == .NeedsApproval { me.probe.refresh_login() }
+    }
+    if accessibility_poll { me.last_accessibility_poll = std.sys.Clock.now() }
+    me.ui_dirty = false
+    let was_trusted = me.accessibility
+    let trusted = spaceman.macos.accessibility_trusted()
+    me.accessibility = trusted
+    if trusted != was_trusted { me.sync_ghost_displays() }
+    spaceman.status_item.StatusItem.set_accessibility(trusted)
+    if trusted && !was_trusted {
+        clear_accessibility_required_error(mut me.last_error)
+        let guide_was_active = spaceman.permission_guide.PermissionGuide.active()
+        spaceman.permission_guide.PermissionGuide.close()
+        if me.accessibility_requested || guide_was_active {
+            me.accessibility_requested = false
+            me.return_from_settings.note_granted(std.sys.Clock.now())
+        }
+    }
+    if me.awaiting_accessibility
+        && trusted
+        && !me.automatic
+        && !me.worker.is_restoring_or_pending()
+        && me.exit_intent.is_none() {
+        match me.startup_tiling.accessibility_granted() {
+            .Now => {
+                me.awaiting_accessibility = false
+                let manual = me.setup.take_pending_manual_start()
+                me.start_automatic(manual)
+            }
+            .AfterSetup => show_status(SETUP_STATUS)
+            .PausedAfterSkip => {
+                me.awaiting_accessibility = false
+                let _ = me.setup.take_pending_manual_start()
+                show_status(me.paused_status())
+            }
+        }
+    }
+    me.publish_ui(config_changed)
+    me.poll_return_from_settings()
+}
 
-pub fn MainThreadAgent.poll_return_from_settings(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.poll_return_from_settings() }
+pub fn MainThreadAgent.poll_return_from_settings(mut me: MainThreadAgent) needs { AppLoop } {
+    if !me.return_from_settings.is_pending() { return }
+    let focus = spaceman.permission_guide.PermissionGuide.settings_focus()
+    if me.return_from_settings.poll(std.sys.Clock.now(), focus) {
+        spaceman.Log.line("accessibility granted in System Settings; bringing Spaceman forward")
+        me.request_host(.OpenSettings)
+    }
+}
 
-pub fn MainThreadAgent.publish_ui(me: MainThreadAgent, config_changed: bool) { me.publish_ui(config_changed) }
+pub fn MainThreadAgent.publish_ui(me: MainThreadAgent, config_changed: bool) needs { AppLoop } {
+    me.bridge.publish(me.snapshot(), config_changed)
+}
 
-pub fn MainThreadAgent.snapshot(me: MainThreadAgent) -> UiAgentSnapshot { me.snapshot() }
+pub fn MainThreadAgent.snapshot(me: MainThreadAgent) -> UiAgentSnapshot {
+    UiAgentSnapshot {
+        accessibility: me.accessibility,
+        automatic: me.automatic,
+        hud: me.hud,
+        launch_at_login: me.launch_at_login.clone(),
+        update: me.updater.status(),
+        active_workspaces: me.active_workspaces.clone(),
+        last_error: me.last_error.clone(),
+        secure_input: me.input.secure_input(),
+        running_shortcuts: if me.previous_shortcuts_run() { .Some(me.input.shortcuts().to_owned()) } else { .None },
+        shortcut_workspaces: .Some([workspace for workspace in me.input.workspaces() if workspace.letter().is_some()]),
+        undo_ack: me.setup.undo_ack()
+    }
+}
 
 /// Applies a fresh background login-item status probe to both the published
 /// Settings snapshot and the menu bar item (when the status read succeeded).
 pub fn apply_login_probe(
     mut launch_at_login: UiLaunchAtLogin,
-    move status: Result<spaceman.login_item.Status, str>,
+    status: Result<spaceman.login_item.Status, str>,
     update_menu: (spaceman.login_item.Status) -> ()
-) { spaceman.app.apply_login_probe(mut launch_at_login, move status, update_menu) }
+) {
+    if status is .Ok(status) { update_menu(status) }
+    launch_at_login = UiLaunchAtLogin.from_result(status.clone())
+}

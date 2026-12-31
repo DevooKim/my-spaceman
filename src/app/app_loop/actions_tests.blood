@@ -1,0 +1,86 @@
+namespace spaceman.app
+
+test "terminate during restart or update upgrades without cancelling logout" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let start = std.sys.Clock.now()
+        let later = start + spaceman.seconds(5)
+        for intent in [ExitIntent.Restart, ExitIntent.Update] {
+            let exit_intent = Option.Some(intent)
+            let pending_restart = Option.Some(PendingRestart.new(start, true))
+            let pending_quit: Option<PendingQuit> = .None
+            let resume_after_update = intent == .Update
+            assert upgrade_exit_to_terminate(
+                later,
+                mut exit_intent,
+                mut pending_restart,
+                mut pending_quit,
+                mut resume_after_update
+            )
+            assert exit_intent == .Some(.Terminate)
+            assert pending_restart == .None
+            assert !resume_after_update
+            assert pending_quit.is_some()
+            // The old restart deadline can no longer cancel the logout.
+            let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move commands)
+            let worker = retrying_worker(commands)
+            defer WorkerDispatch.release(move worker)
+            let next_retry = Option.Some(later + spaceman.seconds(1))
+            let pending_auto: bool = false
+            assert expire_pending_restart(
+                start + RESTART_RESTORE_DEADLINE,
+                mut pending_restart,
+                mut exit_intent,
+                mut next_retry,
+                mut worker,
+                mut pending_auto
+            ) == .None
+            assert exit_intent == .Some(.Terminate)
+            assert !pending_auto
+            // The new quit deadline bounds the logout restore cleanly.
+            assert expire_pending_quit(
+                later + QUIT_RESTORE_DEADLINE - spaceman.millis(1),
+                mut pending_quit,
+                exit_intent,
+                worker
+            ) == .None
+            assert expire_pending_quit(
+                later + QUIT_RESTORE_DEADLINE,
+                mut pending_quit,
+                exit_intent,
+                worker
+            ) == .Some(.GaveUp)
+        }
+    }
+}
+
+test "terminate during quit preserves existing deadline and duplicate terminate is noop" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let start = std.sys.Clock.now()
+        let later = start + spaceman.seconds(5)
+        let original = PendingQuit.new(start)
+        let exit_intent = Option.Some(ExitIntent.Quit)
+        let pending_restart: Option<PendingRestart> = .None
+        let pending_quit = Option.Some(original)
+        let resume_after_update: bool = false
+        assert upgrade_exit_to_terminate(
+            later,
+            mut exit_intent,
+            mut pending_restart,
+            mut pending_quit,
+            mut resume_after_update
+        )
+        assert exit_intent == .Some(.Terminate)
+        assert pending_quit == .Some(original)
+        // A second Terminate keeps the pending termination and deadline intact.
+        assert !upgrade_exit_to_terminate(
+            later + spaceman.seconds(2),
+            mut exit_intent,
+            mut pending_restart,
+            mut pending_quit,
+            mut resume_after_update
+        )
+        assert exit_intent == .Some(.Terminate)
+        assert pending_quit == .Some(original)
+    }
+}

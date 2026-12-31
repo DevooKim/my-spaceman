@@ -22,23 +22,59 @@ pub struct HoverTracker {
 
 /// One pointer sample. Returns the point once the pointer has rested there
 /// for [`HOVER_DELAY`] after moving, and not again until it moves.
-pub fn HoverTracker.observe(
-    mut me: HoverTracker,
-    point: Option<(i32, i32)>,
-    now: u64
-) -> Option<(i32, i32)> { me.observe(point, now) }
+pub fn HoverTracker.observe(mut me: HoverTracker, point: Option<(i32, i32)>, now: u64) -> Option<(i32, i32)> {
+    let .Some(point) = point else {
+        me.interrupt()
+        return .None
+    }
+    let rest = me.rest
+    match rest {
+        .Some((rested, since)) if rested == point => {
+            if me.armed && now.saturating_sub(since) >= HOVER_DELAY {
+                me.armed = false
+                return .Some(point)
+            }
+        }
+        .Some(_) => {
+            me.rest = .Some((point, now))
+            me.armed = true
+        }
+        // The first sample, or the first after an interruption, is where
+        // the pointer already was: no movement yet.
+        .None => me.rest = .Some((point, now))
+    }
+    .None
+}
 
 /// A held button, a drag or a Lab change: wait for the pointer to move again.
-pub fn HoverTracker.interrupt(mut me: HoverTracker) { me.interrupt() }
+pub fn HoverTracker.interrupt(mut me: HoverTracker) {
+    me.rest = .None
+    me.armed = false
+}
 
 /// `action` was just queued. A keyboard or `ctl` focus change, or a
 /// workspace switch, chose focus after the pointer last moved: a rest still
 /// pending from that movement never takes focus back (#732).
-pub fn HoverTracker.note_action(mut me: HoverTracker, action: WorkerAction) { me.note_action(action) }
+pub fn HoverTracker.note_action(mut me: HoverTracker, action: WorkerAction) {
+    if CommandOrigin.of(action) is .Explicit || changes_workspace(action) { me.interrupt() }
+}
 
 /// Queues a hover focus when the pointer comes to rest over another window.
 pub fn MainThreadAgent.tick_hover(
     mut me: MainThreadAgent,
     mouse_down: bool,
     mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
-) needs { spaceman.Log, std.sys.Clock, std.sys.Process } { me.tick_hover(mouse_down, mut tick_outputs) }
+) needs { AppLoop } {
+    if !me.focus_follows_mouse { return }
+    if mouse_down || me.gesture_tracker.is_active() || spaceman.macos.any_mouse_button_down() {
+        me.hover.interrupt()
+        return
+    }
+    let .Some(point) = me.hover.observe(spaceman.macos.mouse_position(), std.sys.Clock.now()) else { return }
+    if tick_outputs.is_none() { tick_outputs = spaceman.macos.outputs().ok() }
+    let .Some(outputs) = tick_outputs else { return }
+    if !outputs.frames().any({ frame => frame.contains(point.0, point.1) }) { return }
+    if spaceman.macos.hover_window_at(point, outputs.screens()) is .Some(window_id) {
+        me.queue_worker_input(.Action(.FocusHovered { window_id, point }))
+    }
+}

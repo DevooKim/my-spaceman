@@ -1,0 +1,114 @@
+namespace spaceman.app
+
+fn heard(answers: std.sync.Channel<Result<str, str>>) -> Option<Result<str, str>> { answers.try_recv().ok() }
+
+test "post mutation debug request never coalesces into in flight batch" {
+    let (first_request, first) = spaceman.control.Request.for_test(.Debug)
+    defer std.sync.Channel.release(move first)
+    let (second_request, second) = spaceman.control.Request.for_test(.Debug)
+    defer std.sync.Channel.release(move second)
+    let queue = DebugRequests.new()
+    defer DebugRequests.close(move queue)
+    queue.push(move first_request)
+    assert queue.should_dispatch(false, false, false)
+    queue.mark_dispatched()
+    // While the first is in flight, a second debug arrives after a switch/pause.
+    queue.push(move second_request)
+    // Must wait until in-flight finishes AND intervening inputs/restores clear.
+    assert !queue.should_dispatch(true, false, false)
+    assert !queue.should_dispatch(false, false, false)
+    // First result answers ONLY the first; the second remains pending for a fresh dispatch.
+    queue.respond_in_flight(.Ok("{\"before\":true}"))
+    assert heard(first) == .Some(.Ok("{\"before\":true}"))
+    assert heard(second).is_none()
+    // Still yields to pending inputs and restores.
+    assert !queue.should_dispatch(false, false, true)
+    assert !queue.should_dispatch(false, true, false)
+    assert queue.should_dispatch(false, false, false)
+    queue.mark_dispatched()
+    queue.respond_in_flight(.Ok("{\"after\":true}"))
+    assert heard(second) == .Some(.Ok("{\"after\":true}"))
+    assert queue.is_empty()
+}
+
+test "fail all drains both in flight and pending debug requests" {
+    let (first_request, first) = spaceman.control.Request.for_test(.Debug)
+    defer std.sync.Channel.release(move first)
+    let (second_request, second) = spaceman.control.Request.for_test(.Debug)
+    defer std.sync.Channel.release(move second)
+    let queue = DebugRequests.new()
+    defer DebugRequests.close(move queue)
+    queue.push(move first_request)
+    queue.mark_dispatched()
+    queue.push(move second_request)
+    queue.fail_all("Spaceman agent is stopping")
+    assert heard(first) == .Some(.Err("Spaceman agent is stopping"))
+    assert heard(second) == .Some(.Err("Spaceman agent is stopping"))
+    assert queue.is_empty()
+}
+
+test "debug dispatches between restore retries without losing retry state" {
+    provide { spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        // Simulate pause -> RestoreAll -> partial restore leaving RestoreRetryDue.
+        assert worker.send_restore()
+        assert commands.try_recv().is_ok()
+        worker.defer_restore_retry()
+        assert !worker.is_busy()
+        assert !worker.has_pending_initial_restore()
+        assert worker.is_restoring()
+        let (request, answers) = spaceman.control.Request.for_test(.Debug)
+        defer std.sync.Channel.release(move answers)
+        let queue = DebugRequests.new()
+        defer DebugRequests.close(move queue)
+        queue.push(move request)
+        assert queue.should_dispatch(worker.is_busy(), worker.has_pending_initial_restore(), false)
+        assert worker.send(.Debug(.None))
+        queue.mark_dispatched()
+        assert commands.try_recv() is .Ok(.Debug(.None))
+        worker.finish_command()
+        queue.respond_in_flight(.Ok("{\"parked\":1}"))
+        assert heard(answers) == .Some(.Ok("{\"parked\":1}"))
+        // RestoreRetryDue stays intact so the next timer tick retries restoration.
+        assert worker.is_restoring()
+        assert !worker.is_busy()
+    }
+}
+
+test "pause while already paused retries restoration and clears retry timer" {
+    provide { std.sys.Clock.Live, spaceman.macos.Native } {
+        let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let worker = WorkerDispatch.new(commands.sink())
+        defer WorkerDispatch.release(move worker)
+        let retry: Option<u64> = .None
+        // Idle while already paused (for example paused startup with parked windows):
+        // triggers a RestoreAll immediately.
+        assert retry_paused_restore(mut worker, mut retry, false) == .Ok("already paused; restore queued")
+        assert commands.try_recv() is .Ok(.RestoreAll(_))
+        assert worker.is_restoring()
+        // Deferred retry timer is cleared and retried immediately on another pause.
+        worker.defer_restore_retry()
+        retry = .Some(std.sys.Clock.now() + spaceman.seconds(5))
+        assert retry_paused_restore(mut worker, mut retry, false) == .Ok("already paused; restore queued")
+        assert retry.is_none()
+        assert commands.try_recv() is .Ok(.RestoreAll(_))
+        // While stopping, pause reports an error without queueing a new restore.
+        assert retry_paused_restore(mut worker, mut retry, true) == .Err("Spaceman agent is stopping")
+        // With a disconnected worker, pause reports worker unavailability honestly.
+        commands.close()
+        worker.finish_restore()
+        assert retry_paused_restore(mut worker, mut retry, false) == .Err("Spaceman worker is unavailable")
+    }
+}
+
+test "status reports the mode with sorted keys and nulls" {
+    let status = StatusJson {
+        active_workspaces: [spaceman.WorkspaceId.ONE], busy: false, last_error: .None, mode: "paused"
+    }
+    let sorted = "{\"active_workspaces\":[1],\"busy\":false,\"last_error\":null,\"mode\":\"paused\"}"
+    assert spaceman.encode(status) == sorted
+}

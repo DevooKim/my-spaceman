@@ -1,0 +1,152 @@
+namespace spaceman.app
+
+const BUILTIN_ONLY: spaceman.macos.DisplayTopology = spaceman.macos.DisplayTopology { builtin: 1, external: 0 }
+
+const DOCKED: spaceman.macos.DisplayTopology = spaceman.macos.DisplayTopology { builtin: 1, external: 1 }
+
+const CLAMSHELL: spaceman.macos.DisplayTopology = spaceman.macos.DisplayTopology { builtin: 0, external: 1 }
+
+const STUDIO_SINGLE: spaceman.macos.DisplayTopology = spaceman.macos.DisplayTopology { builtin: 0, external: 1 }
+
+const STUDIO_DUAL: spaceman.macos.DisplayTopology = spaceman.macos.DisplayTopology { builtin: 0, external: 2 }
+
+fn unplug(mut policy: BuiltinDisplayPolicy) -> BuiltinDisplayAction {
+    assert policy.evaluate(true, true, true, false, BUILTIN_ONLY) == .None
+    policy.evaluate(true, true, true, false, BUILTIN_ONLY)
+}
+
+test "disconnect external auto pauses and reconnect auto resumes" {
+    let policy = BuiltinDisplayPolicy.default()
+    // Docked laptop stays active.
+    assert policy.evaluate(true, true, true, false, DOCKED) == .None
+    assert !policy.auto_paused_for_builtin
+    // Unplugging external display triggers auto-pause after 2 consecutive samples.
+    assert unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+    // Staying on built-in display while paused does nothing.
+    assert policy.evaluate(true, false, true, false, BUILTIN_ONLY) == .None
+    assert policy.auto_paused_for_builtin
+    // Reconnecting external while still restoring waits until restoration completes.
+    assert policy.evaluate(true, false, true, true, DOCKED) == .None
+    assert policy.auto_paused_for_builtin
+    // Reconnecting external without Accessibility permission does not resume.
+    assert policy.evaluate(true, false, false, false, DOCKED) == .None
+    assert policy.auto_paused_for_builtin
+    // Once Accessibility is trusted and restoration is done, reconnect auto-resumes on 1 sample.
+    assert policy.evaluate(true, false, true, false, DOCKED) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+}
+
+test "single builtin only glitch does not auto pause and resets debounce" {
+    let policy = BuiltinDisplayPolicy.default()
+    // One transient built-in-only sample (KVM / display reconfiguration) does not pause.
+    assert policy.evaluate(true, true, true, false, BUILTIN_ONLY) == .None
+    assert !policy.auto_paused_for_builtin
+    // Returning to docked resets the consecutive sample counter.
+    assert policy.evaluate(true, true, true, false, DOCKED) == .None
+    // Another isolated single-tick glitch still does not pause.
+    assert policy.evaluate(true, true, true, false, BUILTIN_ONLY) == .None
+    assert !policy.auto_paused_for_builtin
+    // A second consecutive built-in-only sample confirms the disconnect and pauses.
+    assert policy.evaluate(true, true, true, false, BUILTIN_ONLY) == .AutoPause
+    assert policy.auto_paused_for_builtin
+}
+
+test "clamshell reconnect auto resumes too" {
+    let policy = BuiltinDisplayPolicy.default()
+    assert unplug(mut policy) == .AutoPause
+    assert policy.evaluate(true, false, true, false, CLAMSHELL) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+}
+
+test "manual pause on external is never overridden on reconnect" {
+    let policy = BuiltinDisplayPolicy.default()
+    // User manually pauses while docked.
+    policy.on_manual_pause()
+    assert !policy.auto_paused_for_builtin
+    // Unplugging while manually paused does not mark auto-paused.
+    assert policy.evaluate(true, false, true, false, BUILTIN_ONLY) == .None
+    assert policy.evaluate(true, false, true, false, BUILTIN_ONLY) == .None
+    assert !policy.auto_paused_for_builtin
+    // Reconnecting external display NEVER auto-resumes a manual pause.
+    assert policy.evaluate(true, false, true, false, DOCKED) == .None
+    assert !policy.auto_paused_for_builtin
+}
+
+test "manual resume on builtin stays active until display topology changes" {
+    let policy = BuiltinDisplayPolicy.default()
+    // Auto-paused after unplugging external monitor.
+    assert unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+    // User manually resumes while still on the built-in display.
+    assert policy.on_start(true, true, .Some(BUILTIN_ONLY)) == .Start
+    assert !policy.auto_paused_for_builtin
+    // Subsequent ticks on the same built-in display must NOT re-pause the user.
+    for _ in 0..3 {
+        assert policy.evaluate(true, true, true, false, BUILTIN_ONLY) == .None
+        assert !policy.auto_paused_for_builtin
+    }
+    // Connecting an external display changes topology and clears the suppression.
+    assert policy.evaluate(true, true, true, false, DOCKED) == .None
+    // Disconnecting the external display again auto-pauses cleanly.
+    assert unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+}
+
+test "internal start auto pauses immediately on builtin without suppressing policy" {
+    // Granting Accessibility or finishing onboarding on an undocked laptop enters auto-pause
+    // immediately rather than tiling or marking a manual resume.
+    let policy = BuiltinDisplayPolicy.default()
+    assert policy.on_start(false, true, .Some(BUILTIN_ONLY)) == .AutoPause
+    assert policy.auto_paused_for_builtin
+    // Connecting an external display resumes tiling immediately.
+    assert policy.evaluate(true, false, true, false, DOCKED) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+    // An internal start while docked (e.g. failed-update recovery) starts tiling without
+    // suppressing future auto-pause when the external display is later unplugged.
+    assert policy.on_start(false, true, .Some(DOCKED)) == .Start
+    assert !policy.auto_paused_for_builtin
+    assert unplug(mut policy) == .AutoPause
+    assert policy.auto_paused_for_builtin
+    // When the setting is off, an internal start tiles normally on built-in display.
+    policy.on_setting_changed(false)
+    assert policy.on_start(false, false, .Some(BUILTIN_ONLY)) == .Start
+    assert !policy.auto_paused_for_builtin
+}
+
+test "desktop mac with zero builtin displays never auto pauses" {
+    let policy = BuiltinDisplayPolicy.default()
+    let items: Vec<spaceman.macos.DisplayTopology> = [
+        STUDIO_DUAL,
+        STUDIO_SINGLE,
+        spaceman.macos.DisplayTopology.default()
+    ]
+    for topology in items {
+        assert policy.evaluate(true, true, true, false, topology) == .None
+        assert !policy.auto_paused_for_builtin
+    }
+    assert !policy.should_start_auto_paused(true, .Some(STUDIO_SINGLE))
+    assert !policy.should_start_auto_paused(true, .Some(STUDIO_DUAL))
+}
+
+test "disabled setting never auto pauses and clears auto pause state" {
+    let policy = BuiltinDisplayPolicy.default()
+    assert policy.evaluate(false, true, true, false, BUILTIN_ONLY) == .None
+    assert !policy.should_start_auto_paused(false, .Some(BUILTIN_ONLY))
+    // Auto-pause, then disable the setting: reconnecting must not auto-resume.
+    assert unplug(mut policy) == .AutoPause
+    policy.on_setting_changed(false)
+    assert !policy.auto_paused_for_builtin
+    assert policy.evaluate(false, false, true, false, DOCKED) == .None
+}
+
+test "startup auto pause sets flag only when enabled and builtin only" {
+    let policy = BuiltinDisplayPolicy.default()
+    assert !policy.should_start_auto_paused(true, .Some(DOCKED))
+    assert !policy.auto_paused_for_builtin
+    assert policy.should_start_auto_paused(true, .Some(BUILTIN_ONLY))
+    assert policy.auto_paused_for_builtin
+    // Plugging in an external display later resumes cleanly.
+    assert policy.evaluate(true, false, true, false, DOCKED) == .AutoResume
+    assert !policy.auto_paused_for_builtin
+}

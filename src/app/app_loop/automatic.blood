@@ -1,23 +1,308 @@
 namespace spaceman.app
 
-pub fn MainThreadAgent.tick_automatic(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.tick_automatic() }
+pub fn MainThreadAgent.tick_automatic(mut me: MainThreadAgent) needs { AppLoop } {
+    me.tick_hotkey_health()
+    if !me.automatic {
+        // Hotkey failure may have paused inside this iteration.
+        return
+    }
+    // `NSWorkspace` flags activations; asking LaunchServices for the
+    // frontmost app on every tick cost a synchronous XPC 40 times a second.
+    let check_frontmost = me.events.take_frontmost_changed()
+        || std.sys.Clock.now().saturating_sub(me.last_frontmost_check) >= FRONTMOST_FALLBACK_INTERVAL
+    let frontmost_changed = false
+    if check_frontmost {
+        me.last_frontmost_check = std.sys.Clock.now()
+        let current = spaceman.macos.frontmost_application()
+        frontmost_changed = current != me.frontmost_application
+        me.frontmost_application = current
+    }
+    if frontmost_changed {
+        me.last_activity = std.sys.Clock.now()
+        me.opening_until = .Some(std.sys.Clock.now() + WINDOW_OPENING_SETTLE)
+        me.activation_refresh_at = .Some(std.sys.Clock.now() + APPLICATION_ACTIVATION_SETTLE)
+        // Background cycles and previews yield to activation changes. Explicit
+        // user commands (switch, move, focus) change the frontmost app
+        // themselves; cancelling them here would abort our own work.
+        if me.worker.is_interruptible_busy() { me.set_cancelled(true) }
+    }
+    if spaceman.macos.take_active_space_changed() {
+        // A desktop or fullscreen slide, or fingers that may be swiping
+        // to another desktop (#513): a background cycle under way would
+        // lay out both Spaces' windows together, so stop it, and retile
+        // once the slide settles (#334).
+        me.last_activity = std.sys.Clock.now()
+        me.set_drag_outline(.None)
+        me.clear_ghost_displays()
+        me.clear_focus_cues()
+        if me.worker.is_interruptible_busy() { me.set_cancelled(true) }
+        me.recheck_by(std.sys.Clock.now() + SPACE_TRANSITION_SETTLE)
+    }
+    let activation_ready = !(me.activation_refresh_at is .Some(refresh_at) && std.sys.Clock.now() < refresh_at)
+    if activation_ready && me.activation_refresh_at.take().is_some() { me.events.invalidate() }
+    let mouse_down = spaceman.macos.mouse_down()
+    if mouse_down { me.last_activity = std.sys.Clock.now() }
+    let tick_outputs: Option<spaceman.macos.DisplayOutputs> = .None
+    let pointer: Option<(i32, i32)> = if mouse_down || me.mouse_was_down { spaceman.macos.mouse_position() } else {
+        .None
+    }
+    // Probe Mission Control on press/release edges and every
+    // MISSION_CONTROL_RECHECK while held rather than 40 times a second.
+    let expose_active = (mouse_down || me.mouse_was_down) && me.probe_mission_control(mouse_down, mut tick_outputs)
+    me.last_expose_active = expose_active
+    if expose_active {
+        me.gesture_tracker.clear()
+        me.worker_gesture_in_flight = false
+        me.set_drag_outline(.None)
+        me.clear_ghost_displays()
+        me.clear_focus_cues()
+        if me.worker.is_interruptible_busy() { me.set_cancelled(true) }
+        me.recheck_by(std.sys.Clock.now() + MISSION_CONTROL_RECHECK)
+    } else if !me.mouse_was_down && mouse_down {
+        // Core Graphics hit-testing and readback do not send synchronous
+        // AX messages to another app from the main-thread input loop.
+        let candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = if pointer is .Some(point) {
+            spaceman.macos.windows_at_point(point)
+        } else { [] }
+        me.gesture_tracker.begin_pressed(move candidates, pointer, .Some(std.sys.Clock.now()))
+    } else if mouse_down && me.gesture_tracker.is_active() && pointer is .Some(point) {
+        me.gesture_tracker.observe_point_at(point, std.sys.Clock.now())
+    }
+    if !expose_active && me.mouse_was_down && !mouse_down {
+        let frames: Option<Map<u32, spaceman.Rect>> = if me.gesture_tracker.is_active() {
+            spaceman.macos.window_server_frames()
+        } else { .None }
+        let finished = me.gesture_tracker.finish({ window =>
+            if frames is .Some(frames) { frames.get_cloned(window.window_id) } else { .None }
+        }, pointer)
+        if finished.is_some() { me.queue_worker_input(.Gesture(spaceman.unwrap(finished))) }
+        me.events.invalidate()
+        me.sync_focus_cues()
+    } else if !expose_active && mouse_down { me.preview_gesture(pointer, mut tick_outputs) }
+    me.tick_hover(mouse_down || me.mouse_was_down, mut tick_outputs)
+    me.mouse_was_down = mouse_down
+    me.dispatch_pending_input_with(mut tick_outputs)
+    if !mouse_down || !me.gesture_tracker.has_drop_preview() { me.set_drag_outline(.None) }
+    let idle = !mouse_down && !me.worker.is_busy() && me.pending_inputs.is_empty()
+    if idle && me.background_retile_due(activation_ready) {
+        me.send_background_retile(mut tick_outputs)
+    }
+}
+
+/// Retiles no later than `at`.
+pub fn MainThreadAgent.recheck_by(mut me: MainThreadAgent, at: u64) needs { AppLoop } {
+    me.observation_recheck = .Some(if me.observation_recheck is .Some(due) { std.num.min(due, at) } else { at })
+}
+
+/// Whether Mission Control is on screen, as last probed: `tick_automatic` says when.
+priv fn MainThreadAgent.probe_mission_control(
+    mut me: MainThreadAgent,
+    mouse_down: bool,
+    mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
+) -> bool needs { AppLoop } {
+    let now = std.sys.Clock.now()
+    let edge = mouse_down != me.mouse_was_down
+    if !edge && me.last_mc_probe is .Some(at) && now.saturating_sub(at) < MISSION_CONTROL_RECHECK {
+        return me.last_expose_active
+    }
+    me.last_mc_probe = .Some(now)
+    mission_control_on(mut tick_outputs)
+}
+
+/// `tick_outputs`, read first when this tick has not needed them yet.
+priv fn mission_control_on(
+    mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
+) -> bool needs { spaceman.macos.Native, std.sys.Clock } {
+    if tick_outputs.is_none() { tick_outputs = spaceman.macos.outputs().ok() }
+    tick_outputs is .Some(outputs) && spaceman.macos.mission_control_active(outputs.screens())
+}
+
+/// While the button is held and the worker idle: shows where the gesture would put its window.
+priv fn MainThreadAgent.preview_gesture(
+    mut me: MainThreadAgent,
+    pointer: Option<(i32, i32)>,
+    mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
+) needs { AppLoop } {
+    if me.worker.is_busy()
+        || !me.pending_inputs.is_empty()
+        || !me.gesture_tracker.is_active()
+        || !me.gesture_tracker.should_sample_frames(pointer, std.sys.Clock.now()) { return }
+    // One on-screen window-list copy per moved/settling preview tick, however many candidates exist.
+    let .Some(frames) = spaceman.macos.onscreen_window_frames() else { return }
+    me.gesture_tracker.note_frames_sampled(pointer)
+    let preview = me.gesture_tracker.preview({ window => frames.get_cloned(window.window_id) }, pointer)
+    if preview.is_none() { return }
+    let gesture = spaceman.unwrap(preview)
+    if me.send_with(mut tick_outputs, { move outputs => WorkerCommand.Gesture(gesture.clone(), true, move outputs) }) {
+        me.worker_gesture_in_flight = true
+    }
+    me.sync_focus_cues()
+}
+
+/// Sends the command for this tick's displays, or for the ones there are now.
+priv fn MainThreadAgent.send_with(
+    mut me: MainThreadAgent,
+    mut tick_outputs: Option<spaceman.macos.DisplayOutputs>,
+    command: (move spaceman.macos.DisplayOutputs) -> WorkerCommand
+) -> bool needs { AppLoop } {
+    match move tick_outputs.take() {
+        .Some(outputs) => me.worker.send(command(move outputs))
+        .None => me.worker.send_with_outputs(command)
+    }
+}
+
+priv fn MainThreadAgent.send_retile(
+    mut me: MainThreadAgent,
+    mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
+) -> bool needs { AppLoop } {
+    me.send_with(mut tick_outputs, { move outputs => WorkerCommand.Action(.Retile, move outputs) })
+}
+
+/// Whether an event, a recheck or the fallback asks for a retile on this tick.
+priv fn MainThreadAgent.background_retile_due(
+    mut me: MainThreadAgent,
+    activation_ready: bool
+) -> bool needs { AppLoop } {
+    let now = std.sys.Clock.now()
+    let window_created = me.events.take_window_created()
+    if window_created { me.opening_until = .Some(now + WINDOW_OPENING_SETTLE) }
+    let event_dirty = (window_created || activation_ready) && me.events.take_dirty()
+    if window_created || event_dirty { me.last_activity = now }
+    let asleep = false
+    let due = refresh_due_awake(
+        mut me.last_refresh,
+        now,
+        fallback_refresh_interval(now.saturating_sub(me.last_activity)),
+        RefreshSignals {
+            window_created,
+            event_dirty,
+            recheck_due: me.observation_recheck is .Some(at) && now >= at,
+            activation_ready
+        },
+        { =>
+            asleep = spaceman.macos.displays_asleep() || spaceman.macos.is_screen_locked()
+            asleep
+        }
+    )
+    if asleep { me.clear_ghost_displays() }
+    due
+}
+
+priv fn MainThreadAgent.send_background_retile(
+    mut me: MainThreadAgent,
+    mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
+) needs { AppLoop } {
+    if !me.send_retile(mut tick_outputs) { return }
+    me.last_refresh = std.sys.Clock.now()
+    if me.observation_recheck is .Some(at) && me.last_refresh >= at { me.observation_recheck = .None }
+}
 
 /// Dispatches the front pending user input to the worker if it is idle and not held by a
 /// Space slide. Called by both the 25 ms timer tick and the fast-path hotkey wake.
-pub fn MainThreadAgent.dispatch_pending_input(
-    mut me: MainThreadAgent
-) needs { std.sys.Clock } { me.dispatch_pending_input() }
+pub fn MainThreadAgent.dispatch_pending_input(mut me: MainThreadAgent) needs { AppLoop } {
+    let outputs: Option<spaceman.macos.DisplayOutputs> = .None
+    me.dispatch_pending_input_with(mut outputs)
+}
 
 pub fn MainThreadAgent.dispatch_pending_input_with(
     mut me: MainThreadAgent,
     mut tick_outputs: Option<spaceman.macos.DisplayOutputs>
-) needs { std.sys.Clock } { me.dispatch_pending_input_with(mut tick_outputs) }
+) needs { AppLoop } {
+    if me.worker.is_busy() || (me.pending_inputs.is_empty() && !me.retile_before_input) { return }
+    let now = std.sys.Clock.now()
+    let hold_until = me.mission_control_hold()
+    let held = me.front_input_held(hold_until, now)
+    // Focused-window commands have no Mission Control check on the worker;
+    // probe live right before dispatching one whenever no existing hold
+    // already blocks it (#869).
+    if held.is_none()
+        && me.pending_inputs.front() is .Some(input)
+        && is_focused_command(input)
+        && !(hold_until is .Some(until) && now < until)
+        && mission_control_on(mut tick_outputs) {
+        held = me.front_input_held(me.mission_control_hold(), now)
+    }
+    if held.is_some() {
+        // A command on the focused window waits out the Space slide's
+        // layout hold, or a desktop swipe's before macOS reports it, then
+        // runs after a retile binds the arriving desktop's windows (#770, #777).
+        me.retile_before_input = true
+    } else if me.retile_before_input {
+        me.set_cancelled(false)
+        if me.send_retile(mut tick_outputs) {
+            me.retile_before_input = false
+            me.last_refresh = std.sys.Clock.now()
+        }
+    } else if me.pending_inputs.front() is .Some(front) {
+        me.set_cancelled(false)
+        let input = front.clone()
+        let sent = me.send_with(mut tick_outputs, { move outputs => input.command(move outputs) })
+        if !sent { return }
+        me.worker_gesture_in_flight = input is .Gesture(_)
+        me.switch_in_flight = switch_target(input)
+        let _ = me.pending_inputs.pop()
+    }
+}
+
+/// Until when the first queued input waits out a Space change, if it does.
+priv fn MainThreadAgent.front_input_held(
+    me: MainThreadAgent,
+    hold_until: Option<u64>,
+    now: u64
+) -> Option<u64> needs { AppLoop } {
+    let input = me.pending_inputs.front()?
+    let space_changed = spaceman.macos.last_active_space_change()
+    held_by_space_change(input, space_changed, spaceman.macos.last_space_gesture(), hold_until, now)
+}
+
+/// Until when commands on the focused window wait: after Mission Control, or for the hold the
+/// last cycle reported.
+priv fn MainThreadAgent.mission_control_hold(me: MainThreadAgent) -> Option<u64> needs { AppLoop } {
+    let settled = spaceman.macos.last_mission_control().map({ move at => at + MISSION_CONTROL_SETTLE })
+    spaceman.max_of([settled, me.space_hold_until], { until => until })
+}
+
+priv fn QueuedInput.command(me: QueuedInput, move outputs: spaceman.macos.DisplayOutputs) -> WorkerCommand {
+    match me {
+        .Action(action) => .Action(action.clone(), move outputs)
+        .Gesture(gesture) => .Gesture(gesture.clone(), false, move outputs)
+    }
+}
 
 /// Suggested `NSTimer` leeway for the next tick so macOS can coalesce idle wakeups
 /// while keeping live gestures, scrubs, overlays, and in-flight work responsive.
-pub fn MainThreadAgent.timer_tolerance(me: MainThreadAgent) -> u64 needs { std.sys.Clock } { me.timer_tolerance() }
+pub fn MainThreadAgent.timer_tolerance(me: MainThreadAgent) -> u64 needs { AppLoop } {
+    let now = std.sys.Clock.now()
+    let restore_or_exit = me.worker.is_busy()
+        || me.worker.is_restoring_or_pending()
+        || me.exit_intent.is_some()
+        || me.pending_restart.is_some()
+        || me.pending_quit.is_some()
+        || me.next_restore_retry.is_some()
+    let overlay = me.input.overlay_hold()
+    let automatic_interactive = me.automatic
+        && (!me.pending_inputs.is_empty()
+            || me.retile_before_input
+            || me.mouse_was_down
+            || me.gesture_tracker.is_active()
+            || me.worker_gesture_in_flight
+            || me.active_scrub.is_some()
+            || me.command_tab.switcher.is_active()
+            || overlay.is_armed()
+            || overlay.is_shown()
+            || me.activation_refresh_at.is_some()
+            || me.observation_recheck.is_some()
+            || (me.opening_until is .Some(until) && now < until)
+            || (me.cancelled_retry_until is .Some(until) && now < until))
+    let recent_activity = now.saturating_sub(me.last_activity) < RECENT_ACTIVITY
+    select_timer_tolerance(
+        me.automatic,
+        restore_or_exit,
+        automatic_interactive,
+        recent_activity,
+        me.focus_follows_mouse
+    )
+}
 
 /// Small leeway during active tiling outside live gestures or overlays (20% of
 /// `TICK_INTERVAL`, above Apple's 10% guideline for repeating timers).
@@ -34,7 +319,13 @@ pub fn select_timer_tolerance(
     automatic_interactive: bool,
     recent_activity: bool,
     focus_follows_mouse: bool
-) -> u64 { spaceman.app.select_timer_tolerance(automatic, restore_or_exit, automatic_interactive, recent_activity, focus_follows_mouse) }
+) -> u64 {
+    if restore_or_exit || (automatic && automatic_interactive) {
+        0
+    } else if automatic && (recent_activity || focus_follows_mouse) { ACTIVE_TIMER_TOLERANCE } else {
+        IDLE_TIMER_TOLERANCE
+    }
+}
 
 @derive(Copy)
 pub struct RefreshSignals {
@@ -56,4 +347,15 @@ pub fn refresh_due_awake(
     fallback_interval: u64,
     signals: RefreshSignals,
     displays_asleep: () -> bool
-) -> bool { spaceman.app.refresh_due_awake(mut last_refresh, now, fallback_interval, signals, displays_asleep) }
+) -> bool {
+    if refresh_due(signals.window_created, signals.event_dirty, signals.recheck_due, signals.activation_ready) {
+        return true
+    }
+    let fallback_elapsed = now.saturating_sub(last_refresh) >= fallback_interval
+    if !(signals.activation_ready && fallback_elapsed) { return false }
+    if displays_asleep() {
+        last_refresh = now
+        return false
+    }
+    true
+}

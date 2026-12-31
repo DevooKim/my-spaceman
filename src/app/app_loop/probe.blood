@@ -21,11 +21,24 @@ pub struct RuntimeSettingsSnapshot {
     pub pause_on_builtin_display: bool
 }
 
-pub fn RuntimeSettingsSnapshot.from_config(
-    config: spaceman.config.Config
-) -> RuntimeSettingsSnapshot { spaceman.app.RuntimeSettingsSnapshot.from_config(config) }
+pub fn RuntimeSettingsSnapshot.from_config(config: spaceman.config.Config) -> RuntimeSettingsSnapshot {
+    RuntimeSettingsSnapshot {
+        hud: config.hud(),
+        shortcuts: config.shortcuts().to_owned(),
+        trackpad_swipe: config.trackpad_swipe(),
+        swipe_fingers: config.swipe_fingers(),
+        swipe_threshold: config.trackpad_swipe_threshold(),
+        trackpad_swipe_suppress_scroll: config.trackpad_swipe_suppress_scroll(),
+        menu_bar_icon: config.menu_bar_icon(),
+        labs: config.labs(),
+        pause_on_builtin_display: config.pause_on_builtin_display()
+    }
+}
 
-pub fn RuntimeSettingsSnapshot.load() -> Option<RuntimeSettingsSnapshot> needs { std.sys.Env, std.sys.Fs } { spaceman.app.RuntimeSettingsSnapshot.load() }
+pub fn RuntimeSettingsSnapshot.load() -> Option<RuntimeSettingsSnapshot> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(config) = spaceman.config.Config.load() else { return .None }
+    .Some(RuntimeSettingsSnapshot.from_config(config))
+}
 
 /// Settings the agent polls but only the user changes. Reading them means an XPC
 /// round trip to `smd` and file-system calls, each of which can stall for a
@@ -54,21 +67,31 @@ pub enum LoginRequest {
 
 /// The probe thread's results, and a way to ask it for Launch at Login reads or
 /// mutations off the main thread.
-pub struct Prober {
-    pub results: std.sync.Channel<spaceman.app.Probe>
-    pub requests: std.sync.Sink<spaceman.app.LoginRequest>
+pub linear struct Prober {
+    pub results: std.sync.Channel<Probe>
+    pub requests: std.sync.Sink<LoginRequest>
+}
+
+/// Ends the probe thread at its next wait.
+pub fn Prober.close(move me: Prober) {
+    let Prober { results, requests } = me
+    std.sync.Channel.release(move results)
+    std.sync.Sink.release(move requests)
 }
 
 /// Re-reads Launch at Login now instead of waiting out `LOGIN_STATUS_TTL`.
-pub fn Prober.refresh_login(me: Prober) { me.refresh_login() }
+pub fn Prober.refresh_login(me: Prober) {
+    // A stopped probe thread has nothing left to refresh.
+    let _ = me.requests.try_send(.Refresh)
+}
 
 /// Toggles Launch at Login on the probe thread so `smd` XPC never stalls
 /// the main event loop. Returns `false` only if the probe thread stopped.
-pub fn Prober.toggle_login(me: Prober) -> bool { me.toggle_login() }
+pub fn Prober.toggle_login(me: Prober) -> bool { me.requests.try_send(.Toggle).is_ok() }
 
 /// Sets Launch at Login to `enabled` on the probe thread. Returns `false`
 /// only if the probe thread stopped.
-pub fn Prober.set_login(me: Prober, enabled: bool) -> bool { me.set_login(enabled) }
+pub fn Prober.set_login(me: Prober, enabled: bool) -> bool { me.requests.try_send(.Set(enabled)).is_ok() }
 
 /// What the probe thread last read.
 @derive(Default)
@@ -85,14 +108,118 @@ pub fn ProbeState.next(
     mut me: ProbeState,
     now: u64,
     forced: bool,
-    move mutation_result: Option<Result<spaceman.login_item.Status, str>>,
+    mutation_result: Option<Result<spaceman.login_item.Status, str>>,
     config_stamp: Option<u64>,
     load_config: () -> Option<RuntimeSettingsSnapshot>,
     login_status: () -> Result<spaceman.login_item.Status, str>
-) -> Option<Probe> { me.next(now, forced, move mutation_result, config_stamp, load_config, login_status) }
+) -> Option<Probe> {
+    let config_changed = !(me.config is .Some((stamp, _)) && stamp == config_stamp)
+    if config_changed { me.config = .Some((config_stamp, load_config())) }
+    let launch_at_login: Option<Result<spaceman.login_item.Status, str>> = .None
+    if mutation_result is .Some(status) {
+        // Keep the underlying OS status as the baseline after a failure, so the next TTL
+        // poll does not overwrite UiLaunchAtLogin.Failed unless the OS
+        // status actually changes.
+        let baseline = if status.is_ok() { status.clone() } else if me.login is .Some((_, known)) {
+            known.clone()
+        } else { login_status() }
+        me.login = .Some((now, baseline))
+        launch_at_login = mutation_result.clone()
+    } else if forced || !(me.login is .Some((read_at, _)) && now.saturating_sub(read_at) < LOGIN_STATUS_TTL) {
+        let status = login_status()
+        let changed = !(me.login is .Some((_, known)) && known == status)
+        if forced || changed { launch_at_login = .Some(status.clone()) }
+        me.login = .Some((now, status))
+    }
+    if !config_changed && launch_at_login.is_none() { return .None }
+    .Some(Probe {
+        launch_at_login,
+        login_change_requested: mutation_result.is_some(),
+        config_stamp,
+        config: if me.config is .Some((_, read)) { read.clone() } else { .None }
+    })
+}
 
-/// Sends a [`Probe`] whenever one changes, checking every `interval`. The thread
-/// ends when the [`Prober`] is dropped.
-pub fn spawn(
+/// The probe thread's own things.
+priv linear struct ProbeThread {
+    results: std.sync.Sink<Probe>
+    requests: std.sync.Channel<LoginRequest>
     interval: u64
-) -> Prober needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } { spaceman.app.spawn(interval) }
+    environment: std.sys.EnvMap
+}
+
+priv fn ProbeThread.close(move me: ProbeThread) {
+    let ProbeThread { results, requests, .. } = me
+    std.sync.Sink.release(move results)
+    std.sync.Channel.release(move requests)
+}
+
+/// Sends a [[Probe]] whenever one changes, checking every `interval`. The thread
+/// ends when the [[Prober]] is closed.
+pub fn Prober.start(
+    interval: u64
+) -> Prober needs { spaceman.macos.Sys, spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Threads } {
+    let results: std.sync.Channel<Probe> = std.sync.Channel.unbounded()
+    let probe_requests: std.sync.Channel<LoginRequest> = std.sync.Channel.unbounded()
+    let prober = Prober { results: move results, requests: probe_requests.sink() }
+    let thread = ProbeThread {
+        results: prober.results.sink(),
+        requests: move probe_requests,
+        interval,
+        environment: spaceman.unwrap_ok(try std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()))
+    }
+    let options = std.sys.Thread.Options { name: .Some("spaceman-probe") }
+    match move std.sys.Thread.spawn(move thread, options, run_prober) {
+        .Ok(running) => spaceman.let_go(move running)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = refused
+            arg.close()
+            spaceman.Log.line("settings probe unavailable: ${spaceman.files.reason(error)}")
+        }
+    }
+    move prober
+}
+
+priv fn run_prober(
+    move thread: ProbeThread
+) needs { spaceman.macos.Sys, std.sys.Clock, std.sys.Fs } {
+    provide { std.sys.Env.Fixed(thread.environment.clone()), spaceman.login_item.LoginItem.System } { thread.watch() }
+    thread.close()
+}
+
+priv fn ProbeThread.watch(
+    me: ProbeThread
+) needs { spaceman.login_item.LoginItem, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let state = ProbeState.default()
+    let forced = false
+    let mutation_result: Option<Result<spaceman.login_item.Status, str>> = .None
+    loop {
+        let probe = state.next(
+            std.sys.Clock.now(),
+            forced,
+            mutation_result,
+            spaceman.config.modified(),
+            { => RuntimeSettingsSnapshot.load() },
+            { => spaceman.login_item.status() }
+        )
+        if probe is .Some(probe) && me.results.try_send(probe.clone()).is_err() { return }
+        forced = false
+        mutation_result = .None
+        // Drain queued requests in arrival order: coalesce refreshes,
+        // apply explicit Toggle/Set mutations sequentially, and report
+        // the final state.
+        let batch: Vec<LoginRequest> = match me.requests.recv_timeout(me.interval) {
+            .Ok(request) => [request]
+            .Err(.Timeout) => continue
+            .Err(.Closed) => return
+        }
+        while me.requests.try_recv() is .Ok(request) { batch.push(request) }
+        for request in batch {
+            match request {
+                .Refresh => forced = true
+                .Toggle => mutation_result = .Some(spaceman.login_item.toggle())
+                .Set(enabled) => mutation_result = .Some(spaceman.login_item.set(enabled))
+            }
+        }
+    }
+}

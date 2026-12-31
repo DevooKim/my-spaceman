@@ -49,7 +49,33 @@ pub fn BuiltinDisplayPolicy.evaluate(
     trusted: bool,
     restoring: bool,
     topology: spaceman.macos.DisplayTopology
-) -> BuiltinDisplayAction { me.evaluate(enabled, automatic, trusted, restoring, topology) }
+) -> BuiltinDisplayAction {
+    if me.manual_resume_topology is .Some(saved) && saved != topology { me.manual_resume_topology = .None }
+    if !enabled {
+        me.auto_paused_for_builtin = false
+        me.builtin_only_samples = 0
+        return .None
+    }
+    if automatic && topology.is_builtin_only() {
+        if me.manual_resume_topology == .Some(topology) {
+            me.builtin_only_samples = 0
+            return .None
+        }
+        me.builtin_only_samples = me.builtin_only_samples.saturating_add(1)
+        if me.builtin_only_samples < AUTO_PAUSE_SAMPLES { return .None }
+        me.builtin_only_samples = 0
+        me.auto_paused_for_builtin = true
+        return .AutoPause
+    }
+    me.builtin_only_samples = 0
+    if !automatic && me.auto_paused_for_builtin && topology.has_external() {
+        if !trusted || restoring { return .None }
+        me.auto_paused_for_builtin = false
+        me.manual_resume_topology = .None
+        return .AutoResume
+    }
+    .None
+}
 
 /// Startup gate: when `enabled` and only a built-in display is connected at launch, start
 /// already auto-paused so windows are not briefly tiled and immediately restored.
@@ -57,7 +83,15 @@ pub fn BuiltinDisplayPolicy.should_start_auto_paused(
     mut me: BuiltinDisplayPolicy,
     enabled: bool,
     topology: Option<spaceman.macos.DisplayTopology>
-) -> bool { me.should_start_auto_paused(enabled, topology) }
+) -> bool {
+    me.builtin_only_samples = 0
+    if enabled && topology is .Some(topology) && topology.is_builtin_only() {
+        me.auto_paused_for_builtin = true
+        true
+    } else {
+        false
+    }
+}
 
 /// Decides whether starting automatic tiling should tile now or enter auto-pause.
 ///
@@ -70,14 +104,35 @@ pub fn BuiltinDisplayPolicy.on_start(
     manual: bool,
     enabled: bool,
     topology: Option<spaceman.macos.DisplayTopology>
-) -> StartDecision { me.on_start(manual, enabled, topology) }
+) -> StartDecision {
+    me.builtin_only_samples = 0
+    if manual {
+        me.on_manual_resume(enabled, topology)
+        .Start
+    } else if me.should_start_auto_paused(enabled, topology) {
+        .AutoPause
+    } else {
+        me.auto_paused_for_builtin = false
+        .Start
+    }
+}
 
-pub fn BuiltinDisplayPolicy.mark_auto_paused(mut me: BuiltinDisplayPolicy) { me.mark_auto_paused() }
+pub fn BuiltinDisplayPolicy.mark_auto_paused(mut me: BuiltinDisplayPolicy) {
+    me.auto_paused_for_builtin = true
+    me.builtin_only_samples = 0
+}
 
-pub fn BuiltinDisplayPolicy.clear_auto_pause(mut me: BuiltinDisplayPolicy) { me.clear_auto_pause() }
+pub fn BuiltinDisplayPolicy.clear_auto_pause(mut me: BuiltinDisplayPolicy) {
+    me.auto_paused_for_builtin = false
+    me.builtin_only_samples = 0
+}
 
 /// User manually paused tiling: clear auto-pause so reconnecting displays never resumes it.
-pub fn BuiltinDisplayPolicy.on_manual_pause(mut me: BuiltinDisplayPolicy) { me.on_manual_pause() }
+pub fn BuiltinDisplayPolicy.on_manual_pause(mut me: BuiltinDisplayPolicy) {
+    me.auto_paused_for_builtin = false
+    me.manual_resume_topology = .None
+    me.builtin_only_samples = 0
+}
 
 /// User manually resumed tiling: clear auto-pause and suppress immediate re-pausing while
 /// the current built-in-only display topology stays unchanged.
@@ -85,19 +140,63 @@ pub fn BuiltinDisplayPolicy.on_manual_resume(
     mut me: BuiltinDisplayPolicy,
     enabled: bool,
     topology: Option<spaceman.macos.DisplayTopology>
-) { me.on_manual_resume(enabled, topology) }
+) {
+    me.auto_paused_for_builtin = false
+    me.builtin_only_samples = 0
+    me.manual_resume_topology = topology.filter({ topology => enabled && topology.is_builtin_only() })
+}
 
 /// Updates state when `settings.pause_on_builtin_display` changes at runtime.
-pub fn BuiltinDisplayPolicy.on_setting_changed(
-    mut me: BuiltinDisplayPolicy,
-    enabled: bool
-) { me.on_setting_changed(enabled) }
+pub fn BuiltinDisplayPolicy.on_setting_changed(mut me: BuiltinDisplayPolicy, enabled: bool) {
+    me.manual_resume_topology = .None
+    me.builtin_only_samples = 0
+    if !enabled { me.auto_paused_for_builtin = false }
+}
 
-pub fn MainThreadAgent.set_pause_on_builtin_display(
-    mut me: MainThreadAgent,
-    enabled: bool
-) { me.set_pause_on_builtin_display(enabled) }
+pub fn MainThreadAgent.set_pause_on_builtin_display(mut me: MainThreadAgent, enabled: bool) needs { AppLoop } {
+    if me.pause_on_builtin_display == enabled { return }
+    me.pause_on_builtin_display = enabled
+    me.builtin_display.on_setting_changed(enabled)
+    me.display_topology_dirty = true
+    if !me.automatic { show_status(me.paused_status()) }
+}
 
-pub fn MainThreadAgent.tick_builtin_display(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.tick_builtin_display() }
+pub fn MainThreadAgent.tick_builtin_display(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.exit_intent.is_some()
+        || me.startup_tiling.prevents_startup()
+        || (!me.pause_on_builtin_display && !me.builtin_display.auto_paused_for_builtin) { return }
+    let due = me.display_topology_dirty
+        || std.sys.Clock.now().saturating_sub(me.last_display_topology_check) >= DISPLAY_TOPOLOGY_INTERVAL
+    if !due { return }
+    me.display_topology_dirty = false
+    me.last_display_topology_check = std.sys.Clock.now()
+    let .Some(topology) = spaceman.macos.display_topology() else { return }
+    let trusted = spaceman.macos.accessibility_trusted()
+    let action = me.builtin_display.evaluate(
+        me.pause_on_builtin_display,
+        me.automatic,
+        trusted,
+        me.worker.is_restoring_or_pending(),
+        topology
+    )
+    match action {
+        .None => ()
+        .AutoPause => {
+            me.awaiting_accessibility = false
+            me.stop_automatic_and_restore(.Restore)
+            me.builtin_display.mark_auto_paused()
+            spaceman.Log.line("auto-paused tiling: built-in display only")
+            show_status(
+                if me.worker.is_busy() { PAUSED_STATUS } else { "Paused · worker unavailable" }
+            )
+            me.bridge.publish_toast(UiHudToast.paused(TOAST_PAUSED.clone()))
+        }
+        .AutoResume => {
+            me.start_automatic(false)
+            if me.automatic {
+                spaceman.Log.line("auto-resumed tiling: external display connected")
+                me.bridge.publish_toast(UiHudToast.resumed(TOAST_RESUMED.clone()))
+            }
+        }
+    }
+}

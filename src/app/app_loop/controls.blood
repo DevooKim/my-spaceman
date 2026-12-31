@@ -3,60 +3,197 @@ namespace spaceman.app
 /// Tracks `spaceman ctl debug` requests separately from the batch currently
 /// executing on the worker so requests arriving after an intervening input or
 /// pause never receive an earlier in-flight snapshot (#548).
-@derive(Default)
-pub struct DebugRequests {
-    pub pending: Vec<spaceman.control.Request> = []
-    pub in_flight: Vec<spaceman.control.Request> = []
+pub linear struct DebugRequests {
+    pub pending: Vec<spaceman.control.Request>
+    pub in_flight: Vec<spaceman.control.Request>
 }
 
-pub fn DebugRequests.push(mut me: DebugRequests, move request: spaceman.control.Request) { me.push(move request) }
+pub fn DebugRequests.new() -> DebugRequests {
+    DebugRequests { pending: Vec.new_linear(), in_flight: Vec.new_linear() }
+}
+
+pub fn DebugRequests.push(mut me: DebugRequests, move request: spaceman.control.Request) {
+    me.pending.push_linear(move request)
+}
 
 pub fn DebugRequests.should_dispatch(
     me: DebugRequests,
     worker_busy: bool,
     restoring_or_pending: bool,
     has_pending_inputs: bool
-) -> bool { me.should_dispatch(worker_busy, restoring_or_pending, has_pending_inputs) }
+) -> bool {
+    !me.pending.is_empty_linear()
+        && me.in_flight.is_empty_linear()
+        && !worker_busy
+        && !restoring_or_pending
+        && !has_pending_inputs
+}
 
-pub fn DebugRequests.mark_dispatched(mut me: DebugRequests) { me.mark_dispatched() }
+/// The pending requests went to the worker; none may still be in flight.
+pub fn DebugRequests.mark_dispatched(mut me: DebugRequests) { std.mem.swap(mut me.in_flight, mut me.pending) }
 
-pub fn DebugRequests.respond_in_flight(
-    mut me: DebugRequests,
-    move response: Result<str, str>
-) { me.respond_in_flight(move response) }
+pub fn DebugRequests.respond_in_flight(mut me: DebugRequests, response: Result<str, str>) {
+    answer(mut me.in_flight, response)
+}
 
-pub fn DebugRequests.fail_all(mut me: DebugRequests, reason: str) { me.fail_all(reason) }
+pub fn DebugRequests.fail_all(mut me: DebugRequests, reason: str) {
+    let failed: Result<str, str> = .Err(reason.clone())
+    answer(mut me.in_flight, failed)
+    answer(mut me.pending, failed)
+}
 
-pub fn DebugRequests.is_empty(me: DebugRequests) -> bool { me.is_empty() }
+priv fn answer(mut requests: Vec<spaceman.control.Request>, response: Result<str, str>) {
+    let answered = std.mem.replace(mut requests, Vec.new_linear())
+    answered.drain_with({ move request => request.respond(response.clone()) })
+}
 
-pub fn MainThreadAgent.drain_controls(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.drain_controls() }
+pub fn DebugRequests.is_empty(me: DebugRequests) -> bool {
+    me.pending.is_empty_linear() && me.in_flight.is_empty_linear()
+}
+
+pub fn DebugRequests.close(move me: DebugRequests) {
+    let DebugRequests { pending, in_flight } = me
+    pending.drain_with({ move request => request.drop() })
+    in_flight.drain_with({ move request => request.drop() })
+}
+
+pub fn MainThreadAgent.drain_controls(mut me: MainThreadAgent) needs { AppLoop } {
+    loop {
+        match move me.controls.try_recv() {
+            .Ok(request) => me.answer_control(move request)
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn MainThreadAgent.answer_control(
+    mut me: MainThreadAgent,
+    move request: spaceman.control.Request
+) needs { AppLoop } {
+    if request.command is .Debug {
+        if me.exit_intent.is_some() { request.respond(.Err("Spaceman agent is stopping")) } else {
+            me.debug_requests.push(move request)
+        }
+        return
+    }
+    let response = me.control_response(request.command)
+    request.respond(move response)
+}
+
+priv fn MainThreadAgent.control_response(
+    mut me: MainThreadAgent,
+    command: spaceman.control.Command
+) -> Result<str, str> needs { AppLoop } {
+    match command {
+        .Status => .Ok(me.status_json())
+        .Settings => {
+            me.accessibility = spaceman.macos.accessibility_trusted()
+            .Ok(me.snapshot().to_settings_json())
+        }
+        .App(action) => me.queue_action(action.clone(), "queued")
+        .Open(link) => me.queue_action(.OpenTarget(link.resolve()), "opened ${link.canonical_url()}")
+        // [[MainThreadAgent.answer_control]] keeps these for the worker.
+        .Debug => spaceman.unreachable()
+        .Queue(action) => me.queue_control_input(action.clone())
+        .Restart => {
+            if me.worker.is_busy() { return .Err("Spaceman is busy; retry restart") }
+            me.queue_action(.Restart, "restart queued")
+        }
+        .Pause => {
+            if me.automatic { return me.queue_action(.Ui(.ToggleAutomatic), "pause queued") }
+            retry_paused_restore(mut me.worker, mut me.next_restore_retry, me.exit_intent.is_some())
+        }
+        .Resume => {
+            if me.worker.is_restoring_or_pending() { return .Err("windows are still being restored") }
+            if me.automatic { return .Ok("already automatic") }
+            me.queue_action(.ResumeAutomatic, "resume queued")
+        }
+        .Quit => me.queue_action(.Ui(.Quit), "quit queued")
+        .RestoreCommandTab => me.restore_command_tab()
+    }
+}
+
+/// `ctl status`. The Rust version sorted the keys.
+@derive(std.Json)
+priv struct StatusJson {
+    active_workspaces: Vec<spaceman.WorkspaceId>
+    busy: bool
+    last_error: Option<str>
+    mode: str
+}
+
+priv fn MainThreadAgent.status_json(me: MainThreadAgent) -> str {
+    let mode = if me.exit_intent is .Some(intent) {
+        intent.mode_label()
+    } else if me.worker.is_restoring_or_pending() {
+        "restoring"
+    } else if me.automatic { "automatic" } else { "paused" }
+    spaceman.encode(StatusJson {
+        active_workspaces: me.active_workspaces.clone(),
+        busy: me.worker.is_busy(),
+        last_error: me.last_error.clone(),
+        mode
+    })
+}
 
 /// Admits a `spaceman ctl` worker command straight into the input queue,
 /// so its reply says `queued` only when the command really was (#712).
 pub fn MainThreadAgent.queue_control_input(
     mut me: MainThreadAgent,
     move action: WorkerAction
-) -> Result<str, str> needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.queue_control_input(move action) }
+) -> Result<str, str> needs { AppLoop } {
+    // Input that arrived earlier (shortcuts, the menu) keeps its place ahead.
+    me.drain_actions()
+    if me.exit_intent.is_some() { return .Err("Spaceman agent is stopping") }
+    if !me.automatic { return .Err("automatic tiling is paused") }
+    let ack = action.queued_acknowledgement()
+    me.admit_worker_input(.Action(move action))?
+    .Ok(ack)
+}
 
-pub fn MainThreadAgent.queue_action(
-    me: MainThreadAgent,
-    move action: Action,
-    ack: str
-) -> Result<str, str> { me.queue_action(move action, ack) }
+pub fn MainThreadAgent.queue_action(me: MainThreadAgent, move action: Action, ack: str) -> Result<str, str> {
+    if me.actions_sender.try_send(move action).is_ok() { .Ok(ack.clone()) } else { .Err("Spaceman agent is stopping") }
+}
 
-pub fn MainThreadAgent.dispatch_pending_debug(mut me: MainThreadAgent) { me.dispatch_pending_debug() }
+pub fn MainThreadAgent.dispatch_pending_debug(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.debug_requests.is_empty() { return }
+    if me.exit_intent.is_some() {
+        me.fail_pending_debug("Spaceman agent is stopping")
+        return
+    }
+    if !me.debug_requests.should_dispatch(
+        me.worker.is_busy(),
+        me.worker.has_pending_initial_restore(),
+        !me.pending_inputs.is_empty()
+    ) { return }
+    if me.worker.send(.Debug(spaceman.macos.outputs().ok())) { me.debug_requests.mark_dispatched() } else {
+        me.fail_pending_debug("Spaceman worker is unavailable")
+    }
+}
 
-pub fn MainThreadAgent.respond_pending_debug(
+pub fn MainThreadAgent.respond_pending_debug(mut me: MainThreadAgent, debug: Option<RuntimeDebug>) needs { AppLoop } {
+    let response: Result<str, str> = if debug is .Some(debug) { .Ok(spaceman.encode(debug)) } else {
+        .Err("runtime debug state is not ready")
+    }
+    me.debug_requests.respond_in_flight(response)
+}
+
+pub fn MainThreadAgent.fail_pending_debug(
     mut me: MainThreadAgent,
-    debug: Option<view RuntimeDebug>
-) { me.respond_pending_debug(debug) }
-
-pub fn MainThreadAgent.fail_pending_debug(mut me: MainThreadAgent, reason: str) { me.fail_pending_debug(reason) }
+    reason: str
+) needs { AppLoop } {
+    me.debug_requests.fail_all(reason)
+}
 
 pub fn retry_paused_restore(
     mut worker: WorkerDispatch,
     mut next_restore_retry: Option<u64>,
     exiting: bool
-) -> Result<str, str> { spaceman.app.retry_paused_restore(mut worker, mut next_restore_retry, exiting) }
+) -> Result<str, str> needs { spaceman.macos.Native } {
+    if exiting { return .Err("Spaceman agent is stopping") }
+    next_restore_retry = .None
+    worker.request_restore(.Restore)
+    if worker.is_restoring_or_pending() { .Ok("already paused; restore queued") } else {
+        .Err("Spaceman worker is unavailable")
+    }
+}

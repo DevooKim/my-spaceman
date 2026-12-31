@@ -77,8 +77,8 @@ pub struct SetupRequests {
 pub fn SetupRequests.undo_ack(me: SetupRequests) -> u64 { me.undo_ack }
 
 pub fn SetupRequests.consume_manual_start(mut me: SetupRequests, manual: bool) -> bool {
-    me.take_pending_manual_start()
-        || manual
+    let pending = me.take_pending_manual_start()
+    pending || manual
 }
 
 pub fn SetupRequests.clear_arrangement(mut me: SetupRequests) { me.arrangement = .None }
@@ -94,18 +94,20 @@ pub fn SetupRequests.take_pending_manual_start(mut me: SetupRequests) -> bool {
 pub fn MainThreadAgent.want_inventory(mut me: MainThreadAgent) { me.setup.inventory = true }
 
 /// Asks the worker for the inventory once it is idle and may read windows.
-pub fn MainThreadAgent.send_wanted_inventory(mut me: MainThreadAgent) needs { spaceman.permission_guide.PermissionGuide, spaceman.status_item.StatusItem, spaceman.macos.Native } {
+pub fn MainThreadAgent.send_wanted_inventory(mut me: MainThreadAgent) needs { AppLoop } {
     if me.setup.inventory
         && me.accessibility
         && me.exit_intent.is_none()
         && !me.worker.is_busy()
         && !me.worker.is_restoring_or_pending()
-        && me.worker.send_with_outputs(WorkerCommand.Inventory) { me.setup.inventory = false }
+        && me.worker.send_with_outputs({ move outputs => WorkerCommand.Inventory(move outputs) }) {
+        me.setup.inventory = false
+    }
 }
 
 /// Ends a first-run tour's hold without starting tiling: windows stay where they are,
 /// persisted across launches until the user resumes and confirms their arrangement.
-pub fn MainThreadAgent.skip_setup(mut me: MainThreadAgent) needs { spaceman.permission_guide.PermissionGuide, spaceman.status_item.StatusItem, spaceman.Log, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn MainThreadAgent.skip_setup(mut me: MainThreadAgent) needs { AppLoop } {
     me.setup.arrangement = .None
     me.setup.pending_manual_start = false
     if me.automatic {
@@ -119,32 +121,28 @@ pub fn MainThreadAgent.skip_setup(mut me: MainThreadAgent) needs { spaceman.perm
     if me.accessibility { clear_accessibility_required_error(mut me.last_error) }
     me.awaiting_accessibility = !me.accessibility
     me.release_hotkeys()
-    if !me.accessibility { spaceman.status_item.StatusItem.set_status(spaceman.permission_guide.paused_status()) } else {
-        spaceman.status_item.StatusItem.set_status(me.paused_status())
+    if me.accessibility { show_status(me.paused_status()) } else {
+        show_status(spaceman.permission_guide.paused_status())
     }
     me.ui_dirty = true
 }
 
 /// Opens the Arrange preview board when the user manually resumes after skipping setup.
-pub fn MainThreadAgent.resume_via_arrange_preview(mut me: MainThreadAgent) needs { spaceman.status_item.StatusItem, spaceman.macos.Native } {
+pub fn MainThreadAgent.resume_via_arrange_preview(mut me: MainThreadAgent) needs { AppLoop } {
     me.accessibility = spaceman.macos.accessibility_trusted()
     me.awaiting_accessibility = !me.accessibility
     me.startup_tiling.open_arrange_preview()
-    spaceman.status_item.StatusItem.set_status(me.paused_status())
+    show_status(me.paused_status())
     me.ui_dirty = false
     me.publish_ui(false)
-    if (me.callbacks.open_arrange)() is .Err(error) {
-        me.startup_tiling.mark_skipped()
-        spaceman.status_item.StatusItem.set_status("Could not open Setup: $error")
-        me.ui_dirty = true
-    }
+    me.request_host(.OpenArrange)
 }
 
 /// Starts tiling, as finishing the tour does, with `arrangement` applied first.
 pub fn MainThreadAgent.arrange(
     mut me: MainThreadAgent,
     move arrangement: spaceman.onboarding_plan.Arrangement
-) needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) needs { AppLoop } {
     let manual = me.startup_tiling.paused_after_skip()
     me.setup.arrangement = .Some(arrangement)
     let _ = me.startup_tiling.setup_finished()
@@ -162,20 +160,17 @@ pub fn MainThreadAgent.arrange(
 }
 
 /// Queues a waiting arrangement ahead of the first retile. Called whenever tiling starts.
-pub fn MainThreadAgent.queue_arrangement(mut me: MainThreadAgent) needs { spaceman.Log, std.sys.Clock } {
-    if std.mem.take(mut me.setup.arrangement) is .Some(arrangement) {
-        me.queue_worker_input(.Action(.Arrange(arrangement)))
-    }
+pub fn MainThreadAgent.queue_arrangement(mut me: MainThreadAgent) needs { AppLoop } {
+    let .Some(arrangement) = me.setup.arrangement.take() else { return }
+    me.queue_worker_input(.Action(.Arrange(arrangement)))
 }
 
 /// Pauses tiling and has the restore put back the frames the arrangement changed.
-pub fn MainThreadAgent.undo_arrangement(
-    mut me: MainThreadAgent
-) needs { spaceman.status_item.StatusItem, spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn MainThreadAgent.undo_arrangement(mut me: MainThreadAgent) needs { AppLoop } {
     me.setup.undo_ack = me.setup.undo_ack.wrapping_add(1)
     me.setup.arrangement = .None
     me.setup.pending_manual_start = false
     me.awaiting_accessibility = false
     me.stop_automatic_and_restore(.Undo)
-    spaceman.status_item.StatusItem.set_status(if me.worker.is_busy() { "Paused" } else { "Paused · worker unavailable" })
+    show_status(if me.worker.is_busy() { "Paused" } else { "Paused · worker unavailable" })
 }

@@ -1,0 +1,121 @@
+namespace spaceman.app
+
+test "automatic resume and clean cycles preserve update install failure" {
+    let reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let last_error = Option.Some(reason.clone())
+    let resumed_status = automatic_started_status(mut last_error, "Automatic tiling enabled · Workspaces 1 / 6")
+    assert resumed_status == reason
+    assert last_error == .Some(reason.clone())
+    let cycle_status = worker_status_update(mut last_error, false, .Ok(0))
+    assert cycle_status == .Some(reason.clone())
+    assert last_error == .Some(reason.clone())
+    let failed_ops_status = worker_status_update(mut last_error, false, .Ok(2))
+    assert failed_ops_status == .Some("2 window operations failed")
+    assert last_error == .Some(reason.clone())
+}
+
+test "automatic start and clean cycles still clear non update errors" {
+    let last_error = Option.Some("Accessibility permission is required")
+    let status = automatic_started_status(mut last_error, "Automatic tiling enabled · Workspaces 1 / 6")
+    assert status == "Automatic tiling enabled · Workspaces 1 / 6"
+    assert last_error == .None
+    let worker_error = Option.Some("Workspace 2 could not restore all of its windows")
+    assert worker_status_update(mut worker_error, false, .Ok(0)) == .None
+    assert worker_error == .None
+    let shortcuts_error = Option.Some("Shortcuts not applied: conflict")
+    assert automatic_started_status(
+        mut shortcuts_error,
+        "Automatic tiling enabled · Workspaces 1 / 6"
+    ) == "Automatic tiling enabled · Workspaces 1 / 6"
+    assert shortcuts_error == .Some("Shortcuts not applied: conflict")
+    assert worker_status_update(mut shortcuts_error, true, .Ok(0)) == .None
+    assert shortcuts_error == .Some("Shortcuts not applied: conflict")
+}
+
+test "failed window operations reach last error until a clean cycle" {
+    let last_error: Option<str> = .None
+    assert worker_status_update(mut last_error, false, .Ok(1)) == .Some("1 window operation failed")
+    assert last_error == .Some("1 window operation failed")
+    assert worker_status_update(mut last_error, false, .Ok(0)) == .None
+    assert last_error == .None
+    let shortcuts_error = Option.Some("Shortcuts not applied: conflict")
+    assert worker_status_update(mut shortcuts_error, true, .Ok(3)) == .Some("3 window operations failed")
+    assert shortcuts_error == .Some("Shortcuts not applied: conflict")
+}
+
+test "window operation failures are recognized and cleared when tiling stops" {
+    assert is_window_operations_failed_error(window_operations_failed_status(1))
+    assert is_window_operations_failed_error(window_operations_failed_status(12))
+    assert !is_window_operations_failed_error("window operation failed")
+    assert !is_window_operations_failed_error("Workspace 2 could not restore all of its windows")
+    let last_error: Option<str> = .None
+    let _ = worker_status_update(mut last_error, false, .Ok(1))
+    clear_window_operations_failed_error(mut last_error)
+    assert last_error == .None
+    let reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let update_error = Option.Some(reason.clone())
+    clear_window_operations_failed_error(mut update_error)
+    assert update_error == .Some(reason.clone())
+}
+
+test "routine cancellations keep a retained operation failure in both surfaces" {
+    let last_error: Option<str> = .None
+    let _ = worker_status_update(mut last_error, false, .Ok(2))
+    assert worker_status_update(mut last_error, false, .Err(.Cancelled)) == .Some("2 window operations failed")
+    assert last_error == .Some("2 window operations failed")
+}
+
+test "routine cancellations preserve retained errors and never store cancelled" {
+    let reason = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+    let last_error = Option.Some(reason.clone())
+    // Routine cancellation while automatic preserves the retained install failure.
+    assert worker_status_update(mut last_error, false, .Err(.Cancelled)) == .Some(reason.clone())
+    assert last_error == .Some(reason.clone())
+    // The following clean cycle still retains the install failure.
+    assert worker_status_update(mut last_error, false, .Ok(0)) == .Some(reason.clone())
+    assert last_error == .Some(reason.clone())
+    // Routine cancellation arriving after pause does not overwrite or populate last_error.
+    assert !record_paused_worker_error(mut last_error, .Cancelled)
+    assert last_error == .Some(reason.clone())
+    let empty: Option<str> = .None
+    assert worker_status_update(mut empty, false, .Err(.Cancelled)) == .None
+    assert empty == .None
+    assert !record_paused_worker_error(mut empty, .Cancelled)
+    assert empty == .None
+    // Genuine failures still report and store their error in both states.
+    let obs_err = WorkerError.Message("Observation error: unavailable")
+    assert worker_status_update(mut empty, false, .Err(obs_err)) == .Some("Observation error: unavailable")
+    assert empty == .Some("Observation error: unavailable")
+    assert record_paused_worker_error(mut empty, .Message("Restore error"))
+    assert empty == .Some("Restore error")
+}
+
+test "clear accessibility required error clears only permission required error" {
+    provide { spaceman.permission_guide.PermissionGuide.Null } {
+        let required = Option.Some(spaceman.permission_guide.required_error())
+        clear_accessibility_required_error(mut required)
+        assert required == .None
+        let update = "${UPDATE_FAILED_PREFIX}could not write update receipt"
+        let retained = Option.Some(update.clone())
+        clear_accessibility_required_error(mut retained)
+        assert retained == .Some(update.clone())
+        let shortcuts = Option.Some("Shortcuts not applied: conflict")
+        clear_accessibility_required_error(mut shortcuts)
+        assert shortcuts == .Some("Shortcuts not applied: conflict")
+    }
+}
+
+test "automatic start and worker cycles retain manual reopen notice" {
+    let notice = "${UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+    let last_error = Option.Some(notice.clone())
+    assert !is_update_failed_error(last_error)
+    assert is_retained_update_error(last_error)
+    assert automatic_started_status(mut last_error, "Automatic tiling enabled · Workspaces 1 / 6") == notice
+    assert last_error == .Some(notice.clone())
+    assert worker_status_update(mut last_error, false, .Ok(0)) == .Some(notice.clone())
+    assert last_error == .Some(notice.clone())
+    assert worker_status_update(mut last_error, false, .Err(.Cancelled)) == .Some(notice.clone())
+    assert last_error == .Some(notice.clone())
+    assert worker_status_update(mut last_error, false, .Ok(2)) == .Some("2 window operations failed")
+    assert last_error == .Some(notice.clone())
+}

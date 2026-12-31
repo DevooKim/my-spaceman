@@ -1,12 +1,12 @@
 /// `[labs] command_tab`, the main thread's half. While the Lab is on, tiling runs and no hold is
-/// on the hotkeys, Spaceman owns `⌘Tab`: the [`SymbolicHotKeyGuard`] turns the Dock's off under
-/// its watchdog, Carbon registers `⌘Tab` and `⌘⇧Tab`, and the scoped HID tap waits, off. Any of
+/// on the hotkeys, Spaceman owns `⌘Tab`: the
+/// [[spaceman.input_supervisor.SymbolicHotKeyGuard]] turns the Dock's off under its watchdog, Carbon registers `⌘Tab` and `⌘⇧Tab`, and the scoped HID tap waits, off. Any of
 /// those ending (a pause, a recording in Settings › Shortcuts, the setup tour, quitting, `spaceman
-/// ctl restore-command-tab`) gives `⌘Tab` back at once. The [`Switcher`] decides each session;
+/// ctl restore-command-tab`) gives `⌘Tab` back at once. The [[spaceman.switcher.Switcher]] decides each session;
 /// the tap is on exactly while it shows.
 namespace spaceman.app
 
-pub struct CommandTab {
+pub linear struct CommandTab {
     /// `[labs] command_tab`.
     pub lab: bool
     /// `spaceman ctl restore-command-tab` gave `⌘Tab` back until the Lab is switched again.
@@ -17,35 +17,120 @@ pub struct CommandTab {
     pub switcher: spaceman.switcher.Switcher
 }
 
+pub fn CommandTab.close(move me: CommandTab) needs {
+    spaceman.macos.Native, spaceman.input_supervisor.CommandTabSwitch, spaceman.Log, std.sys.Fs, std.sys.Process
+} {
+    let CommandTab { armed, .. } = me
+    if move armed is .Some(armed) { armed.release() }
+}
+
 /// How long the watchdog may take to start before the Lab gives up for this run.
 pub const WATCHDOG_START: u64 = spaceman.seconds(5)
 
-/// Dropped in field order: the tap, then Carbon's `⌘Tab`, then the Dock's comes back.
-pub struct Armed {
+/// What holds `⌘Tab`. [[Armed.release]] gives it back.
+pub linear struct Armed {
     pub tap: Option<spaceman.macos.SwitcherTap>
-    /// Registered once the guard has taken `⌘Tab`.
-    pub keys: Option<spaceman.hotkeys.CommandTabKeys>
+    /// Carbon's `⌘Tab` is registered, once the guard has taken it from the Dock.
+    pub keys: bool
     pub guard: spaceman.input_supervisor.SymbolicHotKeyGuard
     pub since: u64
 }
 
-pub fn CommandTab.new(lab: bool) -> CommandTab { spaceman.app.CommandTab.new(lab) }
+/// The tap, then Carbon's `⌘Tab`, then the Dock's comes back.
+pub fn Armed.release(
+    move me: Armed
+) needs {
+    spaceman.macos.Native, spaceman.input_supervisor.CommandTabSwitch, spaceman.Log, std.sys.Fs, std.sys.Process
+} {
+    let Armed { tap, keys, guard, .. } = me
+    if move tap is .Some(tap) { tap.drop() }
+    if keys { spaceman.hotkeys.CommandTabKeys.release() }
+    guard.release()
+}
+
+pub fn Armed.take_events(me: Armed) -> Vec<spaceman.macos.SwitcherTapEvent> {
+    if me.tap is .Some(tap) { tap.take_events() } else { [] }
+}
+
+pub fn CommandTab.new(lab: bool) -> CommandTab {
+    CommandTab { lab, suspended: false, failed: false, armed: .None, switcher: spaceman.switcher.Switcher.initial() }
+}
 
 /// Starts the watchdog; the Dock's `⌘Tab` stays on until it is ready.
-pub fn arm() -> Result<Armed, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.arm() }
+priv fn arm() -> Result<Armed, str> needs {
+    spaceman.macos.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    if !spaceman.macos.available() { return .Err("this macOS has no SkyLight symbolic hotkey functions") }
+    let executable = std.sys.Process.self_path() catch {
+        error => return .Err("could not find spaceman-agent for the watchdog: ${spaceman.files.reason(error)}")
+    }
+    let watchdog = std.sys.command(executable)
+    std.sys.arg(mut watchdog, spaceman.input_supervisor.WATCHDOG_FLAG)
+    let marker = spaceman.input_supervisor.marker_path().ok_or("HOME is unavailable")?
+    match move spaceman.input_supervisor.SymbolicHotKeyGuard.arm(watchdog, move marker) {
+        .Ok(guard) => .Ok(Armed { tap: .None, keys: false, guard: move guard, since: std.sys.Clock.now() })
+        .Err(error) => .Err(error)
+    }
+}
 
 /// Once the watchdog is ready: turns the Dock's `⌘Tab` off, registers Carbon's, and creates the
 /// scoped tap, off. `Ok(false)` while the watchdog starts.
-pub fn take_over(
-    mut armed: Armed,
-    actions: std.sync.Sink<spaceman.app.Action>,
-    wake: () -> ()
-) -> Result<bool, str> needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.app.take_over(mut armed, actions, wake) }
+priv fn Armed.take_over(mut me: Armed) -> Result<bool, str> needs {
+    spaceman.macos.Native,
+    spaceman.input_supervisor.CommandTabSwitch,
+    spaceman.Log,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process
+} {
+    if me.keys { return .Ok(true) }
+    if !me.guard.take_over()? {
+        if std.sys.Clock.now() - me.since > WATCHDOG_START { return .Err("the ⌘Tab watchdog did not start") }
+        return .Ok(false)
+    }
+    spaceman.hotkeys.CommandTabKeys.install()?
+    me.keys = true
+    match move spaceman.macos.SwitcherTap.create() {
+        .Ok(tap) => spaceman.fill(mut me.tap, move tap)
+        .Err(error) => spaceman.Log.line("command tab: switcher keys unavailable: $error")
+    }
+    .Ok(true)
+}
 
 /// What a session chooses from: the worker's latest snapshot, title-free.
-pub fn choices(
-    snapshot: Option<view UiSwitcherSnapshot>
-) -> spaceman.switcher.Choices { spaceman.app.choices(snapshot) }
+pub fn choices(snapshot: Option<UiSwitcherSnapshot>) -> spaceman.switcher.Choices {
+    let .Some(snapshot) = snapshot else { return spaceman.switcher.Choices.default() }
+    let windows: Vec<spaceman.switcher.Choice> = Vec.with_capacity(snapshot.recent.len() + snapshot.unvisited.len())
+    for window in snapshot.recent { windows.push(choice(window)) }
+    for window in snapshot.unvisited { windows.push(choice(window)) }
+    let workspaces: Vec<spaceman.WorkspaceId> = []
+    let shown: Vec<spaceman.WorkspaceId> = []
+    for display in snapshot.displays {
+        for layout in display.workspaces {
+            if !workspaces.contains(layout.workspace) { workspaces.push(layout.workspace) }
+        }
+        if display.visible is .Some(visible) { shown.push(visible) }
+    }
+    // With no managed window focused, the focused display's workspace, not the first
+    // display's.
+    let current: Option<spaceman.WorkspaceId> = if snapshot.active is .Some(active) { .Some(active.workspace) } else {
+        snapshot.focused_visible_workspace
+    }
+    if current.is_none() && !snapshot.displays.is_empty() { current = snapshot.displays[0].visible }
+    let active: Option<u64> = if snapshot.active is .Some(active) {
+        snapshot.recent.find_index({ window => window == active })
+    } else { .None }
+    spaceman.switcher.Choices { windows, active, workspaces, current, shown }
+}
+
+priv fn choice(window: UiSwitcherWindow) -> spaceman.switcher.Choice {
+    spaceman.switcher.Choice {
+        workspace: window.workspace,
+        target: window.target,
+        bundle: window.bundle.clone(),
+        window: window.window
+    }
+}
 
 /// `snapshot` as the panel draws it: a selected float always has its chip, even past the
 /// chip limit.
@@ -53,87 +138,245 @@ pub fn drawn(
     move snapshot: UiSwitcherSnapshot,
     selected: Option<(spaceman.WorkspaceId, Option<spaceman.window_mru.SwitchWindowTarget>)>,
     windows: [spaceman.switcher.Choice]
-) -> UiSwitcherSnapshot { spaceman.app.drawn(move snapshot, selected, windows) }
+) -> UiSwitcherSnapshot {
+    if selected is .Some((workspace, .Some(.Window(window_id)))) {
+        let selected = windows.find_index({ choice => choice.window == window_id })
+        let bundle: Option<str> = if selected is .Some(at) { windows[at].bundle.clone() } else { .None }
+        snapshot.keep_float(workspace, window_id, bundle)
+    }
+    snapshot
+}
 
 /// Takes `⌘Tab` or gives it back so it matches the Lab, tiling, holds and exits. Runs every
 /// pump; does nothing unless one of those changed.
-pub fn MainThreadAgent.sync_command_tab(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.sync_command_tab() }
+pub fn MainThreadAgent.sync_command_tab(mut me: MainThreadAgent) needs { AppLoop } {
+    let want = me.command_tab.lab
+        && !me.command_tab.suspended
+        && me.automatic
+        && me.accessibility
+        && me.exit_intent.is_none()
+        && me.input.state() is .Normal | .SecureInput
+    if !want {
+        me.command_tab.failed = false
+        if me.command_tab.armed.is_none() { return }
+        me.cancel_switcher()
+        me.disarm_command_tab()
+        spaceman.Log.line("command tab: native ⌘Tab is back")
+        return
+    }
+    if me.command_tab.failed { return }
+    let armed: Armed = match move me.command_tab.armed.take() {
+        .Some(armed) => armed
+        .None => match move arm() {
+            .Ok(armed) => armed
+            .Err(error) => {
+                me.command_tab_failed(error)
+                return
+            }
+        }
+    }
+    let taken = armed.keys
+    match armed.take_over() {
+        .Ok(taken_now) => {
+            if taken_now && !taken {
+                spaceman.Log.line("command tab: ⌘Tab opens the switcher (watchdog pid ${armed.guard.watchdog_pid()})")
+            }
+            spaceman.fill(mut me.command_tab.armed, move armed)
+        }
+        .Err(error) => {
+            armed.release()
+            me.command_tab_failed(error)
+        }
+    }
+}
+
+priv fn MainThreadAgent.command_tab_failed(mut me: MainThreadAgent, error: str) needs { AppLoop } {
+    me.command_tab.failed = true
+    spaceman.Log.line("command tab: native ⌘Tab stays: $error")
+}
+
+/// Gives `⌘Tab` back, if this took it; what its tap has already heard stays queued.
+pub fn MainThreadAgent.disarm_command_tab(mut me: MainThreadAgent) needs { AppLoop } {
+    let .Some(armed) = me.command_tab.armed.take() else { return }
+    for event in armed.take_events() { me.queue_heard(.SwitcherTap(event)) }
+    armed.release()
+}
 
 /// The config probe read `[labs] command_tab`.
 pub fn MainThreadAgent.set_command_tab_lab(
     mut me: MainThreadAgent,
     on: bool
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.set_command_tab_lab(on) }
+) needs { AppLoop } {
+    if me.command_tab.lab == on { return }
+    me.command_tab.lab = on
+    me.command_tab.suspended = false
+    me.command_tab.failed = false
+    if on { me.events.invalidate() }
+    me.sync_command_tab()
+}
 
 /// `spaceman ctl restore-command-tab`: gives `⌘Tab` back for this run of the Lab and turns
 /// the Dock's on, whoever turned it off.
-pub fn MainThreadAgent.restore_command_tab(
-    mut me: MainThreadAgent
-) -> Result<str, str> needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.restore_command_tab() }
+pub fn MainThreadAgent.restore_command_tab(mut me: MainThreadAgent) -> Result<str, str> needs { AppLoop } {
+    me.command_tab.suspended = true
+    me.sync_command_tab()
+    let restored = spaceman.macos.restore_command_tab()?
+    if !me.command_tab.lab { return .Ok(restored) }
+    .Ok("$restored; the ⌘Tab switcher stays off until its Lab is switched again")
+}
+
+pub fn MainThreadAgent.command_tab_lab_enabled(me: MainThreadAgent) -> bool { me.command_tab.lab }
+
+pub fn MainThreadAgent.command_tab_open(me: MainThreadAgent) -> bool { me.command_tab.switcher.is_open() }
 
 /// Carbon delivered `⌘Tab` or `⌘⇧Tab`.
-pub fn MainThreadAgent.command_tab_lab_enabled(me: MainThreadAgent) -> bool { me.command_tab_lab_enabled() }
-
-pub fn MainThreadAgent.command_tab_open(me: MainThreadAgent) -> bool { me.command_tab_open() }
-
 pub fn MainThreadAgent.command_tab_pressed(
     mut me: MainThreadAgent,
     backward: bool
-) needs { spaceman.Log, std.sys.Clock } { me.command_tab_pressed(backward) }
+) needs { AppLoop } {
+    me.cancel_active_scrub()
+    if !(me.command_tab.armed is .Some(armed) && armed.keys) {
+        spaceman.Log.line("hotkey: ⌘Tab ignored: the switcher is off")
+        return
+    }
+    let command_held = spaceman.macos.held_modifiers().command
+    let snapshot = me.bridge.switcher()
+    let outcome = me.command_tab.switcher.press(
+        std.sys.Clock.now(),
+        backward,
+        command_held,
+        { => choices(snapshot) }
+    )
+    me.switcher_outcome(outcome)
+}
 
 /// The passive key tap heard ⌘ come up.
-pub fn MainThreadAgent.command_released(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.command_released() }
+pub fn MainThreadAgent.command_released(mut me: MainThreadAgent) needs { AppLoop } {
+    let outcome = me.command_tab.switcher.command_up()
+    me.switcher_outcome(outcome)
+}
 
 /// Pointer hovered a tile, float chip or workspace card in the Desk Switcher panel.
 pub fn MainThreadAgent.switcher_hover(
     mut me: MainThreadAgent,
     selection: UiSwitcherSelection
-) needs { spaceman.Log, std.sys.Clock } { me.switcher_hover(selection) }
+) needs { AppLoop } {
+    let outcome = me.command_tab.switcher.hover(selection.workspace, selection.target)
+    me.switcher_outcome(outcome)
+}
 
 /// Pointer clicked a tile, float chip or workspace card in the Desk Switcher panel.
 pub fn MainThreadAgent.switcher_commit(
     mut me: MainThreadAgent,
     selection: UiSwitcherSelection
-) needs { spaceman.Log, std.sys.Clock } { me.switcher_commit(selection) }
+) needs { AppLoop } {
+    let outcome = me.command_tab.switcher.click(selection.workspace, selection.target)
+    me.switcher_outcome(outcome)
+}
 
 /// Pointer dropped a window on a workspace or its float shelf in the open switcher.
 pub fn MainThreadAgent.switcher_drop(
     mut me: MainThreadAgent,
     drop: UiSwitcherDrop
-) needs { spaceman.Log, std.sys.Clock } { me.switcher_drop(drop) }
+) needs { AppLoop } {
+    let outcome = me.command_tab.switcher.place(drop.workspace, drop.target, drop.to, drop.float)
+    me.switcher_outcome(outcome)
+}
 
 /// What the scoped tap heard while the switcher showed.
 pub fn MainThreadAgent.switcher_tap(
     mut me: MainThreadAgent,
     event: spaceman.macos.SwitcherTapEvent
-) needs { spaceman.Log, std.sys.Clock } { me.switcher_tap(event) }
+) needs { AppLoop } {
+    let outcome = match event {
+        .Key(key) => me.command_tab.switcher.key(std.sys.Clock.now(), key)
+        .Disabled => {
+            spaceman.Log.line("command tab: macOS turned the switcher's key tap off; closing it")
+            me.command_tab.switcher.cancel()
+        }
+    }
+    me.switcher_outcome(outcome)
+}
 
 /// One tick: opens a held session, and ends one whose ⌘ release the key tap missed.
-pub fn MainThreadAgent.tick_command_tab(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.tick_command_tab() }
+pub fn MainThreadAgent.tick_command_tab(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.command_tab.switcher.is_active() {
+        let held = spaceman.macos.held_modifiers().command
+        let outcome = me.command_tab.switcher.tick(std.sys.Clock.now(), held)
+        me.switcher_outcome(outcome)
+    }
+}
 
 /// A newer worker snapshot while a session runs.
-pub fn MainThreadAgent.refresh_switcher(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.refresh_switcher() }
+pub fn MainThreadAgent.refresh_switcher(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.command_tab.switcher.is_active() {
+        let snapshot = me.bridge.switcher()
+        let outcome = me.command_tab.switcher.refresh(choices(snapshot))
+        me.switcher_outcome(outcome)
+    }
+}
 
-pub fn MainThreadAgent.cancel_switcher(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.cancel_switcher() }
+pub fn MainThreadAgent.cancel_switcher(mut me: MainThreadAgent) needs { AppLoop } {
+    let outcome = me.command_tab.switcher.cancel()
+    me.switcher_outcome(outcome)
+}
 
 pub fn MainThreadAgent.switcher_outcome(
     mut me: MainThreadAgent,
     move outcome: spaceman.switcher.Outcome
-) needs { spaceman.Log, std.sys.Clock } { me.switcher_outcome(move outcome) }
+) needs { AppLoop } {
+    let open = me.command_tab.switcher.is_open()
+    if me.command_tab.armed is .Some(armed) && armed.tap is .Some(tap) { tap.set_enabled(open) }
+    if outcome.changed {
+        me.publish_switcher_state()
+        me.sync_focus_cues()
+        me.sync_ghost_displays()
+    }
+    let .Some(command) = outcome.command else { return }
+    match command {
+        .Switch { workspace, target } => me.switcher_worker_action(
+            .SwitchTarget { workspace, target, from_control: false }
+        )
+        .Bring { workspace, target, to } => me.switcher_worker_action(.SwitcherBring { workspace, target, to })
+        .Place { workspace, target, to, float } => me.switcher_worker_action(
+            .SwitcherPlace(UiSwitcherDrop { workspace, target, to, float })
+        )
+        .Quit(_) | .Hide(_) if !me.automatic => {
+            // Paused, the switcher touches nothing, let alone quits or hides an app.
+            spaceman.Log.line("command tab: quit and hide wait for tiling to resume")
+        }
+        .Quit(bundle) => spaceman.macos.quit_application(bundle)
+        .Hide(bundle) => spaceman.macos.hide_application(bundle)
+    }
+}
 
 pub fn MainThreadAgent.switcher_worker_action(
     mut me: MainThreadAgent,
     move action: WorkerAction
-) needs { spaceman.Log, std.sys.Clock } { me.switcher_worker_action(move action) }
+) needs { AppLoop } { if me.automatic { me.queue_worker_input(.Action(move action)) } }
 
-pub fn MainThreadAgent.publish_switcher_state(me: MainThreadAgent) { me.publish_switcher_state() }
+priv fn selection_of(window: spaceman.switcher.Choice) -> UiSwitcherSelection {
+    UiSwitcherSelection { workspace: window.workspace, target: .Some(window.target) }
+}
+
+pub fn MainThreadAgent.publish_switcher_state(me: MainThreadAgent) needs { AppLoop } {
+    if !me.command_tab_open() {
+        me.bridge.publish_switcher_state(UiSwitcherState.default())
+        return
+    }
+    let switcher = me.command_tab.switcher
+    let windows = switcher.choices().windows
+    let selected = switcher.selected()
+    let state = UiSwitcherState {
+        open: true,
+        selected: selected.map({ move selected => UiSwitcherSelection { workspace: selected.0, target: selected.1 } }),
+        current_only: switcher.current_only(),
+        in_desks: switcher.zone() == .Desks,
+        apps: [UiSwitcherApp {
+            bundle: app.bundle.clone(),
+            windows: [selection_of(windows[at]) for at in app.windows]
+        } for app in switcher.apps()],
+        snapshot: drawn(me.bridge.switcher() ?? UiSwitcherSnapshot.default(), selected, windows)
+    }
+    me.bridge.publish_switcher_state(move state)
+}

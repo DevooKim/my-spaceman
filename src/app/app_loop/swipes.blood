@@ -23,19 +23,67 @@ pub fn desired_swipe_monitor_mode(
     exiting: bool,
     trackpad_swipe: bool,
     suppress_scroll: bool
-) -> SwipeMonitorMode { spaceman.app.desired_swipe_monitor_mode(automatic, exiting, trackpad_swipe, suppress_scroll) }
+) -> SwipeMonitorMode {
+    if !automatic || exiting {
+        .Off
+    } else if trackpad_swipe && suppress_scroll { .SuppressScroll } else { .ListenOnly }
+}
 
-pub fn MainThreadAgent.sync_swipe_monitor(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, std.sys.Clock } { me.sync_swipe_monitor() }
+pub fn MainThreadAgent.sync_swipe_monitor(mut me: MainThreadAgent) needs { AppLoop } {
+    let mode = desired_swipe_monitor_mode(
+        me.automatic,
+        me.exit_intent.is_some(),
+        me.trackpad_swipe,
+        me.trackpad_swipe_suppress_scroll
+    )
+    if mode == .Off {
+        me.cancel_active_scrub()
+        me.drop_swipes()
+        return
+    }
+    let want_suppress = mode == .SuppressScroll
+    let want_scrub = me.trackpad_swipe && me.swipe_scrub
+    if !want_scrub { me.cancel_active_scrub() }
+    if me.swipes is .Some(monitor) && monitor.suppresses_scroll() == want_suppress {
+        monitor.set_fingers(me.swipe_fingers)
+        monitor.set_threshold(me.swipe_threshold)
+        monitor.set_scrub_mode(want_scrub)
+        return
+    }
+    // Drop any previous tap before creating the replacement so WindowServer
+    // never holds two Spaceman trackpad taps at once.
+    me.cancel_active_scrub()
+    me.drop_swipes()
+    let installed = spaceman.macos.SwipeMonitor.install(
+        me.swipe_fingers,
+        me.swipe_threshold,
+        want_scrub,
+        want_suppress
+    )
+    match move installed {
+        .Ok(monitor) => spaceman.fill(mut me.swipes, move monitor)
+        .Err(error) => spaceman.Log.line("trackpad swipes unavailable: $error")
+    }
+}
+
+/// Removes the tap; what it has already heard stays queued.
+priv fn MainThreadAgent.drop_swipes(mut me: MainThreadAgent) needs { AppLoop } {
+    let .Some(monitor) = me.swipes.take() else { return }
+    for event in monitor.take_events() { me.queue_heard(swipe_action(event)) }
+    monitor.drop()
+}
 
 pub fn MainThreadAgent.set_swipe_threshold(
     mut me: MainThreadAgent,
     threshold: spaceman.swipe.SwipeThreshold
-) { me.set_swipe_threshold(threshold) }
+) needs { AppLoop } {
+    me.swipe_threshold = threshold
+    if me.swipes is .Some(swipes) { swipes.set_threshold(threshold) }
+}
 
-pub fn dispatch_swipe_event(
-    event: spaceman.macos.SwipeEvent,
-    sender: std.sync.Sink<spaceman.app.Action>,
-    wake: () -> ()
-) { spaceman.app.dispatch_swipe_event(event, sender, wake) }
+pub fn swipe_action(event: spaceman.macos.SwipeEvent) -> Action {
+    match event {
+        .Step(swipe, fingers, point) => .Worker(.Swipe(swipe, fingers, point))
+        .Scrub(scrub, point) => .SwipeScrub(scrub, point)
+    }
+}

@@ -1,0 +1,112 @@
+namespace spaceman.app
+
+test "scrub position maps interior linearly and rubber bands both ends" {
+    // Interior travel from index 1 across 4 workspaces [0, 1, 2, 3].
+    let (pos, sel) = scrub_position(1, 4, 0.35, 0)
+    assert (pos - 1.35).abs() < 1e-5
+    assert sel == 1
+    let (pos, sel) = scrub_position(1, 4, 1.60, 2)
+    assert (pos - 2.60).abs() < 1e-5
+    assert sel == 3
+    // Past right boundary: selected clamps to 3, visual position rubber-bands strictly
+    // inside (3.0, 3.0 + SCRUB_MAX_OVERSHOOT).
+    let (pos_small, sel_small) = scrub_position(3, 4, SCRUB_MAX_OVERSHOOT, 0)
+    assert sel_small == 3
+    let expected_half = 3.0 + SCRUB_MAX_OVERSHOOT / 2.0
+    assert (pos_small - expected_half).abs() < 1e-4
+    let (pos_huge, sel_huge) = scrub_position(3, 4, 50.0, 50)
+    assert sel_huge == 3
+    assert pos_huge > 3.25 && pos_huge < 3.0 + SCRUB_MAX_OVERSHOOT
+    // Past left boundary: selected clamps to 0, visual position rubber-bands strictly
+    // inside (-SCRUB_MAX_OVERSHOOT, 0.0).
+    let (pos_left, sel_left) = scrub_position(0, 4, -50.0, -50)
+    assert sel_left == 0
+    assert pos_left < -0.25 && pos_left > -SCRUB_MAX_OVERSHOOT
+}
+
+test "single workspace display stays clamped at zero" {
+    let (pos, sel) = scrub_position(0, 1, 1.0, 1)
+    assert sel == 0
+    assert pos > 0.0 && pos < SCRUB_MAX_OVERSHOOT
+}
+
+fn sample_display(id: str, visible: spaceman.WorkspaceId, count: u8) -> UiSwitcherDisplay {
+    let order = [spaceman.unwrap_ok(spaceman.WorkspaceId.new(n)) for n in 1..=count]
+    let workspaces = [empty_card(workspace) for workspace in order]
+    UiSwitcherDisplay { id: id.clone(), visible: .Some(visible), portrait: false, order, workspaces }
+}
+
+test "rapid chained and reverse flicks override stale switcher until fresh snapshot settles" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.WorkspaceId.TWO
+        let ws3 = spaceman.WorkspaceId.THREE
+        // Cached switcher snapshot stays stale at visible = 1 while worker runs SelectWorkspace(2).
+        let stale_main = sample_display("main", ws1, 4)
+        let stale_secondary = sample_display("secondary", ws1, 4)
+        let last_commit: Option<(str, spaceman.WorkspaceId)> = .None
+        let pending = InputQueue.default()
+        // Flick 1: 1 -> 2 commits SelectWorkspace(2) and records ("main", 2).
+        let flick1 = spaceman.unwrap(ActiveScrub.begin(stale_main, last_commit, now))
+        assert flick1.start_index == 0
+        assert flick1.start_workspace == ws1
+        assert flick1.row.visible == .Some(ws1)
+        let _ = flick1.update(0.8, 1, now)
+        let (hud1, committed1) = ActiveScrub.commit(move flick1, 1)
+        assert hud1 == UiHudScrub.Commit { display_id: "main", target: ws2 }
+        assert committed1 == .Some(("main", ws2))
+        spaceman.unwrap_ok(pending.push(.Action(.SelectWorkspace(ws2))))
+        last_commit = committed1
+        // An aborted pre-commit cycle publishing a stale switcher while SelectWorkspace(2) is
+        // still queued in pending_inputs must NOT clear last_commit.
+        settle_scrub_commit(mut last_commit, pending)
+        assert last_commit == .Some(("main", ws2))
+        // Pop SelectWorkspace(2) to simulate worker dispatch; switcher is still stale (ws1).
+        let _ = pending.pop()
+        // Unrelated secondary display is unaffected by main's pending commit.
+        let sec_scrub = spaceman.unwrap(ActiveScrub.begin(stale_secondary, last_commit, now))
+        assert sec_scrub.start_workspace == ws1
+        assert sec_scrub.row.visible == .Some(ws1)
+        // Chained forward flick (2 -> 3) before worker finishes starts cleanly from ws2!
+        let flick2 = spaceman.unwrap(ActiveScrub.begin(stale_main, last_commit, now))
+        assert flick2.start_index == 1
+        assert flick2.start_workspace == ws2
+        assert flick2.row.visible == .Some(ws2)
+        let .Active { row, position, selected } = flick2.update(0.25, 0, now) else { assert false }
+        assert row.visible == .Some(ws2)
+        assert (position - 1.25).abs() < 1e-5
+        assert selected == ws2
+        let (_, committed2) = ActiveScrub.commit(move flick2, 1)
+        assert committed2 == .Some(("main", ws3))
+        last_commit = committed2
+        // Rapid reverse flick (3 -> 2 -> 1): starts at ws3, commits ws2, then starts at ws2 and commits ws1!
+        let flick3 = spaceman.unwrap(ActiveScrub.begin(stale_main, last_commit, now))
+        assert flick3.start_workspace == ws3
+        let (_, committed3) = ActiveScrub.commit(move flick3, -1)
+        assert committed3 == .Some(("main", ws2))
+        last_commit = committed3
+        let flick4 = spaceman.unwrap(ActiveScrub.begin(stale_main, last_commit, now))
+        assert flick4.start_workspace == ws2
+        let (_, committed4) = ActiveScrub.commit(move flick4, -1)
+        assert committed4 == .Some(("main", ws1))
+        last_commit = committed4
+        // Fresh switcher snapshot arrives once worker finishes (queue empty): clears last_commit.
+        settle_scrub_commit(mut last_commit, pending)
+        assert last_commit == .None
+        // Workspace-changing actions cancel active scrubs and clear stale last_scrub_commit.
+        assert changes_workspace(.SwitchWorkspace(ws1))
+        assert changes_workspace(.SelectWorkspace(ws1))
+        assert changes_workspace(.StepWorkspace(.Next))
+        assert changes_workspace(.WorkspaceBackAndForth)
+        assert changes_workspace(.Swipe(.Left, .Three, (0, 0)))
+        assert changes_workspace(WorkerAction.SwitchTarget { workspace: ws1, target: .None, from_control: false })
+        assert changes_workspace(WorkerAction.SwitcherBring { workspace: ws1, target: .Window(1), to: ws2 })
+        assert changes_workspace(.MoveFocusedFollow(ws2))
+        assert changes_workspace(WorkerAction.MoveFocusedStep { step: .Next, follow: true })
+        assert changes_workspace(.MoveWorkspaceToDisplay(.Next))
+        assert !changes_workspace(.MoveFocused(ws2))
+        assert !changes_workspace(WorkerAction.MoveFocusedStep { step: .Next, follow: false })
+        assert !changes_workspace(.Retile)
+    }
+}

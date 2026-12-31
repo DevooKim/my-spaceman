@@ -12,16 +12,293 @@ namespace spaceman.app
 pub fn MainThreadAgent.start_automatic(
     mut me: MainThreadAgent,
     manual: bool
-) needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Process } { me.start_automatic(manual) }
+) needs { AppLoop } {
+    if me.worker.is_gone() {
+        me.awaiting_accessibility = false
+        let _ = me.setup.take_pending_manual_start()
+        me.ui_dirty = true
+        show_status("Paused · worker unavailable")
+        return
+    }
+    let trusted = spaceman.macos.accessibility_trusted()
+    me.accessibility = trusted
+    if !trusted {
+        me.setup.note_pending_manual_start(manual)
+        me.awaiting_accessibility = true
+        me.last_error = .Some(spaceman.permission_guide.required_error())
+        me.ui_dirty = true
+        show_status(spaceman.permission_guide.paused_status())
+        return
+    }
+    let manual = me.setup.consume_manual_start(manual)
+    me.awaiting_accessibility = false
+    let topology: Option<spaceman.macos.DisplayTopology> = if me.pause_on_builtin_display {
+        spaceman.macos.display_topology()
+    } else { .None }
+    if me.builtin_display.on_start(manual, me.pause_on_builtin_display, topology) == .AutoPause {
+        me.release_hotkeys()
+        me.setup.clear_arrangement()
+        if !is_retained_update_error(me.last_error) && !me.is_shortcuts_not_applied_error() { me.last_error = .None }
+        me.ui_dirty = true
+        spaceman.status_item.StatusItem.set_automatic(false)
+        show_status(me.paused_status())
+        spaceman.Log.line("auto-paused tiling: built-in display only")
+        me.bridge.publish_toast(UiHudToast.paused(TOAST_PAUSED.clone()))
+        return
+    }
+    if me.input.start() is .Err(error) {
+        me.last_error = .Some(error.clone())
+        me.ui_dirty = true
+        me.worker.request_restore(.Restore)
+        show_status(error)
+        return
+    }
+    me.automatic = true
+    me.listen_for_input()
+    me.sync_option_click_guard()
+    me.set_cancelled(false)
+    me.events.invalidate()
+    me.ui_dirty = true
+    spaceman.status_item.StatusItem.set_automatic(true)
+    let status = automatic_started_status(mut me.last_error, me.scope.automatic_status())
+    show_status(status)
+    me.queue_arrangement()
+}
 
-pub fn MainThreadAgent.drain_actions(
-    mut me: MainThreadAgent
-) needs { spaceman.Log, spaceman.input_supervisor.CommandTabSwitch, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.drain_actions() }
+pub fn MainThreadAgent.drain_actions(mut me: MainThreadAgent) needs { AppLoop } {
+    me.collect_heard()
+    loop {
+        let action: Action = match move me.actions.try_recv() {
+            .Ok(action) => action
+            .Err(_) => break
+        }
+        if me.exit_intent.is_some() { me.act_while_exiting(action) } else { me.act(move action) }
+    }
+    if me.exit_intent.is_none()
+        && me.pending_automatic_start
+        && !me.automatic
+        && !me.worker.is_restoring_or_pending() {
+        me.pending_automatic_start = false
+        me.start_automatic(false)
+    }
+}
+
+/// All an exit under way still hears.
+priv fn MainThreadAgent.act_while_exiting(mut me: MainThreadAgent, action: Action) needs { AppLoop } {
+    match action {
+        // A logout or shutdown during any in-flight exit supersedes it: keep AppKit's
+        // termination gate pending and switch to the bounded `Terminate` path instead
+        // of calling `cancel_pending()` and aborting the user's logout or reboot.
+        .Terminate => {
+            let upgraded = upgrade_exit_to_terminate(
+                std.sys.Clock.now(),
+                mut me.exit_intent,
+                mut me.pending_restart,
+                mut me.pending_quit,
+                mut me.resume_after_update
+            )
+            if upgraded { show_status("Terminating · restoring windows...") }
+        }
+        .Hotkey(id) => me.input.refuse_hotkey(id, "Spaceman is quitting")
+        _ => ()
+    }
+}
+
+priv fn MainThreadAgent.act(mut me: MainThreadAgent, move action: Action) needs { AppLoop } {
+    match move action {
+        .Ui(action) => me.act_on_ui(move action)
+        .Worker(action) => {
+            if !me.automatic { return }
+            let admitted = admits_action(action, me.swipe_fingers, { =>
+                (spaceman.macos.mouse_down(), me.mouse_was_down, me.gesture_tracker.is_active())
+            })
+            if admitted { me.queue_worker_input(.Action(move action)) }
+        }
+        .ResumeAutomatic => {
+            if me.worker.is_restoring_or_pending() { show_status("Restoring windows...") } else if !me.automatic {
+                me.start_by_hand()
+            }
+        }
+        .OpenTarget(target) => {
+            if target.diagnostic is .Some(note) { spaceman.Log.line("deep link: $note") }
+            me.request_host(.OpenTarget(move target))
+        }
+        .OpenSetup => me.request_host(.OpenSetup)
+        .ToggleHud => me.request_host(.SaveHud(!me.hud))
+        .Restart => me.begin_exit(.Restart)
+        .Terminate => me.begin_exit(.Terminate)
+        .Hotkey(id) => {
+            me.cancel_active_scrub()
+            me.hotkey_delivered(id)
+        }
+        .Key(event) => me.key_event(event)
+        .CommandTab { backward } => me.command_tab_pressed(backward)
+        .SwipeScrub(event, point) => me.handle_swipe_scrub(event, point)
+        .SwitcherTap(event) => me.switcher_tap(event)
+    }
+}
+
+priv fn MainThreadAgent.act_on_ui(mut me: MainThreadAgent, move action: UiAction) needs { AppLoop } {
+    match move action {
+        .ToggleAutomatic => me.toggle_automatic()
+        .FinishSetup => me.finish_setup()
+        .SkipSetup => me.skip_setup()
+        .PlanSetup => me.want_inventory()
+        .Arrange(arrangement) => me.arrange(move arrangement)
+        .UndoArrangement => me.undo_arrangement()
+        .OpenSettings => me.request_host(.OpenSettings)
+        .OpenAccessibility => {
+            if spaceman.permission_guide.PermissionGuide.prompt_accessibility_trust() {
+                spaceman.permission_guide.PermissionGuide.close()
+                me.accessibility_requested = false
+                me.ui_dirty = true
+            } else {
+                me.accessibility_requested = true
+                me.last_accessibility_poll = std.sys.Clock.now()
+                spaceman.permission_guide.PermissionGuide.show()
+            }
+        }
+        // For the settings below the change is on disk already, along with any hand edit; the
+        // probe's next reading applies the whole saved file.
+        .SetHud(enabled) => {
+            me.hud = enabled
+            spaceman.status_item.StatusItem.set_hud(enabled)
+            me.ui_dirty = true
+        }
+        .SetSwipeMode(mode) => {
+            me.trackpad_swipe = mode.is_some()
+            if mode is .Some(fingers) { me.swipe_fingers = fingers }
+            me.sync_swipe_monitor()
+            me.ui_dirty = true
+        }
+        .SetSwipeThreshold(threshold) => {
+            me.set_swipe_threshold(threshold)
+            me.ui_dirty = true
+        }
+        .SetPauseOnBuiltinDisplay(enabled) => {
+            me.set_pause_on_builtin_display(enabled)
+            me.ui_dirty = true
+        }
+        .SetFocusLab(feature, enabled) => {
+            match feature {
+                .FocusBorder => me.focus_border = enabled
+                .DimInactiveDisplays => me.dim_inactive_displays = enabled
+                _ => ()
+            }
+            if enabled { me.events.invalidate() }
+            me.sync_focus_cues()
+            me.ui_dirty = true
+        }
+        .CheckForUpdates => {
+            me.clear_update_failed_error()
+            me.updater.check_now()
+            me.ui_dirty = true
+        }
+        .InstallUpdate => {
+            if me.updater.ready() { me.begin_exit(.Update) } else { show_status("No update is ready to install") }
+        }
+        .ConfirmUpdateSwitch => {
+            me.clear_update_failed_error()
+            me.updater.confirm_switch()
+            me.ui_dirty = true
+        }
+        .DownloadUpdate => {
+            match me.updater.open_download() {
+                .Ok(()) => me.clear_update_failed_error()
+                .Err(error) => show_status("Could not open the update: $error")
+            }
+        }
+        .ToggleLaunchAtLogin => {
+            if !me.probe.toggle_login() { me.apply_launch_at_login(.Err("settings probe unavailable")) }
+        }
+        .SetLaunchAtLogin(enabled) => {
+            if !me.probe.set_login(enabled) { me.apply_launch_at_login(.Err("settings probe unavailable")) }
+        }
+        .Quit => me.begin_exit(.Quit)
+        .SwitcherHover(selection) => me.switcher_hover(selection)
+        .SwitcherCommit(selection) => me.switcher_commit(selection)
+        .SwitcherCancel => me.cancel_switcher()
+        .SwitcherDrop(drop) => me.switcher_drop(drop)
+        // [[Action.from_ui_action]] makes worker actions of these.
+        .SwitchWorkspace(_) | .Retile | .MarkWrong | .WindowOverlay(_) => ()
+    }
+}
+
+/// The user pauses tiling, or starts it.
+priv fn MainThreadAgent.toggle_automatic(mut me: MainThreadAgent) needs { AppLoop } {
+    if me.automatic {
+        me.awaiting_accessibility = false
+        me.builtin_display.on_manual_pause()
+        me.stop_automatic_and_restore(.Restore)
+        show_status(if me.worker.is_busy() { "Paused" } else { "Paused · worker unavailable" })
+    } else if me.worker.is_restoring_or_pending() {
+        show_status("Restoring windows...")
+    } else if me.startup_tiling.paused_after_skip {
+        me.resume_via_arrange_preview()
+    } else { me.start_by_hand() }
+}
+
+/// An explicit start also ends a first-run tour's hold.
+priv fn MainThreadAgent.start_by_hand(mut me: MainThreadAgent) needs { AppLoop } {
+    let _ = me.startup_tiling.setup_finished()
+    spaceman.config.clear_paused_after_skip()
+    me.start_automatic(true)
+}
+
+priv fn MainThreadAgent.finish_setup(mut me: MainThreadAgent) needs { AppLoop } {
+    let manual = me.startup_tiling.paused_after_skip
+    let _ = me.startup_tiling.setup_finished()
+    spaceman.config.clear_paused_after_skip()
+    me.ui_dirty = true
+    if me.automatic { return }
+    if me.worker.is_restoring_or_pending() {
+        // The normal gate starts tiling once restoration ends; leave any
+        // staged arrangement intact when finishing `Try it` mid-restore.
+        me.setup.note_pending_manual_start(manual)
+        me.awaiting_accessibility = true
+    } else { me.start_automatic(manual) }
+}
+
+/// Puts every window back; the exit goes ahead once the worker reports that done.
+priv fn MainThreadAgent.begin_exit(mut me: MainThreadAgent, intent: ExitIntent) needs { AppLoop } {
+    spaceman.permission_guide.PermissionGuide.close()
+    let was_automatic = me.automatic
+    me.resume_after_update = intent == .Update && was_automatic
+    let now = std.sys.Clock.now()
+    // Restart and update cancel at their deadline; quit and terminate exit.
+    let cancels = intent is .Restart | .Update
+    me.pending_restart = if cancels { .Some(PendingRestart.new(now, was_automatic)) } else { .None }
+    me.pending_quit = if cancels { .None } else { .Some(PendingQuit.new(now)) }
+    me.exit_intent = .Some(intent)
+    me.stop_automatic_and_restore(.Restore)
+    if !me.worker.is_busy() {
+        me.cancel_unavailable_exit()
+        return
+    }
+    show_status(match intent {
+        .Quit => "Restoring windows..."
+        .Restart => "Restarting · restoring windows..."
+        .Update => "Update ready · restoring windows..."
+        .Terminate => "Terminating · restoring windows..."
+    })
+}
 
 pub fn MainThreadAgent.apply_launch_at_login(
     mut me: MainThreadAgent,
     move result: Result<spaceman.login_item.Status, str>
-) { me.apply_launch_at_login(move result) }
+) needs { AppLoop } {
+    me.launch_at_login = UiLaunchAtLogin.from_result(result.clone())
+    me.ui_dirty = true
+    match result {
+        .Ok(status) => {
+            spaceman.status_item.StatusItem.set_launch_at_login(status)
+            if status == .RequiresApproval {
+                show_status("Launch at Login requires approval in System Settings")
+            }
+        }
+        .Err(error) => show_status("Could not change Launch at Login: $error")
+    }
+}
 
 /// Upgrades an in-flight exit (`Quit`, `Restart`, or `Update`) to
 /// `ExitIntent::Terminate` so a macOS logout or shutdown stays pending instead
@@ -39,4 +316,11 @@ pub fn upgrade_exit_to_terminate(
     mut pending_restart: Option<PendingRestart>,
     mut pending_quit: Option<PendingQuit>,
     mut resume_after_update: bool
-) -> bool { spaceman.app.upgrade_exit_to_terminate(now, mut exit_intent, mut pending_restart, mut pending_quit, mut resume_after_update) }
+) -> bool {
+    if !(exit_intent is .Some(.Quit | .Restart | .Update)) { return false }
+    exit_intent = .Some(.Terminate)
+    pending_restart = .None
+    resume_after_update = false
+    if pending_quit.is_none() { pending_quit = .Some(PendingQuit.new(now)) }
+    true
+}

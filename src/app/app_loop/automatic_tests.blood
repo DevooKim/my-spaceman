@@ -1,0 +1,105 @@
+namespace spaceman.app
+
+const IDLE_READY: RefreshSignals = RefreshSignals {
+    window_created: false,
+    event_dirty: false,
+    recheck_due: false,
+    activation_ready: true
+}
+
+test "fallback retile throttles sleep probes and retiles immediately on wake" {
+    provide { std.sys.Clock.Live } {
+        let probes: u64 = 0
+        let asleep = true
+        let fallback = IDLE_FALLBACK_REFRESH_INTERVAL
+        let start = std.sys.Clock.now()
+        let last_refresh = start
+        // First elapsed fallback while displays sleep: probes once and advances `last_refresh`.
+        let t1 = start + fallback
+        assert !refresh_due_awake(mut last_refresh, t1, fallback, IDLE_READY, { => probes += 1; asleep })
+        assert probes == 1
+        assert last_refresh == t1
+        // Subsequent ticks inside the next fallback interval do NOT re-probe `displays_asleep`.
+        for at in [t1 + TICK_INTERVAL, t1 + fallback - spaceman.millis(1)] {
+            assert !refresh_due_awake(mut last_refresh, at, fallback, IDLE_READY, { => probes += 1; asleep })
+        }
+        assert probes == 1
+        // Once the fallback interval elapses again, probe once more while still asleep.
+        let t2 = t1 + fallback
+        assert !refresh_due_awake(mut last_refresh, t2, fallback, IDLE_READY, { => probes += 1; asleep })
+        assert probes == 2
+        assert last_refresh == t2
+        // Wake invalidation (`NSWorkspaceScreensDidWakeNotification` -> `event_dirty`)
+        // retiles immediately without waiting for the next fallback or probing sleep.
+        let wake_tick = t2 + TICK_INTERVAL
+        assert refresh_due_awake(
+            mut last_refresh,
+            wake_tick,
+            fallback,
+            RefreshSignals { event_dirty: true, ..IDLE_READY },
+            { => probes += 1; asleep }
+        )
+        assert probes == 2
+        // Even without a wake notification, the next fallback tick detects wake and retiles
+        // without advancing `last_refresh` until the caller sends the retile.
+        asleep = false
+        let t3 = t2 + fallback
+        assert refresh_due_awake(mut last_refresh, t3, fallback, IDLE_READY, { => probes += 1; asleep })
+        assert probes == 3
+        assert last_refresh == t2
+    }
+}
+
+test "refresh due awake avoids sleep probe when fallback not decisive" {
+    provide { std.sys.Clock.Live } {
+        let fallback = IDLE_FALLBACK_REFRESH_INTERVAL
+        let start = std.sys.Clock.now()
+        let last_refresh = start
+        let due = start + fallback
+        assert !refresh_due_awake(mut last_refresh, start + TICK_INTERVAL, fallback, IDLE_READY, never_called)
+        assert !refresh_due_awake(
+            mut last_refresh,
+            due,
+            fallback,
+            RefreshSignals { activation_ready: false, ..IDLE_READY },
+            never_called
+        )
+        assert refresh_due_awake(
+            mut last_refresh,
+            start,
+            fallback,
+            RefreshSignals { window_created: true, activation_ready: false, ..IDLE_READY },
+            never_called
+        )
+        assert refresh_due_awake(
+            mut last_refresh,
+            due,
+            fallback,
+            RefreshSignals { event_dirty: true, ..IDLE_READY },
+            never_called
+        )
+        assert refresh_due_awake(
+            mut last_refresh,
+            due,
+            fallback,
+            RefreshSignals { recheck_due: true, ..IDLE_READY },
+            never_called
+        )
+    }
+}
+
+test "timer tolerance relaxes when idle or paused and tightens when interactive" {
+    assert select_timer_tolerance(true, true, false, false, false) == 0
+    assert select_timer_tolerance(true, false, true, false, false) == 0
+    // Restoration and exit work keep 0 ms tolerance even while paused.
+    assert select_timer_tolerance(false, true, false, false, false) == 0
+    // Paused never pins tolerance to 0 ms for stale automatic-only flags.
+    assert select_timer_tolerance(false, false, true, true, true) == IDLE_TIMER_TOLERANCE
+    assert select_timer_tolerance(true, false, false, true, false) == ACTIVE_TIMER_TOLERANCE
+    assert select_timer_tolerance(true, false, false, false, true) == ACTIVE_TIMER_TOLERANCE
+    assert select_timer_tolerance(true, false, false, false, false) == IDLE_TIMER_TOLERANCE
+    assert select_timer_tolerance(false, false, false, false, false) == IDLE_TIMER_TOLERANCE
+    assert IDLE_TIMER_TOLERANCE <= TICK_INTERVAL / 2
+}
+
+fn never_called() -> bool { spaceman.unreachable() }

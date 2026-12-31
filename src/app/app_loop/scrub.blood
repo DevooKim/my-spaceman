@@ -26,46 +26,124 @@ pub struct ActiveScrub {
 /// - `position`: continuous index in `[-SCRUB_MAX_OVERSHOOT, (len - 1) + SCRUB_MAX_OVERSHOOT]`
 ///   with C1-smooth asymptotic rubber-banding past both ends.
 /// - `selected_index`: clamped discrete workspace index in `0..len`.
-pub fn scrub_position(
-    start_index: u64,
-    len: u64,
-    progress: f32,
-    target_offset: i64
-) -> (f32, u64) { spaceman.app.scrub_position(start_index, len, progress, target_offset) }
+pub fn scrub_position(start_index: u64, len: u64, progress: f32, target_offset: i64) -> (f32, u64) {
+    let max_idx = len.saturating_sub(1)
+    let max_f = max_idx.to_f32()
+    let raw = start_index.to_f32() + progress
+    let position = if raw < 0.0 {
+        let over = -raw
+        -(SCRUB_MAX_OVERSHOOT * over / (over + SCRUB_MAX_OVERSHOOT))
+    } else if raw > max_f {
+        let over = raw - max_f
+        max_f + (SCRUB_MAX_OVERSHOOT * over / (over + SCRUB_MAX_OVERSHOOT))
+    } else { raw }
+    let selected_index = std.num.clamp(start_index.to_i64() + target_offset, 0, max_idx.to_i64()).to_u64()
+    (position, selected_index)
+}
 
 pub fn ActiveScrub.begin(
     display: UiSwitcherDisplay,
-    last_commit: Option<view (str, spaceman.WorkspaceId)>,
+    last_commit: Option<(str, spaceman.WorkspaceId)>,
     now: u64
-) -> Option<ActiveScrub> { spaceman.app.ActiveScrub.begin(display, last_commit, now) }
+) -> Option<ActiveScrub> {
+    if display.workspaces.is_empty() { return .None }
+    // The workspace this display's last commit goes to, while the worker is still switching to it.
+    let pending_visible: Option<spaceman.WorkspaceId> = if last_commit is .Some((id, workspace))
+        && id == display.id
+        && display.workspaces.any({ entry => entry.workspace == workspace }) { .Some(workspace) } else { .None }
+    let visible = spaceman.or(pending_visible, display.visible)
+    let start_index = display.workspaces.find_index({ entry => Option.Some(entry.workspace) == visible }) ?? 0
+    let start_workspace = display.workspaces[start_index].workspace
+    let row = display.to_hud_display()
+    if pending_visible.is_some() { row.visible = pending_visible }
+    .Some(ActiveScrub { display_id: display.id.clone(), row, start_index, start_workspace, last_event_at: now })
+}
 
-pub fn ActiveScrub.update(
-    mut me: ActiveScrub,
-    progress: f32,
-    target_offset: i64,
-    now: u64
-) -> UiHudScrub { me.update(progress, target_offset, now) }
+pub fn ActiveScrub.update(mut me: ActiveScrub, progress: f32, target_offset: i64, now: u64) -> UiHudScrub {
+    me.last_event_at = now
+    let (position, selected_index) = scrub_position(me.start_index, me.row.workspaces.len(), progress, target_offset)
+    let selected = me.row.workspaces[selected_index].workspace
+    UiHudScrub.Active { row: me.row.clone(), position, selected }
+}
 
-pub fn ActiveScrub.commit(
-    move me: ActiveScrub,
-    steps: i64
-) -> (UiHudScrub, Option<(str, spaceman.WorkspaceId)>) { me.commit(steps) }
+pub fn ActiveScrub.commit(move me: ActiveScrub, steps: i64) -> (UiHudScrub, Option<(str, spaceman.WorkspaceId)>) {
+    let max_idx = me.row.workspaces.len().saturating_sub(1)
+    let target_index = std.num.clamp(me.start_index.to_i64() + steps, 0, max_idx.to_i64()).to_u64()
+    let target = me.row.workspaces[target_index].workspace
+    let ActiveScrub { display_id, start_workspace, .. } = me
+    if target == start_workspace { return (UiHudScrub.Cancel { display_id }, .None) }
+    (UiHudScrub.Commit { display_id: display_id.clone(), target }, .Some((display_id, target)))
+}
 
-pub fn changes_workspace(action: WorkerAction) -> bool { spaceman.app.changes_workspace(action) }
+pub fn changes_workspace(action: WorkerAction) -> bool {
+    action is .SwitchWorkspace(_)
+        | .SelectWorkspace(_)
+        | .StepWorkspace(_)
+        | .WorkspaceBackAndForth
+        | .Swipe(_, _, _)
+        | .SwitchTarget { .. }
+        | .SwitcherBring { .. }
+        | .MoveFocusedFollow(_)
+        | .MoveFocusedStep { follow: true, .. }
+        | .MoveWorkspaceToDisplay(_)
+}
 
-pub fn settle_scrub_commit(
-    mut last_commit: Option<(str, spaceman.WorkspaceId)>,
-    pending_inputs: InputQueue
-) { spaceman.app.settle_scrub_commit(mut last_commit, pending_inputs) }
+pub fn settle_scrub_commit(mut last_commit: Option<(str, spaceman.WorkspaceId)>, pending_inputs: InputQueue) {
+    if last_commit is .Some((_, target)) && !pending_inputs.has_select_workspace(target) { last_commit = .None }
+}
 
 pub fn MainThreadAgent.handle_swipe_scrub(
     mut me: MainThreadAgent,
     event: spaceman.swipe.ScrubEvent,
     point: (i32, i32)
-) needs { spaceman.Log, std.sys.Clock } { me.handle_swipe_scrub(event, point) }
+) needs { AppLoop } {
+    if !me.automatic || !me.trackpad_swipe || !me.swipe_scrub || me.command_tab_open() {
+        me.cancel_active_scrub()
+        return
+    }
+    match event {
+        .Update { progress, target_offset } => {
+            if me.active_scrub.is_none() {
+                if should_ignore_swipe(
+                    spaceman.macos.mouse_down(),
+                    me.mouse_was_down,
+                    me.gesture_tracker.is_active()
+                ) { return }
+                let .Ok(outputs) = spaceman.macos.outputs() else { return }
+                let display_id = outputs.display_for_point(point).id.clone()
+                let .Some(switcher) = me.bridge.switcher() else { return }
+                let .Some(at) = switcher.displays.find_index({ display => display.id == display_id }) else { return }
+                me.active_scrub = ActiveScrub.begin(switcher.displays[at], me.last_scrub_commit, std.sys.Clock.now())
+            }
+            let .Some(scrub) = me.active_scrub.take() else { return }
+            me.bridge.publish_hud_scrub(scrub.update(progress, target_offset, std.sys.Clock.now()))
+            me.active_scrub = .Some(scrub)
+        }
+        .Commit { steps } => {
+            let .Some(scrub) = me.active_scrub.take() else { return }
+            let (hud, committed) = ActiveScrub.commit(move scrub, steps)
+            me.bridge.publish_hud_scrub(move hud)
+            if committed is .Some((_, target)) && me.admit_worker_input(.Action(.SelectWorkspace(target))).is_ok() {
+                me.last_scrub_commit = move committed
+            }
+        }
+        .Cancel => me.cancel_active_scrub()
+    }
+}
 
-pub fn MainThreadAgent.clear_settled_scrub_commit(mut me: MainThreadAgent) { me.clear_settled_scrub_commit() }
+pub fn MainThreadAgent.clear_settled_scrub_commit(mut me: MainThreadAgent) {
+    settle_scrub_commit(mut me.last_scrub_commit, me.pending_inputs)
+}
 
-pub fn MainThreadAgent.cancel_active_scrub(mut me: MainThreadAgent) { me.cancel_active_scrub() }
+pub fn MainThreadAgent.cancel_active_scrub(mut me: MainThreadAgent) needs { AppLoop } {
+    me.last_scrub_commit = .None
+    if me.active_scrub.take() is .Some(scrub) {
+        me.bridge.publish_hud_scrub(UiHudScrub.Cancel { display_id: scrub.display_id })
+    }
+}
 
-pub fn MainThreadAgent.tick_scrub(mut me: MainThreadAgent) needs { std.sys.Clock } { me.tick_scrub() }
+pub fn MainThreadAgent.tick_scrub(mut me: MainThreadAgent) needs { AppLoop } {
+    let .Some(scrub) = me.active_scrub else { return }
+    let idle = std.sys.Clock.now().saturating_sub(scrub.last_event_at)
+    if idle >= SCRUB_IDLE_TIMEOUT { me.cancel_active_scrub() }
+}

@@ -1,0 +1,364 @@
+namespace spaceman.app
+
+/// An agent with nothing native attached, and the other ends of its channels.
+linear struct AgentRig {
+    agent: MainThreadAgent
+    actions: std.sync.Sink<Action>
+    results: std.sync.Sink<WorkerResult>
+    commands: std.sync.Channel<WorkerCommand>
+}
+
+fn AgentRig.new() -> AgentRig needs { std.sys.Clock } {
+    let actions: std.sync.Channel<Action> = std.sync.Channel.unbounded()
+    let commands: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+    let results: std.sync.Channel<WorkerResult> = std.sync.Channel.unbounded()
+    let sender = actions.sink()
+    let results_sender = results.sink()
+    let now = std.sys.Clock.now()
+    AgentRig {
+        actions: actions.sink(),
+        results: move results_sender,
+        agent: MainThreadAgent {
+            actions: move actions,
+            worker: WorkerDispatch.new(commands.sink()),
+            results: move results,
+            cancelled: std.sync.Shared.new_atomic(false),
+            scope: .Both,
+            events: spaceman.macos.WindowEventMonitor.inert(),
+            controls: std.sync.Channel.unbounded(),
+            control_server: .None,
+            bridge: UiBridge.new(sender.share()),
+            actions_sender: move sender,
+            host_requests: [],
+            input: spaceman.input_supervisor.InputSupervisor.new([], spaceman.shortcuts.Shortcuts.initial(), false),
+            keys: .None,
+            accessibility: true,
+            automatic: false,
+            hud: false,
+            trackpad_swipe: false,
+            swipe_fingers: spaceman.swipe.Fingers.default(),
+            swipe_threshold: spaceman.swipe.SwipeThreshold.default(),
+            trackpad_swipe_suppress_scroll: false,
+            focus_follows_mouse: false,
+            hover: HoverTracker.default(),
+            window_overlay: WindowOverlay.default(),
+            last_drag_outline: .None,
+            latest_ghost_displays: [],
+            last_ghost_displays: [],
+            focus_border: false,
+            dim_inactive_displays: false,
+            latest_focus_cues: UiFocusCues.default(),
+            published_focus_cues: UiFocusCues.default(),
+            worker_gesture_in_flight: false,
+            switch_in_flight: .None,
+            command_tab: CommandTab.new(false),
+            swipe_scrub: false,
+            active_scrub: .None,
+            last_scrub_commit: .None,
+            pause_on_builtin_display: false,
+            builtin_display: BuiltinDisplayPolicy.default(),
+            last_display_topology_check: now,
+            display_topology_dirty: false,
+            awaiting_accessibility: false,
+            startup_tiling: TilingStartup.new(false, false),
+            accessibility_requested: false,
+            last_accessibility_poll: now,
+            return_from_settings: spaceman.permission_guide.ReturnFromSettings.default(),
+            exit_intent: .None,
+            pending_restart: .None,
+            pending_quit: .None,
+            next_restore_retry: .None,
+            active_workspaces: [],
+            last_error: .None,
+            debug_requests: DebugRequests.new(),
+            last_mc_probe: .None,
+            last_expose_active: false,
+            pending_inputs: InputQueue.default(),
+            retile_before_input: false,
+            space_hold_until: .None,
+            gesture_tracker: GestureTracker.default(),
+            last_refresh: now,
+            observation_recheck: .None,
+            opening_until: .None,
+            cancelled_retry_until: .None,
+            last_activity: now,
+            last_frontmost_check: now,
+            last_ui_refresh: now,
+            config_stamp: .None,
+            launch_at_login: UiLaunchAtLogin.from_result(.Err("")),
+            probe: Prober.inert(),
+            ui_dirty: false,
+            mouse_was_down: false,
+            frontmost_application: .None,
+            activation_refresh_at: .None,
+            swipes: .None,
+            option_click_guard: .None,
+            updater: spaceman.updater.Updater.with_phase(.Disabled(.SourceBuild)),
+            update_revision: 0,
+            resume_after_update: false,
+            pending_automatic_start: false,
+            setup: SetupRequests.default()
+        }
+        commands: move commands
+    }
+}
+
+fn AgentRig.close(move me: AgentRig) needs { AppLoop } {
+    let AgentRig { agent, actions, results, commands } = me
+    agent.close()
+    std.sync.Sink.release(move actions)
+    std.sync.Sink.release(move results)
+    std.sync.Channel.release(move commands)
+}
+
+fn AgentRig.act(me: AgentRig, move action: Action) { assert me.actions.try_send(move action).is_ok() }
+
+fn AgentRig.report(me: AgentRig, move result: WorkerResult) { assert me.results.try_send(move result).is_ok() }
+
+fn AgentRig.report_cycle(me: AgentRig, move result: Result<CycleStatus, WorkerError>) {
+    me.report(.Status { result, switcher: .None, focus_cues: UiFocusCues.default() })
+}
+
+/// The ghost displays published since the last look.
+fn AgentRig.ghosts(me: AgentRig) -> Option<Vec<UiGhostDisplay>> { me.agent.bridge.take_news().ghost_displays }
+
+/// `⌘Tab` as it is on this Mac, whatever is asked.
+layer spaceman.input_supervisor.CommandTabSwitch.Untouched: spaceman.input_supervisor.CommandTabSwitch {
+    fn set_enabled(enabled: bool) -> Result<(), str> { .Ok(()) }
+    fn is_enabled() -> Option<bool> { .Some(true) }
+}
+
+fn empty_status() -> CycleStatus {
+    CycleStatus {
+        missing_frontmost_window: .None,
+        close_recheck: .None,
+        space_hold_until: .None,
+        active: [spaceman.WorkspaceId.TWO],
+        layouts: [],
+        menu: [],
+        failed: 0,
+        hud: .None,
+        window_overlay: .None,
+        drag_outline: .None,
+        ghost_displays: []
+    }
+}
+
+test "terminate and restored in same tick upgrades update before relaunch" {
+    let cell = std.sync.Shared.new_mutex(spaceman.input_supervisor.FakePort {})
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        spaceman.macos.Native,
+        spaceman.status_item.StatusItem.Null,
+        spaceman.termination.Termination.Null,
+        spaceman.permission_guide.PermissionGuide.Null,
+        spaceman.input_supervisor.InputPort.Fake(cell),
+        spaceman.input_supervisor.CommandTabSwitch.Untouched,
+        MainWake.Null,
+        spaceman.Log.Null
+    } {
+        for use_fast_path in [false, true] {
+            let rig = AgentRig.new()
+            defer AgentRig.close(move rig)
+            rig.agent.exit_intent = .Some(.Update)
+            rig.agent.pending_restart = .Some(PendingRestart.new(std.sys.Clock.now() - RESTART_RESTORE_DEADLINE, true))
+            rig.agent.resume_after_update = true
+            rig.agent.worker.request_restore(.Restore)
+            rig.act(.Terminate)
+            rig.report(.Restored { failed: 0 })
+            let outcome = if use_fast_path { rig.agent.drain_fast_actions() } else { rig.agent.tick() }
+            assert outcome == .TerminateAppKit
+            assert rig.agent.exit_intent == .Some(.Terminate)
+            assert rig.agent.pending_restart == .None
+            assert !rig.agent.resume_after_update
+            assert rig.agent.last_error == .None
+        }
+    }
+}
+
+test "terminate during quit replies to appkit even when deadline elapsed" {
+    let cell = std.sync.Shared.new_mutex(spaceman.input_supervisor.FakePort {})
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        spaceman.macos.Native,
+        spaceman.status_item.StatusItem.Null,
+        spaceman.termination.Termination.Null,
+        spaceman.permission_guide.PermissionGuide.Null,
+        spaceman.input_supervisor.InputPort.Fake(cell),
+        spaceman.input_supervisor.CommandTabSwitch.Untouched,
+        MainWake.Null,
+        spaceman.Log.Null
+    } {
+        let rig = AgentRig.new()
+        defer AgentRig.close(move rig)
+        rig.agent.exit_intent = .Some(.Quit)
+        rig.agent.pending_quit = .Some(PendingQuit.new(std.sys.Clock.now() - QUIT_RESTORE_DEADLINE))
+        rig.agent.worker.request_restore(.Restore)
+        rig.agent.worker.defer_restore_retry()
+        rig.act(.Terminate)
+        assert rig.agent.tick() == .TerminateAppKit
+        assert rig.agent.exit_intent == .Some(.Terminate)
+    }
+}
+
+test "finish update without exit and clear update failed keep reopen notice" {
+    let cell = std.sync.Shared.new_mutex(spaceman.input_supervisor.FakePort {})
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        spaceman.macos.Native,
+        spaceman.status_item.StatusItem.Null,
+        spaceman.termination.Termination.Null,
+        spaceman.permission_guide.PermissionGuide.Null,
+        spaceman.input_supervisor.InputPort.Fake(cell),
+        spaceman.input_supervisor.CommandTabSwitch.Untouched,
+        MainWake.Null,
+        spaceman.Log.Null
+    } {
+        let rig = AgentRig.new()
+        defer AgentRig.close(move rig)
+        rig.agent.exit_intent = .Some(.Update)
+        rig.agent.pending_restart = .Some(PendingRestart.new(std.sys.Clock.now(), true))
+        rig.agent.resume_after_update = true
+        rig.agent.worker.request_restore(.Restore)
+        let reopen = "${UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        rig.agent.finish_update_without_exit(reopen.clone(), false)
+        assert rig.agent.exit_intent == .None
+        assert rig.agent.pending_restart == .None
+        assert !rig.agent.resume_after_update
+        assert !rig.agent.pending_automatic_start
+        assert rig.agent.ui_dirty
+        assert rig.agent.last_error == .Some(reopen.clone())
+        // Revision updates outside `Failed` must never clear the manual-reopen notice.
+        rig.agent.clear_update_failed_error()
+        assert rig.agent.last_error == .Some(reopen.clone())
+        // By contrast, `update_failed` resumes automatic tiling and clears cleanly.
+        rig.agent.exit_intent = .Some(.Update)
+        rig.agent.resume_after_update = true
+        rig.agent.worker.request_restore(.Restore)
+        rig.agent.update_failed("swap refused")
+        assert rig.agent.pending_automatic_start
+        assert rig.agent.last_error == .Some("Update failed: swap refused")
+        rig.agent.clear_update_failed_error()
+        assert rig.agent.last_error == .None
+    }
+}
+
+test "ghost displays deduplicate steady state schedule expiry and clear on pause or untrusted" {
+    let cell = std.sync.Shared.new_mutex(spaceman.input_supervisor.FakePort {})
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        spaceman.macos.Native,
+        spaceman.status_item.StatusItem.Null,
+        spaceman.termination.Termination.Null,
+        spaceman.permission_guide.PermissionGuide.Null,
+        spaceman.input_supervisor.InputPort.Fake(cell),
+        spaceman.input_supervisor.CommandTabSwitch.Untouched,
+        MainWake.Null,
+        spaceman.Log.Null
+    } {
+        let rig = AgentRig.new()
+        defer AgentRig.close(move rig)
+        rig.agent.automatic = true
+        rig.agent.accessibility = true
+        let _ = rig.agent.bridge.take_news()
+        // Steady-state empty cycles emit zero ghost_displays bridge updates.
+        rig.report_cycle(.Ok(empty_status()))
+        assert rig.agent.drain_results().is_none()
+        assert rig.ghosts() == .None
+        // Active launch publishes once, deduplicates identical repeat, and arms observation_recheck.
+        let expiry = std.sys.Clock.now() + spaceman.seconds(15)
+        let sample: Vec<UiGhostDisplay> = [
+            UiGhostDisplay {
+                display_id: "main-id",
+                screen: spaceman.Rect { x: 0, y: 0, width: 1280, height: 800 },
+                workspace: .Some(spaceman.WorkspaceId.TWO),
+                slots: [
+                    UiGhostSlot {
+                        key: 1,
+                        bundle_id: "com.tinyspeck.slackmacgap",
+                        frame: spaceman.Rect { x: 12, y: 40, width: 1256, height: 748 },
+                        single: true
+                    }
+                ]
+            }
+        ]
+        let launching = empty_status()
+        launching.close_recheck = .Some(expiry)
+        launching.ghost_displays = sample.clone()
+        rig.report_cycle(.Ok(launching))
+        assert rig.agent.drain_results().is_none()
+        assert rig.ghosts() == .Some(sample.clone())
+        assert rig.agent.observation_recheck == .Some(expiry)
+        // Repeat identical status emits None (deduplicated).
+        let repeat = empty_status()
+        repeat.close_recheck = .Some(expiry)
+        repeat.ghost_displays = sample.clone()
+        rig.report_cycle(.Ok(repeat))
+        assert rig.agent.drain_results().is_none()
+        assert rig.ghosts() == .None
+        // Cancelled cycles retry immediately without flickering Ghost Slots away.
+        rig.report_cycle(.Err(.Cancelled))
+        assert rig.agent.drain_results().is_none()
+        assert rig.ghosts() == .None
+        // Untrusted Accessibility suppresses immediately, and re-granting restores while active.
+        rig.agent.accessibility = false
+        rig.agent.sync_ghost_displays()
+        assert rig.ghosts() == .Some([])
+        rig.agent.accessibility = true
+        rig.agent.sync_ghost_displays()
+        assert rig.ghosts() == .Some(sample.clone())
+        // A non-cancelled worker error clears Ghost Slots so expiry failures never leave overlays stuck.
+        rig.report_cycle(.Err(.Message("transient ax failure")))
+        assert rig.agent.drain_results().is_none()
+        assert rig.ghosts() == .Some([])
+        // Restore active state, then verify pause / stop automatic clears immediately.
+        rig.agent.set_ghost_displays(sample)
+        let _ = rig.agent.bridge.take_news()
+        rig.agent.stop_automatic_and_restore(.Restore)
+        assert rig.ghosts() == .Some([])
+    }
+}
+
+test "host requests queue in order and a failed one undoes the agent's side" {
+    let cell = std.sync.Shared.new_mutex(spaceman.input_supervisor.FakePort {})
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        spaceman.macos.Native,
+        spaceman.status_item.StatusItem.Null,
+        spaceman.termination.Termination.Null,
+        spaceman.permission_guide.PermissionGuide.Null,
+        spaceman.input_supervisor.InputPort.Fake(cell),
+        spaceman.input_supervisor.CommandTabSwitch.Untouched,
+        MainWake.Null,
+        spaceman.Log.Null
+    } {
+        let rig = AgentRig.new()
+        defer AgentRig.close(move rig)
+        rig.act(.Ui(.OpenSettings))
+        rig.act(.OpenSetup)
+        rig.act(.ToggleHud)
+        rig.agent.drain_actions()
+        assert rig.agent.take_host_requests() == [.OpenSettings, .OpenSetup, .SaveHud(true)]
+        assert rig.agent.take_host_requests().is_empty()
+        // The switch flips once the host has saved it, not before.
+        assert !rig.agent.hud
+        rig.agent.hud_saved(true)
+        assert rig.agent.hud
+        // The Arrange preview holds tiling only while it is open.
+        rig.agent.resume_via_arrange_preview()
+        assert rig.agent.startup_tiling.held()
+        rig.agent.host_request_failed(.OpenArrange, "no window")
+        assert !rig.agent.startup_tiling.held()
+        assert rig.agent.startup_tiling.paused_after_skip
+    }
+}
