@@ -1,4 +1,5 @@
-/// HTTPS to the release service through the system's `curl` and trusted roots, with no redirects:
+/// HTTPS to the release service through the system's `curl` on Security.framework, which validates
+/// the chain with macOS's own roots, distrust list and revocation, and with no redirects:
 /// the polled manifest, revalidated with `If-None-Match`, and resumable downloads into a
 /// `.partial` file that a later attempt continues with `Range`. Requests carry nothing about the
 /// install beyond `User-Agent: spaceman/<channel>/<version>`. A download is checked against the
@@ -53,12 +54,45 @@ priv linear struct Response {
     curl: std.sys.IoChild
 }
 
+/// `/usr/bin/env`'s arguments for `curl` on Security.framework. Left alone it trusts `/etc/ssl/cert.pem`, which checks no
+/// revocation and still carries roots macOS distrusts, and it lets the environment name another
+/// bundle.
+priv fn curl_arguments() -> Vec<str> {
+    [
+        "-u",
+        "CURL_CA_BUNDLE",
+        "-u",
+        "SSL_CERT_FILE",
+        "-u",
+        "SSL_CERT_DIR",
+        "CURL_SSL_BACKEND=secure-transport",
+        "/usr/bin/curl",
+        "-q"
+    ]
+}
+
+/// Whether the first line of `curl --version` names Security.framework's TLS as the one in use;
+/// `curl` puts the ones it only could use in parentheses.
+pub fn verifies_with_macos(version: str) -> bool { spaceman.words(version).any({ word => word.starts_with("SecureTransport") }) }
+
+/// Refuses to ask anything of a `curl` that ignores the backend asked for and would validate
+/// certificates some other way.
+priv fn require_macos_trust() -> Result<(), str> needs { std.sys.Process } {
+    let arguments = curl_arguments()
+    arguments.push("--version")
+    match run_tool("/usr/bin/env", arguments) {
+        .Ok(output) if verifies_with_macos(output.stdout) => .Ok(())
+        _ => .Err("couldn't reach the update service: curl can't check certificates with macOS")
+    }
+}
+
 /// Sends `request` and reads the head of its response. A redirect could leave the release
 /// service's files; none is followed.
 priv fn send(request: Request, timeout: u64) -> Result<Response, str> needs { std.sys.Process } {
-    let command = std.sys.command("/usr/bin/curl")
-    command.args = [
-        "-q",
+    require_macos_trust()?
+    let command = std.sys.command("/usr/bin/env")
+    command.args = curl_arguments()
+    command.args.append_move([
         "--silent",
         "--show-error",
         "--globoff",
@@ -70,7 +104,7 @@ priv fn send(request: Request, timeout: u64) -> Result<Response, str> needs { st
         "${timeout / 1_000_000_000}",
         "--include",
         "--suppress-connect-headers"
-    ]
+    ])
     for header in request.headers {
         command.args.push("--header")
         command.args.push("${header.0}: ${header.1}")
