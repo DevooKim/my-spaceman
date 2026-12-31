@@ -1,0 +1,262 @@
+namespace spaceman.updater
+
+/// An empty folder for one test, with every link in its path resolved.
+fn test_folder(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = std.path.join(std.sys.temp_dir(), "spaceman-updater-$name-${std.sys.Process.pid()}")
+    let _ = spaceman.files.remove_tree(path)
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(path))
+    spaceman.unwrap_ok(spaceman.files.resolve(path))
+}
+
+/// Writes `text` to `path`, creating its folder.
+fn put(path: str, text: str) needs { std.sys.Fs } {
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(spaceman.unwrap(parent(path))))
+    spaceman.unwrap_ok(spaceman.files.write(path, text))
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { spaceman.unwrap_ok(spaceman.files.read_text(path)) }
+
+/// A minimal ad-hoc signed `Spaceman.app` with `identifier`.
+fn signed_bundle(root: str, identifier: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let bundle = std.path.join(root, BUNDLE_APP)
+    put(
+        std.path.join(bundle, "Contents/Info.plist"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$identifier</string><key>CFBundleExecutable</key><string>spaceman-agent</string></dict></plist>"
+    )
+    let executable = std.path.join(bundle, EXECUTABLE)
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(spaceman.unwrap(parent(executable))))
+    let _ = spaceman.unwrap_ok(spaceman.files.copy("/usr/bin/true", executable))
+    assert succeeds("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", identifier.clone(), bundle.clone()])
+    bundle
+}
+
+fn succeeds(program: str, arguments: Vec<str>) -> bool needs { std.sys.Process } {
+    run_tool(program, arguments) is .Ok(output) && output.status is .Code(0)
+}
+
+test "the developer id requirement compiles and names the team" {
+    assert REQUIREMENT.contains("leaf[subject.OU] = \"$TEAM_ID\"")
+    assert REQUIREMENT.contains("identifier \"$BUNDLE_ID\"")
+    assert REQUIREMENT.ends_with("and notarized")
+    provide { std.sys.Host } {
+        assert text_of("app/update-requirement.txt").trim() == REQUIREMENT
+        assert succeeds("/usr/bin/csreq", ["-r=$REQUIREMENT", "-t"])
+    }
+}
+
+test "only anomalys signature team and identity pass" {
+    provide { std.sys.Host } {
+        let root = test_folder("verify")
+        let app = signed_bundle(root, BUNDLE_ID)
+        let identifier = "identifier \"anomaly.spaceman\""
+        // An ad-hoc signature satisfies a plain identifier requirement…
+        assert verify_bundle(app, identifier, .None) == .Ok(())
+        // …but has no team, and never satisfies Anomaly's Developer ID requirement.
+        assert verify_bundle(app, identifier, .Some(TEAM_ID)).is_err()
+        assert spaceman.unwrap_err(verify_bundle(app, REQUIREMENT, .None)).contains("code signature")
+        let other = signed_bundle(std.path.join(root, "other"), "com.kitlangton.spaceman")
+        let error = verify_bundle(other, "identifier \"com.kitlangton.spaceman\"", .None)
+        assert error == .Err("the update is not anomaly.spaceman")
+        // A modified bundle no longer satisfies its signature.
+        put(std.path.join(app, EXECUTABLE), "tampered")
+        assert verify_bundle(app, identifier, .None).is_err()
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+/// Runs nothing: records the tool and its first argument, and answers with `code`.
+fn record(mut calls: Vec<str>, program: str, arguments: Vec<str>, code: u8) -> std.sys.Output {
+    calls.push("$program ${arguments[0]}")
+    std.sys.Output { status: .Code(code), stdout: BUNDLE_ID, stderr: "TeamIdentifier=$TEAM_ID" }
+}
+
+test "the signature is verified before the plist is read" {
+    let bundle = "/nonexistent/Spaceman.app"
+    let calls: Vec<str> = []
+    let checked = verify_bundle_with(bundle, REQUIREMENT, .Some(TEAM_ID)) { program, arguments =>
+        .Ok(record(mut calls, program, arguments, 0))
+    }
+    assert checked == .Ok(())
+    assert calls == ["/usr/bin/codesign --verify", "/usr/libexec/PlistBuddy -c", "/usr/bin/codesign --display"]
+    // A bad signature stops before anything reads the bundle's own plist.
+    calls.clear()
+    let checked = verify_bundle_with(bundle, REQUIREMENT, .Some(TEAM_ID)) { program, arguments =>
+        .Ok(record(mut calls, program, arguments, if program == "/usr/bin/codesign" { 1 } else { 0 }))
+    }
+    assert spaceman.unwrap_err(checked).contains("code signature")
+    assert calls == ["/usr/bin/codesign --verify"]
+}
+
+test "a zip must hold exactly spaceman app" {
+    provide { std.sys.Host } {
+        let root = test_folder("unpack")
+        let app = signed_bundle(std.path.join(root, "source"), BUNDLE_ID)
+        let staging = std.path.join(root, "${PREFIX}9.9.9")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(staging, "stale")))
+        let unpacked = spaceman.unwrap_ok(unpack(zip("good.zip", false, root, app), staging))
+        assert unpacked == std.path.join(staging, BUNDLE_APP)
+        assert !spaceman.files.exists(std.path.join(staging, "stale"))
+        assert verify_bundle(unpacked, "identifier \"anomaly.spaceman\"", .None) == .Ok(())
+        assert unpack(zip("extra.zip", true, root, app), staging).is_err()
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+/// An archive of `app`, or of its folder with another file in it.
+priv fn zip(name: str, extra: bool, root: str, app: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let archive = std.path.join(root, name)
+    if extra {
+        put(std.path.join(root, "source/extra"), "x")
+        assert succeeds("/usr/bin/ditto", ["-c", "-k", std.path.join(root, "source"), archive.clone()])
+    } else {
+        assert succeeds("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.clone(), archive.clone()])
+    }
+    archive
+}
+
+test "the swap exchanges bundles and launch cleanup removes the old one" {
+    provide { std.sys.Host } {
+        let root = test_folder("swap")
+        let installed = std.path.join(root, BUNDLE_APP)
+        put(std.path.join(installed, "Contents/version"), "old")
+        let staging = std.path.join(root, "${PREFIX}9.9.9")
+        let update = std.path.join(staging, BUNDLE_APP)
+        put(std.path.join(update, "Contents/version"), "new")
+        let older = std.path.join(root, "${PREFIX}9.9.8")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(older, BUNDLE_APP)))
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(root, "Other.app")))
+        let staged = Staged { update: update.clone(), installed: installed.clone() }
+        remove_beside(installed, .Some(update.clone()))
+        assert !spaceman.files.exists(older)
+        assert spaceman.files.exists(staging)
+        assert swap(staged) == .Ok(())
+        assert text_of(std.path.join(installed, "Contents/version")) == "new"
+        assert text_of(std.path.join(update, "Contents/version")) == "old"
+        remove_beside(installed, .None)
+        assert !spaceman.files.exists(staging)
+        assert spaceman.files.exists(installed)
+        assert spaceman.files.exists(std.path.join(root, "Other.app"))
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+test "a bundle running from a staging folder keeps that folder" {
+    provide { std.sys.Host } {
+        let root = test_folder("inside")
+        let staging = std.path.join(root, "${PREFIX}9.9.9")
+        let bundle = std.path.join(staging, BUNDLE_APP)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(bundle, "Contents")))
+        remove_beside(bundle, .None)
+        assert spaceman.files.exists(bundle)
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+test "translocated and read only locations are not replaceable" {
+    provide { std.sys.Host } {
+        let root = test_folder("replaceable")
+        let app = std.path.join(root, BUNDLE_APP)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(app))
+        assert replaceable(app)
+        assert !replaceable(std.path.join(root, "AppTranslocation/x/Spaceman.app"))
+        assert !replaceable("/System/Applications/Spaceman.app")
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+test "install distinguishes pre swap and post swap relaunch failures" {
+    provide { std.sys.Host } {
+        let root = test_folder("install-errors")
+        let installed = std.path.join(root, BUNDLE_APP)
+        put(std.path.join(installed, "Contents/version"), "old")
+        let staging = std.path.join(root, "${PREFIX}9.9.9")
+        let update = std.path.join(staging, BUNDLE_APP)
+        put(std.path.join(update, "Contents/version"), "new")
+        let staged = Staged { update: update.clone(), installed: installed.clone() }
+        // Verification failure happens before swap; bundles stay untouched.
+        let refused = install_with(staged, true, { _ => .Err("bad signature") }, swap, { _ => .Ok(()) })
+        assert refused == .Err(.BeforeSwap("bad signature"))
+        assert text_of(std.path.join(installed, "Contents/version")) == "old"
+        // Relaunch spawn failure after RENAME_SWAP reports Relaunch and leaves backup intact.
+        let failed = install_with(staged, true, { _ => .Ok(()) }, swap, { _ => .Err("EAGAIN") })
+        assert failed == .Err(.Relaunch("EAGAIN"))
+        assert text_of(std.path.join(installed, "Contents/version")) == "new"
+        assert text_of(std.path.join(update, "Contents/version")) == "old"
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+test "staging attempts get unique dirs and remove beside cleans old ones" {
+    provide { std.sys.Host } {
+        let root = test_folder("unique-stage")
+        let installed = std.path.join(root, BUNDLE_APP)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(installed))
+        let attempts: u64 = 0
+        let first = next_staging_dir(root, "0.3.3-aaaaaaaaaaaa", mut attempts)
+        let second = next_staging_dir(root, "0.3.3-aaaaaaaaaaaa", mut attempts)
+        assert first != second
+        for dir in [first.clone(), second.clone()] {
+            assert dir.starts_with("$root/${PREFIX}0.3.3-aaaaaaaaaaaa-")
+            spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(dir, BUNDLE_APP)))
+        }
+        // Discarding the first attempt leaves the second untouched.
+        discard(Staged { update: std.path.join(first, BUNDLE_APP), installed: installed.clone() })
+        assert !spaceman.files.exists(first)
+        assert spaceman.files.is_dir(std.path.join(second, BUNDLE_APP))
+        // `remove_beside` cleans earlier attempt dirs while keeping the active one.
+        let third = next_staging_dir(root, "0.3.3-aaaaaaaaaaaa", mut attempts)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(third, BUNDLE_APP)))
+        remove_beside(installed, .Some(std.path.join(third, BUNDLE_APP)))
+        assert !spaceman.files.exists(second)
+        assert spaceman.files.exists(third)
+        remove_beside(installed, .None)
+        assert !spaceman.files.exists(third)
+        let _ = spaceman.files.remove_tree(root)
+    }
+}
+
+test "verify confined allows internal symlinks and rejects escapes" {
+    provide { std.sys.Host } {
+        let root = test_folder("confined")
+        let staging = std.path.join(root, "${PREFIX}9.9.9")
+        let app = std.path.join(staging, BUNDLE_APP)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(app, "Contents/MacOS")))
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(app, "Contents/Resources")))
+        put(std.path.join(app, "Contents/Resources/data"), "ok")
+        // Relative symlink staying inside Spaceman.app is allowed.
+        spaceman.unwrap_ok(spaceman.files.symlink("../Resources/data", std.path.join(app, "Contents/MacOS/data")))
+        assert verify_confined(staging, app) == .Ok(())
+        // Escaping relative symlink is rejected.
+        spaceman.unwrap_ok(spaceman.files.symlink("../../../outside", std.path.join(app, "Contents/MacOS/escape")))
+        assert verify_confined(staging, app).is_err()
+        spaceman.unwrap_ok(spaceman.files.remove(std.path.join(app, "Contents/MacOS/escape")))
+        // Absolute symlink is rejected.
+        spaceman.unwrap_ok(spaceman.files.symlink("/etc/hosts", std.path.join(app, "Contents/MacOS/abs")))
+        assert verify_confined(staging, app).is_err()
+        spaceman.unwrap_ok(spaceman.files.remove(std.path.join(app, "Contents/MacOS/abs")))
+        // Chained symlink whose combined traversal escapes Spaceman.app is rejected.
+        spaceman.unwrap_ok(spaceman.files.symlink("..", std.path.join(app, "Contents/MacOS/up")))
+        spaceman.unwrap_ok(spaceman.files.symlink("up/../../outside", std.path.join(app, "Contents/MacOS/chained")))
+        assert verify_confined(staging, app).is_err()
+        spaceman.unwrap_ok(spaceman.files.remove(std.path.join(app, "Contents/MacOS/chained")))
+        spaceman.unwrap_ok(spaceman.files.remove(std.path.join(app, "Contents/MacOS/up")))
+        // Doubling symlink chain (exponential expansion under depth-only caps) fails fast.
+        spaceman.unwrap_ok(spaceman.files.symlink(".", std.path.join(app, "Contents/MacOS/s0")))
+        for i in 1..=10 {
+            let prev = "s${i - 1}/s${i - 1}"
+            spaceman.unwrap_ok(spaceman.files.symlink(prev, std.path.join(app, "Contents/MacOS/s$i")))
+        }
+        assert verify_confined(staging, app).is_err()
+        for i in 0..=10 {
+            spaceman.unwrap_ok(spaceman.files.remove(std.path.join(app, "Contents/MacOS/s$i")))
+        }
+        // Symlinked Spaceman.app root is rejected.
+        let real_outside = std.path.join(root, "outside.app")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(real_outside))
+        let sym_staging = std.path.join(root, "${PREFIX}9.9.10")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(sym_staging))
+        spaceman.unwrap_ok(spaceman.files.symlink(real_outside, std.path.join(sym_staging, BUNDLE_APP)))
+        assert verify_confined(sym_staging, std.path.join(sym_staging, BUNDLE_APP)).is_err()
+        let _ = spaceman.files.remove_tree(root)
+    }
+}

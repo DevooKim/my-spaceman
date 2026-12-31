@@ -1,9 +1,11 @@
-/// HTTPS to the release service through the system's TLS (Security.framework)
-/// and trusted roots, with no redirects: the polled manifest, revalidated with
-/// `If-None-Match`, and resumable downloads into a `.partial` file that a later
-/// attempt continues with `Range`. Requests carry nothing about the install
-/// beyond `User-Agent: spaceman/<channel>/<version>`. A download is checked
-/// against the manifest's size and SHA-256 before any byte is used.
+/// HTTPS to the release service through the system's `curl` and trusted roots, with no redirects:
+/// the polled manifest, revalidated with `If-None-Match`, and resumable downloads into a
+/// `.partial` file that a later attempt continues with `Range`. Requests carry nothing about the
+/// install beyond `User-Agent: spaceman/<channel>/<version>`. A download is checked against the
+/// manifest's size and SHA-256 before any byte is used.
+///
+/// Blood's own `tls` package is unaudited and says not to use it in production, and this
+/// connection is one of the updater's integrity checks, so the system's client makes it.
 namespace spaceman.updater
 
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024
@@ -16,24 +18,140 @@ pub const DOWNLOAD_TIMEOUT: u64 = spaceman.seconds(15 * 60)
 /// last one stopped, and the next check resumes again.
 pub const DOWNLOAD_ATTEMPTS: u32 = 3
 
+/// The longest response head taken from the service.
+priv const MAX_HEAD_BYTES: u64 = 64 * 1024
+
 /// What every request names itself to the release service.
-pub fn user_agent(channel: str, version: str) -> str { spaceman.updater.user_agent(channel, version) }
+pub fn user_agent(channel: str, version: str) -> str { "spaceman/$channel/$version" }
 
-pub fn agent(timeout: u64) -> spaceman.Foreign { spaceman.updater.agent(timeout) }
-
-pub fn send(
-    move request: spaceman.Foreign,
-    timeout: u64
-) -> Result<spaceman.Foreign, str> { spaceman.updater.send(move request, timeout) }
-
-pub fn request(url: str, user_agent: str) -> spaceman.Foreign { spaceman.updater.request(url, user_agent) }
+/// A `GET` of `url`.
+pub struct Request {
+    pub url: str
+    pub headers: Vec<(str, str)>
+}
 
 /// The manifest request, revalidating `etag` when one is cached.
-pub fn manifest_request(
-    url: str,
-    user_agent: str,
-    etag: Option<view str>
-) -> Result<spaceman.Foreign, str> { spaceman.updater.manifest_request(url, user_agent, etag) }
+pub fn manifest_request(url: str, user_agent: str, etag: Option<str>) -> Request {
+    let headers = [("User-Agent", user_agent.clone())].to_vec()
+    if etag is .Some(etag) { headers.push(("If-None-Match", etag.clone())) }
+    Request { url: url.clone(), headers }
+}
+
+/// The download request: the whole file, or from byte `have` on.
+pub fn download_request(url: str, user_agent: str, have: u64) -> Request {
+    let headers = [("User-Agent", user_agent.clone())].to_vec()
+    if have > 0 { headers.push(("Range", "bytes=$have-")) }
+    Request { url: url.clone(), headers }
+}
+
+/// A response whose body is still arriving.
+priv linear struct Response {
+    status: u16
+    headers: Vec<(str, str)>
+    /// Body bytes that came with the head.
+    early: std.bytes.Bytes
+    curl: std.sys.IoChild
+}
+
+/// Sends `request` and reads the head of its response. A redirect could leave the release
+/// service's files; none is followed.
+priv fn send(request: Request, timeout: u64) -> Result<Response, str> needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/curl")
+    command.args = [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "${timeout / 1_000_000_000}",
+        "--include",
+        "--suppress-connect-headers"
+    ]
+    for header in request.headers {
+        command.args.push("--header")
+        command.args.push("${header.0}: ${header.1}")
+    }
+    command.args.push("--url")
+    command.args.push(request.url.clone())
+    let curl = std.sys.spawn_io(command, quiet_input()) catch {
+        error => return .Err("couldn't reach the update service: ${spaceman.files.reason(error)}")
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if head_end(bytes) is .Some(end) {
+            let (status, headers) = parse_head(bytes.view_of()[..end])
+            bytes.consume(end)
+            // An interim answer; the real one follows.
+            if status >= 100 && status < 200 { continue }
+            return .Ok(Response { status, headers, early: move bytes, curl: move curl })
+        }
+        if bytes.len() > MAX_HEAD_BYTES || (curl.read_stdout_some(mut bytes) ?? 0) == 0 { break }
+    }
+    let error = failure(mut curl) ?? "invalid response"
+    curl.abort()
+    .Err("couldn't reach the update service: $error")
+}
+
+/// Runs a tool with nothing on its input and both outputs captured.
+priv fn quiet_input() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() } }
+
+/// Where the first response head in `bytes` ends, once it is whole.
+priv fn head_end(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' { return .Some(i + 4) }
+    }
+    .None
+}
+
+/// The status and headers of a response head, header names in lowercase.
+fn parse_head(head: [u8]) -> (u16, Vec<(str, str)>) {
+    let lines = (std.text.from_utf8_slice(head) ?? "").lines()
+    let status: u16 = if lines.is_empty() { 0 } else {
+        let words = spaceman.words(lines[0])
+        if words.len() > 1 { spaceman.parse_u16(words[1]).ok() ?? 0 } else { 0 }
+    }
+    let headers: Vec<(str, str)> = []
+    for line in lines {
+        if spaceman.split_once(line, ":") is .Some((name, value)) {
+            headers.push((std.text.ascii_lower_str(name), value.trim()))
+        }
+    }
+    (status, headers)
+}
+
+priv fn Response.header(me: Response, name: str) -> Option<str> {
+    if spaceman.find_view(me.headers, { header => header.0 == name }) is .Some(header) { .Some(header.1.clone()) } else { .None }
+}
+
+/// Adds the next bytes of the body to `into` and says how many, 0 once it is whole.
+priv fn Response.read(mut me: Response, mut into: std.bytes.Bytes) -> Result<u64, str> {
+    if me.early.len() > 0 {
+        let count = me.early.len()
+        into.push_bytes(me.early.view_of())
+        me.early.clear()
+        return .Ok(count)
+    }
+    let count = me.curl.read_stdout_some(mut into) catch { error => return .Err(spaceman.files.reason(error)) }
+    if count == 0 && failure(mut me.curl) is .Some(error) { .Err(error.clone()) } else { .Ok(count) }
+}
+
+priv fn Response.close(move me: Response) needs { std.sys.Process } {
+    let Response { curl, .. } = move me
+    curl.abort()
+}
+
+/// Why `curl` gave up, once its output ended.
+priv fn failure(mut curl: std.sys.IoChild) -> Option<str> {
+    let errors = std.bytes.Bytes.new()
+    while (curl.read_stderr_some(mut errors) ?? 0) > 0 {}
+    if (curl.wait_within(spaceman.seconds(5)) ?? .None) is .Some(.Code(0)) { return .None }
+    let text = (errors.to_str() ?? "").trim()
+    .Some(if text.is_empty() { "curl stopped early" } else { text })
+}
 
 /// What the service answered a manifest request.
 @derive(Eq, Show)
@@ -58,17 +176,65 @@ pub fn ManifestCache.fetch(
     mut me: ManifestCache,
     url: str,
     user_agent: str
-) -> Result<str, str> { me.fetch(url, user_agent) }
+) -> Result<str, str> needs { std.sys.Process } {
+    me.revalidate(url, { etag => request_manifest(manifest_request(url, user_agent, etag)) })
+}
+
+priv fn request_manifest(request: Request) -> Result<Reply, str> needs { std.sys.Process } {
+    match move send(request, MANIFEST_TIMEOUT) {
+        .Ok(response) => {
+            let reply = read_manifest(mut response)
+            response.close()
+            reply
+        }
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn read_manifest(mut response: Response) -> Result<Reply, str> {
+    match response.status {
+        304 => return .Ok(.NotModified)
+        200 => {}
+        status => return .Err("the update service answered HTTP $status")
+    }
+    let body = std.bytes.Bytes.new()
+    loop {
+        let read = response.read(mut body)
+        if read is .Err(error) { return .Err("couldn't read the update manifest: $error") }
+        if body.len() > MAX_MANIFEST_BYTES {
+            return .Err("couldn't read the update manifest: it is larger than $MAX_MANIFEST_BYTES bytes")
+        }
+        if read is .Ok(0) { break }
+    }
+    let text = body.to_str() catch { _ => return .Err("couldn't read the update manifest: stream did not contain valid UTF-8") }
+    .Ok(.Manifest { etag: response.header("etag"), body: text })
+}
 
 /// Asks `send` for `url` with the cached ETag, if any, and keeps what it
 /// answers.
 pub fn ManifestCache.revalidate(
     mut me: ManifestCache,
     url: str,
-    send: (Option<view str>) -> Result<Reply, str>
-) -> Result<str, str> { spaceman.todo() }
+    send: Option<str> -> Result<Reply, str>
+) -> Result<str, str> {
+    if me.url != .Some(url.clone()) { me = ManifestCache { url: .Some(url.clone()) } }
+    let etag: Option<str> = if me.body.is_some() { me.etag.clone() } else { .None }
+    match send(etag)? {
+        .NotModified => match me.body {
+            .Some(body) => .Ok(body.clone())
+            .None => .Err("the update service answered 304 for nothing cached")
+        }
+        .Manifest { etag, body } => {
+            me.etag = if etag is .Some(found) && valid_etag(found) { .Some(found.clone()) } else { .None }
+            me.body = .Some(body.clone())
+            .Ok(body.clone())
+        }
+    }
+}
 
-pub fn valid_etag(etag: str) -> bool { spaceman.updater.valid_etag(etag) }
+pub fn valid_etag(etag: str) -> bool {
+    !etag.is_empty() && etag.len() <= 1024 && !has_char(etag, { c => spaceman.is_control(c) })
+}
 
 /// Downloads `target` from `url` into `directory/<sha256>/<name>` and returns
 /// the file once its size and SHA-256 match the manifest. A finished download
@@ -79,44 +245,162 @@ pub fn download(
     user_agent: str,
     target: Target,
     directory: str
-) -> Result<str, str> needs { std.sys.Fs } { spaceman.updater.download(url, user_agent, target, directory) }
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let name = std.path.file_name(url) ?? ""
+    if url.ends_with("/") || !valid_file_name(name) { return .Err("the update file name is not usable") }
+    // `parse_manifest` already refuses these; never trust a `Target` built elsewhere.
+    if target.size > MAX_TARGET_SIZE {
+        return .Err("the update declares ${target.size} bytes, over the $MAX_TARGET_SIZE byte limit")
+    }
+    let folder = std.path.join(directory, target.sha256)
+    let file = std.path.join(folder, name)
+    if spaceman.files.is_file(file) && verify(file, target).is_ok() { return .Ok(file) }
+    worded(spaceman.files.make_dir_all(folder))?
+    let partial = "$file.partial"
+    if length(partial) > target.size { worded(spaceman.files.remove(partial))? }
+    let failures: u32 = 0
+    loop {
+        let have = length(partial)
+        if have >= target.size { break }
+        let result = fetch_piece(url, user_agent, target.size, partial, have)
+        // Any progress counts: a dropped connection resumes from there.
+        if length(partial) > have {
+            failures = 0
+            continue
+        }
+        failures += 1
+        if failures >= DOWNLOAD_ATTEMPTS {
+            return .Err(result.err() ?? "the update download stopped making progress")
+        }
+    }
+    if verify(partial, target) is .Err(error) {
+        // Whole but wrong: resuming can never make these bytes right.
+        let _ = spaceman.files.remove(partial)
+        return .Err(error.clone())
+    }
+    worded(spaceman.files.rename(partial, file))?
+    .Ok(file)
+}
 
-/// The download request: the whole file, or from byte `have` on.
-pub fn download_request(
-    url: str,
-    user_agent: str,
-    have: u64
-) -> Result<spaceman.Foreign, str> { spaceman.updater.download_request(url, user_agent, have) }
+/// `result` with its error in words.
+priv fn worded<T>(move result: Result<T, std.sys.IoError>) -> Result<T, str> {
+    match move result {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(spaceman.files.reason(error))
+    }
+}
 
-pub fn fetch_piece(
+/// The file's size, 0 while there is none.
+priv fn length(path: str) -> u64 needs { std.sys.Fs } { if spaceman.files.stat(path) is .Ok(found) { found.len } else { 0 } }
+
+priv fn fetch_piece(
     url: str,
     user_agent: str,
     size: u64,
     partial: str,
     have: u64
-) -> Result<(), str> needs { std.sys.Fs } { spaceman.updater.fetch_piece(url, user_agent, size, partial, have) }
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    match move send(download_request(url, user_agent, have), DOWNLOAD_TIMEOUT) {
+        .Ok(response) => {
+            let status = response.status
+            let range = response.header("content-range")
+            let result = write_piece(status, range, partial, have, size) { mut into => response.read(mut into) }
+            response.close()
+            result
+        }
+        .Err(error) => .Err(error)
+    }
+}
 
 /// Writes one response into `partial`, which holds `have` of `size` bytes:
 /// `206 Partial Content` from `have` appends, `200` (no range support) starts
-/// over, and `416` drops bytes the service won't continue.
+/// over, and `416` drops bytes the service won't continue. `read` adds the next bytes of the body
+/// to its argument and says how many, 0 at the end.
 pub fn write_piece(
     status: u16,
-    content_range: Option<view str>,
-    move body: spaceman.Foreign,
+    content_range: Option<str>,
     partial: str,
     have: u64,
-    size: u64
-) -> Result<(), str> needs { std.sys.Fs } { spaceman.updater.write_piece(status, content_range, move body, partial, have, size) }
+    size: u64,
+    read: (mut std.bytes.Bytes) -> Result<u64, str>
+) -> Result<(), str> needs { std.sys.Fs } {
+    let how: std.sys.OpenHow = match status {
+        206 if have > 0 => {
+            if range_start(content_range ?? "") != .Some(have) {
+                return .Err("the update service sent a different part of the file than asked for")
+            }
+            .Append
+        }
+        200 => .Truncate
+        416 => {
+            let _ = spaceman.files.remove(partial)
+            return .Err("the update service couldn't resume the download")
+        }
+        _ => return .Err("the update service answered HTTP $status")
+    }
+    let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(partial), how, 0o600) catch {
+        error => return .Err(spaceman.files.reason(error))
+    }
+    defer std.sys.Fs.close_quiet(move out)
+    let written = if how is .Append { have } else { 0 }
+    let buffer = std.bytes.Bytes.with_capacity(64 * 1024)
+    loop {
+        buffer.clear()
+        let count = match read(mut buffer) {
+            .Ok(count) => count
+            .Err(error) => return .Err("the update download failed: $error")
+        }
+        if count == 0 { return .Ok(()) }
+        if written + count > size {
+            let _ = spaceman.files.remove(partial)
+            return .Err("the update is larger than the manifest says")
+        }
+        worded(try std.sys.Fs.write_all(out, buffer.view_of()))?
+        written += count
+    }
+}
 
-pub fn valid_file_name(name: str) -> bool { spaceman.updater.valid_file_name(name) }
+/// Where `bytes START-END/SIZE` starts.
+priv fn range_start(content_range: str) -> Option<u64> {
+    let range = spaceman.strip_prefix(content_range, "bytes ")?
+    let (start, _) = spaceman.split_once(range, "-")?
+    spaceman.parse_u64(start.trim()).ok()
+}
+
+pub fn valid_file_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 200 && spaceman.is_ascii_alphanumeric(name.byte(0).to_u32()) && every_byte(name) { byte =>
+        spaceman.is_ascii_alphanumeric(byte) || byte == '.' || byte == '_' || byte == '+' || byte == '-'
+    }
+}
 
 /// Checks `path` against the manifest's size and SHA-256.
-pub fn verify(
-    path: str,
-    target: Target
-) -> Result<(), str> needs { std.sys.Fs } { spaceman.updater.verify(path, target) }
+pub fn verify(path: str, target: Target) -> Result<(), str> needs { std.sys.Fs } {
+    let size = worded(spaceman.files.stat(path))?.len
+    if size != target.size { return .Err("the update has $size bytes, expected ${target.size}") }
+    if worded(sha256_hex(path))? != target.sha256 { return .Err("the update's SHA-256 does not match the manifest") }
+    .Ok(())
+}
 
-pub fn sha256_hex(path: str) -> Result<str, std.sys.IoError> { spaceman.updater.sha256_hex(path) }
+pub fn sha256_hex(path: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let hasher = std.crypto.Sha256.new()
+        let buffer = std.bytes.Bytes.with_capacity(64 * 1024)
+        while std.sys.Fs.read_some_max(file, mut buffer, 64 * 1024)? > 0 {
+            hasher.update(buffer.view_of())
+            buffer.clear()
+        }
+        std.enc.hex_str(hasher.finish())
+    }
+}
 
 /// Removes downloads other than `keep` (a target's SHA-256).
-pub fn prune(directory: str, keep: Option<view str>) needs { std.sys.Fs } { spaceman.updater.prune(directory, keep) }
+pub fn prune(directory: str, keep: Option<str>) needs { std.sys.Fs } {
+    let .Ok(entries) = spaceman.files.list(directory) else { return }
+    for entry in entries {
+        if entry.name.len() != 64 || keep == .Some(entry.name.clone()) { continue }
+        let path = std.path.join(directory, entry.name)
+        if spaceman.files.is_dir(path) { let _ = spaceman.files.remove_tree(path) }
+    }
+}

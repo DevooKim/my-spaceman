@@ -1,0 +1,106 @@
+namespace spaceman.updater
+
+/// The service's shared test vectors.
+priv fn vectors(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("fixtures/release-protocol/$name.json")?)?
+}
+
+/// The text at `keys` in `value`, which must be there.
+priv fn text_at(value: std.json.Value, keys: [str]) -> str fails { std.NotFound } {
+    let at = value.clone()
+    for key in keys { at = at.get(key)? }
+    spaceman.unwrap(at.as_str())
+}
+
+test "versions are safe names" {
+    provide { std.sys.Host } {
+        let vectors = vectors("semver")?
+        let .Some(.List { items: valid }) = vectors.get_view("valid") else { return }
+        assert valid.len() > 0
+        for version in valid.view_of() { assert is_version_name(spaceman.unwrap(version.as_str())) }
+    }
+    assert is_version_name(spaceman.version.UPSTREAM)
+    for unsafe_name in ["", ".", "..", ".hidden", "a/b", "a b", "a\\b", "2.4.0\n"] {
+        assert !is_version_name(unsafe_name)
+    }
+}
+
+test "decisions follow the shared vectors" {
+    provide { std.sys.Host } {
+        let decisions = vectors("decisions")?
+        let manifests = vectors("manifests")?
+        let cases = decisions.get("cases")?
+        assert cases.len() >= 20
+        for i in 0..cases.len() {
+            let case = cases.at(i)?
+            let input = case.get("input")?
+            let install = input.get("install")?
+            let decision = decide(
+                text_at(input, ["app"])?,
+                text_at(input, ["artifact"])?,
+                text_at(input, ["channel"])?,
+                text_at(manifests, ["manifests", text_at(input, ["manifest"])?, "manifest"])?,
+                Install {
+                    version: text_at(install, ["version"])?
+                    target: text_at(install, ["target"])?
+                    distribution: text_at(install, ["distribution"])?
+                    rollout_bucket: spaceman.unwrap(install.get("rollout_bucket")?.as_u64())
+                    sha256: if install.get_view("sha256") is .Some(found) { found.as_str() } else { .None }
+                    channel: if install.get_view("channel") is .Some(found) { found.as_str() } else { .None }
+                }
+            )
+            assert std.json.Value.parse(spaceman.encode(decision))? == case.get("expect")?
+        }
+    }
+}
+
+test "identity mismatches are rejected" {
+    provide { std.sys.Host } {
+        let manifest = text_at(vectors("manifests")?, ["manifests", "base", "manifest"])?
+        let install = Install {
+            version: "2.3.8"
+            target: "macos-arm64"
+            distribution: "direct"
+            rollout_bucket: 0
+            sha256: .None
+            channel: .None
+        }
+        assert decide("spaceman", "desktop", "stable", manifest, install) == .Reject { reason: "wrong_app" }
+        assert decide("example", "cli", "stable", manifest, install) == .Reject { reason: "wrong_artifact" }
+    }
+}
+
+test "targets larger than the cap reject the manifest" {
+    let parsed = spaceman.unwrap(parse_manifest(test_manifest("stable", "1.2.3", "a.zip", MAX_TARGET_SIZE)))
+    assert spaceman.unwrap(parsed.release.target("macos-arm64")).size == MAX_TARGET_SIZE
+    for size in [MAX_TARGET_SIZE + 1, 8 << 30, MAX_SAFE_INTEGER] {
+        assert parse_manifest(test_manifest("stable", "1.2.3", "a.zip", size)).is_none()
+    }
+}
+
+/// A manifest of `channel` whose macOS target is `size` bytes at `url`, its SHA-256 all `c`.
+fn test_manifest(channel: str, version: str, url: str, size: u64) -> str {
+    let source = r#"{"schema":1,"app":"spaceman","artifact":"desktop","channel":"CHANNEL","sequence":2,"published_at":"2026-11-23T18:47:58Z","release":{"version":"VERSION","rollout_percent":100,"targets":{"macos-arm64":{"url":"URL","size":SIZE,"sha256":"SHA"}},"distributions":[{"kind":"direct"}],"revoked_versions":[]}}"#
+    let named = source.replace("CHANNEL", channel).replace("VERSION", version)
+    named.replace("URL", url).replace("SIZE", "$size").replace("SHA", "c".repeat(64))
+}
+
+test "target urls resolve against the manifest" {
+    let manifest = "https://anoma.ly/release/spaceman/desktop/stable.json"
+    assert resolve_url(manifest, "/release/spaceman/files/abc/Spaceman.zip") == .Some("https://anoma.ly/release/spaceman/files/abc/Spaceman.zip")
+    assert resolve_url("https://dev.anoma.ly/release/spaceman/desktop/dev.json", "/release/spaceman/files/abc/Spaceman.zip") == .Some("https://dev.anoma.ly/release/spaceman/files/abc/Spaceman.zip")
+    assert resolve_url(manifest, "../files/abc/Spaceman.zip") == .Some("https://anoma.ly/release/spaceman/files/abc/Spaceman.zip")
+    assert resolve_url(manifest, "files/abc/Spaceman.zip") == .Some("https://anoma.ly/release/spaceman/desktop/files/abc/Spaceman.zip")
+    assert resolve_url(manifest, "https://anoma.ly/release/spaceman/files/abc/Spaceman.zip") == .Some("https://anoma.ly/release/spaceman/files/abc/Spaceman.zip")
+    for elsewhere in [
+        "https://example.com/a",
+        "https://anoma.ly.example.com/a",
+        "https://anoma.ly@example.com/a",
+        "https://anoma.ly/../x"
+    ] {
+        assert resolve_url(manifest, elsewhere).is_none()
+    }
+    for refused in ["http://example.com/a", "//example.com/a", "/../x", "../../../../../x", "a b", "a?b"] {
+        assert resolve_url(manifest, refused).is_none()
+    }
+}

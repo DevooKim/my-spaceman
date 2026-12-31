@@ -1,0 +1,438 @@
+namespace spaceman.updater
+
+// These run with an empty environment (`Env.Test`), so nothing here finds the user's own
+// `config.toml` or updates folder.
+
+/// An update to `version` staged nowhere, its SHA-256 all `sha`.
+fn staged(version: str, sha: str) -> StagedUpdate { staged_for(.Stable, version, sha) }
+
+/// An update staged at `app` beside `installed`, its executable all `executable`.
+fn staged_at(channel: spaceman.config.UpdateChannel, version: str, app: str, installed: str, executable: str) -> StagedUpdate {
+    StagedUpdate {
+        channel
+        staged: Staged { update: app.clone(), installed: installed.clone() }
+        sha256: "a".repeat(64)
+        version: version.clone()
+        executable: executable.repeat(64)
+    }
+}
+
+fn adopt(updater: Updater, update: StagedUpdate) -> Option<StagedUpdate> {
+    updater.core.with_mutex { mut core => core.adopt(update.clone()) }
+}
+
+fn set_phase(updater: Updater, phase: Phase) { updater.core.with_mutex { mut core => core.set_phase(phase.clone()) } }
+
+fn staged_for(channel: spaceman.config.UpdateChannel, version: str, sha: str) -> StagedUpdate {
+    StagedUpdate {
+        channel,
+        staged: Staged {
+            update: "/nonexistent/.Spaceman-update-$version/Spaceman.app",
+            installed: "/nonexistent/Spaceman.app"
+        },
+        sha256: sha.repeat(64),
+        version: version.clone(),
+        executable: "e".repeat(64)
+    }
+}
+
+test "a staged update is offered while later checks run" {
+    let updater = Updater.with_phase(.Idle)
+    assert updater.status() == .Idle
+    assert !updater.ready()
+    updater.check_now()
+    assert updater.status() == .Checking
+    let before = updater.revision()
+    assert adopt(updater, staged("0.3.3", "a")).is_none()
+    set_phase(updater, .Checking)
+    assert updater.revision() > before
+    assert updater.status() == .Ready { version: "0.3.3" }
+    assert updater.ready()
+    // A newer release replaces it and hands back the one to discard.
+    let replaced = adopt(updater, staged("0.3.4", "b"))
+    assert spaceman.unwrap(replaced).version == "0.3.3"
+    updater.close()
+}
+
+test "disabled and installed updaters never check or stage" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let items: Vec<spaceman.app.UiUpdateStatus> = [.SourceBuild, .Unavailable]
+        for status in items {
+            let updater = Updater.with_phase(.Disabled(status.clone()))
+            updater.check_now()
+            assert updater.status() == status
+            assert !updater.core.with_mutex({ mut core => core.check_requested })
+            assert updater.install().is_err()
+            updater.close()
+        }
+        let updater = Updater.with_phase(.Installed)
+        let update = staged("0.3.3", "a")
+        assert adopt(updater, update.clone()) == .Some(update)
+        assert updater.status() == .Installing
+        assert !updater.ready()
+        updater.close()
+    }
+}
+
+test "install without a staged update changes nothing" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let updater = Updater.with_phase(.UpToDate)
+        assert spaceman.unwrap_err(updater.install()) == "no update is ready"
+        assert updater.status() == .UpToDate
+        updater.close()
+    }
+}
+
+test "a receipt names the running build only while its executable runs" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let updates = test_folder("receipt")
+        assert receipt_for(updates, "e").is_none()
+        let update = staged("0.0.0-dev-9", "c")
+        spaceman.unwrap_ok(write_receipt(updates, update))
+        let receipt = spaceman.unwrap(receipt_for(updates, "e".repeat(64)))
+        assert receipt.sha256 == "c".repeat(64)
+        assert receipt.version == "0.0.0-dev-9"
+        // Another build at the same path (a manual install) ignores it.
+        assert receipt_for(updates, "f".repeat(64)).is_none()
+        let _ = spaceman.files.remove_tree(updates)
+    }
+}
+
+test "the rollout bucket is drawn once and kept" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let updates = test_folder("bucket")
+        let first = spaceman.unwrap_ok(rollout_bucket(updates))
+        assert first < 100
+        assert spaceman.unwrap_ok(rollout_bucket(updates)) == first
+        put(std.path.join(updates, BUCKET), "4294967295\n")
+        assert spaceman.unwrap_ok(rollout_bucket(updates)) == 95
+        let _ = spaceman.files.remove_tree(updates)
+    }
+}
+
+
+fn install_of(version: str, sha256: Option<str>) -> Install {
+    Install {
+        version: version.clone(),
+        target: TARGET.clone(),
+        distribution: "direct",
+        rollout_bucket: 0,
+        sha256: if sha256 is .Some(sha) { .Some(sha.repeat(64)) } else { .None },
+        channel: .None
+    }
+}
+
+test "the running build is known by its receipt else its version" {
+    let files = "/release/spaceman/files/${"c".repeat(64)}/Spaceman.zip"
+    let stable = test_manifest("stable", "0.3.2", files, 13_887_717)
+    assert decide(APP, ARTIFACT, "stable", stable, install_of("0.3.2", .None)) is .None { .. }
+    assert decide(APP, ARTIFACT, "stable", stable, install_of("0.3.1", .None)) is .Install { .. }
+    // A dev build's bundle carries upstream's version; its receipt names it.
+    let dev = test_manifest("dev", "0.0.0-dev-8", files, 13_887_717)
+    assert decide(APP, ARTIFACT, "dev", dev, install_of("0.3.2", .None)) is .Install { .. }
+    assert decide(APP, ARTIFACT, "dev", dev, install_of("0.0.0-dev-7", .Some("c"))) is .None { .. }
+    assert decide(APP, ARTIFACT, "dev", dev, install_of("0.0.0-dev-7", .Some("d"))) is .Install { .. }
+    // Another app's or channel's manifest is refused.
+    assert decide(APP, ARTIFACT, "stable", dev, install_of("0.3.2", .None)) == .Reject { reason: "wrong_channel" }
+}
+
+test "downloads only come from the release services spaceman files" {
+    let manifest_url = "$ORIGIN/$APP/$ARTIFACT/stable.json"
+    assert manifest_url == "https://anoma.ly/release/spaceman/desktop/stable.json"
+    assert allowed("/release/spaceman/files/abc/Spaceman.zip", manifest_url) == .Some("https://anoma.ly/release/spaceman/files/abc/Spaceman.zip")
+    assert allowed("../files/abc/Spaceman.zip", manifest_url) == .Some("https://anoma.ly/release/spaceman/files/abc/Spaceman.zip")
+    for refused in [
+        "/release/hex/files/abc/Hex.zip",
+        "/release/spaceman/desktop/x.zip",
+        "/release/spaceman/files/../../hex/files/abc/Hex.zip",
+        "https://example.com/release/spaceman/files/abc/Spaceman.zip",
+        "https://anoma.ly.example.com/release/spaceman/files/abc/Spaceman.zip",
+        "//example.com/release/spaceman/files/abc/Spaceman.zip"
+    ] {
+        assert allowed(refused, manifest_url).is_none()
+    }
+}
+
+priv fn allowed(reference: str, manifest_url: str) -> Option<str> {
+    if resolve_url(manifest_url, reference) is .Some(url) && url.starts_with(FILES) { .Some(url) } else { .None }
+}
+
+test "a stamped build names its own channel and version" {
+    // A fresh dev zip, before any receipt: its stamp, not upstream's 0.3.2.
+    let dev = identity(.Some("dev"), .Some("0.0.0-dev-12"), .None, "0.3.2")
+    assert dev.channel == .Some("dev")
+    assert dev.version == "0.0.0-dev-12"
+    assert user_agent(dev.channel ?? "stable", dev.version) == "spaceman/dev/0.0.0-dev-12"
+    let stable = identity(.Some("stable"), .Some("0.3.3"), .None, "0.3.3")
+    assert stable.channel == .Some("stable")
+    // Builds from before the stamp: the receipt's version, and dev for a dev one.
+    let legacy = identity(.None, .None, .Some("0.0.0-dev-9"), "0.3.2")
+    assert legacy.channel == .Some("dev")
+    assert legacy.version == "0.0.0-dev-9"
+    let unknown = identity(.None, .None, .None, "0.3.2")
+    assert unknown.channel.is_none()
+    assert unknown.version == "0.3.2"
+    // An unusable stamp is ignored.
+    let odd = identity(.Some("nightly"), .Some("../x"), .None, "0.3.2")
+    assert odd.channel.is_none()
+    assert odd.version == "0.3.2"
+}
+
+test "another channel waits for the user to switch" {
+    let files = "/release/spaceman/files/${"c".repeat(64)}/Spaceman.zip"
+    let stable = test_manifest("stable", "0.3.3", files, 13_887_717)
+    let dev_build = install_of("0.0.0-dev-12", .None)
+    dev_build.channel = .Some("dev")
+    let decision = decide(APP, ARTIFACT, "stable", stable, dev_build)
+    assert decision is .Install { reason, .. } && reason == .Switch
+    let sha = "c".repeat(64)
+    assert plan(decision, .Direct, .None, .None) == .Switch { version: "0.3.3", sha256: sha.clone() }
+    // Once confirmed it stages, and a staged switch stays staged.
+    assert plan(decision, .Direct, .Some(sha.clone()), .None) is .Stage { .. }
+    assert plan(decision, .Direct, .None, .Some(sha.clone())) == .Staged
+    // The same channel never asks.
+    let dev = test_manifest("dev", "0.0.0-dev-13", files, 13_887_717)
+    assert plan(decide(APP, ARTIFACT, "dev", dev, dev_build), .Direct, .None, .None) is .Stage { .. }
+    let updater = Updater.with_phase(
+        .Available(.Switch { channel: .Stable, version: "0.3.3", sha256: sha.clone() })
+    )
+    assert updater.status() == .Switch { channel: "stable", version: "0.3.3" }
+    updater.confirm_switch()
+    updater.core.with_mutex { mut core =>
+        assert core.confirmed_switch == .Some((.Stable, sha.clone()))
+        assert core.check_requested && core.phase == .Checking
+    }
+    updater.close()
+}
+
+test "a copy that cant replace itself offers the download" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let files = "/release/spaceman/files/${"c".repeat(64)}/Spaceman.zip"
+        let stable = test_manifest("stable", "0.3.3", files, 13_887_717)
+        let decision = decide(APP, ARTIFACT, "stable", stable, install_of("0.3.2", .None))
+        let .Download { version, target } = plan(decision, .DownloadOnly, .None, .None) else { return assert false }
+        assert version == "0.3.3"
+        let manifest_url = "$ORIGIN/$APP/$ARTIFACT/stable.json"
+        assert spaceman.unwrap_ok(files_url(manifest_url, target)) == "$FILES${"c".repeat(64)}/Spaceman.zip"
+        // A switch needs no confirmation there: nothing installs either way.
+        let dev_build = install_of("0.0.0-dev-12", .None)
+        dev_build.channel = .Some("dev")
+        let decision = decide(APP, ARTIFACT, "stable", stable, dev_build)
+        assert plan(decision, .DownloadOnly, .None, .None) is .Download { .. }
+        let updater = Updater.with_phase(
+            .Available(.Download { version: "0.3.3", url: "${FILES}x/Spaceman.zip" })
+        )
+        assert updater.status() == .Download { version: "0.3.3" }
+        assert !updater.ready()
+        assert updater.install_on_quit().is_none()
+        updater.close()
+        let idle = Updater.with_phase(.Idle)
+        assert idle.open_download() == .Err("no download is on offer")
+        idle.close()
+    }
+}
+
+test "quitting installs a ready update for the next launch" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        // Nothing staged: a quit installs nothing and touches nothing.
+        let updater = Updater.with_phase(.Idle)
+        assert updater.install_on_quit().is_none()
+        assert updater.status() == .Idle
+        let updates = test_folder("quit")
+        updater.close()
+        let updater = Updater.with_phase(.Checking)
+        assert adopt(updater, staged("0.3.3", "a")).is_none()
+        let installed: Vec<str> = []
+        let outcome = spaceman.unwrap_ok(updater.apply_for(
+            .Some(.Stable),
+            .Ok(updates.clone()),
+            { staged =>
+                installed.push(staged.update.clone())
+                .Ok(())
+            }
+        ))
+        assert outcome == .Installed("0.3.3")
+        assert installed.len() == 1
+        // The receipt names it once it runs, and no later check can stage another.
+        let receipt = spaceman.unwrap(receipt_for(updates, "e".repeat(64)))
+        assert receipt.version == "0.3.3"
+        assert updater.status() == .Installing
+        assert updater.install_on_quit().is_none()
+        assert adopt(updater, staged("0.3.4", "b")).is_some()
+        // A swap that fails leaves Spaceman and its previous receipt untouched.
+        updater.close()
+        let updater = Updater.with_phase(.Idle)
+        let failed = staged("0.3.4", "b")
+        failed.executable = "f".repeat(64)
+        assert adopt(updater, failed).is_none()
+        let error = spaceman.unwrap_err(updater.apply_for(
+            .Some(.Stable),
+            .Ok(updates.clone()),
+            { _ => .Err(.BeforeSwap("read-only")) }
+        ))
+        assert error == "read-only"
+        assert updater.status() == .Failed
+        assert spaceman.unwrap(receipt_for(updates, "e".repeat(64))).version == "0.3.3"
+        assert receipt_for(updates, "f".repeat(64)).is_none()
+        let _ = spaceman.files.remove_tree(updates)
+        updater.close()
+    }
+}
+
+test "relaunch spawn failure after swap keeps backup and marks installed" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let updates = test_folder("relaunch-failed")
+        let staging = std.path.join(updates, ".Spaceman-update-0.3.3")
+        let backup_app = std.path.join(staging, "Spaceman.app")
+        put(std.path.join(backup_app, "marker"), "previous")
+        let updater = Updater.with_phase(.Idle)
+        let update = staged_at(.Stable, "0.3.3", backup_app, std.path.join(updates, "Spaceman.app"), "e")
+        assert adopt(updater, update).is_none()
+        let outcome = spaceman.unwrap_ok(updater.apply_for(
+            .Some(.Stable),
+            .Ok(updates.clone()),
+            { _ => .Err(.Relaunch("couldn't schedule the relaunch: EAGAIN")) }
+        ))
+        assert outcome == .NeedsReopen {
+            version: "0.3.3",
+            error: "couldn't schedule the relaunch: EAGAIN"
+        }
+        // The backup bundle in staging (the previous version) is kept, not deleted.
+        assert spaceman.files.is_file(std.path.join(backup_app, "marker"))
+        // The receipt stays valid for the swapped-in version, and status is not Failed.
+        assert spaceman.unwrap(receipt_for(updates, "e".repeat(64))).version == "0.3.3"
+        assert updater.status() == .NeedsReopen { version: "0.3.3" }
+        assert !updater.status().can_check()
+        assert !updater.ready()
+        assert updater.core.with_mutex({ mut core => core.stop })
+        assert updater.install_on_quit().is_none()
+        assert adopt(updater, staged("0.3.4", "b")).is_some()
+        // An in-flight check finishing after NeedsReopen discards its own aborted
+        // staging folder instead of leaking it, and never removes the backup bundle.
+        let aborted_staging = std.path.join(updates, ".Spaceman-update-0.3.3-aborted")
+        let aborted_app = std.path.join(aborted_staging, "Spaceman.app")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(aborted_app))
+        finish_stage(
+            updater.core,
+            std.path.join(updates, "Spaceman.app"),
+            staged_at(.Stable, "0.3.3", aborted_app, std.path.join(updates, "Spaceman.app"), "e")
+        )
+        assert !spaceman.files.exists(aborted_staging)
+        assert spaceman.files.is_file(std.path.join(backup_app, "marker"))
+        // By contrast, a pre-swap failure discards the unused staging folder and sets Failed.
+        let failed_staging = std.path.join(updates, ".Spaceman-update-0.3.4")
+        let failed_app = std.path.join(failed_staging, "Spaceman.app")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(failed_app))
+        updater.close()
+        let updater = Updater.with_phase(.Idle)
+        let failed_update = staged_at(.Stable, "0.3.4", failed_app, std.path.join(updates, "Spaceman.app"), "f")
+        assert adopt(updater, failed_update).is_none()
+        let err = spaceman.unwrap_err(updater.apply_for(
+            .Some(.Stable),
+            .Ok(updates.clone()),
+            { _ => .Err(.BeforeSwap("swap refused")) }
+        ))
+        assert err == "swap refused"
+        assert !spaceman.files.exists(failed_staging)
+        assert updater.status() == .Failed
+        assert spaceman.unwrap(receipt_for(updates, "e".repeat(64))).version == "0.3.3"
+        assert receipt_for(updates, "f".repeat(64)).is_none()
+        let _ = spaceman.files.remove_tree(updates)
+        updater.close()
+    }
+}
+
+test "switching channels offline discards a staged update for the old channel" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let updates = test_folder("offline-channel-switch")
+        let staged_root = std.path.join(updates, ".Spaceman-update-0.0.0-dev-62")
+        let staged_app = std.path.join(staged_root, "Spaceman.app")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(staged_app))
+        let updater = Updater.with_phase(.Idle)
+        let dev_update = staged_at(.Dev, "0.0.0-dev-62", staged_app, std.path.join(updates, "Spaceman.app"), "e")
+        assert adopt(updater, dev_update).is_none()
+        assert updater.ready()
+        // User switches back to Stable while offline: prepare_check discards the
+        // staged Dev bundle before the offline manifest fetch fails.
+        prepare_check(updater.core, .Some(.Stable))
+        set_phase(updater, .Failed)
+        assert !spaceman.files.exists(staged_root)
+        assert !updater.ready()
+        assert updater.status() == .Failed
+        let installed: bool = false
+        assert updater.install_on_quit_for(
+            .Some(.Stable),
+            .Ok(updates.clone()),
+            { _ =>
+                installed = true
+                .Ok(())
+            }
+        ).is_none()
+        assert !installed
+        let _ = spaceman.files.remove_tree(updates)
+        updater.close()
+    }
+}
+
+test "quitting respects the selected channel even before a new check runs" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let updates = test_folder("quit-channel-check")
+        let staged_root = std.path.join(updates, ".Spaceman-update-0.0.0-dev-62")
+        let staged_app = std.path.join(staged_root, "Spaceman.app")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(staged_app))
+        // Dev is staged, user switches config back to Stable and quits before a check runs.
+        let updater = Updater.with_phase(.Idle)
+        let dev_update = staged_at(.Dev, "0.0.0-dev-62", staged_app, std.path.join(updates, "Spaceman.app"), "e")
+        assert adopt(updater, dev_update).is_none()
+        let installed: bool = false
+        assert updater.install_on_quit_for(
+            .Some(.Stable),
+            .Ok(updates.clone()),
+            { _ =>
+                installed = true
+                .Ok(())
+            }
+        ).is_none()
+        assert !installed
+        assert !spaceman.files.exists(staged_root)
+        assert !updater.ready()
+        // Control: keeping Dev selected (even after an offline check failure) still installs Dev on quit.
+        updater.close()
+        let updater = Updater.with_phase(.Idle)
+        assert adopt(updater, staged_for(.Dev, "0.0.0-dev-62", "d")).is_none()
+        prepare_check(updater.core, .Some(.Dev))
+        set_phase(updater, .Failed)
+        assert updater.ready()
+        let installed_dev: bool = false
+        let outcome = spaceman.unwrap(updater.install_on_quit_for(
+            .Some(.Dev),
+            .Ok(updates.clone()),
+            { _ =>
+                installed_dev = true
+                .Ok(())
+            }
+        ))
+        assert spaceman.unwrap_ok(outcome) == "0.0.0-dev-62"
+        assert installed_dev
+        // Unreadable config (selected = None) keeps and installs the staged Dev update rather than
+        // falling back to Stable and deleting it.
+        updater.close()
+        let updater = Updater.with_phase(.Idle)
+        assert adopt(updater, staged_for(.Dev, "0.0.0-dev-63", "e")).is_none()
+        prepare_check(updater.core, .None)
+        assert updater.ready()
+        let installed_unknown: bool = false
+        let outcome = spaceman.unwrap(updater.install_on_quit_for(
+            .None,
+            .Ok(updates.clone()),
+            { _ =>
+                installed_unknown = true
+                .Ok(())
+            }
+        ))
+        assert spaceman.unwrap_ok(outcome) == "0.0.0-dev-63"
+        assert installed_unknown
+        let _ = spaceman.files.remove_tree(updates)
+        updater.close()
+    }
+}

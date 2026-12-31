@@ -13,7 +13,8 @@ pub const BUNDLE_ID: str = "anomaly.spaceman"
 
 pub const TEAM_ID: str = "5NZ4Q7NXJ4"
 
-pub const REQUIREMENT: str = ""
+/// `app/update-requirement.txt`.
+pub const REQUIREMENT: str = "anchor apple generic and identifier \"anomaly.spaceman\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"5NZ4Q7NXJ4\" and notarized"
 
 /// Only folders with this exact prefix beside the bundle are ever removed.
 pub const PREFIX: str = ".Spaceman-update-"
@@ -23,12 +24,25 @@ pub const BUNDLE_APP: str = "Spaceman.app"
 /// The executable whose hash identifies an installed build (`super::receipt`).
 pub const EXECUTABLE: str = "Contents/MacOS/spaceman-agent"
 
+/// Bounds all the links one path follows (like POSIX/XNU ELOOP), not just how deep they nest, so
+/// doubling chains (`s1 -> s0/s0`, `s2 -> s1/s1`, ...) fail fast.
+priv const MAX_SYMLINK_HOPS: u64 = 32
+
 /// Returns a fresh staging directory beside the installed bundle so each stage
 /// attempt uses a unique path and a delayed `discard` never deletes a newer one.
+/// `attempts` counts this process's attempts.
 pub fn next_staging_dir(
     parent: str,
-    label: str
-) -> str needs { std.sys.Fs, std.sys.Process } { spaceman.updater.next_staging_dir(parent, label) }
+    label: str,
+    mut attempts: u64
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    loop {
+        attempts += 1
+        let path = std.path.join(parent, "$PREFIX$label-$pid-$attempts")
+        if spaceman.files.lstat(path).is_err() { return path }
+    }
+}
 
 /// An unpacked, verified bundle and the installed bundle it replaces.
 @derive(Eq, Show)
@@ -38,46 +52,142 @@ pub struct Staged {
 }
 
 /// The running `Spaceman.app`, when this executable is inside one.
-pub fn installed_bundle() -> Option<str> needs { std.sys.Fs, std.sys.Process } { spaceman.updater.installed_bundle() }
+pub fn installed_bundle() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let path = std.sys.Process.self_path() catch { _ => return .None }
+    let executable = spaceman.files.resolve(path).ok()?
+    let bundle = parent(parent(parent(executable)?)?)?
+    if bundle.ends_with(".app") && spaceman.files.is_file(std.path.join(bundle, "Contents/Info.plist")) { .Some(bundle) } else { .None }
+}
+
+priv fn parent(path: str) -> Option<str> { .Some(std.path.parent(path) catch { _ => return .None }) }
 
 /// The swap renames inside the bundle's folder, so the folder and bundle must
 /// be writable by this user, and the bundle not an App Translocation copy.
-pub fn replaceable(bundle: str) -> bool { spaceman.updater.replaceable(bundle) }
+pub fn replaceable(bundle: str) -> bool needs { std.sys.Process } {
+    let .Some(folder) = parent(bundle) else { return false }
+    if bundle.split("/").contains("AppTranslocation") { return false }
+    is_writable(folder) && is_writable(bundle)
+}
+
+/// Whether `access(2)` lets this user write `path`, which has no side effects.
+priv fn is_writable(path: str) -> bool needs { std.sys.Process } {
+    run_tool("/bin/test", ["-w", path.clone()]) is .Ok(output) && output.status is .Code(0)
+}
 
 /// Unpacks `archive` beside `installed` and verifies the bundle in it.
 pub fn stage(
     archive: str,
     installed: str,
-    version: str
-) -> Result<Staged, str> needs { std.sys.Fs, std.sys.Process } { spaceman.updater.stage(archive, installed, version) }
+    version: str,
+    mut attempts: u64
+) -> Result<Staged, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(folder) = parent(installed) else { return .Err("Spaceman.app has no parent folder") }
+    let staging = next_staging_dir(folder, version, mut attempts)
+    let result = unpack_verified(archive, staging)
+    if result.is_err() { let _ = spaceman.files.remove_tree(staging) }
+    .Ok(Staged { update: result?, installed: installed.clone() })
+}
+
+priv fn unpack_verified(archive: str, staging: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let update = unpack(archive, staging)?
+    verify_bundle(update, REQUIREMENT, .Some(TEAM_ID))?
+    .Ok(update)
+}
 
 /// Unpacks a zip that must hold exactly `Spaceman.app`, as the release builds it.
-pub fn unpack(
-    archive: str,
-    staging: str
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } { spaceman.updater.unpack(archive, staging) }
+pub fn unpack(archive: str, staging: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if spaceman.files.exists(staging) { worded(spaceman.files.remove_tree(staging))? }
+    worded(try std.sys.Fs.create_dir(staging))?
+    match run_tool("/usr/bin/ditto", ["-x", "-k", archive.clone(), staging.clone()]) {
+        .Ok(output) => if !(output.status is .Code(0)) { return .Err("couldn't unpack the update (${exit_text(output.status)})") }
+        .Err(error) => return .Err("couldn't run ditto: ${spaceman.files.reason(error)}")
+    }
+    let entries = worded(spaceman.files.list(staging))?
+    if entries.len() != 1 || entries[0].name != BUNDLE_APP { return .Err("the update must hold exactly Spaceman.app") }
+    let app = std.path.join(staging, BUNDLE_APP)
+    verify_confined(staging, app)?
+    .Ok(app)
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code(code) => "exit status: $code"
+        .Signal(number) => "signal: $number"
+        .Unknown => "unknown exit"
+    }
+}
+
+/// Runs a system tool with nothing on its input and waits for its output.
+priv fn run_tool(program: str, arguments: Vec<str>) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = arguments.clone()
+    try { std.sys.spawn_io(command, quiet_input())?.close()? }
+}
 
 /// Ensures the unpacked `Spaceman.app` is a real directory with no traversal components
 /// and no symlinks (direct or chained) resolving outside `staging/Spaceman.app`.
-pub fn verify_confined(
-    staging: str,
-    app: str
-) -> Result<(), str> needs { std.sys.Fs } { spaceman.updater.verify_confined(staging, app) }
+pub fn verify_confined(staging: str, app: str) -> Result<(), str> needs { std.sys.Fs } {
+    let root = std.path.join(worded(spaceman.files.resolve(staging))?, BUNDLE_APP)
+    if !(worded(spaceman.files.lstat(app))?.kind is .Dir) {
+        return .Err("the update must hold a real Spaceman.app directory")
+    }
+    let folders: Vec<str> = [root.clone()]
+    while folders.try_pop() is .Some(folder) {
+        for entry in worded(spaceman.files.list(folder))? {
+            if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.contains("/") {
+                return .Err("the update archive contains an unsafe path component")
+            }
+            let path = std.path.join(folder, entry.name)
+            match worded(spaceman.files.lstat(path))?.kind {
+                .Symlink => {
+                    let target = worded(spaceman.files.read_link(path))?
+                    let hops: u64 = 0
+                    if resolve_symlink_within(root, folder, target, mut hops).is_none() {
+                        return .Err("the update archive contains a symlink outside the bundle")
+                    }
+                }
+                .Dir => folders.push(path)
+                _ => {}
+            }
+        }
+    }
+    .Ok(())
+}
 
+/// Where a link in `start_dir` to `target` leads, when no step of it leaves `root`.
 pub fn resolve_symlink_within(
     root: str,
     start_dir: str,
     target: str,
     mut hops: u64
-) -> Option<str> needs { std.sys.Fs } { spaceman.updater.resolve_symlink_within(root, start_dir, target, mut hops) }
+) -> Option<str> needs { std.sys.Fs } {
+    hops += 1
+    if hops > MAX_SYMLINK_HOPS || target.starts_with("/") { return .None }
+    let current = start_dir.clone()
+    for part in target.split("/") {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if current == root { return .None }
+                current = parent(current)?
+            }
+            _ => {
+                current = std.path.join(current, part)
+                if spaceman.files.lstat(current) is .Ok(found) && found.kind is .Symlink {
+                    let next = spaceman.files.read_link(current).ok()?
+                    current = resolve_symlink_within(root, parent(current)?, next, mut hops)?
+                }
+            }
+        }
+    }
+    if current == root || current.starts_with("$root/") { .Some(current) } else { .None }
+}
 
 /// Checks the bundle's code signature against `requirement`, its identifier, and its
 /// signing team before anything runs from it.
-pub fn verify_bundle(
-    bundle: str,
-    requirement: str,
-    team: Option<view str>
-) -> Result<(), str> needs { std.sys.Process } { spaceman.updater.verify_bundle(bundle, requirement, team) }
+pub fn verify_bundle(bundle: str, requirement: str, team: Option<str>) -> Result<(), str> needs { std.sys.Process } {
+    verify_bundle_with(bundle, requirement, team, run_tool)
+}
 
 /// [`verify_bundle`] with the tool runner passed in. The signature is checked first:
 /// `--strict` seals `Contents/Info.plist`, so `PlistBuddy` only ever reads a plist the
@@ -85,9 +195,37 @@ pub fn verify_bundle(
 pub fn verify_bundle_with(
     bundle: str,
     requirement: str,
-    team: Option<view str>,
-    run: (str, [str]) -> Result<spaceman.Foreign, std.sys.IoError>
-) -> Result<(), str> { spaceman.todo() }
+    team: Option<str>,
+    run: (str, Vec<str>) -> Result<std.sys.Output, std.sys.IoError>
+) -> Result<(), str> {
+    let signature = match run(
+        "/usr/bin/codesign",
+        ["--verify", "--deep", "--strict", "-R=${requirement.trim()}", bundle.clone()]
+    ) {
+        .Ok(output) => output
+        .Err(error) => return .Err("couldn't run codesign: ${spaceman.files.reason(error)}")
+    }
+    if !(signature.status is .Code(0)) {
+        return .Err("the update's code signature is not Anomaly's notarized Developer ID: ${signature.stderr.trim()}")
+    }
+    let identifier = match run(
+        "/usr/libexec/PlistBuddy",
+        ["-c", "Print :CFBundleIdentifier", std.path.join(bundle, "Contents/Info.plist")]
+    ) {
+        .Ok(output) => output
+        .Err(error) => return .Err("couldn't run PlistBuddy: ${spaceman.files.reason(error)}")
+    }
+    if !(identifier.status is .Code(0)) || identifier.stdout.trim() != BUNDLE_ID { return .Err("the update is not $BUNDLE_ID") }
+    let .Some(team) = team else { return .Ok(()) }
+    let signer = match run("/usr/bin/codesign", ["--display", "--verbose=2", bundle.clone()]) {
+        .Ok(output) => output
+        .Err(error) => return .Err("couldn't run codesign: ${spaceman.files.reason(error)}")
+    }
+    let expected = "TeamIdentifier=$team"
+    if signer.stderr.lines().any({ line => line.trim() == expected }) { .Ok(()) } else {
+        .Err("the update is not signed by team $team")
+    }
+}
 
 /// Failure while installing a staged update, split at the atomic `RENAME_SWAP`
 /// boundary so callers never delete the previous bundle or mark the install
@@ -104,34 +242,81 @@ pub enum InstallError {
 /// Checks the staged bundle once more and swaps it in; with `relaunch`, opens
 /// it once this process has exited, else it starts at the next launch (a
 /// quit). Called only after every parked window is restored.
-pub fn install(
-    staged: Staged,
-    relaunch: bool
-) -> Result<(), InstallError> needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.updater.install(staged, relaunch) }
+pub fn install(staged: Staged, relaunch: bool) -> Result<(), InstallError> needs { std.sys.Fs, std.sys.Process } {
+    install_with(
+        staged,
+        relaunch,
+        { bundle => verify_bundle(bundle, REQUIREMENT, .Some(TEAM_ID)) },
+        swap,
+        spawn_relaunch
+    )
+}
 
 pub fn install_with(
     staged: Staged,
     relaunch: bool,
-    verify: (str) -> Result<(), str>,
-    swap_bundle: (Staged) -> Result<(), str>,
-    relaunch_app: (str) -> Result<(), str>
-) -> Result<(), InstallError> { spaceman.todo() }
+    verify: str -> Result<(), str>,
+    swap_bundle: Staged -> Result<(), str>,
+    relaunch_app: str -> Result<(), str>
+) -> Result<(), InstallError> {
+    if verify(staged.update) is .Err(error) { return .Err(.BeforeSwap(error.clone())) }
+    if swap_bundle(staged) is .Err(error) { return .Err(.BeforeSwap(error.clone())) }
+    if relaunch && relaunch_app(staged.installed) is .Err(error) { return .Err(.Relaunch(error.clone())) }
+    .Ok(())
+}
 
-pub fn spawn_relaunch(
-    installed: str
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.updater.spawn_relaunch(installed) }
+pub fn spawn_relaunch(installed: str) -> Result<(), str> needs { std.sys.Process } {
+    let script = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#
+    match launch("/bin/sh", ["-c", script, "sh", "${std.sys.Process.pid()}", installed.clone()]) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err("couldn't schedule the relaunch: ${spaceman.files.reason(error)}")
+    }
+}
+
+/// Starts a program that outlives Spaceman: its own process group, so nothing that ends
+/// Spaceman's group ends it.
+priv fn launch(program: str, arguments: Vec<str>) -> Result<(), std.sys.IoError> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = arguments.clone()
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { error => return .Err(error) }
+    match move child.detach() {
+        .Ok(_) => .Ok(())
+        .Err(refused) => {
+            let std.sys.IoDetachError { child, error } = move refused
+            child.abort()
+            .Err(error)
+        }
+    }
+}
 
 /// Afterwards the installed path holds the update and the staging folder the
 /// previous version.
-pub fn swap(staged: Staged) -> Result<(), str> { spaceman.updater.swap(staged) }
+pub fn swap(staged: Staged) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.exchange(staged.update, staged.installed) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err("couldn't swap in the updated Spaceman.app: ${spaceman.files.reason(error)}")
+    }
+}
 
 /// Removes a staged update Spaceman won't install.
-pub fn discard(staged: Staged) needs { std.sys.Fs } { spaceman.updater.discard(staged) }
+pub fn discard(staged: Staged) needs { std.sys.Fs } {
+    if parent(staged.update) is .Some(folder) { let _ = spaceman.files.remove_tree(folder) }
+}
 
 /// Removes every staging folder beside `bundle` except `keep`: earlier updates,
 /// and the bundle an update replaced once the new one runs. Never the bundle
 /// itself, and never a symlink.
-pub fn remove_beside(
-    bundle: str,
-    keep: Option<view str>
-) needs { std.sys.Fs } { spaceman.updater.remove_beside(bundle, keep) }
+pub fn remove_beside(bundle: str, keep: Option<str>) needs { std.sys.Fs } {
+    let .Some(beside) = parent(bundle) else { return }
+    let .Ok(folder) = spaceman.files.resolve(beside) else { return }
+    let .Ok(entries) = spaceman.files.list(folder) else { return }
+    let kept = parent(keep ?? "") ?? ""
+    let running: Option<str> = if spaceman.files.resolve(bundle) is .Ok(resolved) { parent(resolved) } else { .None }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        if entry.kind is .Dir && entry.name.starts_with(PREFIX) && !kept.ends_with("/${entry.name}") && running != .Some(path.clone()) {
+            let _ = spaceman.files.remove_tree(path)
+        }
+    }
+}

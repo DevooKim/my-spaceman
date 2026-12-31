@@ -17,7 +17,16 @@ pub const MAX_TARGET_SIZE: u64 = 256 * 1024 * 1024
 /// equality. It also names the version directory an update is staged into,
 /// so it must be a safe file name: 1–128 ASCII letters, digits, `.`, `-`,
 /// `+`, or `_`, not starting with a dot.
-pub fn is_version_name(text: str) -> bool { spaceman.updater.is_version_name(text) }
+pub fn is_version_name(text: str) -> bool {
+    text.len() >= 1 && text.len() <= 128 && !text.starts_with(".") && every_byte(text) { byte =>
+        spaceman.is_ascii_alphanumeric(byte) || byte == '.' || byte == '-' || byte == '+' || byte == '_'
+    }
+}
+
+priv fn every_byte(text: str, wanted: u32 -> bool) -> bool {
+    for i in 0..text.len() { if !wanted(text.byte(i).to_u32()) { return false } }
+    true
+}
 
 @derive(Eq, Show, std.Json)
 pub struct Target {
@@ -45,7 +54,9 @@ pub struct Release {
     pub distributions: Vec<Distribution>
 }
 
-pub fn Release.target(me: Release, name: str) -> Option<view Target> { me.target(name) }
+pub fn Release.target(me: Release, name: str) -> Option<view Target> {
+    if spaceman.find_view(me.targets, { item => item.0 == name }) is .Some(pair) { .Some(pair.1) } else { .None }
+}
 
 @derive(Eq, Show)
 pub struct Manifest {
@@ -57,27 +68,136 @@ pub struct Manifest {
 
 pub const MAX_TARGETS: u64 = 64
 
-pub fn is_name(text: str) -> bool { spaceman.updater.is_name(text) }
+pub fn is_name(text: str) -> bool {
+    text.len() >= 1 && text.len() <= 32 && spaceman.is_ascii_lowercase(text.byte(0).to_u32()) && every_byte(text) { byte =>
+        is_lower_or_digit(byte) || byte == '-'
+    }
+}
 
-pub fn is_target_name(text: str) -> bool { spaceman.updater.is_target_name(text) }
+priv fn is_lower_or_digit(byte: u32) -> bool { spaceman.is_ascii_lowercase(byte) || spaceman.is_ascii_digit(byte) }
 
-pub fn is_sha256(text: str) -> bool { spaceman.updater.is_sha256(text) }
+/// One to four parts between dashes; only the first may not hold `_`.
+pub fn is_target_name(text: str) -> bool {
+    let parts = text.split("-")
+    if parts.len() > 4 || !every_byte(parts[0], is_lower_or_digit) { return false }
+    parts.all({ part => !part.is_empty() && every_byte(part, { byte => is_lower_or_digit(byte) || byte == '_' }) })
+}
 
-pub fn text(value: spaceman.Foreign, max: u64) -> Option<view str> { spaceman.updater.text(value, max) }
+pub fn is_sha256(text: str) -> bool {
+    text.len() == 64 && every_byte(text) { byte => spaceman.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'f') }
+}
 
-pub fn version(value: spaceman.Foreign) -> Option<str> { spaceman.updater.version(value) }
+/// The string `value` holds, at most `max` characters of it.
+pub fn text(value: std.json.Value, max: u64) -> Option<view str> {
+    let found = value.as_str_view()?
+    if found.len() <= max || std.text.char_count(found) <= max { .Some(found) } else { .None }
+}
 
-pub fn integer(value: spaceman.Foreign, min: u64, max: u64) -> Option<u64> { spaceman.updater.integer(value, min, max) }
+/// The name `value` holds, when `valid` takes it.
+priv fn name(value: std.json.Value, valid: str -> bool) -> Option<str> {
+    let found = text(value, 2048)?.to_owned()
+    if valid(found) { .Some(found) } else { .None }
+}
 
-pub fn https_url(value: spaceman.Foreign) -> Option<str> { spaceman.updater.https_url(value) }
+pub fn integer(value: std.json.Value, min: u64, max: u64) -> Option<u64> {
+    let number = match value.as_u64() {
+        .Some(number) => number
+        .None => {
+            let number = value.as_f64()?
+            if number < 0.0 || number.floor() != number { return .None }
+            number.to_u64()
+        }
+    }
+    if number >= min && number <= max { .Some(number) } else { .None }
+}
 
-pub fn distribution(value: spaceman.Foreign) -> Option<Distribution> { spaceman.updater.distribution(value) }
+priv fn is_https_url(url: str) -> bool {
+    url.len() > "https://".len() && url.starts_with("https://") && !has_char(url, std.text.is_whitespace)
+}
+
+priv fn has_char(text: str, wanted: std.text.Char -> bool) -> bool {
+    for c in text.chars() { if wanted(c) { return true } }
+    false
+}
+
+priv fn is_blank_or_control(c: std.text.Char) -> bool { spaceman.is_control(c) || std.text.is_whitespace(c) }
+
+/// The optional field `key`: `None` inside when it is missing, `None` when `read` refuses it.
+priv fn optional<T>(object: std.json.Value, key: str, read: std.json.Value -> Option<T>) -> Option<Option<T>> {
+    let .Some(value) = object.get_view(key) else { return .Some(.None) }
+    let found = read(value)?
+    .Some(.Some(found))
+}
+
+priv fn command(value: std.json.Value) -> Option<str> {
+    let found = text(value, 512)?
+    if found.is_empty() || has_char(found, { c => spaceman.is_control(c) }) { .None } else { .Some(found.to_owned()) }
+}
+
+pub fn distribution(value: std.json.Value) -> Option<Distribution> {
+    let kind = name(value.get_view("kind")?, is_name)?
+    if kind == "direct" { return .Some(Distribution { kind, version: .None, command: .None }) }
+    let version = optional(value, "version", { found => name(found, is_version_name) })?
+    let command = optional(value, "command", command)?
+    for field in ["package", "formula", "cask", "id", "bucket", "attribute", "repository"] {
+        if value.get_view(field) is .Some(found) {
+            let found = text(found, 256)?
+            if found.is_empty() || has_char(found, is_blank_or_control) { return .None }
+        }
+    }
+    .Some(Distribution { kind, version, command })
+}
 
 /// Parses leniently, as clients must: unknown fields are ignored, and any
 /// invalid known field rejects the whole manifest.
-pub fn parse_manifest(source: str) -> Option<Manifest> { spaceman.updater.parse_manifest(source) }
+pub fn parse_manifest(source: str) -> Option<Manifest> {
+    let raw = std.json.Value.parse(source) catch { _ => return .None }
+    if raw.get_view("schema")?.as_u64()? != 1 { return .None }
+    let manifest = Manifest {
+        app: name(raw.get_view("app")?, is_name)?
+        artifact: name(raw.get_view("artifact")?, is_name)?
+        channel: name(raw.get_view("channel")?, is_name)?
+        release: parse_release(raw.get_view("release")?)?
+    }
+    let _ = integer(raw.get_view("sequence")?, 1, MAX_SAFE_INTEGER)?
+    let _ = text(raw.get_view("published_at")?, 2048)?
+    .Some(manifest)
+}
 
-pub fn check_release(release: Release) -> Option<()> { spaceman.updater.check_release(release) }
+/// `revoked_versions` (always empty) and an older manifest's `minimum_version` are ignored like
+/// any unknown field.
+priv fn parse_release(raw: std.json.Value) -> Option<Release> {
+    let .Object { keys: names, values: items } = raw.get_view("targets")? else { return .None }
+    if names.len() > MAX_TARGETS { return .None }
+    let targets: Vec<(str, Target)> = []
+    for i in 0..names.len() {
+        if !is_target_name(names[i]) { return .None }
+        targets.push((names[i].clone(), parse_target(items[i])?))
+    }
+    let .List { items: kinds } = raw.get_view("distributions")? else { return .None }
+    let distributions: Vec<Distribution> = []
+    for i in 0..kinds.len() {
+        let found = distribution(kinds[i])?
+        if distributions.any({ known => known.kind == found.kind }) { return .None }
+        distributions.push(move found)
+    }
+    .Some(Release {
+        version: name(raw.get_view("version")?, is_version_name)?
+        notes_url: optional(raw, "notes_url", { found => name(found, is_https_url) })?
+        rollout_percent: integer(raw.get_view("rollout_percent")?, 0, 100)?
+        required: optional(raw, "required", { found => found.as_bool() })? ?? false
+        targets
+        distributions
+    })
+}
+
+priv fn parse_target(raw: std.json.Value) -> Option<Target> {
+    .Some(Target {
+        url: text(raw.get_view("url")?, 2048)?.to_owned()
+        size: integer(raw.get_view("size")?, 0, MAX_TARGET_SIZE)?
+        sha256: name(raw.get_view("sha256")?, is_sha256)?
+    })
+}
 
 /// What this install is, as the protocol's client rules see it.
 @derive(Eq, Show)
@@ -114,24 +234,92 @@ pub enum Decision {
     Reject { reason: str }
     None { reason: str }
     Install { reason: Reason, version: str, target: Target }
-    Notify { reason: Reason, version: str, distribution: str, command: Option<str>, notes_url: Option<str> }
+    Notify {
+        reason: Reason
+        version: str
+        distribution: str
+        @std.Json(omit_empty) command: Option<str>
+        @std.Json(omit_empty) notes_url: Option<str>
+    }
 }
 
 /// The protocol's client rules; the first that applies wins. Versions are
 /// never ordered: the install follows whatever release is current.
-pub fn decide(
-    app: str,
-    artifact: str,
-    channel: str,
-    manifest: str,
-    install: Install
-) -> Decision { spaceman.updater.decide(app, artifact, channel, manifest, install) }
+pub fn decide(app: str, artifact: str, channel: str, manifest: str, install: Install) -> Decision {
+    let .Some(manifest) = parse_manifest(manifest) else { return .Reject { reason: "malformed" } }
+    if manifest.app != app { return .Reject { reason: "wrong_app" } }
+    if manifest.artifact != artifact { return .Reject { reason: "wrong_artifact" } }
+    if manifest.channel != channel { return .Reject { reason: "wrong_channel" } }
+    let release = manifest.release
+    let running = false
+    // What the install would do about the release, its reason still to be settled.
+    let act: Decision = if install.distribution == "direct" {
+        let .Some(target) = release.target(install.target) else { return .None { reason: "no_target" } }
+        running = match install.sha256 {
+            .Some(sha256) => sha256 == target.sha256
+            .None => release.version == install.version
+        }
+        .Install { reason: .Update, version: release.version.clone(), target: target.to_owned() }
+    } else {
+        let candidate = release.version.clone()
+        let command: Option<str> = .None
+        if install.distribution != "unknown" {
+            let .Some(listed) = spaceman.find_view(release.distributions, { item => item.kind == install.distribution }) else {
+                return .None { reason: "distribution_unlisted" }
+            }
+            let .Some(version) = listed.version else { return .None { reason: "distribution_pending" } }
+            candidate = version.clone()
+            command = listed.command.clone()
+        }
+        running = candidate == install.version
+        .Notify {
+            reason: .Update
+            version: candidate
+            distribution: install.distribution.clone()
+            command
+            notes_url: release.notes_url.clone()
+        }
+    }
+    if running { return .None { reason: "up_to_date" } }
+    if install.channel is .Some(built) && built != channel { return act.because(.Switch) }
+    if release.required { return act.because(.Required) }
+    if install.rollout_bucket < release.rollout_percent { act } else { .None { reason: "rollout_deferred" } }
+}
+
+/// The same action, for `reason`.
+priv fn Decision.because(move me: Decision, reason: Reason) -> Decision {
+    match move me {
+        .Install { version, target, .. } => .Install { reason, version, target }
+        .Notify { version, distribution, command, notes_url, .. } => .Notify { reason, version, distribution, command, notes_url }
+        other => other
+    }
+}
 
 /// Resolves a target URL against the manifest URL (RFC 3986 for the
 /// absolute-path and relative references the service writes). Only HTTPS
 /// results on the manifest's own host and a normalized path are accepted, so
 /// a manifest can never send a download elsewhere.
-pub fn resolve_url(
-    manifest_url: str,
-    reference: str
-) -> Option<str> { spaceman.updater.resolve_url(manifest_url, reference) }
+pub fn resolve_url(manifest_url: str, reference: str) -> Option<str> {
+    let rest = spaceman.strip_prefix(manifest_url, "https://")?
+    let (host, path) = spaceman.split_once(rest, "/") ?? (rest.clone(), "")
+    if reference.contains("://") {
+        let absolute = spaceman.strip_prefix(reference, "https://$host/")?
+        return resolve_url(manifest_url, "/$absolute")
+    }
+    if reference.starts_with("//") || has_char(reference, { c => c == '?' || c == '#' || c == '\\' || is_blank_or_control(c) }) {
+        return .None
+    }
+    let segments: Vec<str> = []
+    if !reference.starts_with("/") {
+        segments = path.split("/")
+        let _ = segments.try_pop()
+    }
+    for segment in (spaceman.strip_prefix(reference, "/") ?? reference.clone()).split("/") {
+        match segment {
+            "." => {}
+            ".." => { let _ = segments.try_pop()? }
+            _ => segments.push(segment.clone())
+        }
+    }
+    .Some("https://$host/${std.text.join(segments, "/")}")
+}

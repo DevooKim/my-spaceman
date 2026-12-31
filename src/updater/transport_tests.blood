@@ -1,0 +1,208 @@
+namespace spaceman.updater
+
+test "requests name the app channel and version" {
+    assert user_agent("dev", "0.0.0-dev-8") == "spaceman/dev/0.0.0-dev-8"
+    assert user_agent("stable", "0.3.2") == "spaceman/stable/0.3.2"
+}
+
+test "downloads are checked against size and sha256" {
+    provide { std.sys.Host } {
+        let directory = test_folder("verify")
+        let path = std.path.join(directory, "file")
+        put(path, "abc")
+        let target = Target { url: "files/x/file", size: 3, sha256: spaceman.unwrap_ok(sha256_hex(path)) }
+        assert target.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert verify(path, target).is_ok()
+        target.size = 4
+        assert verify(path, target).is_err()
+        target.size = 3
+        target.sha256 = "a".repeat(64)
+        assert verify(path, target).is_err()
+        let _ = spaceman.files.remove_tree(directory)
+    }
+}
+
+test "an oversized target is refused before any request or file" {
+    provide { std.sys.Host } {
+        let directory = test_folder("oversized")
+        let target = Target { url: "files/x/Spaceman.zip", size: MAX_TARGET_SIZE + 1, sha256: "a".repeat(64) }
+        let error = spaceman.unwrap_err(download(
+            "https://invalid.invalid/Spaceman.zip",
+            "spaceman/dev/0.0.0-dev-1",
+            target,
+            directory
+        ))
+        assert error.contains("limit")
+        assert spaceman.unwrap_ok(spaceman.files.list(directory)).is_empty()
+        let _ = spaceman.files.remove_tree(directory)
+    }
+}
+
+test "a finished download is reused without the network and pruned" {
+    provide { std.sys.Host } {
+        let directory = test_folder("reuse")
+        let source = std.path.join(directory, "source")
+        put(source, "bytes")
+        let sha256 = spaceman.unwrap_ok(sha256_hex(source))
+        let target = Target { url: "files/$sha256/Spaceman.zip", size: 5, sha256: sha256.clone() }
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(std.path.join(directory, sha256)))
+        let _ = spaceman.unwrap_ok(spaceman.files.copy(
+            source,
+            std.path.join(std.path.join(directory, sha256), "Spaceman.zip")
+        ))
+        let file = spaceman.unwrap_ok(download(
+            "https://invalid.invalid/Spaceman.zip",
+            "spaceman/dev/0.0.0-dev-1",
+            target,
+            directory
+        ))
+        assert text_of(file) == "bytes"
+        // A whole `.partial` from an interrupted run needs no request either.
+        spaceman.unwrap_ok(spaceman.files.remove(file))
+        let _ = spaceman.unwrap_ok(spaceman.files.copy(
+            source,
+            std.path.join(std.path.join(directory, sha256), "Spaceman.zip.partial")
+        ))
+        let file = spaceman.unwrap_ok(download(
+            "https://invalid.invalid/Spaceman.zip",
+            "spaceman/dev/0.0.0-dev-1",
+            target,
+            directory
+        ))
+        assert text_of(file) == "bytes"
+        prune(directory, .Some(sha256.clone()))
+        assert spaceman.files.exists(std.path.join(directory, sha256))
+        prune(directory, .None)
+        assert !spaceman.files.exists(std.path.join(directory, sha256))
+        assert !valid_file_name("../x")
+        assert !valid_file_name(".hidden")
+        assert valid_file_name("Spaceman.zip")
+        let _ = spaceman.files.remove_tree(directory)
+    }
+}
+
+fn header(request: Request, name: str) -> Option<str> {
+    if spaceman.find_view(request.headers, { header => header.0 == name }) is .Some(header) { .Some(header.1.clone()) } else { .None }
+}
+
+test "manifest polls revalidate the cached etag" {
+    let url = "https://anoma.ly/release/spaceman/desktop/dev.json"
+    let ua = "spaceman/dev/0.0.0-dev-8"
+    let first = manifest_request(url, ua, .None)
+    assert header(first, "If-None-Match") == .None
+    assert header(first, "User-Agent") == .Some(ua.clone())
+    let again = manifest_request(url, ua, .Some("\"v1\""))
+    assert header(again, "If-None-Match") == .Some("\"v1\"")
+    let cache = ManifestCache {}
+    let body = spaceman.unwrap_ok(cache.revalidate(
+        url,
+        { etag =>
+            assert etag == .None
+            .Ok(.Manifest { etag: .Some("\"v1\""), body: "{}" })
+        }
+    ))
+    assert body == "{}"
+    // An unchanged channel: the saved ETag goes out and 304 reuses the body.
+    let body = spaceman.unwrap_ok(cache.revalidate(
+        url,
+        { etag =>
+            assert etag == .Some("\"v1\"")
+            .Ok(.NotModified)
+        }
+    ))
+    assert body == "{}"
+    // A new manifest replaces both; one without an ETag is never revalidated.
+    let _ = spaceman.unwrap_ok(cache.revalidate(
+        url,
+        { _ => .Ok(.Manifest { etag: .None, body: "{\"v\":2}" }) }
+    ))
+    let _ = spaceman.unwrap_ok(cache.revalidate(
+        url,
+        { etag =>
+            assert etag == .None
+            .Ok(.Manifest { etag: .Some("\"v3\""), body: "3" })
+        }
+    ))
+    // Another channel's manifest starts over.
+    let stable = "https://anoma.ly/release/spaceman/desktop/stable.json"
+    let error = spaceman.unwrap_err(cache.revalidate(
+        stable,
+        { etag =>
+            assert etag == .None
+            .Ok(.NotModified)
+        }
+    ))
+    assert error.contains("304")
+    assert !valid_etag("")
+    assert !valid_etag("\"a\nb\"")
+}
+
+/// `write_piece` of a response whose whole body is `body`, into a file that holds 4 of 8 bytes.
+fn write_text_piece(status: u16, range: Option<str>, partial: str, body: str) -> Result<(), str> needs { std.sys.Fs } {
+    let rest = body.clone()
+    write_piece(status, range, partial, 4, 8) { mut into =>
+        let count = rest.len()
+        into.push_str(rest)
+        rest = ""
+        .Ok(count)
+    }
+}
+
+test "response heads give the status and the headers in lowercase" {
+    let head = "HTTP/2 206 \r\nETag: \"v1\"\r\nContent-Range: bytes 4-7/8\r\n\r\n"
+    assert head_end(std.bytes.of_str("${head}body")) == .Some(head.len())
+    assert head_end(std.bytes.of_str("HTTP/2 206 \r\n")).is_none()
+    let (status, headers) = parse_head(std.bytes.of_str(head))
+    assert status == 206
+    assert headers == [("etag", "\"v1\""), ("content-range", "bytes 4-7/8")]
+}
+
+test "resumed downloads ask for the rest and append partial content" {
+    provide { std.sys.Host } {
+        let url = "https://anoma.ly/release/spaceman/files/x/Spaceman.zip"
+        let ua = "spaceman/dev/0.0.0-dev-8"
+        assert header(download_request(url, ua, 0), "Range") == .None
+        assert header(download_request(url, ua, 4), "Range") == .Some("bytes=4-")
+        let directory = test_folder("resume")
+        let partial = std.path.join(directory, "Spaceman.zip.partial")
+        put(partial, "abcd")
+        assert write_text_piece(206, .Some("bytes 4-7/8"), partial, "efgh") == .Ok(())
+        assert text_of(partial) == "abcdefgh"
+        // A range that starts elsewhere is refused and leaves the bytes alone.
+        put(partial, "abcd")
+        assert write_text_piece(206, .Some("bytes 0-7/8"), partial, "abcdefgh").is_err()
+        assert text_of(partial) == "abcd"
+        // No range support: the whole file, from the start.
+        assert write_text_piece(200, .None, partial, "ABCDEFGH") == .Ok(())
+        assert text_of(partial) == "ABCDEFGH"
+        // More than the manifest's size, or a range the service won't serve,
+        // drops the partial file.
+        put(partial, "abcd")
+        assert write_text_piece(200, .None, partial, "123456789").is_err()
+        assert !spaceman.files.exists(partial)
+        put(partial, "abcd")
+        assert write_text_piece(416, .None, partial, "").is_err()
+        assert !spaceman.files.exists(partial)
+        let _ = spaceman.files.remove_tree(directory)
+    }
+}
+
+test "an interrupted download keeps its partial file" {
+    provide { std.sys.Host } {
+        let directory = test_folder("interrupted")
+        let target = Target { url: "files/x/Spaceman.zip", size: 8, sha256: "a".repeat(64) }
+        let folder = std.path.join(directory, target.sha256)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(folder))
+        put(std.path.join(folder, "Spaceman.zip.partial"), "abcd")
+        // Nothing listens on port 1: every attempt fails before a byte arrives.
+        let error = spaceman.unwrap_err(download(
+            "https://127.0.0.1:1/Spaceman.zip",
+            "spaceman/dev/0.0.0-dev-8",
+            target,
+            directory
+        ))
+        assert error.contains("couldn't reach")
+        assert text_of(std.path.join(folder, "Spaceman.zip.partial")) == "abcd"
+        let _ = spaceman.files.remove_tree(directory)
+    }
+}
