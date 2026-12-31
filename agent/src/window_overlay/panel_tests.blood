@@ -1,0 +1,109 @@
+namespace spaceman.agent.window_overlay
+
+/// Two displays side by side, a window over each half of the first and one on the second. The
+/// first's left window has keyboard focus.
+fn side_by_side() -> State {
+    let state = State {}
+    let one = two_displays()
+    one.windows = [at_frame(1, false, 0, 0, 800, 1000), at_frame(2, false, 800, 0, 800, 1000)]
+    one.windows[0].focused = true
+    let two = two_displays()
+    two.id = "other"
+    two.screen.x = 1600
+    two.windows = [at_frame(3, false, 1600, 0, 1600, 1000)]
+    state.show([(1, one), (2, two)], .None, 0)
+    state
+}
+
+fn carded(state: State) -> Vec<Option<u32>> {
+    [if card is .Some(shown) { Option.Some(shown.window.window_id) } else { .None } for card in state.cards[..2]]
+}
+
+/// The first display's card.
+fn card_rect(state: State) -> Option<ui.Rect> { if state.cards[0] is .Some(shown) { .Some(shown.rect()) } else { .None } }
+
+test "one card shows on all displays, the pointers else the focused windows" {
+    let state = side_by_side()
+    assert carded(state) == [.Some(1), .None]
+    assert state.follow(.Some((1000, 990))) && carded(state) == [.Some(2), .None]
+    // Moving about on one window changes nothing.
+    assert !state.follow(.Some((1010, 990)))
+    // On the other display's window, this display has none.
+    assert state.follow(.Some((3000, 990))) && carded(state) == [.None, .Some(3)]
+    assert state.follow(.Some((9000, 9000))) && carded(state) == [.Some(1), .None]
+}
+
+test "a press on the card keeps it wherever the pointer is dragged" {
+    let state = side_by_side()
+    let rect = spaceman.unwrap(card_rect(state))
+    let _ = state.follow(.Some(((rect.x + 5.0).to_i32(), (rect.y + 5.0).to_i32())))
+    assert state.hover.card == .Some(id(1))
+    state.hold(true)
+    assert !state.follow(.Some((1000, 990))) && carded(state) == [.Some(1), .None]
+    state.hold(false)
+    assert carded(state) == [.Some(2), .None]
+}
+
+test "news keeps the card under the pointer though it reaches past its window" {
+    // A window narrower than its card.
+    let state = State {}
+    let display = two_displays()
+    display.windows = [at_frame(1, false, 100, 0, 100, 900), at_frame(2, false, 200, 0, 800, 900)]
+    display.windows[0].focused = true
+    state.show([(1, display.clone())], .None, 0)
+    let rect = spaceman.unwrap(card_rect(state))
+    let beside = ((rect.right() - 4.0).to_i32(), (rect.y + 4.0).to_i32())
+    assert beside.0 > 200 && !state.follow(.Some(beside)) && carded_first(state) == 1
+    display.windows[0].pinned = true
+    state.show([(1, display)], .Some(beside), 5)
+    assert carded_first(state) == 1 && !state.follow(.Some(beside))
+}
+
+fn carded_first(state: State) -> u32 { if state.cards[0] is .Some(shown) { shown.window.window_id } else { 0 } }
+
+test "an unplugged display gives the card back to the focused window" {
+    let state = side_by_side()
+    let _ = state.follow(.Some((3000, 990)))
+    assert state.pool.sweep([.{ display: 1, x: 0.0, y: 0.0, w: 1600.0, h: 1000.0 }], 1)
+    let _ = state.follow(.Some((9000, 9000)))
+    assert carded(state) == [.Some(1), .None]
+}
+
+/// The first display's panel and the messages an input sent.
+struct Played { app: spaceman.agent.Ui, sent: Vec<spaceman.agent.Msg> = [] }
+
+fn draw_first(played: Played, mut v: ui.View<spaceman.agent.Msg>) {
+    draw(played.app, .WindowOverlay(0), spaceman.agent.controls.Paint.english(true, 2.0), mut v)
+}
+
+test "a button lights under the pointer and sends its command when let go on it" {
+    let played = Played { app: spaceman.agent.playground.blank() }
+    played.app.fixture = false
+    played.app.window_overlay = side_by_side()
+    let rect = spaceman.unwrap(card_rect(played.app.window_overlay))
+    // Float, Pin and Fullscreen end the row.
+    let x = rect.right() - PAD - 2.5 * BUTTON - 2.0 * BUTTON_GAP
+    let y = rect.bottom() - PAD - BUTTON * 0.5
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<spaceman.agent.Msg>(1024, 1600.0, 1000.0)
+    let _ = scene.step_with(played, mut shell, ui.OutlineText {}, draw_first)
+    let steps: [(ui.Input, u64); 6] = [
+        (.Move { x, y }, 0), (.Down { x, y }, 0), (.Up { x: 5.0, y: 5.0 }, 0), (.Move { x, y }, 0), (.Down { x, y }, 0), (.Up { x, y }, 1)
+    ]
+    for (input, asked) in steps {
+        scene.input_with(mut played, input, draw_first, { mut played, move msg, move cmds =>
+            played.sent.push(move msg)
+            cmds
+        })
+        provide { spaceman.agent.World } {
+            let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+            for msg in std.mem.take(mut played.sent) { spaceman.agent.on(mut played.app, msg.clone(), mut cmds) }
+        }
+        let _ = scene.step_with(played, mut shell, ui.OutlineText {}, draw_first)
+        assert played.app.asks.len() == asked
+        if input is .Down { .. } {
+            assert played.app.window_overlay.hover.control == .Some((id(1), .Float)) && played.app.window_overlay.hover.held
+        }
+    }
+    assert played.app.asks == [.WindowOverlay(.ToggleFloat(id(1)))] && !played.app.window_overlay.hover.held
+}

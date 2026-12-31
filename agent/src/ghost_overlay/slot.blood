@@ -1,0 +1,146 @@
+/// One Ghost Slot, drawn: a calm recessed well where an app's window will land, with the app's
+/// icon, its name and a breathing "Launching…". Smaller tiles say less, never half of it.
+namespace spaceman.agent.ghost_overlay
+
+/// As macOS rounds a window.
+const RADIUS: f32 = 12.0
+const ENTER: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
+/// A slot gliding to its new place when a sibling's window landed.
+const TRAVEL: motion.Spring = motion.Spring { duration: 0.20, bounce: 0.0 }
+const DOT: f32 = 5.0
+const BREATH: u64 = spaceman.millis(2_400)
+
+/// How much a slot shows at its size.
+@derive(Copy, Eq, Show)
+pub enum SlotTier {
+    /// Full-desk or large primary slot (`>= 720 × 480`).
+    Hero
+    /// Standard tiled half or quarter slot (`>= 210 × 175`).
+    Regular
+    /// Narrow or short tile (`>= 112 × 96`): a smaller icon and the app's name.
+    Compact
+    /// Very narrow strip or tiny tile: the icon only.
+    Micro
+}
+
+pub fn SlotTier.classify(width: f32, height: f32) -> SlotTier {
+    if width >= 720.0 && height >= 480.0 { .Hero } else if width >= 210.0 && height >= 175.0 { .Regular } else if width >= 112.0 && height >= 96.0 { .Compact } else { .Micro }
+}
+
+pub fn SlotTier.icon_size(me: SlotTier, width: f32, height: f32) -> f32 {
+    let side = std.num.min(width, height)
+    match me {
+        .Hero => 64.0
+        .Regular => if side >= 330.0 { 48.0 } else { 40.0 }
+        .Compact => 28.0
+        .Micro => std.num.clamp(side * 0.44, 16.0, 24.0)
+    }
+}
+
+pub fn SlotTier.shows_title(me: SlotTier) -> bool { me != .Micro }
+
+pub fn SlotTier.shows_status(me: SlotTier) -> bool { me == .Hero || me == .Regular }
+
+/// The app's name, short where macOS adds a word, and readable when it isn't installed here.
+fn display_name(bundle_id: str, found: str) -> str {
+    if found == "Brave Browser" { return "Brave" }
+    if !found.is_empty() && found != spaceman.agent.apps.fallback_name(bundle_id) { return found.clone() }
+    match bundle_id {
+        "com.brave.Browser" => "Brave"
+        "com.tinyspeck.slackmacgap" => "Slack"
+        "com.apple.MobileSMS" => "Messages"
+        "com.apple.iCal" => "Calendar"
+        _ => spaceman.agent.apps.fallback_name(bundle_id)
+    }
+}
+
+priv fn tone(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// Draws `slot` where it is on a display whose bounds are `screen`.
+fn draw_slot(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    slot: spaceman.app.UiGhostSlot,
+    screen: spaceman.Rect,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let at = spaceman.agent.overlay.local_rect(slot.frame, screen)
+    let tier = SlotTier.classify(at.w, at.h)
+    let found = app.apps.app(slot.bundle_id)
+    let name = display_name(slot.bundle_id, found.name)
+    let (name_ink, quiet_ink, faint_ink): (u32, u32, u32) = if p.dark { (0xe4e6e9, 0xc1c4c9, 0x898c92) } else { (0x1a1d22, 0x373b40, 0x5d6166) }
+    let hero = tier == .Hero || slot.single
+    let words = std.num.max(at.w - 32.0, 40.0)
+    spaceman.agent.controls.place(mut v, "slot-${slot.key}", at.x, at.y) { mut v =>
+        // Darker than the wallpaper around it in both appearances, so it reads as carved in.
+        let well = v.style(ui.Style {
+            radius: RADIUS
+            squircle: true
+            bg: .Some(if p.dark { ui.Color.from_rgb(0x07090d, 0.58) } else { ui.Color.from_rgb(0xb4bcc6, 0.46) })
+            border_w: 1.0
+            border: .Some(if p.dark { ui.Color.from_rgb(0xd5d8db, 0.05) } else { ui.Color.from_rgb(0xffffff, 0.60) })
+            fade_enter: true
+            fade_exit: true
+            group_opacity: true
+            transition: .Curve(TRAVEL)
+        })
+        let gap: f32 = match tier { .Hero => 14.0, .Regular => 10.0, _ => 7.0 }
+        v.col("well", ui.Box { style: well, gap, align: .Center, justify: .Center, ..ui.Box.fixed(at.w, at.h) }) { mut v =>
+            v.spring_size()
+            v.decorative()
+            // Muted, so live windows always dominate.
+            let muted = v.style(ui.Style { opacity: if p.dark { 0.72 } else { 0.78 } })
+            v.row("art", ui.Box { style: muted, ..ui.Box.hug() }) { mut v =>
+                spaceman.agent.controls.app_icon(mut v, p, "icon", found.path, name, tier.icon_size(at.w, at.h))
+            }
+            if !tier.shows_title() { return }
+            v.col("words", ui.Box { gap: if tier == .Hero { 4.0 } else { 3.0 }, align: .Center, w: .Hug }) { mut v =>
+                let size: f32 = match tier { .Hero => 14.5, .Regular => 13.0, _ => 12.0 }
+                let title = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MEDIUM), color: .Some(tone(if hero { name_ink } else { quiet_ink })) })
+                let shown = spaceman.agent.controls.fit(mut v, name, if tier == .Hero { .Title } else { .Strong }, words)
+                v.text("name", shown, title)
+                if tier.shows_status() {
+                    v.row("status", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        breathing_dot(tone(if p.dark { 0xa7abb1 } else { 0x4e5359 }), app.look.reduce_motion, mut v)
+                        let status = v.style(ui.Style { font: ui.Font.sized(if tier == .Hero { 12.0 } else { 11.0 }, ui.FACE_REGULAR), color: .Some(tone(faint_ink)) })
+                        v.text("text", "Launching…", status)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A dot whose light rises and falls while an app is awaited; still under Reduce Motion.
+priv fn breathing_dot(ink: ui.Color, still: bool, mut v: ui.View<spaceman.agent.Msg>) {
+    let radius = DOT * 0.25
+    let stroke = ui.canvas.StrokeStyle {
+        width: DOT * 0.5
+        ink: ink.scale_alpha(if still { 0.68 } else { 0.92 })
+        drift: if still { .Still } else { .Breathe { period_ns: BREATH, low: 0.33 } }
+    }
+    v.canvas_static("dot", ui.Size { w: DOT, h: DOT }) { mut c =>
+        c.arc(ui.canvas.Pt.new(DOT * 0.5, DOT * 0.5), radius, 0.0, motion.TAU, stroke)
+    }
+}
+
+test "a slot says less on a smaller tile" {
+    assert SlotTier.classify(1256.0, 748.0) == .Hero
+    assert SlotTier.Hero.shows_title() && SlotTier.Hero.shows_status()
+    assert SlotTier.classify(307.0, 369.0) == .Regular
+    assert SlotTier.Regular.shows_title() && SlotTier.Regular.shows_status()
+    let compact = SlotTier.classify(160.0, 360.0)
+    assert compact == .Compact && compact.icon_size(160.0, 360.0) == 28.0
+    assert compact.shows_title() && !compact.shows_status()
+    let micro = SlotTier.classify(92.0, 140.0)
+    assert micro == .Micro && micro.icon_size(92.0, 140.0) <= 24.0
+    assert !micro.shows_title() && !micro.shows_status()
+}
+
+test "an app is named shortly even when it is not installed" {
+    assert display_name("com.brave.Browser", "Brave Browser") == "Brave"
+    assert display_name("com.tinyspeck.slackmacgap", "Slackmacgap") == "Slack"
+    assert display_name("com.apple.MobileSMS", "") == "Messages"
+    assert display_name("com.apple.Notes", "Notes") == "Notes"
+    assert display_name("com.example.editor", "My Editor") == "My Editor"
+}

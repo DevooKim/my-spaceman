@@ -1,9 +1,21 @@
-/// Ghost Slots: the place an app being launched will take.
+/// Ghost Slots: while a workspace's apps launch, each one's tile is reserved in the layout and
+/// drawn over the desktop where its window will land. Every click passes through, the panels sit
+/// below every app window, and no window title ever gets here.
 namespace spaceman.agent.ghost_overlay
 
-/// Every field needs a default.
-pub struct State {}
+const LEAVE_FADE: u64 = spaceman.millis(110)
 
+pub struct State {
+    /// What the agent asked for last, shown or held back.
+    pub desired: Vec<spaceman.app.UiGhostDisplay> = []
+    /// Held back: the Desk Switcher is open, tiling is paused or Accessibility is missing.
+    pub suppressed: bool = false
+    /// The displays connected when the panels were last worked out.
+    pub screens: Vec<spaceman.agent.Screen> = []
+    pub pool: spaceman.agent.overlay.Pool<spaceman.app.UiGhostDisplay> = .{}
+}
+
+/// The panels hear nothing.
 @derive(Eq)
 pub enum Msg { Nothing }
 
@@ -11,18 +23,139 @@ pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.
     match move msg { .Nothing => () }
 }
 
+pub fn apply(mut app: spaceman.agent.Ui, move news: Vec<spaceman.app.UiGhostDisplay>, now: u64) needs { spaceman.agent.World } {
+    for display in news { for slot in display.slots { app.apps.look_up(slot.bundle_id) } }
+    app.ghost_slots.desired = move news
+    let held = held_back(app)
+    reconcile(mut app, held, now)
+}
+
 /// Work due on a clock while a panel shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    if app.fixture || (app.ghost_slots.desired.is_empty() && app.ghost_slots.pool.is_closed()) { return false }
+    let changed = app.ghost_slots.pool.sweep(app.screens, now)
+    let held = held_back(app)
+    if held != app.ghost_slots.suppressed || app.screens != app.ghost_slots.screens {
+        reconcile(mut app, held, now)
+        changed = true
+    }
+    changed
+}
+
+priv fn held_back(app: spaceman.agent.Ui) -> bool {
+    spaceman.agent.switcher.is_open(app) || (app.agent is .Some(agent) && (!agent.automatic || !agent.accessibility))
+}
+
+/// Gives every connected display with slots its panel, and lets the others fade.
+priv fn reconcile(mut app: spaceman.agent.Ui, held: bool, now: u64) needs { spaceman.agent.World } {
+    app.ghost_slots.suppressed = held
+    app.ghost_slots.screens = app.screens.clone()
+    let ids = if held || app.ghost_slots.desired.is_empty() { Map.new() } else { spaceman.macos.display_ids() }
+    app.ghost_slots.pool.show(wanted(app.ghost_slots.desired, ids), now, LEAVE_FADE)
+}
+
+/// What each connected display shows, by its number.
+fn wanted(desired: [spaceman.app.UiGhostDisplay], ids: Map<str, u32>) -> Vec<(u32, spaceman.app.UiGhostDisplay)> {
+    let out: Vec<(u32, spaceman.app.UiGhostDisplay)> = []
+    for display in desired {
+        if display.slots.is_empty() { continue }
+        if ids.get_cloned(display.display_id) is .Some(id) { out.push((id, display.clone())) }
+    }
+    out
+}
 
 /// The panels to keep open, shown or warm.
-pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {}
+pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {
+    if app.fixture { return }
+    let pool = app.ghost_slots.pool
+    for at in 0..pool.panels.len() {
+        if pool.panels[at].display is .Some(display) {
+            out.push(.{ win: .GhostSlots(at.to_u8()), display, place: .FullScreen, level: spaceman.macos.GHOST_OVERLAY_LEVEL })
+        }
+    }
+}
 
 /// Draws panel `win`.
-pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    if win is .GhostSlots(at) { slots(app, at, p, mut v) }
+}
+
+priv fn slots(app: spaceman.agent.Ui, at: u8, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    v.stack("slots", ui.Box.fill()) { mut v =>
+        if app.ghost_slots.pool.content(at) is .Some(display) {
+            for slot in display.slots { draw_slot(app, p, slot, display.screen, mut v) }
+        }
+    }
+}
+
+// Playground ----------------------------------------------------------------------------------
+
+priv const SCREEN: spaceman.Rect = spaceman.Rect { x: 0, y: 0, width: 1280, height: 800 }
+priv const MENU_BAR: i32 = 28
+priv const OUTER: i32 = 12
+priv const INNER: i32 = 10
+priv const TOP: i32 = MENU_BAR + OUTER
+/// The live window beside the slots.
+priv const LIVE: spaceman.Rect = spaceman.Rect { x: OUTER, y: TOP, width: 622, height: 748 }
+
+pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
+    // Workspace 3: one live window, and three apps on their way in a Dwindle split.
+    out.push(.{ name: "ghost-slots", set: { mut app =>
+        let x = LIVE.x + LIVE.width + INNER
+        let width = SCREEN.width - x - OUTER
+        let half = (LIVE.height - INNER) / 2
+        let quarter = (width - INNER) / 2
+        show(mut app, [
+            .{ key: 301, bundle_id: "com.apple.Notes", frame: .{ x, y: TOP, width, height: half }, single: false }
+            .{ key: 302, bundle_id: "com.brave.Browser", frame: .{ x, y: TOP + half + INNER, width: quarter, height: half }, single: false }
+            .{ key: 303, bundle_id: "com.tinyspeck.slackmacgap", frame: .{ x: x + quarter + INNER, y: TOP + half + INNER, width: quarter, height: half }, single: false }
+        ])
+    } })
+    // A workspace's one `launch` app starting cold: a slot over the whole desk.
+    out.push(.{ name: "ghost-slots-single", set: { mut app =>
+        show(mut app, [.{ key: 201, bundle_id: "com.tinyspeck.slackmacgap", frame: .{ x: OUTER, y: TOP, width: SCREEN.width - 2 * OUTER, height: LIVE.height }, single: true }])
+    } })
+}
+
+priv fn show(mut app: spaceman.agent.Ui, move slots: Vec<spaceman.app.UiGhostSlot>) {
+    spaceman.agent.playground.reset(mut app, .Workspaces)
+    app.ghost_slots.pool.show([(0, .{ display_id: "stage", screen: SCREEN, workspace: .None, slots })], 0, LEAVE_FADE)
+}
 
 /// Draws the Playground stage over the Settings window, when a scene set one.
-pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    if !app.fixture { return }
+    let .Some(display) = app.ghost_slots.pool.content(0) else { return }
+    v.stack("ghost-stage", ui.Box.fill()) { mut v =>
+        spaceman.agent.playground.wallpaper(mut v, p.dark)
+        spaceman.agent.playground.menu_bar(mut v, MENU_BAR.to_f32())
+        if !display.slots[0].single {
+            spaceman.agent.controls.place(mut v, "live", LIVE.x.to_f32(), LIVE.y.to_f32()) { mut v =>
+                spaceman.agent.playground.mock_window(mut v, "window", .{
+                    light: !p.dark, w: .Fixed { pt: LIVE.width.to_f32() }, h: .Fixed { pt: LIVE.height.to_f32() }, text_w: LIVE.width.to_f32() - 48.0, lines: 30
+                })
+            }
+        }
+        slots(app, 0, p, mut v)
+    }
+}
 
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {}
+test "only connected displays with slots get a panel" {
+    let slot = spaceman.app.UiGhostSlot { key: 1, bundle_id: "com.apple.Notes", frame: LIVE, single: false }
+    let desired: Vec<spaceman.app.UiGhostDisplay> = [
+        .{ display_id: "main", screen: SCREEN, slots: [slot.clone()] }, .{ display_id: "empty", screen: SCREEN }, .{ display_id: "gone", screen: SCREEN, slots: [slot] }
+    ]
+    let found = wanted(desired, spaceman.map_of([("main", 1u32), ("empty", 2u32)]))
+    assert [entry.0 for entry in found] == [1]
+}
 
-pub fn apply(mut app: spaceman.agent.Ui, move news: Vec<spaceman.app.UiGhostDisplay>, now: u64) {}
+test "a display's slots reflow in place" {
+    let slot = spaceman.app.UiGhostSlot { key: 2, bundle_id: "com.apple.Notes", frame: LIVE, single: false }
+    let pool: spaceman.agent.overlay.Pool<spaceman.app.UiGhostDisplay> = .{}
+    pool.show([(1, .{ display_id: "a", screen: SCREEN, slots: [spaceman.app.UiGhostSlot { key: 1, ..slot.clone() }, slot.clone()] })], 0, LEAVE_FADE)
+    // The sibling's window landed: the same panel now holds the one slot left, under its own key.
+    pool.show([(1, .{ display_id: "a", screen: SCREEN, slots: [slot] })], 5, LEAVE_FADE)
+    assert pool.content(0) is .Some(display) && display.slots.len() == 1 && display.slots[0].key == 2
+    pool.show([], 10, LEAVE_FADE)
+    assert pool.content(0).is_none() && !pool.is_closed()
+}

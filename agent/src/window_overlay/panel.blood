@@ -1,28 +1,176 @@
-/// The Window overlay Lab's card, one panel a display.
+/// The Window overlay Lab: while its chord is held, one transparent panel over each display dims
+/// one window, the one under the pointer or else the one with keyboard focus, and draws that
+/// window's card on it. Only the card takes the pointer, so a click on one of its buttons never
+/// activates Spaceman or moves focus, and everything else passes through to the windows below.
+/// Never shows a window title.
 namespace spaceman.agent.window_overlay
 
-/// Every field needs a default.
-pub struct State {}
+/// Long enough for the card's exit to play before the panel goes.
+const LEAVE_FADE: u64 = spaceman.millis(130)
+
+/// The card a display shows, and where: worked out when the window under the pointer changes.
+@derive(Eq)
+struct Shown {
+    /// Its window, by its place on the display.
+    at: u64
+    window: spaceman.PhysicalWindowId
+    plan: Plan
+    /// In the panel's points.
+    origin: (f32, f32)
+}
+
+/// The card's frame in the panel's points.
+fn Shown.rect(me: Shown) -> ui.Rect { ui.Rect.new(me.origin.0, me.origin.1, me.plan.size.0, me.plan.size.1) }
+
+pub struct State {
+    pub pool: spaceman.agent.overlay.Pool<spaceman.app.UiWindowOverlayDisplay> = .{}
+    pub hover: Hover = Hover {}
+    /// `cards[i]` is on the pool's panel `i`.
+    cards: Vec<Option<Shown>> = []
+    /// The windows a Playground scene's desktop draws light, by window number.
+    light: Vec<u32> = []
+}
 
 @derive(Eq)
-pub enum Msg { Nothing }
+pub enum Msg {
+    /// The pointer entered or left a control of this window's card.
+    Over(spaceman.PhysicalWindowId, Control, bool)
+    /// A press on the card began or ended.
+    Hold(bool)
+    Press(spaceman.app.WindowOverlayCommand)
+}
 
 pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+    match move msg {
+        .Over(window, control, inside) => app.window_overlay.hover.on_control(window, control, inside)
+        .Hold(held) => app.window_overlay.hold(held)
+        .Press(command) => {
+            app.window_overlay.hold(false)
+            app.send(.WindowOverlay(command))
+        }
+    }
+}
+
+pub fn apply(mut app: spaceman.agent.Ui, move news: spaceman.app.UiWindowOverlayNews, now: u64) needs { spaceman.agent.World } {
+    let wanted: Vec<(u32, spaceman.app.UiWindowOverlayDisplay)> = []
+    if move news is .Show(overlay) {
+        let ids = spaceman.macos.display_ids()
+        for display in move overlay.displays {
+            let .Some(id) = ids.get_cloned(display.id) else { continue }
+            for window in display.windows { if window.bundle_id is .Some(bundle) { app.apps.look_up(bundle) } }
+            for entry in display.workspaces { for bundle in entry.apps { app.apps.look_up(bundle) } }
+            wanted.push((id, move display))
+        }
+    }
+    let pointer: Option<(i32, i32)> = if wanted.is_empty() { .None } else { spaceman.macos.mouse_position() }
+    app.window_overlay.show(move wanted, pointer, now)
 }
 
 /// Work due on a clock while a panel shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    if app.fixture || app.window_overlay.pool.is_closed() { return false }
+    let closed = app.window_overlay.pool.sweep(app.screens, now)
+    if closed { app.window_overlay.settle() }
+    let pointer = spaceman.macos.mouse_position()
+    if pointer == app.window_overlay.hover.pointer { return closed }
+    app.window_overlay.follow(pointer) || closed
+}
+
+/// Shows `wanted`, one panel a display, and lets every other panel fade.
+fn State.show(mut me: State, move wanted: Vec<(u32, spaceman.app.UiWindowOverlayDisplay)>, pointer: Option<(i32, i32)>, now: u64) {
+    me.pool.show(move wanted, now, LEAVE_FADE)
+    me.settle()
+    // The pointer stays on the card it was on, which the news may have moved.
+    me.hover.pointer = pointer
+    let _ = me.deal(true)
+}
+
+/// Forgets the pointer's windows that are gone.
+priv fn State.settle(mut me: State) {
+    let ids: Vec<spaceman.PhysicalWindowId> = []
+    for at in 0..me.pool.panels.len() {
+        if me.pool.content(at.to_u8()) is .Some(display) { for window in display.windows { ids.push(window.window) } }
+    }
+    me.hover.keep({ window => ids.contains(window) })
+}
+
+fn State.hold(mut me: State, held: bool) {
+    me.hover.held = held
+    let pointer = me.hover.pointer
+    if !held { let _ = me.follow(pointer) }
+}
+
+/// The pointer went to `pointer`. Answers whether a card changed.
+fn State.follow(mut me: State, pointer: Option<(i32, i32)>) -> bool {
+    let card: Option<spaceman.PhysicalWindowId> = .None
+    if pointer is .Some(spot) {
+        for at in 0..me.cards.len() {
+            if me.pool.content(at.to_u8()) is .Some(display) && me.cards[at] is .Some(shown)
+                && shown.rect().contains((spot.0 - display.screen.x).to_f32(), (spot.1 - display.screen.y).to_f32()) {
+                card = .Some(shown.window)
+            }
+        }
+    }
+    me.hover.point(pointer, card)
+    me.deal(false)
+}
+
+/// Gives the one window the overlay acts on its card. `again`: the windows changed, so work out
+/// even a card that stays on its window. Answers whether a card changed.
+priv fn State.deal(mut me: State, again: bool) -> bool {
+    let panels = me.pool.panels.len()
+    // The panel whose display the pointer is on a window of; every other panel has no card then.
+    let pointing: Option<u64> = .None
+    for at in 0..panels {
+        if me.pool.content(at.to_u8()) is .Some(display) && me.hover.window(display.windows) is .Some(pointed)
+            && display.windows.any({ window => window.window == pointed }) { pointing = .Some(at) }
+    }
+    let changed = false
+    while me.cards.len() < panels { me.cards.push(.None) }
+    for at in 0..panels {
+        let wanted: Option<u64> = if me.pool.content(at.to_u8()) is .Some(display) {
+            active(me.hover, display.windows, pointing.is_some() && pointing != .Some(at))
+        } else { .None }
+        let shown: Option<u64> = if me.cards[at] is .Some(shown) { .Some(shown.at) } else { .None }
+        if wanted == shown && !again { continue }
+        me.cards[at] = if wanted is .Some(index) && me.pool.content(at.to_u8()) is .Some(display) { .Some(card_for(display, index)) } else { .None }
+        changed = true
+    }
+    changed
+}
+
+priv fn card_for(display: spaceman.app.UiWindowOverlayDisplay, at: u64) -> Shown {
+    let window = display.windows[at]
+    let plan = plan(window, display)
+    let origin = place(display.screen, window.frame, plan.size, fronts(display.windows, at))
+    Shown { at, window: window.window, plan, origin }
+}
 
 /// The panels to keep open, shown or warm.
-pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {}
+pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {
+    if app.fixture { return }
+    let state = app.window_overlay
+    for at in 0..state.pool.panels.len() {
+        if state.pool.panels[at].display is .Some(display) {
+            let takes: Vec<ui.Rect> = []
+            if at < state.cards.len() && state.cards[at] is .Some(shown) { takes.push(shown.rect()) }
+            out.push(.{ win: .WindowOverlay(at.to_u8()), display, place: .FullScreen, takes })
+        }
+    }
+}
 
 /// Draws panel `win`.
-pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    if win is .WindowOverlay(at) { v.stack("overlay", ui.Box.fill()) { mut v => layers(app, at, p, mut v) } }
+}
 
-/// Draws the Playground stage over the Settings window, when a scene set one.
-pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
-
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {}
-
-pub fn apply(mut app: spaceman.agent.Ui, move news: spaceman.app.UiWindowOverlayNews, now: u64) {}
+/// The one window's dim, and its card over it.
+fn layers(app: spaceman.agent.Ui, at: u8, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let state = app.window_overlay
+    if at.to_u64() >= state.cards.len() { return }
+    if state.pool.content(at) is .Some(display) && state.cards[at.to_u64()] is .Some(shown) {
+        let window = display.windows[shown.at]
+        dim(window, display.screen, fronts(display.windows, shown.at), mut v)
+        draw_card(app, spaceman.agent.controls.Paint.english(true, 1.0 / p.hair), window, display, shown.plan, shown.origin, mut v)
+    }
+}

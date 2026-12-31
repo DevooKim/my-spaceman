@@ -1,0 +1,190 @@
+/// The dim: a dark wash over the one window the overlay acts on, out to that window's own corners,
+/// so its card stands clear of whatever the window shows. Where a window in front covers it, tile or
+/// float, the wash stops, round that window's corners, as the window itself does. It never takes the
+/// pointer.
+namespace spaceman.agent.window_overlay
+
+/// A window's corner, as macOS rounds it.
+const WINDOW_RADIUS: f32 = 12.0
+/// The most windows in front whose shape is cut out of the wash.
+const MAX_COVERS: u64 = 8
+/// Points per corner arc of a window in front.
+const CORNER_STEPS: u64 = 6
+
+/// A rectangle as its left, top, right and bottom.
+@derive(Copy, Eq, Show)
+struct Edges { left: f32, top: f32, right: f32, bottom: f32 }
+
+/// Whether `cover` hides any of a window `w` by `h`.
+priv fn reaches(cover: Edges, w: f32, h: f32) -> bool { cover.left < w && cover.top < h && cover.right > 0.0 && cover.bottom > 0.0 }
+
+/// The sorted lines along one axis, `length` long, where a cover starts or ends.
+priv fn cuts(covers: [Edges], across: bool, length: f32) -> Vec<f32> {
+    let at: Vec<f32> = [0.0, length]
+    for cover in covers {
+        at.push(std.num.clamp(if across { cover.left } else { cover.top }, 0.0, length))
+        at.push(std.num.clamp(if across { cover.right } else { cover.bottom }, 0.0, length))
+    }
+    at.sort()
+    at.dedup()
+    at
+}
+
+/// The parts of a window `w` by `h` that no rectangle in `covers` hides: the grid the covers' edges
+/// rule, row by row, each row's showing cells joined into runs. No two overlap.
+fn showing(w: f32, h: f32, covers: [Edges]) -> Vec<Edges> {
+    let near = [cover for cover in covers if reaches(cover, w, h)]
+    let (columns, rows) = (cuts(near, true, w), cuts(near, false, h))
+    let parts: Vec<Edges> = []
+    for row in 1..rows.len() {
+        let y = (rows[row - 1] + rows[row]) * 0.5
+        let run: Option<Edges> = .None
+        for column in 1..columns.len() {
+            let x = (columns[column - 1] + columns[column]) * 0.5
+            if near.any({ cover => x > cover.left && x < cover.right && y > cover.top && y < cover.bottom }) {
+                if run is .Some(done) { parts.push(done) }
+                run = .None
+            } else {
+                let left = if run is .Some(open) { open.left } else { columns[column - 1] }
+                run = .Some(Edges { left, top: rows[row - 1], right: columns[column], bottom: rows[row] })
+            }
+        }
+        if run is .Some(done) { parts.push(done) }
+    }
+    parts
+}
+
+/// What a window in front leaves showing at its own rounded corners: for each corner of each
+/// rectangle in `covers` that lies inside the window `w` by `h` and under no other cover, the
+/// corner's square less its quarter disc, as a polygon from the corner round the arc.
+fn slivers(w: f32, h: f32, covers: [Edges]) -> Vec<Vec<ui.canvas.Pt>> {
+    let out: Vec<Vec<ui.canvas.Pt>> = []
+    for index in 0..covers.len() {
+        let cover = covers[index]
+        let radius = std.num.min(WINDOW_RADIUS, std.num.min((cover.right - cover.left) * 0.5, (cover.bottom - cover.top) * 0.5))
+        // Each corner, and which way the cover lies from it.
+        let corners: [(f32, f32, f32, f32); 4] = [
+            (cover.left, cover.top, 1.0, 1.0), (cover.right, cover.top, -1.0, 1.0)
+            (cover.right, cover.bottom, -1.0, -1.0), (cover.left, cover.bottom, 1.0, -1.0)
+        ]
+        for (x, y, dx, dy) in corners {
+            let (far_x, far_y) = (x + dx * radius, y + dy * radius)
+            let square = Edges { left: std.num.min(x, far_x), top: std.num.min(y, far_y), right: std.num.max(x, far_x), bottom: std.num.max(y, far_y) }
+            if square.left < 0.0 || square.top < 0.0 || square.right > w || square.bottom > h { continue }
+            let hidden = false
+            for other in 0..covers.len() {
+                let over = covers[other]
+                if other != index && square.right > over.left && square.left < over.right && square.bottom > over.top && square.top < over.bottom { hidden = true }
+            }
+            if hidden { continue }
+            // From the arc's end on the cover's horizontal edge round to its vertical one.
+            let polygon: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new(x, y)]
+            for step in 0..=CORNER_STEPS {
+                let angle = motion.TAU * 0.25 * step.to_f32() / CORNER_STEPS.to_f32()
+                polygon.push(ui.canvas.Pt.new(far_x - dx * radius * std.f32.sin(angle), far_y - dy * radius * std.f32.cos(angle)))
+            }
+            out.push(move polygon)
+        }
+    }
+    out
+}
+
+/// `window`'s wash on a display whose bounds are `screen` (global points). `fronts`: the windows in
+/// front of it.
+fn dim(window: spaceman.app.UiWindowOverlayWindow, screen: spaceman.Rect, fronts: [spaceman.Rect], mut v: ui.View<spaceman.agent.Msg>) {
+    let at = spaceman.agent.overlay.local_rect(window.frame, screen)
+    // The windows in front that reach this one, in its own points.
+    let covers: Vec<Edges> = []
+    for front in fronts {
+        let cover = spaceman.agent.overlay.local_rect(front, window.frame)
+        let edges = Edges { left: cover.x, top: cover.y, right: cover.right(), bottom: cover.bottom() }
+        if covers.len() < MAX_COVERS && reaches(edges, at.w, at.h) { covers.push(edges) }
+    }
+    let wash = ui.Style { bg: .Some(obsidian()) }
+    let held = ui.Style { radius: WINDOW_RADIUS, fade_enter: true, fade_exit: true, transition: .Curve(ENTER) }
+    spaceman.agent.controls.place(mut v, "dim-${window_key(window)}", at.x, at.y) { mut v =>
+        if covers.is_empty() {
+            let style = v.style(held.with_bg(obsidian()))
+            v.rect("wash", ui.Box { style, ..ui.Box.fixed(at.w, at.h) })
+            v.decorative()
+            return
+        }
+        let style = v.style(ui.Style { clip_children: true, ..held })
+        v.stack("wash", ui.Box { style, ..ui.Box.fixed(at.w, at.h) }) { mut v =>
+            v.decorative()
+            let wash = v.style(wash)
+            let parts = showing(at.w, at.h, covers)
+            for index in 0..parts.len() {
+                let part = parts[index]
+                spaceman.agent.controls.place(mut v, "part-$index", part.left, part.top) { mut v =>
+                    v.rect("fill", ui.Box { style: wash, ..ui.Box.fixed(part.right - part.left, part.bottom - part.top) })
+                }
+            }
+            let corners = slivers(at.w, at.h, covers)
+            for index in 0..corners.len() { sliver(corners[index], "corner-$index", mut v) }
+        }
+    }
+}
+
+priv fn sliver(points: [ui.canvas.Pt], key: str, mut v: ui.View<spaceman.agent.Msg>) {
+    let (corner, last) = (points[0], points[points.len() - 1])
+    let (left, top) = (std.num.min(corner.x, points[1].x), std.num.min(corner.y, last.y))
+    let size = (points[1].x - corner.x).abs()
+    spaceman.agent.controls.place(mut v, key, left, top) { mut v =>
+        v.canvas_static("fan", ui.Size { w: size, h: size }) { mut c =>
+            for at in 2..points.len() {
+                c.tri_solid(corner.translate(-left, -top), points[at - 1].translate(-left, -top), points[at].translate(-left, -top), obsidian(), 0)
+            }
+        }
+    }
+}
+
+priv fn area(parts: [Edges]) -> f32 {
+    let sum: f32 = 0.0
+    for part in parts { sum += (part.right - part.left) * (part.bottom - part.top) }
+    sum
+}
+
+priv fn edges(left: f32, top: f32, right: f32, bottom: f32) -> Edges { Edges { left, top, right, bottom } }
+
+test "an uncovered window is washed whole" {
+    assert showing(800.0, 600.0, []) == [edges(0.0, 0.0, 800.0, 600.0)]
+    // A window in front that misses it changes nothing.
+    assert showing(800.0, 600.0, [edges(900.0, 0.0, 1200.0, 300.0)]) == [edges(0.0, 0.0, 800.0, 600.0)]
+}
+
+test "a window in front is cut out of the wash" {
+    // A float over the middle: the rows above and below it whole, and a run either side.
+    assert showing(800.0, 600.0, [edges(300.0, 200.0, 500.0, 400.0)]) == [
+        edges(0.0, 0.0, 800.0, 200.0), edges(0.0, 200.0, 300.0, 400.0)
+        edges(500.0, 200.0, 800.0, 400.0), edges(0.0, 400.0, 800.0, 600.0)
+    ]
+    // A float over the top-right corner, hanging off both edges.
+    assert showing(800.0, 600.0, [edges(600.0, -50.0, 900.0, 150.0)]) == [edges(0.0, 0.0, 600.0, 150.0), edges(0.0, 150.0, 800.0, 600.0)]
+    // Two floats that overlap each other are cut out once.
+    let parts = showing(800.0, 600.0, [edges(100.0, 100.0, 400.0, 300.0), edges(300.0, 200.0, 600.0, 500.0)])
+    assert area(parts) == 800.0 * 600.0 - (300.0 * 200.0 + 300.0 * 300.0 - 100.0 * 100.0)
+    for index in 0..parts.len() {
+        for other in index + 1..parts.len() {
+            let (a, b) = (parts[index], parts[other])
+            assert a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top
+        }
+    }
+    // Covered whole: nothing to wash.
+    assert showing(800.0, 600.0, [edges(-5.0, -5.0, 805.0, 605.0)]).is_empty()
+}
+
+test "the wash follows a float round its corners" {
+    // A float in the middle: a sliver at each of its four corners, each starting at the corner and
+    // ending on the float's side a radius away.
+    let cover = edges(300.0, 200.0, 500.0, 400.0)
+    let found = slivers(800.0, 600.0, [cover])
+    assert found.len() == 4
+    assert found[0][0] == ui.canvas.Pt.new(300.0, 200.0) && found[0][1] == ui.canvas.Pt.new(300.0 + WINDOW_RADIUS, 200.0)
+    let last = found[0][found[0].len() - 1]
+    assert (last.x - 300.0).abs() < 0.01 && (last.y - (200.0 + WINDOW_RADIUS)).abs() < 0.01
+    // A corner off the window, or under another float, has none.
+    let hanging = slivers(800.0, 600.0, [edges(600.0, -50.0, 900.0, 150.0)])
+    assert hanging.len() == 1 && hanging[0][0] == ui.canvas.Pt.new(600.0, 150.0)
+    assert slivers(800.0, 600.0, [cover, edges(450.0, 350.0, 700.0, 500.0)]).len() == 3 + 3
+}

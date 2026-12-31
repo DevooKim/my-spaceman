@@ -22,9 +22,13 @@ measurements: the Workspace HUD (`agent/src/hud/`), the Window overlay's cards
 (`agent/src/window_overlay/`), the Drag drop-slot outline (`agent/src/drag_overlay.blood`), the
 Focus border and display dim (`agent/src/focus_overlay.blood`), the Ghost Slots launch overlay
 (`agent/src/ghost_overlay/`), shared overlay primitives
-(`agent/src/overlay.blood`), the Desk Switcher (`agent/src/switcher/`), the setup tour
+(`agent/src/overlay.blood`, `agent/src/overlay/`), the Desk Switcher (`agent/src/switcher/`), the setup tour
 (`agent/src/onboarding/`), the Playground shell (`agent/src/playground.blood`), and the Layout
 pane's desk miniature (`agent/src/panes/layout/preview.blood`).
+
+The overlays' plates are nearly opaque: nothing blurs the desktop behind a panel. `ui` blends
+translucent paint in linear light, where a tenth of white on a dark plate reads as a third, so what
+sits on a plate is mixed with `ui.Color.over_srgb` and drawn solid.
 
 ## Rules
 

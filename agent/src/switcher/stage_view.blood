@@ -1,0 +1,537 @@
+/// The switcher's stage, drawn: the app pill on top, and `PILL_GAP` below it one straight row of
+/// desks, each its own plate with its windows on it, then one round orb per floating window, all
+/// under one focus ring. The row rests a little dimmer while Tab flicks through apps, and wakes
+/// (full strength, `DOCK_LIFT` up) under the pointer, from the arrow keys or while dragging.
+namespace spaceman.agent.switcher
+
+/// What one drawing of the stage shares.
+@derive(Copy)
+priv struct Cue {
+    pal: Palette
+    selected: Option<spaceman.app.UiSwitcherSelection>
+    dragging: bool
+    /// Where the drag would land.
+    target: Option<DropTarget>
+    /// How far the desk row has lifted.
+    lift: f32
+    /// With the `D` filter on, the only workspace at full strength.
+    only: Option<spaceman.WorkspaceId>
+}
+
+priv fn Cue.strength(me: Cue, workspace: spaceman.WorkspaceId) -> f32 {
+    if me.only is .Some(only) && only != workspace { DIMMED } else { 1.0 }
+}
+
+priv fn Cue.holds_selection(me: Cue, workspace: spaceman.WorkspaceId) -> bool {
+    me.selected is .Some(selected) && selected.workspace == workspace
+}
+
+/// Draws the stage centred in its container so the pill sits at the centre of a box `room` tall, as
+/// far as the desks still fit.
+pub fn draw_stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, room: f32, mut v: ui.View<spaceman.agent.Msg>) {
+    let state = app.switcher
+    let dragging = state.dragging()
+    let awake = state.news.in_desks || state.dock_hovered || dragging
+    let cue = Cue {
+        pal: Palette { dark: p.dark }
+        selected: state.selected()
+        dragging
+        target: if state.drag is .Some(drag) && drag.moved { drag.target } else { .None }
+        lift: if awake { DOCK_LIFT } else { 0.0 }
+        only: if state.news.current_only { current_workspace(state.news.snapshot) } else { .None }
+    }
+    let layout = StageLayout.build(state.news, dragging)
+    let under = ui.Insets { left: 0.0, top: layout.centring_lift(room), right: 0.0, bottom: 0.0 }
+    v.col("centre", ui.Box { align: .Center, justify: .Center, pad: under, ..ui.Box.fill() }) { mut v =>
+        let style = v.style(ui.Style {
+            fade_enter: true, fade_exit: true, enter_dy: ENTER_DROP, group_opacity: true, transition: .Curve(ENTER)
+        })
+        v.stack("stage", ui.Box { style, ..ui.Box.fixed(layout.width, layout.height) }) { mut v =>
+            pill(app, p, cue, layout, mut v)
+            dock(app, p, cue, layout, mut v)
+            if state.drag is .Some(drag) && drag.moved { ghost(app, p, cue, drag, layout.width, mut v) }
+        }
+    }
+}
+
+/// The workspace the user is on.
+priv fn current_workspace(snapshot: spaceman.app.UiSwitcherSnapshot) -> Option<spaceman.WorkspaceId> {
+    if snapshot.active is .Some(window) { return .Some(window.workspace) }
+    if snapshot.displays.is_empty() { .None } else { snapshot.displays[0].visible }
+}
+
+/// An app's display name, never a window's title.
+priv fn app_name(app: spaceman.agent.Ui, bundle: Option<str>) -> str {
+    if bundle is .Some(id) { app.apps.app(id).name } else { "Window" }
+}
+
+priv fn icon(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, bundle: Option<str>, size: f32, mut v: ui.View<spaceman.agent.Msg>) {
+    let .Some(id) = bundle else { return }
+    let found = app.apps.app(id)
+    spaceman.agent.controls.app_icon(mut v, p, "icon", found.path, found.name, size)
+}
+
+/// An empty shape at `rect` that only decorates.
+priv fn shape(mut v: ui.View<spaceman.agent.Msg>, key: str, rect: [f32; 4], look: ui.Style) {
+    spaceman.agent.controls.place(mut v, key, rect[0], rect[1]) { mut v =>
+        let style = v.style(look)
+        v.rect("shape", ui.Box { style, ..ui.Box.fixed(rect[2], rect[3]) })
+        v.decorative()
+    }
+}
+
+/// One line of centred type filling `rect`.
+priv fn line(mut v: ui.View<spaceman.agent.Msg>, key: str, rect: [f32; 4], text: str, font: ui.Font, look: ui.Style) {
+    spaceman.agent.controls.place(mut v, key, rect[0], rect[1]) { mut v =>
+        let holder = v.style(ui.Style { opacity: look.opacity, transition: look.transition })
+        v.row("line", ui.Box { style: holder, align: .Center, ..ui.Box.fixed(rect[2], rect[3]) }) { mut v =>
+            let style = v.style(ui.Style { font, color: look.color, text_trim: .Cap })
+            v.text_box("text", text, .Fill, .Hug, style)
+            v.decorative()
+        }
+    }
+}
+
+// Pill ----------------------------------------------------------------------------------------
+
+priv fn pill(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, cue: Cue, stage: StageLayout, mut v: ui.View<spaceman.agent.Msg>) {
+    let layout = stage.pill
+    let apps = app.switcher.news.apps
+    let selected = selected_app(app.switcher.news, cue.selected)
+    spaceman.agent.controls.place(mut v, "pill", stage.pill_x, 0.0) { mut v =>
+        let plate = v.style(cue.pal.surface(layout.radius(), p.hair))
+        v.stack("plate", ui.Box { style: plate, ..ui.Box.fixed(layout.width, layout.height) }) { mut v =>
+            let strength = if selected.is_none() { 0.0 } else if cue.dragging { 0.4 } else { 1.0 }
+            shape(mut v, "select", layout.square(selected ?? 0), ui.Style {
+                radius: layout.select_radius(), squircle: true, bg: .Some(cue.pal.select()), opacity: strength, transition: .Curve(SELECT)
+            })
+            for at in 0..apps.len() { cell(app, p, cue, stage, at, selected == .Some(at), mut v) }
+            let name = label_text(app, cue.selected)
+            let rect = layout.label(selected, text_width(name, 13.0, 600.0))
+            let shown = spaceman.agent.controls.fit(mut v, name, .Strong, rect[1])
+            line(mut v, "name", [rect[0], layout.label_top(), rect[1], LABEL_LINE], shown, font(13.0, ui.FACE_SEMIBOLD), ui.Style {
+                color: .Some(cue.pal.text()), transition: .Curve(SELECT)
+            })
+        }
+    }
+}
+
+/// The selected app's name, or the workspace when the selection is an empty desk.
+fn label_text(app: spaceman.agent.Ui, selected: Option<spaceman.app.UiSwitcherSelection>) -> str {
+    let .Some(selection) = selected else { return "No open windows" }
+    if selection.target.is_none() { return "Workspace ${selection.workspace}" }
+    let apps = app.switcher.news.apps
+    if apps.find_index({ row => row.windows.contains(selection) }) is .Some(at) { app_name(app, apps[at].bundle) } else { "Window" }
+}
+
+/// One app: its icon and, with several windows, their dots.
+priv fn cell(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    stage: StageLayout,
+    at: u64,
+    on: bool,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let layout = stage.pill
+    let row = app.switcher.news.apps[at]
+    let key = if row.bundle is .Some(id) { "app-$id" } else { "app-window-$at" }
+    let origin = (stage.pill_x + layout.cell_x(at), PILL_PAD)
+    let chosen = if on { cue.selected } else { spaceman.nth(row.windows, 0) }
+    spaceman.agent.controls.place(mut v, key, layout.cell_x(at), PILL_PAD) { mut v =>
+        let side = ui.Box.fixed(layout.icon, layout.icon)
+        v.stack("cell", side) { mut v =>
+            if chosen is .Some(selection) {
+                press(mut v, selection, row.bundle, origin, key)
+                v.describe_label("Switch to ${app_name(app, row.bundle)}")
+                v.describe(0, "${row.windows.len()} windows")
+            }
+            let lifted = app.switcher.drag is .Some(drag) && drag.is_from_app(row)
+            let look = v.style(ui.Style { opacity: if lifted { LIFTED } else { 1.0 }, transition: .Curve(HOVER) })
+            v.row("art", ui.Box { style: look, ..side }) { mut v => icon(app, p, row.bundle, layout.icon, mut v) }
+            pips(cue, layout, row, on, mut v)
+        }
+        hears(mut v, app.switcher.over, .App(at))
+    }
+}
+
+/// One dot per window for an app with several, inside the bottom of its square; the selected
+/// window's is brighter.
+priv fn pips(cue: Cue, layout: PillLayout, row: spaceman.app.UiSwitcherApp, on: bool, mut v: ui.View<spaceman.agent.Msg>) {
+    let count = std.num.min(row.windows.len(), MAX_PIPS)
+    if count < 2 { return }
+    let lit: Option<u64> = if on && cue.selected is .Some(selection) { row.windows.find_index({ window => window == selection }) } else { .None }
+    let total = count.to_f32() * PIP + (count - 1).to_f32() * PIP_GAP
+    for at in 0..count {
+        let bright = lit is .Some(window) && std.num.min(window, count - 1) == at
+        let x = (layout.icon - total) * 0.5 + at.to_f32() * (PIP + PIP_GAP)
+        shape(mut v, "pip-$at", [x, layout.pip_top(), PIP, PIP], ui.Style { corners: .Circle, bg: .Some(cue.pal.pip(bright)) })
+    }
+}
+
+// Pointer -------------------------------------------------------------------------------------
+
+/// Makes the container this is called first in a window: a click switches to it and a drag moves it.
+/// `origin`: its top left on the stage.
+@inline
+priv fn press(
+    mut v: ui.View<spaceman.agent.Msg>,
+    selection: spaceman.app.UiSwitcherSelection,
+    bundle: Option<str>,
+    origin: (f32, f32),
+    key: str
+) {
+    v.on_click(.Switcher(.Commit(selection)))
+    v.on_drag(|ev: ui.DragEvent| -> Option<spaceman.agent.Msg> {
+        let event = DragEvent {
+            phase: match ev.kind { .Start => .Down, .Move => .Move, .End | .Cancel => .Up }
+            start: (ev.start_x - ev.rect.x, ev.start_y - ev.rect.y)
+            delta: (ev.dx, ev.dy)
+            cancelled: ev.kind is .Cancel
+        }
+        .Some(.Switcher(.Drag { event, source: DragSource { selection, bundle: bundle.clone() }, origin, key: key.clone() }))
+    })
+}
+
+/// Reports the pointer entering and leaving the container just closed.
+@inline
+priv fn hears(mut v: ui.View<spaceman.agent.Msg>, over: Option<Over>, this: Over) {
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+        match ev.kind {
+            .Move => if over == .Some(this) { .Pass } else { .Send(.Switcher(.Enter(this))) }
+            .Leave => .Send(.Switcher(.Leave(this)))
+            _ => .Pass
+        }
+    }
+}
+
+// Desks ---------------------------------------------------------------------------------------
+
+priv fn dock(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, cue: Cue, stage: StageLayout, mut v: ui.View<spaceman.agent.Msg>) {
+    let layout = stage.canvas
+    let (w, h) = (layout.width, layout.height)
+    spaceman.agent.controls.place(mut v, "dock", stage.dock[0], stage.dock[1] - DOCK_LIFT) { mut v =>
+        v.stack("row", ui.Box.fixed(w, h + DOCK_LIFT)) { mut v =>
+            spaceman.agent.controls.place(mut v, "lift", 0.0, DOCK_LIFT - cue.lift) { mut v =>
+                let moving = v.style(ui.Style { transition: .Curve(WAKE) })
+                v.stack("canvas", ui.Box { style: moving, ..ui.Box.fixed(w, h) }) { mut v =>
+                    for card in layout.cards { desk_plate(app, p, cue, card, mut v) }
+                    if layout.floats is .Some(floats) { orbs(p, cue, floats, mut v) }
+                    let look = v.style(ui.Style { opacity: if cue.lift > 0.0 { 1.0 } else { DOCK_REST_OPACITY }, transition: .Curve(WAKE) })
+                    v.stack("ink", ui.Box { style: look, ..ui.Box.fixed(w, h) }) { mut v => ink(app, p, cue, stage, mut v) }
+                }
+            }
+        }
+        let awake = app.switcher.dock_hovered
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+            match ev.kind {
+                .Move => if awake { .Pass } else { .Send(.Switcher(.Dock(true))) }
+                .Leave => .Send(.Switcher(.Dock(false)))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// A desk's plate; an empty one is a target in itself.
+priv fn desk_plate(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, cue: Cue, card: CardLayout, mut v: ui.View<spaceman.agent.Msg>) {
+    let id = card.workspace
+    let look = ui.Style { opacity: cue.strength(id), transition: .Curve(HOVER), ..cue.pal.surface(DESK_RADIUS, p.hair) }
+    if !(card.content is .Empty) {
+        shape(mut v, "desk-${id.raw}", card.screen, look)
+        return
+    }
+    let selection = spaceman.app.UiSwitcherSelection { workspace: id, target: .None }
+    spaceman.agent.controls.place(mut v, "desk-${id.raw}", card.screen[0], card.screen[1]) { mut v =>
+        let style = v.style(look)
+        v.stack("shape", ui.Box { style, ..ui.Box.fixed(card.screen[2], card.screen[3]) }) { mut v =>
+            v.on_click(.Switcher(.Commit(selection)))
+            v.describe_label("Switch to empty workspace $id")
+        }
+        hears(mut v, app.switcher.over, .Window(selection))
+    }
+}
+
+/// Every orb's plate: one per float, the `+N`, or a drag's drop orb.
+priv fn orbs(p: spaceman.agent.controls.Paint, cue: Cue, floats: FloatSection, mut v: ui.View<spaceman.agent.Msg>) {
+    let plate = cue.pal.surface(ORB_RADIUS, p.hair)
+    for float in floats.orbs {
+        shape(mut v, "orb-${float.window_id}", float.rect, ui.Style { opacity: cue.strength(float.workspace), transition: .Curve(HOVER), ..plate })
+    }
+    if floats.more is .Some(more) { shape(mut v, "orb-more", more.0, plate) }
+    if floats.pocket is .Some(rect) { shape(mut v, "orb-drop", rect, ui.Style { fade_enter: true, ..plate }) }
+}
+
+/// Everything over the plates: tints and drop highlights, empty desks' numerals, every window, the
+/// corner badges and the focus ring. Windows are the layer's own children, keyed by window, so one
+/// that moves to another desk, or floats, flies there.
+priv fn ink(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, cue: Cue, stage: StageLayout, mut v: ui.View<spaceman.agent.Msg>) {
+    let layout = stage.canvas
+    for card in layout.cards { desk_light(cue, card, mut v) }
+    if layout.floats is .Some(floats) { orb_light(cue, floats, mut v) }
+    for card in layout.cards { windows(app, p, cue, stage, card, mut v) }
+    if layout.floats is .Some(floats) { for float in floats.orbs { float_orb(app, p, cue, stage, float, mut v) } }
+    for card in layout.cards { badge(cue, card, mut v) }
+    if cue.selected is .Some(selection) {
+        let ring = spaceman.or(layout.focus_ring_for(selection), layout.screen_ring_for(selection.workspace))
+        if ring is .Some(ring) { focus_ring(cue, ring, mut v) }
+    }
+}
+
+priv fn desk_light(cue: Cue, card: CardLayout, mut v: ui.View<spaceman.agent.Msg>) {
+    let id = card.workspace
+    let light = ui.Style { radius: DESK_RADIUS, squircle: true, fade_enter: true, fade_exit: true }
+    if cue.target == .Some(.Desk(id)) {
+        let (fill, stroke) = cue.pal.hot()
+        shape(mut v, "light-${id.raw}", card.screen, ui.Style { bg: .Some(fill), border: .Some(stroke), border_w: HOT_STROKE, ..light })
+    } else if cue.holds_selection(id) && !cue.dragging {
+        shape(mut v, "light-${id.raw}", card.screen, light.with_bg(cue.pal.desk_tint()))
+    }
+    if card.content is .Empty {
+        line(mut v, "empty-${id.raw}", card.screen, "$id", font(18.0, ui.FACE_MEDIUM), ui.Style {
+            color: .Some(cue.pal.empty_numeral()), opacity: cue.strength(id)
+        })
+    }
+}
+
+/// What the orbs show over their plates: a drag's highlight, the `+N`, the drop orb's glyph.
+priv fn orb_light(cue: Cue, floats: FloatSection, mut v: ui.View<spaceman.agent.Msg>) {
+    let hot = cue.target == .Some(.Float)
+    if hot {
+        let rects = [float.rect for float in floats.orbs]
+        if floats.more is .Some(more) { rects.push(more.0) }
+        if floats.pocket is .Some(rect) { rects.push(rect) }
+        let (fill, stroke) = cue.pal.hot()
+        for at in 0..rects.len() {
+            shape(mut v, "hot-$at", rects[at], ui.Style { corners: .Circle, bg: .Some(fill), border: .Some(stroke), border_w: HOT_STROKE })
+        }
+    }
+    if floats.more is .Some(more) {
+        line(mut v, "more", more.0, "+${more.1}", font(12.0, ui.FACE_SEMIBOLD), ui.Style { color: .Some(cue.pal.quiet()) })
+    }
+    if floats.pocket is .Some(rect) { float_glyph(rect, if hot { cue.pal.text() } else { cue.pal.quiet() }, mut v) }
+}
+
+/// The floating-window glyph centred in `rect`: two overlapping rounded sheets.
+priv fn float_glyph(rect: [f32; 4], color: ui.Color, mut v: ui.View<spaceman.agent.Msg>) {
+    let unit = FLOAT_GLYPH / 10.0
+    let x = rect[0] + (rect[2] - FLOAT_GLYPH) * 0.5
+    let y = rect[1] + (rect[3] - 9.0 * unit) * 0.5
+    let sheet = ui.Style { radius: 1.5 * unit, border_w: std.num.max(1.1 * unit, 1.0), fade_enter: true }
+    let (w, h) = (6.5 * unit, 6.0 * unit)
+    shape(mut v, "glyph-back", [x, y, w, h], ui.Style { border: .Some(color.scale_alpha(0.6)), ..sheet })
+    shape(mut v, "glyph-front", [x + 3.5 * unit, y + 3.0 * unit, w, h], ui.Style { bg: .Some(color.scale_alpha(0.3)), border: .Some(color), ..sheet })
+}
+
+/// An occupied desk's workspace badge, on the plate's corner arc centre, over its corner tile. A
+/// two-character label widens it from the same left cap.
+priv fn badge(cue: Cue, card: CardLayout, mut v: ui.View<spaceman.agent.Msg>) {
+    if card.content is .Empty { return }
+    let label = "${card.workspace}"
+    let active = cue.holds_selection(card.workspace)
+    let (fill, ink) = cue.pal.badge(active)
+    let (size, face, weight): (f32, u8, f32) = if active { (10.5, ui.FACE_BOLD, 700.0) } else { (10.0, ui.FACE_SEMIBOLD, 600.0) }
+    let wide = if spaceman.chars(label).len() > 1 { text_width(label, size, weight) + 2.0 * BADGE_PAD_X } else { BADGE_D }
+    let (x, y) = card.badge_origin()
+    let rect: [f32; 4] = [x, y, std.num.max(wide, BADGE_D), BADGE_D]
+    let strength = cue.strength(card.workspace)
+    shape(mut v, "badge-${card.workspace.raw}", rect, ui.Style { radius: BADGE_R, bg: .Some(fill), opacity: strength })
+    line(mut v, "number-${card.workspace.raw}", rect, label, font(size, face), ui.Style { color: .Some(ink), opacity: strength })
+}
+
+/// The one selection ring, on the selection's own edge, above the windows.
+priv fn focus_ring(cue: Cue, ring: RingTarget, mut v: ui.View<spaceman.agent.Msg>) {
+    spaceman.agent.controls.place(mut v, "ring", ring.x - RING_OUTSET, ring.y - RING_OUTSET) { mut v =>
+        let style = v.style(ui.Style {
+            radius: ring.radius + RING_OUTSET
+            squircle: true
+            border_w: RING_STROKE
+            border: .Some(cue.pal.ring())
+            opacity: if cue.dragging { 0.0 } else { 1.0 }
+            fade_enter: true
+            fade_exit: true
+            transition: .Curve(SELECT)
+        })
+        v.rect("shape", ui.Box { style, ..ui.Box.fixed(ring.w + 2.0 * RING_OUTSET, ring.h + 2.0 * RING_OUTSET) })
+        v.spring_size()
+        v.decorative()
+    }
+}
+
+// Windows -------------------------------------------------------------------------------------
+
+/// How a miniature window reads against the selection.
+@derive(Copy, Eq)
+priv enum Lit {
+    Selected
+    /// Another window of the selected app.
+    Sibling
+    Plain
+}
+
+priv fn lit(app: spaceman.agent.Ui, cue: Cue, selection: spaceman.app.UiSwitcherSelection, bundle: Option<str>) -> Lit {
+    if cue.selected == .Some(selection) && !cue.dragging { return .Selected }
+    if bundle.is_none() || cue.selected.is_none() { return .Plain }
+    let apps = app.switcher.news.apps
+    if apps.any({ row => row.bundle == bundle && cue.selected is .Some(selected) && row.windows.contains(selected) }) { .Sibling } else { .Plain }
+}
+
+/// A window's body: a translucent sheet with no border, softly outlined as a sibling.
+priv fn body(cue: Cue, lit: Lit, radius: f32) -> ui.Style {
+    let sheet = ui.Style { radius, squircle: true, bg: .Some(cue.pal.sheet(lit == .Selected)) }
+    if lit == .Sibling { sheet.with_border(1.0, cue.pal.sibling()) } else { sheet }
+}
+
+/// Every window on `card`: its tiles, or its Fullscreen deck.
+priv fn windows(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    stage: StageLayout,
+    card: CardLayout,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    match card.content {
+        .Empty => ()
+        .Split(tiles) => for tile in tiles { tile_box(app, p, cue, stage, card, tile, false, mut v) }
+        .FullscreenSingle(tile) => tile_box(app, p, cue, stage, card, tile, false, mut v)
+        .FullscreenDeck { hero_rect, front_slot, chips } => {
+            hero(app, p, cue, card, hero_rect, front_slot, chips, mut v)
+            for chip in chips { tile_box(app, p, cue, stage, card, chip, true, mut v) }
+        }
+    }
+}
+
+priv fn slot_of(card: CardLayout, tile: TileBox) -> spaceman.app.UiSwitcherSelection {
+    .{ workspace: card.workspace, target: .Some(.Slot(spaceman.SlotId { raw: tile.slot })) }
+}
+
+priv fn tile_box(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    stage: StageLayout,
+    card: CardLayout,
+    tile: TileBox,
+    chip: bool,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let selection = slot_of(card, tile)
+    let (w, h) = (tile.rect[2], tile.rect[3])
+    let want = if chip { std.num.clamp(std.num.min(w, h) * 0.68, 11.0, 15.0) } else {
+        std.num.clamp(std.num.min(w * 0.42, h * 0.56), 12.0, 28.0).round()
+    }
+    let look = body(cue, lit(app, cue, selection, tile.bundle), if chip { STACK_CHIP_RADIUS } else { TILE_RADIUS })
+    // Its window number is the same on every desk, so a moved window flies there.
+    let key = if tile.window is .Some(window) { "win-$window" } else { "tile-${card.workspace.raw}-${tile.slot}" }
+    window_box(app, p, cue, stage, selection, tile.bundle, key, tile.rect, look, icon_spot(tile.rect, want, card), mut v)
+}
+
+/// A float: its app's icon dead centre in its orb, whose whole circle is the target.
+priv fn float_orb(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    stage: StageLayout,
+    float: FloatBox,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let selection = spaceman.app.UiSwitcherSelection { workspace: float.workspace, target: .Some(.Window(float.window_id)) }
+    let round = ui.Style { radius: ORB_RADIUS }
+    let look = if lit(app, cue, selection, float.bundle) == .Sibling { round.with_border(1.0, cue.pal.sibling()) } else { round }
+    window_box(app, p, cue, stage, selection, float.bundle, "win-${float.window_id}", float.rect, look, [ORB_INSET, ORB_INSET, ORB_ICON], mut v)
+}
+
+/// One window at `rect` with its app's icon at `spot` (left, top, size), wired to the pointer.
+priv fn window_box(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    stage: StageLayout,
+    selection: spaceman.app.UiSwitcherSelection,
+    bundle: Option<str>,
+    key: str,
+    rect: [f32; 4],
+    look: ui.Style,
+    spot: [f32; 3],
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let origin = (stage.canvas_origin.0 + rect[0], stage.canvas_origin.1 + rect[1] - cue.lift)
+    let lifted = app.switcher.drag is .Some(drag) && drag.lifts(selection)
+    spaceman.agent.controls.place(mut v, key, rect[0], rect[1]) { mut v =>
+        let style = v.style(ui.Style {
+            opacity: if lifted { LIFTED } else { cue.strength(selection.workspace) }
+            transition: .Curve(REFLOW)
+            ..look
+        })
+        v.stack("window", ui.Box { style, ..ui.Box.fixed(rect[2], rect[3]) }) { mut v =>
+            press(mut v, selection, bundle, origin, key)
+            v.describe_label("${app_name(app, bundle)} on workspace ${selection.workspace}")
+            v.describe_click_label("Click to switch, or drag to another workspace or onto the floating windows to float it")
+            v.spring_size()
+            spaceman.agent.controls.place(mut v, "spot", spot[0], spot[1]) { mut v => icon(app, p, bundle, spot[2], mut v) }
+        }
+        hears(mut v, app.switcher.over, .Window(selection))
+    }
+}
+
+/// A Fullscreen deck's large sheet, showing the selected window of the stack, else the front one.
+priv fn hero(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    card: CardLayout,
+    rect: [f32; 4],
+    front: Option<u64>,
+    chips: [TileBox],
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    if chips.is_empty() { return }
+    let picked = chips.find_index({ chip => cue.selected == .Some(slot_of(card, chip)) })
+    let at = spaceman.or(picked, chips.find_index({ chip => front == .Some(chip.slot) })) ?? 0
+    let bundle = chips[at].bundle
+    let sibling = lit(app, cue, slot_of(card, chips[at]), bundle) == .Sibling
+    let spot = icon_spot(rect, std.num.clamp(rect[3] * 0.56, 16.0, 28.0).round(), card)
+    spaceman.agent.controls.place(mut v, "hero-${card.workspace.raw}", rect[0], rect[1]) { mut v =>
+        let style = v.style(body(cue, if sibling { .Sibling } else { .Plain }, TILE_RADIUS).with_opacity(cue.strength(card.workspace)))
+        v.stack("window", ui.Box { style, ..ui.Box.fixed(rect[2], rect[3]) }) { mut v =>
+            spaceman.agent.controls.place(mut v, "spot", spot[0], spot[1]) { mut v => icon(app, p, bundle, spot[2], mut v) }
+        }
+    }
+}
+
+// Drag ----------------------------------------------------------------------------------------
+
+/// The lifted window beside the pointer, on its left near the stage's right edge, so the target it
+/// lights stays in view: the app's icon, its name and where it would land.
+priv fn ghost(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    cue: Cue,
+    drag: DragState,
+    stage_w: f32,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let name = app_name(app, drag.source.bundle)
+    let label = drag.label()
+    let words = std.num.max(text_width(name, 13.0, 600.0), text_width(label, 11.5, 500.0)) + 4.0
+    let width = 8.0 + GHOST_ICON + 10.0 + words + 16.0
+    let (x, y) = drag.point()
+    let left = if x + GHOST_OFFSET + width > stage_w + GHOST_OFFSET * 3.0 { x - GHOST_OFFSET - width } else { x + GHOST_OFFSET }
+    let hot = drag.drop().is_some()
+    spaceman.agent.controls.place(mut v, "ghost", left, y + GHOST_OFFSET * 0.6) { mut v =>
+        let style = v.style(cue.pal.surface(GHOST_RADIUS, p.hair))
+        v.stack("plate", ui.Box { style, ..ui.Box.fixed(width, GHOST_H) }) { mut v =>
+            v.decorative()
+            let inset = (GHOST_H - GHOST_ICON) * 0.5
+            spaceman.agent.controls.place(mut v, "at", 8.0, inset) { mut v => icon(app, p, drag.source.bundle, GHOST_ICON, mut v) }
+            let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(cue.pal.text()) })
+            let tail = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(if hot { cue.pal.text() } else { cue.pal.quiet() }) })
+            v.col("words", ui.Box { h: .Fill, justify: .Center, gap: 2.0, pad: ui.Insets { left: 18.0 + GHOST_ICON, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("name", name, head)
+                v.text("label", label, tail)
+            }
+        }
+    }
+}

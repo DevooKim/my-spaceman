@@ -1,0 +1,101 @@
+namespace spaceman.agent.window_overlay
+
+fn tile_with(floating: bool, move swaps: Vec<spaceman.Direction>) -> spaceman.app.UiWindowOverlayWindow {
+    let window = at_frame(70, floating, 0, 0, 800, 600)
+    window.swaps = move swaps
+    window
+}
+
+/// A display listing workspaces 1-10: this one shows 1 and holds 1-5, display 2 shows 6 and holds
+/// the rest. 2 holds two apps and 7 one.
+fn two_displays() -> spaceman.app.UiWindowOverlayDisplay {
+    .{
+        id: "main", screen: .{ x: 0, y: 0, width: 1600, height: 1000 }, workspace: spaceman.WorkspaceId.ONE, fullscreen: false, windows: []
+        workspaces: [
+            spaceman.app.UiWindowOverlayWorkspace {
+                workspace: .{ raw: number }
+                windows: match number { 1 | 7 => 1, 2 => 2, _ => 0 }
+                apps: if number == 2 { ["com.example.Mail", "com.example.Chat"] } else { [] }
+                on_this_display: number <= 5
+                display: if number <= 5 { 1 } else { 2 }
+                visible: number == 1 || number == 6
+            } for number in 1u8..=10
+        ]
+    }
+}
+
+test "a float offers float and pin and a tile adds fullscreen" {
+    assert modes(tile_with(true, [])) == [.Float, .Pin]
+    assert modes(tile_with(false, [])) == [.Float, .Pin, .Fullscreen]
+}
+
+test "the card is two rows and as wide as its second" {
+    let display = two_displays()
+    let plan = plan(tile_with(false, [.Left, .Right]), display)
+    // This display's track, display 2's, the modes, the arrows: one line.
+    assert plan.lines == [[.Track(0), .Track(1), .Modes, .Swaps]]
+    let tracks: f32 = 0.0
+    for group in plan.groups { tracks += group.size(plan.limit, name_width(group)).0 }
+    let row = tracks + ITEM_GAP + 2.0 * ITEM_GAP + run(3) + 2.0 * ITEM_GAP + run(2)
+    assert plan.size.0 == (row + 2.0 * PAD).ceil()
+    assert plan.size.1 == 2.0 * PAD + HEADER_H + ROW_GAP + BUTTON
+    // Without neighbours to swap with the row ends at the modes.
+    let alone = spaceman.agent.window_overlay.plan(tile_with(false, []), display)
+    assert alone.lines[0][alone.lines[0].len() - 1] == .Modes && alone.size.0 < plan.size.0
+    // A short row still leaves the header room for a hint.
+    display.workspaces.truncate(1)
+    let short = spaceman.agent.window_overlay.plan(tile_with(true, []), display)
+    assert short.size.0 == ICON + ICON_GAP + HEADER_TEXT + 2.0 * PAD
+}
+
+test "a window narrower than the row wraps it and never widens the card" {
+    let display = two_displays()
+    let narrow = tile_with(false, [.Left, .Right])
+    narrow.frame.width = 280
+    let plan = plan(narrow, display)
+    // The tracks keep the first line; the buttons take the next.
+    assert plan.lines == [[.Track(0), .Track(1)], [.Modes, .Swaps]]
+    assert plan.size.0 <= 280.0 - 2.0 * CARD_GAP
+    assert plan.size.1 == 2.0 * PAD + HEADER_H + 2.0 * (ROW_GAP + BUTTON)
+    // Narrower than anything: every item on its own line, and the card only as wide as its widest,
+    // the four arrows.
+    narrow.frame.width = 60
+    narrow.swaps = [.Left, .Up, .Down, .Right]
+    let least = spaceman.agent.window_overlay.plan(narrow, display)
+    assert least.lines.len() == 4 && least.size.0 == MIN_ROW + 2.0 * PAD
+}
+
+fn says(window: spaceman.app.UiWindowOverlayWindow, control: Control) -> Status {
+    spaceman.unwrap(status(window, two_displays(), .Some(control)))
+}
+
+test "the hint is silent at rest and says what a click would do" {
+    let tile = tile_with(false, [.Left])
+    let float = tile_with(true, [])
+    // No "Workspace 1": the bright chip already says where the window is.
+    assert status(tile, two_displays(), .None).is_none()
+    assert says(tile, .Float).text == "Float above the tiles" && says(float, .Float).text == "Tile it again"
+    assert says(tile, .Pin).text == "Pin to every workspace"
+    float.pinned = true
+    assert says(float, .Pin).text == "Unpin"
+    assert says(tile, .Fullscreen).text == "Show one window at a time"
+    assert says(tile, .Swap(.Left)).text == "Swap left"
+    // An occupied workspace names its apps (as icons); an empty one says so; one on another display
+    // names that display first.
+    assert says(tile, .Send(.{ raw: 2 })) == Status { text: "Send to 2", apps: ["com.example.Mail", "com.example.Chat"] }
+    assert says(tile, .Send(spaceman.WorkspaceId.THREE)) == Status { text: "Send to 3", notes: ["empty"] }
+    assert says(tile, .Send(.{ raw: 7 })).notes == ["Display 2"]
+    assert says(tile, .Send(.{ raw: 6 })).notes == ["Display 2", "empty"]
+}
+
+test "a narrow hint keeps its text whole and drops notes then apps" {
+    let status = Status { text: "Send to 6", notes: ["Display 2", "empty"], apps: ["com.example.App$at" for at in 0..6] }
+    // Room for everything: both notes, and no more apps than the hint ever shows.
+    assert fit(status, 600.0) == ("Send to 6 · Display 2 · empty", HINT_APPS)
+    // Room for the text and the short note: the long one goes, and the apps with it.
+    assert fit(status, hint_width("Send to 6 · empty") + 1.0) == ("Send to 6 · empty", 0)
+    // Room for the text and two icons.
+    assert fit(status, hint_width("Send to 6") + 2.0 * (HINT_ICON + HINT_GAP) + 1.0) == ("Send to 6", 2)
+    // No room at all: the text still.
+    assert fit(status, 10.0) == ("Send to 6", 0)
+}

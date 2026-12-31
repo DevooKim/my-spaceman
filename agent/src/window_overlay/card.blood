@@ -1,0 +1,260 @@
+/// The window's card, drawn: see `plan.blood` for what it holds and its measurements.
+namespace spaceman.agent.window_overlay
+
+/// What every part of one card's drawing shares.
+@derive(Copy)
+struct Card {
+    window: spaceman.PhysicalWindowId
+    hot: Option<Control>
+    /// The button is down on the card.
+    held: bool
+}
+
+fn window_key(window: spaceman.app.UiWindowOverlayWindow) -> str { "${window.window.app.pid}-${window.window.window_id}" }
+
+/// Draws the card of `window` at `origin`, in the panel's points.
+fn draw_card(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    window: spaceman.app.UiWindowOverlayWindow,
+    display: spaceman.app.UiWindowOverlayDisplay,
+    plan: Plan,
+    origin: (f32, f32),
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let hover = app.window_overlay.hover
+    let card = Card { window: window.window, hot: hover.control_of(window.window), held: hover.held }
+    let name = if window.bundle_id is .Some(id) { app.apps.app(id).name } else { "" }
+    let inner = plan.size.0 - 2.0 * PAD
+    spaceman.agent.controls.place(mut v, "card-${window_key(window)}", origin.0, origin.1) { mut v =>
+        let style = v.style(ui.Style {
+            fade_enter: true, fade_exit: true, group_opacity: true, transition: .Curve(TRAVEL), ..surface(p.hair)
+        })
+        v.col("card", ui.Box { style, gap: ROW_GAP, pad: ui.Insets.all(PAD), ..ui.Box.fixed(plan.size.0, plan.size.1) }) { mut v =>
+            // A press on the card's own surface does nothing but hold the card.
+            v.on_drag(|ev: ui.DragEvent| -> Option<spaceman.agent.Msg> {
+                match ev.kind {
+                    .Start => .Some(.WindowOverlay(.Hold(true)))
+                    .End | .Cancel => .Some(.WindowOverlay(.Hold(false)))
+                    .Move => .None
+                }
+            })
+            v.describe_label(name)
+            header(app, p, card, window, display, name, inner, mut v)
+            for at in 0..plan.lines.len() { row(p, card, window, display, plan, at, inner, mut v) }
+        }
+    }
+}
+
+priv fn header(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    card: Card,
+    window: spaceman.app.UiWindowOverlayWindow,
+    display: spaceman.app.UiWindowOverlayDisplay,
+    name: str,
+    inner: f32,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let text_w = inner - ICON - ICON_GAP
+    v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: ICON_GAP, align: .Center }) { mut v =>
+        icon(app, p, window.bundle_id, ICON, mut v)
+        v.row("id", ui.Box { w: .Fixed { pt: text_w }, gap: NAME_GAP, align: .Center }) { mut v =>
+            let face = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            let shown = spaceman.agent.controls.fit(mut v, name, .Strong, text_w - 2.0)
+            let style = v.style(ui.Style { font: face, color: .Some(bright()) })
+            v.text("app", shown, style)
+            let room = text_w - v.measure_text(shown, face).ceil() - NAME_GAP
+            if room >= HINT_MIN { hint(app, p, status(window, display, card.hot), room, mut v) }
+        }
+    }
+}
+
+/// The hint: there only while the pointer is on a control. Each thing it says cross-fades with the
+/// next, in place, so nothing on the card moves.
+priv fn hint(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, status: Option<Status>, width: f32, mut v: ui.View<spaceman.agent.Msg>) {
+    v.stack("hint", ui.Box.fixed(width, HEADER_H)) { mut v =>
+        let .Some(status) = status else { return }
+        let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+        let (says, apps) = fit(status, width)
+        let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(HOVER) })
+        // A point below centre: the smaller type shares the name's baseline.
+        let line = ui.Box { style: fade, h: .Fill, gap: HINT_GAP, align: .Center, pad: ui.Insets { left: 0.0, top: 1.5, right: 0.0, bottom: 0.0 } }
+        v.row(says, line) { mut v =>
+            let style = v.style(ui.Style { font, color: .Some(quiet()) })
+            v.text("text", says, style)
+            for at in 0..apps { v.row_at("app", at, ui.Box.hug()) { mut v => icon(app, p, .Some(status.apps[at].clone()), HINT_ICON, mut v) } }
+        }
+    }
+}
+
+priv fn icon(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, bundle: Option<str>, size: f32, mut v: ui.View<spaceman.agent.Msg>) {
+    let found = if bundle is .Some(id) { app.apps.app(id) } else { spaceman.agent.apps.App { name: "", path: .None } }
+    spaceman.agent.controls.app_icon(mut v, p, "icon", found.path, found.name, size)
+}
+
+/// One line of the second row: its tracks from the left, its buttons at the far end.
+priv fn row(
+    p: spaceman.agent.controls.Paint,
+    card: Card,
+    window: spaceman.app.UiWindowOverlayWindow,
+    display: spaceman.app.UiWindowOverlayDisplay,
+    plan: Plan,
+    at: u64,
+    inner: f32,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let items = plan.lines[at]
+    let height = line_height(items, window, plan.groups, plan.limit)
+    v.row_at("line", at, ui.Box { gap: ITEM_GAP, align: .Center, ..ui.Box.fixed(inner, height) }) { mut v =>
+        for place in 0..items.len() {
+            match items[place] {
+                .Track(group) => track(plan.groups[group], card, plan.limit, mut v)
+                .Modes => {
+                    if place > 0 { v.spacer("before-modes", .Fill, .Fixed { pt: 1.0 }) }
+                    v.row("modes", ui.Box { w: .Hug, gap: BUTTON_GAP }) { mut v =>
+                        for control in modes(window) { mode_button(p, card, window, display, control, mut v) }
+                    }
+                }
+                .Swaps => {
+                    // After modes that share their line with tracks, a fixed gap; else the far end.
+                    if place > 0 { v.spacer("before-swaps", if items[0] is .Track(_) { .Fixed { pt: 0.0 } } else { .Fill }, .Fixed { pt: 1.0 }) }
+                    v.row("swaps", ui.Box { w: .Hug, gap: BUTTON_GAP }) { mut v =>
+                        for side in window.swaps {
+                            let symbol = match side { .Left => "arrow.left", .Right => "arrow.right", .Up => "arrow.up", .Down => "arrow.down" }
+                            button(p, card, .Swap(side), false, swap_label(side), symbol, .Swap(window.window, side), mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mode_button(
+    p: spaceman.agent.controls.Paint,
+    card: Card,
+    window: spaceman.app.UiWindowOverlayWindow,
+    display: spaceman.app.UiWindowOverlayDisplay,
+    control: Control,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let id = window.window
+    match control {
+        .Float => button(p, card, control, window.floating, if window.floating { "Tile" } else { "Float" }, "square.on.square", .ToggleFloat(id), mut v)
+        .Pin => button(p, card, control, window.pinned, if window.pinned { "Unpin" } else { "Pin" }, "pin.fill", .TogglePin(id), mut v)
+        _ => button(p, card, control, display.fullscreen, "Fullscreen Layout", "viewfinder", .ToggleFullscreen(id), mut v)
+    }
+}
+
+/// One button: its symbol alone. `on` holds it bright.
+priv fn button(
+    p: spaceman.agent.controls.Paint,
+    card: Card,
+    control: Control,
+    on: bool,
+    label: str,
+    symbol: str,
+    command: spaceman.app.WindowOverlayCommand,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let (fill, rim, ink) = button_look(on, card.hot == .Some(control))
+    let look = ui.Style { radius: CONTROL_RADIUS, bg: .Some(fill), border_w: p.hair, border: .Some(rim) }
+    pressable(card, control, "$control", BUTTON, look, command, label, mut v) { mut v => symbol_in(symbol, 13.0, ink, mut v) }
+}
+
+priv fn symbol_in(symbol: str, size: f32, ink: ui.Color, mut v: ui.View<spaceman.agent.Msg>) {
+    v.system_symbol("symbol", symbol, size + 3.0, size, ui.FACE_MEDIUM, .Color { color: ink })
+    v.decorative()
+}
+
+/// A square control: lights under the pointer, sinks while pressed, and sends `command` when let go
+/// inside it.
+@inline
+priv fn pressable(
+    card: Card,
+    control: Control,
+    key: str,
+    side: f32,
+    look: ui.Style,
+    command: spaceman.app.WindowOverlayCommand,
+    label: str,
+    mut v: ui.View<spaceman.agent.Msg>,
+    face: |mut ui.View<spaceman.agent.Msg>| -> ()
+) {
+    let hot = card.hot == .Some(control)
+    let style = v.style(ui.Style { scale: if hot && card.held { PRESS_SCALE } else { 1.0 }, transition: .Curve(HOVER), ..look })
+    v.row(key, ui.Box { style, align: .Center, justify: .Center, ..ui.Box.fixed(side, side) }) { mut v =>
+        v.on_click(.WindowOverlay(.Press(command)))
+        v.on_drag(|ev: ui.DragEvent| -> Option<spaceman.agent.Msg> {
+            match ev.kind {
+                .Start => .Some(.WindowOverlay(.Hold(true)))
+                .End => .Some(.WindowOverlay(if ev.rect.contains(ev.x, ev.y) { .Press(command) } else { .Hold(false) }))
+                .Cancel => .Some(.WindowOverlay(.Hold(false)))
+                .Move => .None
+            }
+        })
+        v.describe_label(label)
+        face(mut v)
+    }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+        match ev.kind {
+            .Move => if hot { .Pass } else { .Send(.WindowOverlay(.Over(card.window, control, true))) }
+            .Leave => .Send(.WindowOverlay(.Over(card.window, control, false)))
+            _ => .Pass
+        }
+    }
+}
+
+/// One display's chips in their recessed track, its name first when it is another display's.
+priv fn track(group: Group, card: Card, limit: f32, mut v: ui.View<spaceman.agent.Msg>) {
+    let name = name_width(group)
+    let size = group.size(limit, name)
+    let per_row = group.per_row(limit, name)
+    let style = v.style(ui.Style { radius: CONTROL_RADIUS, bg: .Some(white(0.065)) })
+    v.row("track-${group.display ?? 0}", ui.Box { style, pad: ui.Insets.all(TRACK_PAD), ..ui.Box.fixed(size.0, size.1) }) { mut v =>
+        if group.label() is .Some(label) {
+            v.describe_label(label)
+            let line = ui.Box { align: .Center, pad: ui.Insets { left: LABEL_PAD.0, top: 0.0, right: 0.0, bottom: 0.0 }, ..ui.Box.fixed(label_room(name), CHIP) }
+            v.row("display", line) { mut v =>
+                let style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(faint()) })
+                v.text("name", label, style)
+                v.decorative()
+            }
+        }
+        v.col("chips", ui.Box { w: .Hug }) { mut v =>
+            let rows = (group.chips.len() + per_row - 1) / per_row
+            for at in 0..rows {
+                v.row_ix(at, ui.Box { w: .Hug }) { mut v =>
+                    for index in at * per_row..std.num.min((at + 1) * per_row, group.chips.len()) { chip_face(group.chips[index], card, mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn chip_face(chip: Chip, card: Card, mut v: ui.View<spaceman.agent.Msg>) {
+    let (fill, ink) = chip_look(chip.kind, card.hot == .Some(.Send(chip.workspace)))
+    let look = ui.Style { radius: CHIP_RADIUS, bg: .Some(fill) }
+    let key = "ws-${chip.workspace.raw}"
+    if chip.kind == .Current {
+        // Lifted a hair off its track, as the one thing on the card that is bright.
+        let style = v.style(ui.Style { shadow_blur: 1.5, shadow_dy: 0.5, shadow_alpha: 0.4, ..look })
+        v.row(key, ui.Box { style, align: .Center, ..ui.Box.fixed(CHIP, CHIP) }) { mut v =>
+            v.describe_label(chip.label())
+            number(chip, ink, ui.FACE_SEMIBOLD, mut v)
+        }
+        return
+    }
+    let command = spaceman.app.WindowOverlayCommand.MoveTo { window: card.window, workspace: chip.workspace }
+    pressable(card, .Send(chip.workspace), key, CHIP, look, command, chip.label(), mut v) { mut v =>
+        if chip.kind == .Empty { symbol_in("plus", 11.0, ink, mut v) } else { number(chip, ink, ui.FACE_MEDIUM, mut v) }
+    }
+}
+
+priv fn number(chip: Chip, ink: ui.Color, face: u8, mut v: ui.View<spaceman.agent.Msg>) {
+    let font = ui.Font { align: .Center, tabular_digits: true, ..ui.Font.sized(12.0, face) }
+    let style = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box("number", "${chip.workspace}", .Fill, .Hug, style)
+    v.decorative()
+}

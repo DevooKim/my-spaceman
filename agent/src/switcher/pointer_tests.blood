@@ -1,0 +1,134 @@
+namespace spaceman.agent.switcher
+
+/// The panel, open on the basic scene's windows with the pointer away.
+fn open_panel() -> spaceman.agent.Ui {
+    let app = spaceman.agent.playground.blank()
+    show(mut app, basic(), slot(TWO, 202))
+    app.fixture = false
+    app.switcher.staged = false
+    app.switcher.shown = true
+    app.switcher.aim()
+    app
+}
+
+/// The panel and the messages an input sent.
+struct Played { app: spaceman.agent.Ui, sent: Vec<spaceman.agent.Msg> = [] }
+
+/// Draws the panel, sends it `inputs` and draws it again after each.
+fn play(move app: spaceman.agent.Ui, inputs: [ui.Input]) -> spaceman.agent.Ui needs { spaceman.agent.World } {
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<spaceman.agent.Msg>(1024, PANEL_SIZE.0, PANEL_SIZE.1)
+    let played = Played { app }
+    let _ = scene.step_with(played, mut shell, ui.OutlineText {}, draw_panel)
+    for input in inputs {
+        scene.input_with(mut played, input, draw_panel, { mut played, move msg, move cmds =>
+            played.sent.push(move msg)
+            cmds
+        })
+        let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+        for msg in std.mem.take(mut played.sent) { spaceman.agent.on(mut played.app, msg.clone(), mut cmds) }
+        let _ = scene.step_motion(spaceman.millis(400))
+        let _ = scene.step_with(played, mut shell, ui.OutlineText {}, draw_panel)
+    }
+    played.app
+}
+
+fn draw_panel(played: Played, mut v: ui.View<spaceman.agent.Msg>) {
+    draw(played.app, .Switcher, spaceman.agent.controls.Paint.english(true, 2.0), mut v)
+}
+
+/// The middle of workspace `at`'s first tile, and of its desk, in the panel.
+fn spot(app: spaceman.agent.Ui, card: u64, tile: bool) -> (f32, f32) {
+    let stage = StageLayout.build(app.switcher.news, false)
+    let (x, y) = stage.origin()
+    let rect = if tile && stage.canvas.cards[card].content is .Split(tiles) { tiles[0].rect } else { stage.canvas.cards[card].screen }
+    (x + stage.canvas_origin.0 + rect[0] + rect[2] * 0.5, y + stage.canvas_origin.1 + rect[1] + rect[3] * 0.5)
+}
+
+test "hovering selects once and wakes the desks, and the keyboard takes over again" {
+    let app = open_panel()
+    let (x, y) = spot(app, 0, true)
+    provide { spaceman.agent.World } {
+        app = play(move app, [.Move { x, y }, .Move { x: x + 1.0, y }])
+        assert app.asks == [.SwitcherHover(slot(ONE, 101))]
+        assert app.switcher.selected() == .Some(slot(ONE, 101)) && app.switcher.dock_hovered
+        // Off everything: the keyboard's selection shows again.
+        app = play(move app, [.Move { x, y }, .Move { x: 2.0, y: 2.0 }])
+        assert app.switcher.hovered.is_none() && !app.switcher.dock_hovered
+    }
+}
+
+test "a click commits and starts the fade" {
+    let app = open_panel()
+    let (x, y) = spot(app, 0, true)
+    provide { spaceman.agent.World } { app = play(move app, [.Down { x, y }, .Up { x, y }]) }
+    assert app.asks == [.SwitcherCommit(slot(ONE, 101))]
+    assert !app.switcher.shown && app.switcher.gone_at > 0 && app.switcher.takes.is_empty()
+    // The session goes on until the agent says it ended.
+    assert is_open(app)
+}
+
+test "a drag onto another desk moves the window and leaves the switcher open" {
+    let app = open_panel()
+    let from = spot(app, 0, true)
+    let to = spot(app, 1, false)
+    provide { spaceman.agent.World } {
+        app = play(move app, [.Down { x: from.0, y: from.1 }, .Move { x: to.0, y: to.1 }, .Up { x: to.0, y: to.1 }])
+    }
+    assert app.asks == [.SwitcherDrop(.{ workspace: ONE, target: .Slot(.{ raw: 101 }), to: TWO, float: .Some(false) })]
+    assert app.switcher.shown && app.switcher.drag.is_none() && app.switcher.takes.len() == 2
+}
+
+test "an app in the pill selects its most recent window unless one of its windows is selected" {
+    let app = open_panel()
+    provide { spaceman.agent.World } {
+        let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+        // Mail, the second app, holds the selection already.
+        on(mut app, .Enter(.App(1)), mut cmds)
+        assert app.asks.is_empty() && app.switcher.hovered.is_none()
+        on(mut app, .Enter(.App(0)), mut cmds)
+        assert app.asks == [.SwitcherHover(slot(ONE, 101))]
+        on(mut app, .Leave(.App(0)), mut cmds)
+        assert app.switcher.hovered.is_none()
+    }
+}
+
+test "while dragging the whole panel takes the pointer" {
+    let app = open_panel()
+    assert app.switcher.takes.len() == 2
+    hold(mut app, slot(ONE, 102), .Desk(THREE))
+    app.switcher.aim()
+    assert app.switcher.takes == [ui.Rect.new(0.0, 0.0, PANEL_SIZE.0, PANEL_SIZE.1)]
+}
+
+test "an unplugged display ends the session" {
+    let app = open_panel()
+    app.switcher.display = .Some(7)
+    app.screens = [.{ display: 1, x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }]
+    provide { spaceman.agent.World } { assert poll(mut app, 5) && !poll(mut app, 6) }
+    assert app.asks == [.SwitcherCancel] && !is_open(app) && !app.switcher.shown
+}
+
+test "the panel sits so the pill is at its display's centre" {
+    let app = open_panel()
+    app.switcher.display = .Some(2)
+    app.screens = [.{ display: 1, x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }, .{ display: 2, x: 1440.0, y: 0.0, w: 1920.0, h: 1080.0 }]
+    let out: Vec<spaceman.agent.overlay.Panel> = []
+    panels(app, mut out)
+    assert out.len() == 1 && out[0].display == 2 && out[0].shown
+    assert out[0].place is .Edge { edge: .Top, margin, .. } && margin == 160.0
+    // Closed with the Lab off, it takes no memory.
+    app.switcher.hide(0)
+    out.clear()
+    panels(app, mut out)
+    assert out.is_empty()
+}
+
+test "the switcher opens on the display holding the active window" {
+    let snapshot = multi_display()
+    assert target_display(snapshot) == .Some("display-1")
+    snapshot.active = .Some(snapshot.recent[1].clone())
+    assert target_display(snapshot) == .Some("display-2")
+    snapshot.active = .None
+    assert target_display(snapshot) == .Some("display-1")
+}

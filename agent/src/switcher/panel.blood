@@ -1,30 +1,227 @@
-/// The Desk Switcher.
+/// The `⌘Tab` Desk Switcher: one panel over the display in use, with the pill of apps at macOS's own
+/// proportions, a row of desks holding miniature windows, and one round orb per floating window.
+/// Hovering selects, a click commits, and any window or app icon drags onto another desk, or onto
+/// the orbs to float, while the switcher stays open. Never shows a window title or takes a key.
 namespace spaceman.agent.switcher
 
-/// Every field needs a default.
-pub struct State {}
+/// The exit fade, after which the panel is hidden.
+const LEAVE_FADE: u64 = spaceman.millis(110)
+/// From the top of a display the snapshot doesn't name.
+const FALLBACK_MARGIN: f32 = 140.0
+
+/// What the pointer is on.
+@derive(Copy, Eq)
+pub enum Over {
+    /// An app in the pill, by its place.
+    App(u64)
+    /// A miniature window, a float's orb or an empty desk.
+    Window(spaceman.app.UiSwitcherSelection)
+}
+
+pub struct State {
+    pub news: spaceman.app.UiSwitcherState = spaceman.app.UiSwitcherState {}
+    /// The switcher is on screen, and not fading out after a click.
+    pub shown: bool = false
+    /// While it fades out, when it is gone; 0 otherwise.
+    pub gone_at: u64 = 0
+    /// The display it is on, as the agent names it, and its window server number once known.
+    pub on: Option<str> = .None
+    pub display: Option<u32> = .None
+    /// The selection the pointer made, until the keyboard moves it.
+    pub hovered: Option<spaceman.app.UiSwitcherSelection> = .None
+    pub over: Option<Over> = .None
+    /// The pointer is over the desk row, which wakes it.
+    pub dock_hovered: bool = false
+    pub drag: Option<DragState> = .None
+    /// The parts of the panel that take the pointer.
+    pub takes: Vec<ui.Rect> = []
+    /// A Playground scene shows the stage, in this appearance if not the window's.
+    pub staged: bool = false
+    pub stage_light: bool = false
+}
 
 @derive(Eq)
-pub enum Msg { Nothing }
+pub enum Msg {
+    Enter(Over)
+    Leave(Over)
+    Dock(bool)
+    Commit(spaceman.app.UiSwitcherSelection)
+    /// One event of a press on the element `key`, whose top left is at `origin` on the stage.
+    Drag { event: DragEvent, source: DragSource, origin: (f32, f32), key: str }
+}
 
 pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+    if !app.switcher.shown { return }
+    match move msg {
+        .Enter(over) => enter(mut app, over)
+        .Leave(over) => leave(mut app, over)
+        .Dock(inside) => app.switcher.dock_hovered = inside
+        .Commit(selection) => commit(mut app, selection)
+        .Drag { event, source, origin, key } => {
+            let outcome = drag_step(mut app.switcher.drag, app.switcher.news, event, source, origin, key)
+            match outcome {
+                .Some(.Click(selection)) => commit(mut app, selection)
+                .Some(.Drop(drop)) => app.send(.SwitcherDrop(drop))
+                .None => ()
+            }
+            app.switcher.aim()
+        }
+    }
+}
+
+priv fn enter(mut app: spaceman.agent.Ui, over: Over) {
+    if app.switcher.dragging() || app.switcher.over == .Some(over) { return }
+    app.switcher.over = .Some(over)
+    let selection = match over {
+        .Window(selection) => selection
+        .App(at) => {
+            let .Some(row) = spaceman.nth_view(app.switcher.news.apps, at) else { return }
+            // One of its windows is selected already: `\`` may have picked another than the first.
+            if app.switcher.selected() is .Some(selected) && row.windows.contains(selected) { return }
+            let .Some(first) = spaceman.nth(row.windows, 0) else { return }
+            first
+        }
+    }
+    if app.switcher.hovered == .Some(selection) { return }
+    app.switcher.hovered = .Some(selection)
+    app.send(.SwitcherHover(selection))
+}
+
+priv fn leave(mut app: spaceman.agent.Ui, over: Over) {
+    if app.switcher.dragging() || app.switcher.over != .Some(over) { return }
+    app.switcher.over = .None
+    let left: Option<spaceman.app.UiSwitcherSelection> = match over {
+        .Window(selection) => .Some(selection)
+        .App(at) => if spaceman.nth_view(app.switcher.news.apps, at) is .Some(row) { spaceman.nth(row.windows, 0) } else { .None }
+    }
+    if app.switcher.hovered == left { app.switcher.hovered = .None }
+}
+
+priv fn commit(mut app: spaceman.agent.Ui, selection: spaceman.app.UiSwitcherSelection) needs { std.sys.Clock } {
+    app.switcher.hide(std.sys.Clock.now() + LEAVE_FADE)
+    app.send(.SwitcherCommit(selection))
+}
+
+pub fn State.dragging(me: State) -> bool { me.drag is .Some(drag) && drag.moved }
+
+/// The pointer's selection, else the keyboard's.
+pub fn State.selected(me: State) -> Option<spaceman.app.UiSwitcherSelection> {
+    if me.hovered.is_some() { me.hovered } else { me.news.selected }
+}
+
+/// Takes the switcher off the screen; its panel stays until `gone_at` for the fade.
+fn State.hide(mut me: State, gone_at: u64) {
+    me.shown = false
+    me.gone_at = gone_at
+    me.hovered = .None
+    me.over = .None
+    me.dock_hovered = false
+    me.drag = .None
+    me.takes.clear()
+}
+
+/// Works out which parts of the panel take the pointer: the pill and the desk row, or all of it
+/// while dragging, so crossing the air between them never drops the window to what is below.
+fn State.aim(mut me: State) {
+    me.takes.clear()
+    if !me.shown { return }
+    if me.dragging() {
+        me.takes.push(ui.Rect.new(0.0, 0.0, PANEL_SIZE.0, PANEL_SIZE.1))
+        return
+    }
+    let stage = StageLayout.build(me.news, false)
+    let (x, y) = stage.origin()
+    me.takes.push(ui.Rect.new(x + stage.pill_x, y, stage.pill.width, stage.pill.height))
+    me.takes.push(ui.Rect.new(x + stage.dock[0], y + stage.dock[1] - DOCK_LIFT, stage.dock[2], stage.dock[3] + DOCK_LIFT))
+}
+
+/// Room the panel has for the stage between the shadows' reach.
+pub const ROOM: f32 = PANEL_SIZE.1 - 2.0 * SHADOW_REACH
+
+/// Where the stage's top left sits in the panel, with the pill at the panel's centre.
+fn StageLayout.origin(me: StageLayout) -> (f32, f32) {
+    let lift = me.centring_lift(ROOM)
+    ((PANEL_SIZE.0 - me.width) * 0.5, (PANEL_SIZE.1 - lift - me.height) * 0.5 + lift)
 }
 
 /// Work due on a clock while a panel shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    if app.switcher.shown && app.switcher.display is .Some(display) && !app.screens.any({ screen => screen.display == display }) {
+        app.switcher.news = spaceman.app.UiSwitcherState {}
+        app.switcher.on = .None
+        app.switcher.display = .None
+        app.switcher.hide(0)
+        // The agent ends the session and lets go of the keys.
+        app.send(.SwitcherCancel)
+        return true
+    }
+    if app.switcher.gone_at == 0 || now < app.switcher.gone_at { return false }
+    app.switcher.gone_at = 0
+    true
+}
 
-/// The panels to keep open, shown or warm.
-pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {}
+/// The panel, open and hidden while the Lab is on, so the first frame of `⌘Tab` waits for nothing.
+pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {
+    let state = app.switcher
+    let shown = state.shown || state.gone_at != 0
+    if !shown && !app.doc.labs().enabled(.CommandTab) { return }
+    let known = spaceman.find(app.screens, { screen => state.display == .Some(screen.display) })
+    let .Some(screen) = spaceman.or(known, spaceman.nth(app.screens, 0)) else { return }
+    let margin = if known.is_some() { std.num.max((screen.h - PANEL_SIZE.1) * 0.5, 0.0) } else { FALLBACK_MARGIN }
+    out.push(.{
+        win: .Switcher
+        display: screen.display
+        place: .Edge { edge: .Top, size: ui.Size { w: PANEL_SIZE.0, h: PANEL_SIZE.1 }, margin }
+        shown
+        level: spaceman.agent.overlay.LEVEL_ABOVE_STATUS
+        takes: state.takes.clone()
+    })
+}
 
 /// Draws panel `win`.
-pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    if app.switcher.shown { draw_stage(app, p, ROOM, mut v) }
+}
 
-/// Draws the Playground stage over the Settings window, when a scene set one.
-pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn apply(mut app: spaceman.agent.Ui, move news: spaceman.app.UiSwitcherState, now: u64) needs { spaceman.agent.World } {
+    if !news.open {
+        app.switcher.news = move news
+        app.switcher.on = .None
+        if app.switcher.shown { app.switcher.hide(now + LEAVE_FADE) }
+        return
+    }
+    for row in news.apps { if row.bundle is .Some(id) { app.apps.look_up(id) } }
+    for display in news.snapshot.displays {
+        for desk in display.workspaces {
+            for tile in desk.tiles { if tile.tile.bundle is .Some(id) { app.apps.look_up(id) } }
+            for float in desk.floating { if float.bundle is .Some(id) { app.apps.look_up(id) } }
+        }
+    }
+    let on = target_display(news.snapshot)
+    if !app.switcher.shown || on != app.switcher.on {
+        let ids = spaceman.macos.display_ids()
+        app.switcher.display = if on is .Some(id) { ids.get_cloned(id) } else { .None }
+        app.switcher.on = move on
+    }
+    app.switcher.news = move news
+    app.switcher.shown = true
+    app.switcher.gone_at = 0
+    // The keyboard moved on: a resting pointer no longer decides.
+    if app.switcher.hovered != app.switcher.news.selected { app.switcher.hovered = .None }
+    app.switcher.aim()
+}
 
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {}
+/// The display holding the active window, else the first one.
+fn target_display(snapshot: spaceman.app.UiSwitcherSnapshot) -> Option<str> {
+    if snapshot.active is .Some(window) {
+        for display in snapshot.displays {
+            if display.visible == .Some(window.workspace) || display.workspaces.any({ desk => desk.workspace == window.workspace }) {
+                return .Some(display.id.clone())
+            }
+        }
+    }
+    if snapshot.displays.is_empty() { .None } else { .Some(snapshot.displays[0].id.clone()) }
+}
 
-pub fn apply(mut app: spaceman.agent.Ui, move news: spaceman.app.UiSwitcherState, now: u64) {}
-
-pub fn is_open(app: spaceman.agent.Ui) -> bool { false }
+/// Whether the session is open, as the agent last said; a click closes the panel a moment sooner.
+pub fn is_open(app: spaceman.agent.Ui) -> bool { app.switcher.news.open }
