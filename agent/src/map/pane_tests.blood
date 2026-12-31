@@ -1,0 +1,226 @@
+/// Settings › Rules through its messages and the pointer.
+namespace spaceman.agent.map
+
+fn rules_app() -> spaceman.agent.Ui {
+    let app = spaceman.agent.playground.blank()
+    spaceman.agent.playground.reset(mut app, .Rules)
+    app
+}
+
+/// Applies one of this pane's messages as the window does.
+fn send(mut app: spaceman.agent.Ui, move msg: Msg) needs { spaceman.agent.World } {
+    let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+    spaceman.agent.on(mut app, .Rules(move msg), mut cmds)
+}
+
+fn show(mut app: spaceman.agent.Ui, name: str) {
+    let scenes = spaceman.agent.playground.scenes()
+    (spaceman.unwrap(scenes.find({ scene => scene.name == name })).set)(mut app)
+}
+
+test "a second rule for an app asks which windows, and a blank answer saves nothing" {
+    let app = rules_app()
+    let one = spaceman.agent.rules.Place.Workspace(spaceman.WorkspaceId.ONE)
+    let two = spaceman.agent.rules.Place.Workspace(spaceman.WorkspaceId.TWO)
+    provide { spaceman.agent.World } {
+        // An app with no rule takes one for every window at once, with no sheet.
+        send(mut app, .AddApp(SAFARI, one))
+        assert app.sheet.is_none() && app.doc.app_place(SAFARI) == .Some(one)
+        send(mut app, .AddApp(SAFARI, two))
+        assert app.sheet == .Some(.Filter)
+        assert app.rules.draft is .Some(draft) && draft.place == two && draft.text == ""
+        // Left blank it would double the every-window rule, so nothing is written.
+        let before = app.doc.source()
+        send(mut app, .SaveFilter)
+        assert app.sheet == .Some(.Filter) && app.doc.source() == before
+        send(mut app, .Typed("  Claude "))
+        send(mut app, .SaveFilter)
+        assert app.sheet.is_none() && app.rules.draft.is_none() && app.error.is_none()
+        let claude = spaceman.unwrap(app.doc.rule_matching(SAFARI, .Some((.Contains, "Claude")), .None))
+        assert claude.place == two
+        // Exact writes `title` in place of `title_contains`, and reopens as Exact.
+        send(mut app, .EditFilter(claude))
+        send(mut app, .Match(.Exact))
+        send(mut app, .SaveFilter)
+        let exact = spaceman.unwrap(app.doc.rule_matching(SAFARI, .Some((.Exact, "Claude")), .None))
+        assert exact.title_contains.is_none()
+        send(mut app, .EditFilter(exact))
+        assert app.rules.draft is .Some(draft) && draft.kind == .Exact && draft.text == "Claude"
+    }
+}
+
+test "however the sheet closes, its titles go with it" {
+    let ways: [spaceman.agent.Msg; 4] = [.CloseSheet, .Escape, .SelectPane(.General), .CloseSettings]
+    provide { spaceman.agent.World } {
+        for way in ways {
+            let app = rules_app()
+            show(mut app, "rules-filter")
+            assert app.rules.draft is .Some(draft) && draft.titles is .Titles(_)
+            let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+            spaceman.agent.on(mut app, way.clone(), mut cmds)
+            assert app.sheet.is_none() && app.rules.draft.is_none()
+        }
+        // Turning the HUD off closes only the HUD's own sheet.
+        let app = rules_app()
+        show(mut app, "rules-filter")
+        app.edit({ mut doc => { doc.set_hud(false); .Ok(()) } })
+        assert app.sheet == .Some(.Filter) && app.rules.draft.is_some()
+    }
+}
+
+test "the Add menu offers apps that have rules, and says they need a filter" {
+    let app = rules_app()
+    provide { spaceman.agent.World } {
+        let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+        spaceman.agent.on(mut app, .OpenMenu(.Add(.Float), ui.Rect.zero()), mut cmds)
+    }
+    let labels: Vec<str> = []
+    for item in menu(app, .Add(.Float)) { if item is .Entry { label, .. } { labels.push(label.clone()) } }
+    assert labels == ["Claude", "Notes…", "Safari", "Slack…", "Stickies"]
+}
+
+test "a rule's menu floats it, or pins it once it floats" {
+    let app = rules_app()
+    let slack = spaceman.unwrap(app.doc.rule_matching("com.tinyspeck.slackmacgap", .None, .None))
+    provide { spaceman.agent.World } {
+        send(mut app, .Place(slack, .Float))
+        let floating = spaceman.unwrap(app.doc.rule_matching("com.tinyspeck.slackmacgap", .None, .None))
+        assert floating.place == .Float
+        assert rule_menu(floating)[1] is .Entry { label: "Pin on all workspaces", .. }
+        send(mut app, .Remove(floating.clone()))
+        assert app.doc.app_place("com.tinyspeck.slackmacgap").is_none()
+        // The rule is gone: acting on it again is an error the window shows.
+        send(mut app, .Remove(floating))
+        assert app.error == .Some(spaceman.agent.rules.CHANGED_EXTERNALLY)
+    }
+}
+
+/// Settings in a window, and the messages its last input sent.
+struct Rig { app: spaceman.agent.Ui, scene: ui.Scene<spaceman.agent.Msg>, heard: Vec<spaceman.agent.Msg> = [] }
+
+fn Rig.open(move app: spaceman.agent.Ui) -> Rig { Rig { app, scene: ui.Scene.open<spaceman.agent.Msg>(4096, 920.0, 660.0) } }
+
+fn Rig.draw(mut me: Rig) {
+    let shell = ui.FakeShell {}
+    let _ = me.scene.step_with(me.app, mut shell, ui.OutlineText {}, spaceman.agent.draw_settings)
+}
+
+fn Rig.input(mut me: Rig, input: ui.Input) {
+    me.draw()
+    let seen = (me.app.clone(), Vec<spaceman.agent.Msg>.new())
+    me.scene.input_with(
+        mut seen, input,
+        { seen, mut v => spaceman.agent.draw_settings(seen.0, mut v) },
+        { mut seen, move msg, move cmds => { seen.1.push(move msg); cmds } }
+    )
+    me.heard = seen.1
+    me.draw()
+}
+
+/// The middle of `rule`'s item in a window as Settings opens.
+fn item_centre(app: spaceman.agent.Ui, rule: spaceman.agent.rules.Rule) -> (f32, f32) {
+    let ((x, y), (w, h)) = spaceman.unwrap(Layout.new(app.doc, WIDTH).spot(rule))
+    (FIXTURE_X + x + w * 0.5, FIXTURE_Y + y + h * 0.5)
+}
+
+test "dragging an icon with the pointer moves its rule to the tile it is dropped on" {
+    let app = rules_app()
+    let slack = spaceman.unwrap(app.doc.rule_matching("com.tinyspeck.slackmacgap", .None, .None))
+    let (x, y) = item_centre(app, slack)
+    let to = Layout.new(app.doc, WIDTH).grid.tile_origin(3)
+    let rig = Rig.open(app)
+    let inputs: [ui.Input; 4] = [
+        .Down { x, y }
+        .Move { x: x + 20.0, y }
+        .Move { x: FIXTURE_X + to.0 + 60.0, y: FIXTURE_Y + to.1 + 60.0 }
+        .Up { x: FIXTURE_X + to.0 + 60.0, y: FIXTURE_Y + to.1 + 60.0 }
+    ]
+    provide { spaceman.agent.World } {
+        for input in inputs {
+            rig.input(input)
+            let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+            for msg in rig.heard.clone() { spaceman.agent.on(mut rig.app, msg.clone(), mut cmds) }
+            if input is .Move { .. } { assert rig.app.rules.drag is .Some(drag) && drag.moved }
+        }
+    }
+    assert rig.app.rules.drag.is_none()
+    assert rig.app.doc.app_place("com.tinyspeck.slackmacgap") == tile("4")
+}
+
+test "the sheet opens with its field to type in, and Return saves" {
+    let app = rules_app()
+    show(mut app, "rules-filter")
+    let rig = Rig.open(app)
+    rig.input(.Focus { id: filter_field() })
+    assert rig.scene.focused() == filter_field()
+    rig.input(.Key { key: .Enter })
+    assert rig.heard == [.Rules(.SaveFilter)]
+}
+
+test "a config change waits for the drag in progress" {
+    provide { spaceman.agent.World } {
+        let dir = std.path.join(std.sys.temp_dir(), "spaceman-map-reload-${std.sys.Process.pid()}")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(dir))
+        let path = std.path.join(dir, "config.toml")
+        let initial = "version = 1\n\n[settings]\nhud = true\n\n[[rules]]\nbundle_id = \"com.apple.TextEdit\"\naction = \"route\"\nworkspace = 1\n"
+        spaceman.unwrap_ok(spaceman.files.write(path, initial))
+        let app = rules_app()
+        app.fixture = false
+        app.doc = spaceman.agent.rules.Doc.load_from(path.clone())
+        let down = DragEvent { phase: .Down, start: (12.0, 12.0), delta: (0.0, 0.0) }
+        send(mut app, .Drag { rule: 0, width: WIDTH, event: down })
+        spaceman.unwrap_ok(spaceman.files.write(path, initial.replace("hud = true", "hud = false")))
+        assert !app.config_changed() && app.doc.hud()
+        send(mut app, .Drag { rule: 0, width: WIDTH, event: DragEvent { phase: .Up, cancelled: true, ..down } })
+        assert app.rules.drag.is_none() && !app.doc.hud()
+        // With no drag it reloads at once.
+        spaceman.unwrap_ok(spaceman.files.write(path, initial))
+        assert app.config_changed() && app.doc.hud()
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "the built-in floats' chips wrap where the line is full" {
+    assert line_end([100.0, 100.0, 100.0], 0, 208.0) == 2
+    assert line_end([100.0, 100.0, 100.0], 2, 208.0) == 3
+    // One wider than the line still gets a line.
+    assert line_end([300.0, 100.0], 0, 208.0) == 1
+}
+
+test "a press on an Add button opens its menu under it" {
+    let grid = Layout.new(rules_app().doc, WIDTH).grid
+    let (tile_x, tile_y) = grid.tile_origin(3)
+    let (chip_x, chip_y) = grid.chip_origin(2)
+    let buttons: [(f32, f32, spaceman.agent.rules.Place, f32); 2] = [
+        (tile_x + grid.tile_w() - ADD_RIGHT, tile_y + 8.0, spaceman.unwrap(tile("4")), ADD_BTN), (chip_x, chip_y, .Float, CHIP_H)
+    ]
+    for (x, y, place, height) in buttons {
+        let rig = Rig.open(rules_app())
+        // The pointer over a tile shows its button.
+        rig.input(.Move { x: FIXTURE_X + x + 5.0, y: FIXTURE_Y + y + 5.0 })
+        rig.input(.Down { x: FIXTURE_X + x + 5.0, y: FIXTURE_Y + y + 5.0 })
+        let heard = rig.heard.clone()
+        rig.input(.Up { x: FIXTURE_X + x + 5.0, y: FIXTURE_Y + y + 5.0 })
+        assert heard.len() == 1 && rig.heard.is_empty()
+        assert heard[0] is .OpenMenu(menu, from) && menu == .Add(place) && (from.y - FIXTURE_Y - y).abs() < 0.01 && from.h == height
+    }
+}
+
+test "the reading thread answers once, and a dropped read never does" {
+    provide { spaceman.agent.World } {
+        // No app has this bundle ID, so no title is read whatever this Mac shows.
+        assert read_titles("com.example.nothing")
+        let answer: Option<Option<Vec<str>>> = .None
+        for _ in 0..500 {
+            answer = TitlePicker.take()
+            if answer.is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert answer == .Some(.None)
+        assert TitlePicker.take().is_none()
+        assert read_titles("com.example.nothing")
+        TitlePicker.forget()
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert TitlePicker.take().is_none()
+    }
+}

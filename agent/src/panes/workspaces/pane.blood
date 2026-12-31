@@ -1,24 +1,124 @@
-/// Settings › Workspaces.
+/// Settings › Workspaces: display assignments and optional launch-on-switch apps for numbered and
+/// referenced named workspaces.
 namespace spaceman.agent.panes.workspaces
 
-/// What this pane keeps between frames. Every field needs a default.
-pub struct State {}
+/// What this pane keeps between frames.
+pub struct State {
+    /// The connected displays, and when they were read.
+    pub displays: Vec<ConnectedDisplay> = []
+    pub displays_read: Option<u64> = .None
+}
 
 @derive(Eq)
-pub enum Msg { Nothing }
+pub enum Msg {
+    SetPerDisplay(bool)
+    /// The display picked for a workspace, as a `config.toml` selector.
+    SetDisplay(spaceman.WorkspaceId, str)
+    ClearLaunch(spaceman.WorkspaceId)
+    ToggleLaunch(spaceman.WorkspaceId, str)
+}
 
 pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+    app.menu = .None
+    match move msg {
+        .SetPerDisplay(on) => app.edit({ mut doc => { doc.set_per_display_workspaces(on); .Ok(()) } })
+        .SetDisplay(workspace, selector) => {
+            if effective_monitor(app.doc, workspace) == selector { return }
+            let monitor = override_for(workspace, selector)
+            app.edit({ mut doc => { doc.set_monitor(workspace, spaceman.borrowed(monitor)); .Ok(()) } })
+        }
+        .ClearLaunch(workspace) => {
+            if !app.doc.launches(workspace).is_empty() { app.edit({ mut doc => { doc.set_launch(workspace, .None); .Ok(()) } }) }
+        }
+        .ToggleLaunch(workspace, bundle_id) => {
+            let .Some(next) = toggled_launches(workspace, app.doc.launches(workspace), bundle_id) else { return }
+            app.edit({ mut doc => { doc.set_launches(workspace, next); .Ok(()) } })
+        }
+    }
 }
 
 /// Work due on a clock while this pane shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
-
-pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
-
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
-    out.push(.{ name: "workspaces", set: { mut app => spaceman.agent.playground.reset(mut app, .Workspaces) } })
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    if app.fixture || app.workspaces.displays_read is .Some(read) && now.saturating_sub(read) < DISPLAY_REFRESH { return false }
+    app.workspaces.displays_read = .Some(now)
+    let .Ok(outputs) = spaceman.macos.outputs() else { return false }
+    let displays = connected(outputs)
+    if displays == app.workspaces.displays { return false }
+    app.workspaces.displays = displays
+    true
 }
 
-/// The entries of `menu`, one of this pane's. An entry that acts also closes the menu.
-pub fn menu(app: spaceman.agent.Ui, menu: spaceman.agent.Menu) -> Vec<spaceman.agent.controls.MenuItem> { [] }
+/// The entries of `menu`, one of this pane's.
+pub fn menu(app: spaceman.agent.Ui, menu: spaceman.agent.Menu) -> Vec<spaceman.agent.controls.MenuItem> {
+    let .Launch(workspace) = menu else { return [] }
+    let current = app.doc.launches(workspace)
+    let items: Vec<spaceman.agent.controls.MenuItem> = [
+        .Entry { label: "None", msg: .Workspaces(.ClearLaunch(workspace)), checked: current.is_empty() }
+        .Line
+        .Header("Launch when closed")
+    ]
+    let offered = launch_candidates(app.doc, app.apps, app.running, workspace)
+    if offered.is_empty() { items.push(.Header("No apps are running")) }
+    for launch in offered {
+        items.push(.Entry {
+            label: launch.name.clone()
+            msg: .Workspaces(.ToggleLaunch(workspace, launch.bundle_id.clone()))
+            path: app.apps.app(launch.bundle_id).path
+            icon: true
+            checked: current.any({ id => std.text.eq_ignore_ascii_case(id, launch.bundle_id) })
+        })
+    }
+    items
+}
+
+pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
+    out.push(.{ name: "workspaces", set: fixture })
+    out.push(.{ name: "workspaces-launch", set: { mut app => {
+        fixture_launches(mut app)
+        app.running = spaceman.agent.apps.fixture_running()
+        app.menu = .Some(.{ menu: .Launch(spaceman.WorkspaceId.FOUR), from: ui.Rect.new(600.0, 351.0, 60.0, 28.0) })
+    } } })
+    out.push(.{ name: "workspaces-per-display", set: { mut app => {
+        fixture_launches(mut app)
+        app.doc.set_per_display_workspaces(true)
+    } } })
+    // A third monitor: workspace 9 assigned to it, its segment in every row's picker.
+    out.push(.{ name: "workspaces-three-displays", set: { mut app => {
+        fixture(mut app)
+        app.workspaces.displays = fixture_three()
+        app.doc.set_monitor(NINE, .Some(THIRD_FIXTURE_ID))
+    } } })
+    // A display whose name is too long for a segment: its card keeps the name (issue 349).
+    out.push(.{ name: "workspaces-long-name", set: { mut app => {
+        fixture(mut app)
+        app.workspaces.displays = fixture_long_name()
+    } } })
+    // The Control + Option base: workspace 10 names the keys that switch to it (issue 350).
+    out.push(.{ name: "workspaces-custom-modifier", set: { mut app => {
+        fixture(mut app)
+        app.doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true, option: true })
+    } } })
+    // A fourth monitor: the picker numbers the last two so it stays one readable row.
+    out.push(.{ name: "workspaces-four-displays", set: { mut app => {
+        fixture(mut app)
+        app.workspaces.displays = fixture_quad()
+    } } })
+    // The third monitor unplugged: its saved assignment keeps its own card.
+    out.push(.{ name: "workspaces-unplugged", set: { mut app => {
+        fixture(mut app)
+        app.doc.set_monitor(NINE, .Some(THIRD_FIXTURE_ID))
+    } } })
+}
+
+priv const NINE: spaceman.WorkspaceId = spaceman.WorkspaceId { raw: 9 }
+
+fn fixture(mut app: spaceman.agent.Ui) {
+    spaceman.agent.playground.reset(mut app, .Workspaces)
+    app.workspaces.displays = fixture_pair()
+}
+
+priv fn fixture_launches(mut app: spaceman.agent.Ui) {
+    fixture(mut app)
+    app.doc.set_launch(spaceman.WorkspaceId.ONE, .Some("com.brave.Browser"))
+    app.doc.set_launch(spaceman.WorkspaceId.TWO, .Some("com.tinyspeck.slackmacgap"))
+}

@@ -1,0 +1,105 @@
+/// My Spaceman (MY-141): reads one app's window titles away from the main thread, for the title
+/// filter sheet (`fork_title_picker` holds the privacy rules).
+namespace spaceman.agent.map
+
+/// The one read whose titles are wanted.
+pub service TitlePicker {
+    /// Numbers a new read, dropping any before it.
+    fn begin(bundle_id: str) -> Errand
+    /// Looks after a thread that reads.
+    fn keep(move thread: std.sys.Thread<()>)
+    /// The answer, once: `.Some(.None)` is an app that couldn't be read.
+    fn take() -> Option<Option<Vec<str>>>
+    /// Nobody waits for titles any more: drops what landed and what lands later.
+    fn forget()
+}
+
+/// Starts reading `bundle_id`'s titles; whether a thread could.
+// The thread starts here, not in the layer: Blood lets no thread start beside a layer's own state.
+fn read_titles(bundle_id: str) -> bool needs { TitlePicker, std.sys.Threads, spaceman.macos.Sys, spaceman.app.MainWake } {
+    let errand = TitlePicker.begin(bundle_id)
+    match move std.sys.Thread.spawn(move errand, std.sys.Thread.Options { name: .Some("title-picker") }, run_errand) {
+        .Ok(thread) => {
+            TitlePicker.keep(move thread)
+            true
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.drop()
+            false
+        }
+    }
+}
+
+/// Where the reading thread leaves its answer. `wanted` numbers the reads; an answer to an
+/// earlier one is dropped by the thread that has it.
+struct Landing {
+    wanted: u64 = 0
+    answer: Option<Option<Vec<str>>> = .None
+}
+
+/// What the reading thread takes with it.
+pub linear struct Errand {
+    bundle_id: str
+    ticket: u64
+    landing: std.sync.Shared<std.sync.Mutex<Landing>>
+}
+
+pub layer TitlePicker.Live(): TitlePicker {
+    let landing: std.sync.Shared<std.sync.Mutex<Landing>> = std.sync.Shared.new_mutex<Landing>(Landing {})
+    let threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>> = std.sync.Shared.new_mutex<Vec<std.sys.Thread<()>>>(Vec.new_linear<std.sys.Thread<()>>())
+    defer join_all(move threads)
+    fn begin(bundle_id: str) -> Errand {
+        let ticket = std.sync.Shared.with_mutex(landing) { mut landing => {
+            landing.wanted += 1
+            landing.answer = .None
+            landing.wanted
+        } }
+        Errand { bundle_id: bundle_id.clone(), ticket, landing: landing.share() }
+    }
+    fn keep(move thread: std.sys.Thread<()>) {
+        std.sync.Shared.with_mutex(threads) { mut threads => keep_running(mut threads, move thread) }
+    }
+    fn take() -> Option<Option<Vec<str>>> {
+        std.sync.Shared.with_mutex(landing) { mut landing => std.mem.take(mut landing.answer) }
+    }
+    fn forget() {
+        std.sync.Shared.with_mutex(landing) { mut landing => {
+            landing.wanted += 1
+            landing.answer = .None
+        } }
+    }
+}
+
+priv fn Errand.drop(move me: Errand) {
+    let Errand { landing, .. } = move me
+    landing.release_mutex()
+}
+
+/// The run is over: waits for a read still on its way, at most the Accessibility timeout.
+priv fn join_all(move threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>) {
+    threads.release_mutex_with({ move left => left.drain_with({ move thread => thread.join() }) })
+}
+
+/// Joins the threads that are done and keeps `thread` with the others.
+priv fn keep_running(mut threads: Vec<std.sys.Thread<()>>, move thread: std.sys.Thread<()>) {
+    let running = Vec.new_linear<std.sys.Thread<()>>()
+    running.push_linear(move thread)
+    threads.drain_with({ move old => if old.is_finished() { old.join() } else { running.push_linear(move old) } })
+    threads = move running
+}
+
+priv fn run_errand(move errand: Errand) needs { spaceman.macos.Sys, spaceman.app.MainWake } {
+    let answer = titles_of(errand.bundle_id)
+    let ticket = errand.ticket
+    std.sync.Shared.with_mutex(errand.landing) { mut landing => {
+        if landing.wanted == ticket { landing.answer = .Some(move answer) }
+    } }
+    errand.drop()
+    spaceman.app.MainWake.wake()
+}
+
+/// A thread has its own macOS memory; layer state stays with whoever provided it.
+priv fn titles_of(bundle_id: str) -> Option<Vec<str>> needs { spaceman.macos.Sys } {
+    provide { spaceman.macos.Memory } { spaceman.macos.window_titles(bundle_id) }
+}

@@ -135,6 +135,7 @@ The Playground's `controls`, `controls-menu` and `controls-sheet` scenes show ev
 | A permission's Allow / Allowed control | `permission_control` |
 | An app's icon, or its initial | `app_icon` |
 | A name on one line in a set width | `fit` |
+| What a control does, while the pointer rests on it | `hint`, inside the control's own `stack` |
 
 ## The Customize pattern
 

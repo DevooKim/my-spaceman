@@ -1,0 +1,364 @@
+/// The Rules map as it draws: tiles, the float box, the built-in floats and the dragged item.
+/// The labels sit on the text rail, as over a card; the tiles and the float box take the card's
+/// edges.
+namespace spaceman.agent.map
+
+/// From a tile's right edge to its Add button.
+priv const ADD_RIGHT: f32 = 30.0
+priv const CHEVRON: f32 = 10.0
+/// A chip's inset, and between its icon and its name.
+priv const CHIP_PX: f32 = 6.0
+priv const CHIP_LEAD: f32 = 8.0
+
+pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    // The tiles and chips share out the cards' width, and a chip's name is cut to it.
+    let room = v.vp().w - if app.scene.is_some() { spaceman.agent.playground.LIST_W } else { 0.0 }
+    let layout = Layout.with_running(app.doc, spaceman.agent.controls.card_width(room), app.rules.default_floats)
+    let width = layout.grid.width
+    let target: Option<spaceman.agent.rules.Place> = if app.rules.drag is .Some(drag) && drag.moved { drag.target } else { .None }
+    v.stack("map", ui.Box.fixed(width, layout.grid.height())) { mut v =>
+        spaceman.agent.controls.place(mut v, "where", 0.0, 0.0) { mut v =>
+            spaceman.agent.controls.section_header(mut v, p, "Where new windows open") { mut v =>
+                spaceman.agent.controls.caption(mut v, p, OPTIONAL)
+            }
+        }
+        for index in 0..layout.grid.tiles.len() {
+            let (x, y) = layout.grid.tile_origin(index)
+            spaceman.agent.controls.place(mut v, "tile-${layout.grid.tiles[index]}", x, y) { mut v => workspace_tile(app, p, mut v, layout, index, target) }
+        }
+        spaceman.agent.controls.place(mut v, "float-heading", 0.0, layout.grid.float_head_top()) { mut v =>
+            spaceman.agent.controls.section_header(mut v, p, "Floating") { mut _v => }
+        }
+        spaceman.agent.controls.place(mut v, "floating", 0.0, layout.grid.box_top()) { mut v => float_box(app, p, mut v, layout, target) }
+        if app.rules.drag is .Some(drag) && drag.moved { ghost(app, p, mut v, layout, drag) }
+    }
+    // The built-in floats flow under the map: they are no drop target and take no rule.
+    if !layout.defaults.is_empty() { default_floats(app, p, mut v, layout) }
+}
+
+/// A place that takes apps: a tile, or the float box. It lights up under a drag.
+priv fn surface(p: spaceman.agent.controls.Paint, targeted: bool, active: bool) -> ui.Style {
+    ui.Style {
+        radius: spaceman.agent.controls.RADIUS_LG
+        bg: .Some(if targeted { p.c.layer_02 } else { p.c.layer_01 })
+        border_w: if targeted || active { 1.5 } else { p.hair }
+        border: .Some(if targeted { p.ink(.Accent) } else if active { p.c.border_strong } else { p.c.border_weak })
+    }
+}
+
+priv fn workspace_tile(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    layout: Layout,
+    index: u64,
+    target: Option<spaceman.agent.rules.Place>
+) {
+    let workspace = layout.grid.tiles[index]
+    let place = spaceman.agent.rules.Place.Workspace(workspace)
+    let active = app.agent is .Some(agent) && agent.active_workspaces.contains(workspace)
+    let style = v.style(surface(p, target == .Some(place), active))
+    let tile_w = layout.grid.tile_w()
+    v.stack("tile", ui.Box { style, ..ui.Box.fixed(tile_w, TILE_H) }) { mut v =>
+        // Takes the pointer so that its Add button knows when it is over the tile.
+        v.on_drag({ _event => .None })
+        v.describe_label(p.say("Workspace $workspace"))
+        spaceman.agent.controls.place(mut v, "number", TILE_PAD, 10.0) { mut v =>
+            spaceman.agent.controls.text(mut v, p, "number", "$workspace", .Strong, if active { .Text } else { .Muted })
+            v.decorative()
+        }
+        spaceman.agent.controls.place(mut v, "add-place", tile_w - ADD_RIGHT, 8.0) { mut v => add_button(app, p, mut v, place) }
+        let rules = layout.routed[index]
+        let overflow = rules.len() > ICONS_SHOWN
+        let shown = if overflow { ICONS_SHOWN - 1 } else { rules.len() }
+        for slot in 0..shown {
+            let (x, y) = Layout.icon_offset(slot)
+            spaceman.agent.controls.place(mut v, "slot-${rules[slot].index}", x, y) { mut v => icon_item(app, p, mut v, layout, rules[slot], hint_edge(index % COLS, 2)) }
+        }
+        if overflow {
+            let (x, y) = Layout.icon_offset(shown)
+            spaceman.agent.controls.place(mut v, "more", x, y) { mut v =>
+                let count = v.style(ui.Style { radius: spaceman.agent.controls.RADIUS_MD, bg: .Some(p.c.layer_03) })
+                v.row("count", ui.Box { style: count, align: .Center, ..ui.Box.fixed(ICON, ICON) }) { mut v =>
+                    spaceman.agent.controls.text_in(mut v, p, "words", "+${rules.len() - shown}", .Tag, .Muted, .Fill, .Center)
+                }
+            }
+        }
+    }
+}
+
+/// A tile's Add, shown while the pointer is over the tile, it has the keyboard, or its menu is open.
+priv fn add_button(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    place: spaceman.agent.rules.Place
+) {
+    let open = app.menu is .Some(open) && open.menu == .Add(place)
+    let id = v.scope_id().child("add")
+    let hovers: Option<f32> = if app.rules.drag.is_some() { .None } else { .Some(1.0) }
+    let style = v.style(ui.Style {
+        radius: spaceman.agent.controls.RADIUS_SM
+        bg: .Some(if open { p.c.hover } else { ui.Color.clear() })
+        hover_bg: .Some(p.c.hover)
+        pressed_bg: .Some(p.c.pressed)
+        opacity: if open { 1.0 } else { 0.0 }
+        hover_opacity: hovers
+        pressed_opacity: .Some(1.0)
+        inherit_hover: true
+        focus_for: id
+    })
+    v.row("add", ui.Box { style, align: .Center, justify: .Center, ..ui.Box.fixed(ADD_BTN, ADD_BTN) }) { mut v =>
+        v.describe_label(p.say("Add an app here"))
+        spaceman.agent.controls.icon(mut v, p, "plus", "plus", 14.0, .Muted)
+    }
+    spaceman.agent.controls.opens_menu(mut v, .Add(place))
+}
+
+/// The float box: a chip per floating app, then Add.
+priv fn float_box(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    layout: Layout,
+    target: Option<spaceman.agent.rules.Place>
+) {
+    let top = layout.grid.box_top()
+    let style = v.style(surface(p, target == .Some(.Float), false))
+    v.stack("float-box", ui.Box { style, ..ui.Box.fixed(layout.grid.width, layout.grid.box_h()) }) { mut v =>
+        for slot in 0..layout.floating.len() {
+            let (x, y) = layout.grid.chip_origin(slot)
+            let rule = layout.floating[slot]
+            spaceman.agent.controls.place(mut v, "slot-${rule.index}", x, y - top) { mut v =>
+                let id = v.scope_id().child("rule")
+                let held = v.style(ui.Style { opacity: item_opacity(app, rule), focus_for: id })
+                v.stack("rule", ui.Box { style: held, ..ui.Box.fixed(layout.grid.chip_w(), CHIP_H) }) { mut v =>
+                    draggable(app, p, mut v, layout, rule)
+                    chip(app, p, mut v, rule, layout.grid.chip_w())
+                    spaceman.agent.controls.hint(mut v, p, rule_help(app, rule), ui.Size { w: layout.grid.chip_w(), h: CHIP_H }, hint_edge(slot % CHIPS_PER_ROW, 3))
+                }
+                spaceman.agent.controls.opens_context_menu(mut v, .Rule(rule.index))
+            }
+        }
+        let (x, y) = layout.grid.chip_origin(layout.floating.len())
+        spaceman.agent.controls.place(mut v, "add-place", x, y - top) { mut v =>
+            let id = v.scope_id().child("add")
+            let style = v.style(ui.Style {
+                radius: spaceman.agent.controls.RADIUS_MD
+                border_w: p.hair
+                border: .Some(p.c.border_base)
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(p.c.hover)
+                pressed_bg: .Some(p.c.pressed)
+                focus_for: id
+            })
+            let box = ui.Box { style, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), ..ui.Box.fixed(layout.grid.chip_w(), CHIP_H) }
+            v.row("add", box) { mut v =>
+                v.describe_label(p.say("Add app"))
+                spaceman.agent.controls.icon(mut v, p, "plus", "plus", 14.0, .Muted)
+                spaceman.agent.controls.text(mut v, p, "label", "Add app", .RowTitle, .Muted)
+                v.decorative()
+            }
+            spaceman.agent.controls.opens_menu(mut v, .Add(.Float))
+        }
+    }
+}
+
+/// Hints grow leftwards from column `turn` on, where a long one would leave the window.
+priv fn hint_edge(column: u64, turn: u64) -> spaceman.agent.controls.HintEdge { if column < turn { .Left } else { .Right } }
+
+priv fn item_opacity(app: spaceman.agent.Ui, rule: spaceman.agent.rules.Rule) -> f32 {
+    if app.rules.drag is .Some(drag) && drag.moved && drag.rule == rule.index { 0.3 } else { 1.0 }
+}
+
+priv fn icon_item(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    layout: Layout,
+    rule: spaceman.agent.rules.Rule,
+    edge: spaceman.agent.controls.HintEdge
+) {
+    let held = v.style(ui.Style { opacity: item_opacity(app, rule) })
+    v.stack("rule", ui.Box { style: held, ..ui.Box.fixed(ICON, ICON) }) { mut v =>
+        draggable(app, p, mut v, layout, rule)
+        rule_icon(app, p, mut v, rule, ICON)
+        spaceman.agent.controls.hint(mut v, p, rule_help(app, rule), ui.Size { w: ICON, h: ICON }, edge)
+    }
+    spaceman.agent.controls.opens_context_menu(mut v, .Rule(rule.index))
+}
+
+/// Makes the container this is called in `rule`'s item, dragged to move it.
+priv fn draggable(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    layout: Layout,
+    rule: spaceman.agent.rules.Rule
+) {
+    let (index, width) = (rule.index, layout.grid.width)
+    v.on_drag({ event => .Some(.Rules(.Drag { rule: index, width, event: DragEvent.from_pointer(event) })) })
+    v.describe_label(p.say(rule_help(app, rule)))
+}
+
+/// The app's icon; a rule for some of an app's windows wears a dot.
+priv fn rule_icon(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    rule: spaceman.agent.rules.Rule,
+    size: f32
+) {
+    let path: Option<str> = if rule.bundle_id is .Some(id) { app.apps.app(id).path } else { .None }
+    v.stack("icon", ui.Box.fixed(size, size)) { mut v =>
+        spaceman.agent.controls.app_icon(mut v, p, "app", path, rule_name(app, rule), size)
+        if rule.app_wide() { return }
+        spaceman.agent.controls.place(mut v, "title-dot", size - 6.0, 0.0) { mut v =>
+            let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.ink(.Accent)), border_w: 1.5, border: .Some(p.c.layer_01) })
+            v.rect("dot", ui.Box { style: dot, ..ui.Box.fixed(TITLE_DOT, TITLE_DOT) })
+            v.decorative()
+        }
+    }
+}
+
+priv fn chip(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    rule: spaceman.agent.rules.Rule,
+    width: f32
+) {
+    let style = v.style(ui.Style { radius: spaceman.agent.controls.RADIUS_MD, bg: .Some(p.c.layer_02) })
+    let box = ui.Box { style, gap: CHIP_LEAD, align: .Center, pad: ui.Insets.xy(CHIP_PX, 0.0), ..ui.Box.fixed(width, CHIP_H) }
+    v.row("chip", box) { mut v =>
+        rule_icon(app, p, mut v, rule, CHIP_ICON)
+        let name = rule_label(app, rule)
+        let label = match rule.place { .Ignore => "$name · ignored", .Pin => "$name · pinned", _ => name }
+        let shown = spaceman.agent.controls.fit(mut v, p.say(label), .RowTitle, width - 2.0 * CHIP_PX - CHIP_ICON - CHIP_LEAD)
+        spaceman.agent.controls.text(mut v, p, "name", shown, .RowTitle, .Text)
+        v.decorative()
+    }
+}
+
+/// The dragged item, following the pointer above everything else in the map.
+priv fn ghost(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    layout: Layout,
+    drag: Drag
+) {
+    let lifted = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        radius: spaceman.agent.controls.RADIUS_MD
+        transition: .Snap
+        shadow_blur: 16.0
+        shadow_dy: 8.0
+        shadow_alpha: if p.dark { 0.4 } else { 0.16 }
+    })
+    spaceman.agent.controls.place(mut v, "ghost", drag.origin.0 + drag.delta.0, drag.origin.1 + drag.delta.1) { mut v =>
+        v.stack("item", ui.Box { style: lifted, ..ui.Box.fixed(drag.size.0, drag.size.1) }) { mut v =>
+            v.decorative()
+            if drag.size.1 == CHIP_H {
+                chip(app, p, mut v, drag.snapshot, layout.grid.chip_w())
+            } else {
+                rule_icon(app, p, mut v, drag.snapshot, ICON)
+            }
+        }
+    }
+}
+
+/// The built-in floats' section: its label on the text rail, and the chips on the float box's
+/// first chip column, each as wide as its name.
+priv fn default_floats(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    layout: Layout
+) {
+    let labels = [default_label(app, p, item) for item in layout.defaults]
+    let widths = [default_chip_w(mut v, label) for label in labels]
+    let room = layout.grid.width - 2.0 * BOX_PAD
+    v.col("defaults", ui.Box { gap: HEAD_GAP, pad: ui.Insets { left: 0.0, top: SECTION_GAP, right: 0.0, bottom: 0.0 } }) { mut v =>
+        spaceman.agent.controls.section_header(mut v, p, "Floating by default") { mut _v => }
+        v.col("chips", ui.Box { gap: CHIP_GAP, pad: ui.Insets.xy(BOX_PAD, 0.0) }) { mut v =>
+            let next: u64 = 0
+            while next < labels.len() {
+                let end = line_end(widths, next, room)
+                v.row_ix(next, ui.Box { gap: CHIP_GAP }) { mut v =>
+                    for at in next..end { default_chip(app, p, mut v, layout.defaults[at], labels[at], widths[at]) }
+                }
+                next = end
+            }
+        }
+    }
+}
+
+/// Where the line of chips that starts at `from` ends, at least one chip on.
+fn line_end(widths: [f32], from: u64, room: f32) -> u64 {
+    let used = widths[from]
+    let end = from + 1
+    while end < widths.len() && used + CHIP_GAP + widths[end] <= room {
+        used += CHIP_GAP + widths[end]
+        end += 1
+    }
+    end
+}
+
+priv fn default_label(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, item: DefaultFloat) -> str {
+    let name = app.apps.app(item.bundle_id).name
+    p.say(if item.tiled { "$name · tiled" } else { name })
+}
+
+priv fn default_chip_w(mut v: ui.View<spaceman.agent.Msg>, label: str) -> f32 {
+    v.measure_text(label, spaceman.agent.controls.font(.RowTitle)).ceil() + CHIP_ICON + CHEVRON + 2.0 * (CHIP_PX + CHIP_LEAD)
+}
+
+/// A built-in float's chip: the app in muted ink with no fill, and a chevron for its menu.
+priv fn default_chip(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    item: DefaultFloat,
+    label: str,
+    width: f32
+) {
+    let open = app.menu is .Some(open) && open.menu == .Default(item.index)
+    let key = "default-${item.index}"
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style {
+        radius: spaceman.agent.controls.RADIUS_MD
+        bg: .Some(if open { p.c.hover } else { ui.Color.clear() })
+        hover_bg: .Some(p.c.hover)
+        pressed_bg: .Some(p.c.pressed)
+        focus_for: id
+    })
+    let box = ui.Box { style, gap: CHIP_LEAD, align: .Center, pad: ui.Insets.xy(CHIP_PX, 0.0), ..ui.Box.fixed(width, CHIP_H) }
+    v.row(key, box) { mut v =>
+        v.describe_label(label)
+        let shown = app.apps.app(item.bundle_id)
+        spaceman.agent.controls.app_icon(mut v, p, "app", shown.path, shown.name, CHIP_ICON)
+        spaceman.agent.controls.text(mut v, p, "name", label, .RowTitle, .Muted)
+        v.decorative()
+        spaceman.agent.controls.icon(mut v, p, "chevron", "chevron.down", CHEVRON, .Muted)
+    }
+    spaceman.agent.controls.opens_menu(mut v, .Default(item.index))
+}
+
+fn rule_name(app: spaceman.agent.Ui, rule: spaceman.agent.rules.Rule) -> str {
+    if rule.bundle_id is .Some(id) { return app.apps.app(id).name }
+    if rule.title_filter() is .Some(title) { title.to_owned() } else { "Any app" }
+}
+
+/// A chip's name: the app, and the title filter that picks out some of its windows.
+fn rule_label(app: spaceman.agent.Ui, rule: spaceman.agent.rules.Rule) -> str {
+    let name = rule_name(app, rule)
+    if rule.bundle_id.is_some() && rule.title_filter() is .Some(filter) { "$name “$filter”" } else { name }
+}
+
+fn rule_help(app: spaceman.agent.Ui, rule: spaceman.agent.rules.Rule) -> str {
+    let name = rule_name(app, rule)
+    if rule.title is .Some(title) { return "$name, windows titled “$title”" }
+    if rule.title_contains is .Some(part) { "$name, windows whose title contains “$part”" } else { name }
+}

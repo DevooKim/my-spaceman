@@ -1,0 +1,158 @@
+/// Settings › Workspaces as it draws.
+namespace spaceman.agent.panes.workspaces
+
+priv const CHEVRON: f32 = 10.0
+priv const APP_NAME_MAX_W: f32 = 132.0
+
+pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let offered = choices(app.workspaces.displays)
+    let shortcuts = app.doc.shortcuts()
+    let per_display = app.doc.per_display_workspaces()
+    spaceman.agent.controls.page(mut v) { mut v =>
+        spaceman.agent.controls.section(mut v, p, "workspace-mode", "Multi-display") { mut v =>
+            let mode = if per_display { "Each connected display gets its own 1–10" } else { "One shared set of workspaces 1–10 across displays" }
+            spaceman.agent.controls.toggle_row(mut v, p, per_display, .Workspaces(.SetPerDisplay(!per_display)), key: "per-display-workspaces", title: "Separate workspaces per display", description: mode)
+        }
+        if per_display {
+            per_display_sections(app, p, mut v, offered, shortcuts)
+        } else {
+            for section in sections(app.doc, offered, app.doc.workspaces_with_referenced(spaceman.WorkspaceId.numbered())) {
+                captioned(mut v, p, section.key, section.title, section.caption) { mut v =>
+                    if section.workspaces.is_empty() {
+                        spaceman.agent.controls.row_frame(mut v, p, "empty", false, false) { mut v =>
+                            spaceman.agent.controls.text(mut v, p, "label", "No workspaces assigned", .RowTitle, .Faint)
+                        }
+                    }
+                    for workspace in section.workspaces { display_row(app, p, mut v, offered, shortcuts, workspace) }
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn captioned(
+    mut v: ui.View<spaceman.agent.Msg>,
+    p: spaceman.agent.controls.Paint,
+    key: str,
+    title: str,
+    caption: str,
+    rows: |mut ui.View<spaceman.agent.Msg>| -> ()
+) {
+    spaceman.agent.controls.section_with(mut v, p, key, title, { mut v => spaceman.agent.controls.caption(mut v, p, caption) }, { mut v => rows(mut v) })
+}
+
+/// The cards while every display has its own 1–10: the displays, what each number launches, and
+/// the named workspaces, which stay shared.
+priv fn per_display_sections(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    offered: [Choice],
+    shortcuts: spaceman.shortcuts.Shortcuts
+) {
+    let any_connected = offered.any({ choice => choice.connected })
+    spaceman.agent.controls.section(mut v, p, "connected-displays", "Connected displays") { mut v =>
+        for index in 0..offered.len() {
+            let choice = offered[index]
+            if any_connected && !choice.connected { continue }
+            spaceman.agent.controls.setting_row(mut v, p, key: "per-display-$index", title: choice.title.clone(), description: display_subtitle(choice)) { mut v =>
+                spaceman.agent.controls.text(mut v, p, "range", "Workspaces 1–10", .Label, .Muted)
+            }
+        }
+    }
+    captioned(mut v, p, "per-display-workspaces-list", "Workspaces 1–10", "Launch when closed") { mut v =>
+        for workspace in spaceman.WorkspaceId.numbered() {
+            spaceman.agent.controls.setting_row(mut v, p, key: "workspace-$workspace", title: row_title(shortcuts, workspace)) { mut v =>
+                launch_control(app, p, mut v, workspace, app.doc.launches(workspace), false)
+            }
+        }
+    }
+    let named = app.doc.named_workspaces()
+    if named.is_empty() { return }
+    captioned(mut v, p, "named-workspaces", "Named workspaces", "Shared across displays") { mut v =>
+        for workspace in named { display_row(app, p, mut v, offered, shortcuts, workspace) }
+    }
+}
+
+/// What tells a display apart under its title: its own name, else its position.
+fn display_subtitle(choice: Choice) -> str {
+    if choice.name is .Some(name) && !name.is_empty() && name != choice.title { return name.clone() }
+    if choice.selector == MAIN || choice.selector == SECONDARY { "" } else { choice.caption.clone() }
+}
+
+/// A workspace, the apps it launches and the display it is on. The launch control gives its name up
+/// to the description when more than two displays share the picker.
+priv fn display_row(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    offered: [Choice],
+    shortcuts: spaceman.shortcuts.Shortcuts,
+    workspace: spaceman.WorkspaceId
+) {
+    let effective = effective_monitor(app.doc, workspace)
+    let (labels, selected) = picker(offered, effective)
+    let launches = app.doc.launches(workspace)
+    let compact = labels.len() > 2
+    let summary: Option<(str, str)> = if compact { launch_summary(app.apps, launches) } else { .None }
+    let names: Option<str> = if summary is .Some((_, names)) { .Some(names.clone()) } else { .None }
+    let description = full_row_description(offered, workspace, effective, spaceman.borrowed(names)) ?? ""
+    spaceman.agent.controls.setting_row(mut v, p, key: "workspace-$workspace", title: row_title(shortcuts, workspace), description: description) { mut v =>
+        launch_control(app, p, mut v, workspace, launches, compact)
+        spaceman.agent.controls.choices(mut v, p, "monitor", "Display", labels, selected) { at =>
+            // The segment of an unplugged display keeps what is saved.
+            .Workspaces(.SetDisplay(workspace, if at < offered.len() { offered[at].selector.clone() } else { effective.clone() }))
+        }
+    }
+}
+
+/// The apps a workspace launches, or a quiet offer to pick one; it opens the Launch menu.
+priv fn launch_control(
+    app: spaceman.agent.Ui,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>,
+    workspace: spaceman.WorkspaceId,
+    launches: [str],
+    compact: bool
+) {
+    let open = app.menu is .Some(open) && open.menu == .Launch(workspace)
+    let id = v.scope_id().child("launch")
+    let set = !launches.is_empty()
+    let style = v.style(ui.Style {
+        radius: spaceman.agent.controls.RADIUS_MD
+        bg: .Some(if open { p.c.hover } else if set { p.c.layer_02 } else { ui.Color.clear() })
+        hover_bg: .Some(p.c.hover)
+        pressed_bg: .Some(p.c.pressed)
+        focus_for: id
+    })
+    let summary = launch_summary(app.apps, launches)
+    let (words, names) = if summary is .Some((words, names)) { (words.clone(), names.clone()) } else { ("Launch", "") }
+    let shown = spaceman.agent.controls.fit(mut v, p.say(words), .RowTitle, APP_NAME_MAX_W)
+    let role: spaceman.agent.controls.Role = if set { .RowTitle } else { .Description }
+    let (inset, gap): (f32, f32) = if compact { (6.0, 4.0) } else if set { (8.0, 6.0) } else { (8.0, 4.0) }
+    let inside: f32 = (if set { spaceman.agent.controls.ICON + gap } else { 0.0 })
+        + (if compact { 0.0 } else { v.measure_text(shown, spaceman.agent.controls.font(role)).ceil() + gap })
+        + CHEVRON
+    let width = if compact && !set { spaceman.agent.controls.ROW_H_COMPACT } else { inside + 2.0 * inset }
+    let size = ui.Size { w: width, h: spaceman.agent.controls.ROW_H_COMPACT }
+    v.stack("launch", ui.Box { style, ..ui.Box.fixed(size.w, size.h) }) { mut v =>
+        v.describe_label(p.say(if set { "Launch on switch: $names" } else { "Launch app on switch" }))
+        v.row("inside", ui.Box { gap, align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
+            v.decorative()
+            if set {
+                let first = app.apps.app(launches[0])
+                spaceman.agent.controls.app_icon(mut v, p, "app", first.path, first.name, spaceman.agent.controls.ICON)
+            }
+            if !compact { spaceman.agent.controls.text(mut v, p, "words", shown, role, if set || open { .Text } else { .Faint }) }
+            if compact && !set {
+                spaceman.agent.controls.icon(mut v, p, "plus", "plus", 14.0, .Muted)
+            } else {
+                spaceman.agent.controls.icon(mut v, p, "chevron", "chevron.down", CHEVRON, .Muted)
+            }
+        }
+        let help = if set { "Opens $names when switching here if closed" } else { "Launch an app when switching here if closed" }
+        spaceman.agent.controls.hint(mut v, p, help, size, .Right)
+    }
+    spaceman.agent.controls.opens_menu(mut v, .Launch(workspace))
+}
