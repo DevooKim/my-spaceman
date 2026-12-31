@@ -1,0 +1,115 @@
+namespace spaceman.agent.panes.shortcuts
+
+fn parse_table(body: str) -> spaceman.shortcuts.Shortcuts {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n$body")).shortcuts().to_owned()
+}
+
+test "default config keeps compact workspace family rows" {
+    let rows = workspaces_rows(spaceman.shortcuts.Shortcuts.initial(), [])
+    assert rows == [
+        WorkspaceRow { key: "switch", title: "Switch to workspace 1–10", keys: .Range(["⌥", "1…9, 0"]) },
+        WorkspaceRow { key: "move", title: "Move window to workspace 1–10", keys: .Range(["⌥", "⇧", "1…9, 0"]) },
+        WorkspaceRow { key: "switch-named", title: "Switch to a named workspace", keys: .Range(["⌥", "A…Z"]) },
+        WorkspaceRow { key: "move-named", title: "Move window to a named workspace", keys: .Range(["⌥", "⇧", "A…Z"]) }
+    ]
+}
+
+test "rebinding workspace 1 shows replacement and omits unbound option 1" {
+    let rebound = parse_table("[shortcuts.bindings]\n\"alt+1\" = \"none\"\n\"ctrl+alt+1\" = \"switch 1\"\n")
+    let ws1 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(1))
+    let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+    assert active_chords(rebound, .Switch, ws1) == [chord("ctrl+alt+1")]
+    assert active_chords(rebound, .Switch, ws2) == [chord("alt+2")]
+    let list = workspaces_rows(rebound, [])
+    assert list[0] == WorkspaceRow {
+        key: "switch-1",
+        title: "Switch to workspace 1",
+        keys: .Chords([chord("ctrl+alt+1")])
+    }
+    assert list[1] == WorkspaceRow { key: "switch", title: "Switch to workspace 2–10", keys: .Range(["⌥", "2…9, 0"]) }
+    // Move family is untouched.
+    assert list[2].title == "Move window to workspace 1–10"
+    // Removing both bindings restores the default Option+1..0 family row.
+    let restored = workspaces_rows(parse_table(""), [])
+    assert restored[0].title == "Switch to workspace 1–10"
+    assert restored[0].keys == .Range(["⌥", "1…9, 0"])
+}
+
+test "unbinding or stealing a workspace chord shows not set and splits the range" {
+    let unbound = parse_table("[shortcuts.bindings]\n\"alt+3\" = \"none\"\n")
+    let list = workspaces_rows(unbound, [])
+    assert list[0] == WorkspaceRow {
+        key: "switch",
+        title: "Switch to workspace 1–2, 4–10",
+        keys: .Range(["⌥", "1, 2, 4…9, 0"])
+    }
+    assert list[1] == WorkspaceRow { key: "switch-3", title: "Switch to workspace 3", keys: .Chords([]) }
+}
+
+test "stealing workspace 10 chord omits 0 from the default range" {
+    let stolen = parse_table("[shortcuts.bindings]\n\"alt+0\" = \"float\"\n")
+    let list = workspaces_rows(stolen, [])
+    assert list[0] == WorkspaceRow { key: "switch", title: "Switch to workspace 1–9", keys: .Range(["⌥", "1…9"]) }
+    assert list[1] == WorkspaceRow { key: "switch-10", title: "Switch to workspace 10", keys: .Chords([]) }
+}
+
+test "defaults false still shows explicit workspace bindings" {
+    let custom = parse_table(
+        "[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"ctrl+alt+1\" = \"switch 1\"\n\"ctrl+alt+shift+1\" = \"move 1\"\n"
+    )
+    assert workspaces_rows(custom, []) == [
+        WorkspaceRow { key: "switch-1", title: "Switch to workspace 1", keys: .Chords([chord("ctrl+alt+1")]) },
+        WorkspaceRow {
+            key: "move-1",
+            title: "Move window to workspace 1",
+            keys: .Chords([chord("ctrl+alt+shift+1")])
+        }
+    ]
+}
+
+test "rebinding an enabled named workspace updates the named rows" {
+    let rebound = parse_table("[shortcuts.bindings]\n\"alt+a\" = \"none\"\n\"ctrl+alt+a\" = \"switch A\"\n")
+    let named: [spaceman.WorkspaceId; 2] = [
+        spaceman.unwrap_ok(spaceman.WorkspaceId.named('A')),
+        spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+    ]
+    let list = workspaces_rows(rebound, named)
+    assert list[2] == WorkspaceRow {
+        key: "switch-A",
+        title: "Switch to workspace A",
+        keys: .Chords([chord("ctrl+alt+a")])
+    }
+    assert list[3] == WorkspaceRow { key: "switch-named", title: "Switch to workspace D", keys: .Range(["⌥", "D"]) }
+    assert list[4].title == "Move window to a named workspace"
+}
+
+test "a rejected defaults off table lists the workspace keys that still run" {
+    let saved = parse_table("[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"ctrl+alt+d\" = \"switch next\"\n")
+    // The saved table has no workspace rows, so the running family gets its own.
+    assert workspaces_rows(saved, []).is_empty()
+    let running = parse_table("[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+    let list = workspaces_running_only_rows(running, saved, [])
+    assert [row.title.clone() for row in list] == ["Switch to workspace 1–10", "Move window to workspace 1–10"]
+    assert list[0].keys == .Range(["⌃", "⌥", "1…9, 0"])
+    // A rebound number shows its own chord; a disabled one runs nothing and gets no row.
+    let running = parse_table(
+        "[shortcuts.bindings]\n\"ctrl+alt+y\" = \"switch 2\"\n\"alt+2\" = \"none\"\n\"alt+8\" = \"none\"\n"
+    )
+    let switch = [row.clone() for row in workspaces_running_only_rows(running, saved, []) if row.key.starts_with("switch")]
+    assert switch == [
+        WorkspaceRow {
+            key: "switch",
+            title: "Switch to workspace 1, 3–7, 9–10",
+            keys: .Range(["⌥", "1, 3…7, 9, 0"])
+        },
+        WorkspaceRow { key: "switch-2", title: "Switch to workspace 2", keys: .Chords([chord("ctrl+alt+y")]) }
+    ]
+    // A workspace the saved table still binds keeps its saved row and is not repeated.
+    let saved_one = parse_table(
+        "[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"ctrl+alt+1\" = \"switch 1\"\n"
+    )
+    let running = parse_table("[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+    assert workspaces_running_only_rows(running, saved_one, [])[0].title == "Switch to workspace 2–10"
+    // With the built-ins on, every workspace already has a saved row.
+    assert workspaces_running_only_rows(running, parse_table(""), []).is_empty()
+}

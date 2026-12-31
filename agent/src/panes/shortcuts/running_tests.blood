@@ -1,0 +1,162 @@
+namespace spaceman.agent.panes.shortcuts
+
+fn table(source: str) -> spaceman.shortcuts.Shortcuts {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(source)).shortcuts
+}
+
+/// The swipe mode the agent reads from `doc`'s text.
+fn agent_mode(doc: spaceman.agent.rules.Doc) -> SwipeMode {
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(doc.source()))
+    if !config.trackpad_swipe() { .Off } else if config.swipe_fingers() == .Three { .Three } else { .Four }
+}
+
+test "workspace swipe picker switches modes and clears legacy four finger lab" {
+    let doc = spaceman.agent.rules.Doc.parse("version = 1\n")
+    assert SwipeMode.of(doc) == .Three
+    for mode in [SwipeMode.Four, .Off, .Three] {
+        mode.write(mut doc)
+        assert SwipeMode.of(doc) == mode
+        assert agent_mode(doc) == mode
+    }
+    assert !doc.source().contains("trackpad_swipe")
+    // Legacy [labs] four_finger_swipe = true reads as 4 fingers and clears when changed in Settings.
+    let legacy = spaceman.agent.rules.Doc.parse("version = 1\n[labs]\nfour_finger_swipe = true\n")
+    assert SwipeMode.of(legacy) == .Four
+    SwipeMode.Three.write(mut legacy)
+    assert SwipeMode.of(legacy) == .Three
+    assert !legacy.source().contains("four_finger_swipe")
+    assert agent_mode(legacy) == .Three
+}
+
+fn picks(mut doc: spaceman.agent.rules.Doc, preset: u64, percent: str) {
+    doc.set_trackpad_swipe_threshold(SWIPE_PRESETS[preset].1)
+    let threshold = doc.trackpad_swipe_threshold()
+    assert threshold == SWIPE_PRESETS[preset].1
+    assert swipe_preset_index(threshold) == .Some(preset)
+    assert swipe_distance_description(threshold) == "$percent% of trackpad width"
+}
+
+test "swipe distance presets and custom toml values round trip" {
+    let doc = spaceman.agent.rules.Doc.parse("version = 1\n")
+    // Default is Normal (15%), selected at index 1.
+    assert swipe_preset_index(doc.trackpad_swipe_threshold()) == .Some(1)
+    assert swipe_distance_description(doc.trackpad_swipe_threshold()) == "15% of trackpad width"
+    picks(mut doc, 0, "6")
+    assert doc.source().contains("trackpad_swipe_threshold = 6")
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(doc.source())).trackpad_swipe_threshold()
+        == spaceman.swipe.SwipeThreshold.SHORT
+    picks(mut doc, 2, "25")
+    assert doc.source().contains("trackpad_swipe_threshold = 25")
+    // Picking Normal (15%) clears the key from config.toml.
+    picks(mut doc, 1, "15")
+    assert !doc.source().contains("trackpad_swipe_threshold")
+    assert !doc.source().contains("[settings]")
+    // A custom TOML percentage selects no preset and names itself; picking a preset leaves it.
+    let custom = spaceman.agent.rules.Doc.parse("version = 1\n[settings]\ntrackpad_swipe_threshold = 4\n")
+    assert custom.trackpad_swipe_threshold().percent() == 4
+    assert swipe_preset_index(custom.trackpad_swipe_threshold()) == .None
+    assert swipe_distance_description(custom.trackpad_swipe_threshold())
+        == "Custom: 4% of trackpad width (config.toml)"
+    picks(mut custom, 0, "6")
+    assert custom.source().contains("trackpad_swipe_threshold = 6")
+}
+
+test "changing base modifier keeps unbound scratchpad chord in place" {
+    let doc = spaceman.agent.rules.Doc.parse(
+        "version = 1\n[labs]\nscratchpad = true\n[shortcuts.bindings]\n'alt+\\' = 'none'\n"
+    )
+    assert doc.shortcuts().scratchpad
+    assert doc.shortcuts().binding(chord("alt+\\")) == .Some(.None)
+    doc.set_shortcut_modifier(PRESETS[1].1)
+    assert doc.shortcuts().binding(chord("alt+\\")) == .Some(.None)
+    assert doc.shortcuts().binding(chord("ctrl+alt+\\")) == .None
+}
+
+test "a row names the chord that still runs" {
+    let running = table("version = 1\n[shortcuts.bindings]\n\"ctrl+alt+y\" = \"focus right\"\n")
+    let saved = table(
+        "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"ctrl+alt+y\" = \"switch next\"\n"
+    )
+    let focus_right = spaceman.unwrap(find("focus-right"))
+    let note = spaceman.unwrap(running_note(running, saved, [], focus_right))
+    assert note.starts_with("Still runs")
+    assert running_note(saved, saved, [], focus_right) == .None
+    let float = spaceman.unwrap(find("float"))
+    assert running_note(running, saved, [], float).is_some()
+}
+
+test "secure input badge stays hidden until secure input is active" {
+    let option = table("version = 1\n")
+    assert SecureInputBadge.of(.None, option) == .None
+    let app = spaceman.app.UiSecureInput.App("1Password")
+    let reported = spaceman.app.UiSecureInput.Reported("loginwindow")
+    assert SecureInputBadge.of(.Some(app), option) == .Some(SecureInputBadge {
+        active: false,
+        label: "Paused by 1Password (Secure Input)"
+    })
+    assert SecureInputBadge.of(.Some(reported), option) == .Some(SecureInputBadge {
+        active: false,
+        label: "Paused by Secure Input (reported: loginwindow)"
+    })
+    assert SecureInputBadge.of(.Some(spaceman.app.UiSecureInput.Unknown), option) == .Some(SecureInputBadge {
+        active: false,
+        label: "Paused by Secure Input"
+    })
+    let items: Vec<str> = ["ctrl+alt", "cmd+alt", "ctrl+alt+cmd"]
+    for modifier in items {
+        let immune = table("version = 1\n[shortcuts]\nmodifier = \"$modifier\"\n")
+        assert SecureInputBadge.of(.None, immune) == .None
+        assert SecureInputBadge.of(.Some(app), immune) == .Some(SecureInputBadge {
+            active: true,
+            label: "Active during Secure Input (1Password)"
+        })
+    }
+    let custom_with_plain_alt = table(
+        "version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n[shortcuts.bindings]\n\"alt+1\" = \"switch 1\"\n"
+    )
+    assert SecureInputBadge.of(.Some(app), custom_with_plain_alt) == .Some(SecureInputBadge {
+        active: false,
+        label: "Paused by 1Password (Secure Input)"
+    })
+}
+
+test "modifier row notes when running modifier or defaults differ" {
+    let default = table("version = 1\n")
+    let ctrl_alt = table("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+    let no_defaults = table(
+        "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"ctrl+alt+y\" = \"float\"\n"
+    )
+    assert modifier_running_note(default, default) == .None
+    assert modifier_running_note(default, ctrl_alt) == .Some("Still runs ⌥")
+    assert modifier_running_note(ctrl_alt, no_defaults) == .Some("Still runs ⌃⌥")
+    assert modifier_running_note(no_defaults, default) == .Some("Built-in shortcuts not running")
+    assert modifier_running_note(no_defaults, no_defaults) == .None
+}
+
+test "workspace rows note only rows whose running shortcuts differ" {
+    let default = table("version = 1\n")
+    let ctrl_alt = table("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+    let rebound_two = table(
+        "version = 1\n[shortcuts.bindings]\n\"ctrl+alt+2\" = \"switch 2\"\n"
+    )
+    let no_defaults = table(
+        "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"ctrl+alt+y\" = \"float\"\n"
+    )
+    // Changing base modifier marks every range row with what still runs.
+    let running_rows = workspaces_rows(default, [])
+    for row in workspaces_rows(ctrl_alt, []) {
+        let note = workspace_running_note(default, ctrl_alt, [], running_rows, row)
+        assert note is .Some(n) && n.starts_with("Still runs ⌥")
+    }
+    // Rebinding only workspace 2 marks switch-2, while unchanged range rows stay quiet.
+    let saved_rows = workspaces_rows(rebound_two, [])
+    let switch_two = spaceman.unwrap(saved_rows.find({ item => item.key == "switch-2" }))
+    assert workspace_running_note(default, rebound_two, [], running_rows, switch_two) == .Some("Still runs ⌥2")
+    let switch_rest = spaceman.unwrap(saved_rows.find({ item => item.key == "switch" }))
+    assert workspace_running_note(default, rebound_two, [], running_rows, switch_rest) == .None
+    // When previous table had defaults = false with no workspace chords, new defaults say not running yet.
+    let no_default_rows = workspaces_rows(no_defaults, [])
+    for row in workspaces_rows(default, []) {
+        assert workspace_running_note(no_defaults, default, [], no_default_rows, row) == .Some("Not running yet")
+    }
+}

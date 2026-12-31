@@ -1,0 +1,178 @@
+/// Rules as a workspace map: a tile per workspace showing the apps whose new windows open there,
+/// the apps that float below, and under those the running apps Spaceman floats with no rule.
+/// Rules are optional: without one a window opens on the workspace in view and can move to any
+/// other. Dragging an app to another tile, or to the float box, rewrites its rule. An app can
+/// have several rules, each for the windows a title filter picks out (`filter`). Everything sits
+/// at computed positions, so a drag knows where the pointer is from the dragged icon's own spot.
+/// The map is as wide as the pane's cards (`Ui.card_w`): its tiles and chips share that width
+/// out, and its labels sit on the page's text rail.
+namespace spaceman.agent.map
+
+pub const COLS: u64 = 5
+
+pub const TILE_H: f32 = 100.0
+
+pub const GAP: f32 = 8.0
+
+/// A section label's line and the gap to what it names, as over a card.
+pub const HEAD_H: f32 = 16.0
+
+pub const HEAD_GAP: f32 = 8.0
+
+pub const GRID_TOP: f32 = HEAD_H + HEAD_GAP
+
+pub const SECTION_GAP: f32 = 24.0
+
+/// Inside a tile: where its icons start, their size and spacing, and how many fit.
+pub const TILE_PAD: f32 = 12.0
+
+pub const ICONS_TOP: f32 = 38.0
+
+pub const ICON: f32 = 24.0
+
+pub const ICON_GAP: f32 = 6.0
+
+pub const ICONS_PER_ROW: u64 = 3
+
+pub const ICONS_SHOWN: u64 = 6
+
+/// The float box and its chips.
+pub const BOX_PAD: f32 = 8.0
+
+pub const CHIP_H: f32 = 32.0
+
+pub const CHIP_GAP: f32 = 8.0
+
+pub const CHIP_ICON: f32 = 20.0
+
+pub const CHIPS_PER_ROW: u64 = 4
+
+/// Pointer travel before a press on an app becomes a drag.
+pub const SLOP: f32 = 3.0
+
+/// The dot a title rule's icon wears.
+pub const TITLE_DOT: f32 = 8.0
+
+/// Tile hover "+" button footprint.
+pub const ADD_BTN: f32 = 22.0
+
+/// Beside the map's first label: a rule is a default for new windows, never a fence.
+pub const OPTIONAL: str = "Optional. Any window can move to any workspace"
+
+/// Where everything in the map goes, from the rules.
+pub struct Layout {
+    pub grid: DropGrid
+    /// Rules by tile, in file order.
+    pub routed: Vec<Vec<spaceman.agent.rules.Rule>>
+    pub floating: Vec<spaceman.agent.rules.Rule>
+    /// The built-in floats shown under the float box.
+    pub defaults: Vec<DefaultFloat>
+}
+
+/// The map for a pane whose cards are `width` wide, with no built-in float running.
+pub fn Layout.new(doc: spaceman.agent.rules.Doc, width: f32) -> Layout { Layout.with_running(doc, width, []) }
+
+/// The map, with a chip for each of the `running` apps Spaceman floats by default.
+pub fn Layout.with_running(doc: spaceman.agent.rules.Doc, width: f32, running: [str]) -> Layout {
+    let rules = doc.rules()
+    let defaults = listed(rules, running)
+    let tiles = doc.workspaces_with_referenced(spaceman.WorkspaceId.numbered())
+    let routed: Vec<Vec<spaceman.agent.rules.Rule>> = Vec.filled(tiles.len(), [])
+    let floating: Vec<spaceman.agent.rules.Rule> = []
+    for rule in move rules {
+        match rule.place {
+            .Workspace(workspace) => {
+                let at = tiles.find_index({ tile => tile == workspace })
+                if at is .Some(index) { routed[index].push(move rule) }
+            }
+            .Float | .Pin | .Ignore => floating.push(move rule)
+            // Tiling is the default, so a tile rule has no place on the map, except the
+            // one that tiles a built-in float: that shows on its default chip.
+            // `spaceman rules` and config.toml edit the others.
+            .Tile => ()
+        }
+    }
+    Layout { grid: DropGrid { width, tiles, floating_len: floating.len() }, routed, floating, defaults }
+}
+
+/// The `slot`th icon in a tile, from the tile's top-left.
+pub fn Layout.icon_offset(slot: u64) -> (f32, f32) {
+    let (col, row) = (slot % ICONS_PER_ROW, slot / ICONS_PER_ROW)
+    (TILE_PAD + col.to_f32() * (ICON + ICON_GAP), ICONS_TOP + row.to_f32() * (ICON + ICON_GAP))
+}
+
+/// A rule's item: its top-left in the map and its size.
+pub fn Layout.spot(me: Layout, rule: spaceman.agent.rules.Rule) -> Option<((f32, f32), (f32, f32))> {
+    if me.floating.find_index({ item => item.index == rule.index }) is .Some(slot) {
+        return .Some((me.grid.chip_origin(slot), (me.grid.chip_w(), CHIP_H)))
+    }
+    for index in 0..me.routed.len() {
+        let Option.Some(slot) = me.routed[index].find_index({ item => item.index == rule.index }) else { continue }
+        let (x, y) = me.grid.tile_origin(index)
+        let (dx, dy) = Layout.icon_offset(slot)
+        return .Some(((x + dx, y + dy), (ICON, ICON)))
+    }
+    .None
+}
+
+/// The map's geometry: the tiles and how many chips the float box holds. Drag handlers keep a
+/// copy to hit-test the pointer.
+pub struct DropGrid {
+    /// The map's width: the pane's card width.
+    pub width: f32
+    pub tiles: Vec<spaceman.WorkspaceId>
+    pub floating_len: u64
+}
+
+/// A workspace tile's width: the map's, shared between the columns.
+pub fn DropGrid.tile_w(me: DropGrid) -> f32 { (me.width - (COLS - 1).to_f32() * GAP) / COLS.to_f32() }
+
+/// A float chip's width: the box's inside, shared between a row of chips.
+pub fn DropGrid.chip_w(me: DropGrid) -> f32 {
+    (me.width - 2.0 * BOX_PAD - (CHIPS_PER_ROW - 1).to_f32() * CHIP_GAP) / CHIPS_PER_ROW.to_f32()
+}
+
+pub fn DropGrid.grid_rows(me: DropGrid) -> u64 { (me.tiles.len() + COLS - 1) / COLS }
+
+pub fn DropGrid.grid_h(me: DropGrid) -> f32 {
+    let rows = me.grid_rows().to_f32()
+    rows * TILE_H + std.num.max(rows - 1.0, 0.0) * GAP
+}
+
+pub fn DropGrid.float_head_top(me: DropGrid) -> f32 { GRID_TOP + me.grid_h() + SECTION_GAP }
+
+pub fn DropGrid.box_top(me: DropGrid) -> f32 { me.float_head_top() + HEAD_H + HEAD_GAP }
+
+/// The float box holds its rules and the Add chip.
+pub fn DropGrid.box_h(me: DropGrid) -> f32 {
+    let rows = ((me.floating_len + CHIPS_PER_ROW) / CHIPS_PER_ROW).to_f32()
+    2.0 * BOX_PAD + rows * CHIP_H + (rows - 1.0) * CHIP_GAP
+}
+
+pub fn DropGrid.height(me: DropGrid) -> f32 { me.box_top() + me.box_h() }
+
+pub fn DropGrid.tile_origin(me: DropGrid, index: u64) -> (f32, f32) {
+    let (col, row) = (index % COLS, index / COLS)
+    (col.to_f32() * (me.tile_w() + GAP), GRID_TOP + row.to_f32() * (TILE_H + GAP))
+}
+
+pub fn DropGrid.chip_origin(me: DropGrid, slot: u64) -> (f32, f32) {
+    let (col, row) = (slot % CHIPS_PER_ROW, slot / CHIPS_PER_ROW)
+    (BOX_PAD + col.to_f32() * (me.chip_w() + CHIP_GAP), me.box_top() + BOX_PAD + row.to_f32() * (CHIP_H + CHIP_GAP))
+}
+
+/// The place under a point in the map.
+pub fn DropGrid.target_at(me: DropGrid, x: f32, y: f32) -> Option<spaceman.agent.rules.Place> {
+    if x >= 0.0 && x <= me.width && y >= GRID_TOP - GAP && y <= GRID_TOP + me.grid_h() + GAP {
+        let col = std.num.clamp(((x + GAP / 2.0) / (me.tile_w() + GAP)).floor(), 0.0, (COLS - 1).to_f32())
+        let row = std.num.clamp(
+            ((y - GRID_TOP + GAP / 2.0) / (TILE_H + GAP)).floor(),
+            0.0,
+            (me.grid_rows() - 1).to_f32()
+        )
+        let index = row.to_u64() * COLS + col.to_u64()
+        return if index < me.tiles.len() { .Some(.Workspace(me.tiles[index])) } else { .None }
+    }
+    let top = me.float_head_top()
+    if x >= 0.0 && x <= me.width && y >= top && y <= me.height() + GAP { .Some(.Float) } else { .None }
+}

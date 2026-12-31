@@ -1,0 +1,321 @@
+namespace spaceman.agent.panes.shortcuts
+
+const NONE: spaceman.shortcuts.Modifiers = spaceman.shortcuts.Modifiers {}
+const ALT: spaceman.shortcuts.Modifiers = spaceman.shortcuts.Modifiers.OPTION
+
+fn mods(option: bool, control: bool, shift: bool, command: bool) -> spaceman.shortcuts.Modifiers {
+    spaceman.shortcuts.Modifiers { option, control, shift, command }
+}
+
+/// A press on a layout that names no key, so the US one does.
+fn us(code: u32, held: spaceman.shortcuts.Modifiers) -> Press { press(code, held, { _ => .None }) }
+
+fn records(source: str) -> Press { .Chord(chord(source)) }
+
+/// What a US layout types with Shift on the keys these tests press.
+fn us_shifted(key: spaceman.shortcuts.Key) -> Option<u32> {
+    match key {
+        .Character('=') => .Some('+')
+        .Character('/') => .Some('?')
+        .Character('h') => .Some('H')
+        .Number(1) => .Some('!')
+        _ => .None
+    }
+}
+
+/// The pane's recorder with the document it edits.
+struct Bench {
+    recorder: Recorder
+    doc: spaceman.agent.rules.Doc
+    agent: Option<spaceman.app.UiAgentSnapshot>
+}
+
+fn bench(source: str) -> Bench {
+    Bench { recorder: Recorder {}, doc: spaceman.agent.rules.Doc.parse(source), agent: .None }
+}
+
+fn listening(action: str) -> Bench {
+    let bench = bench("version = 1\n")
+    bench.recorder.begin(action)
+    bench
+}
+
+/// `outcome` for `action`, which starts listening unless it does, saved as the pane saves it.
+fn Bench.record(mut me: Bench, action: str, outcome: Press) {
+    if me.recorder.capture.listening() != .Some(action.clone()) { me.recorder.begin(action) }
+    let edit = me.recorder.record(me.doc, me.agent, outcome, { key => us_shifted(key) })
+    if edit is .Some(rebinding) {
+        rebinding.write(mut me.doc)
+        me.recorder.saved(true)
+    }
+}
+
+test "held modifiers show and clear a refusal" {
+    let ui = listening("grow")
+    ui.record("grow", us(0x05, NONE))
+    assert ui.recorder.hold(ALT)
+    assert ui.recorder.capture == Capture.Listening { action: "grow", held: ALT, message: .None }
+    ui.recorder.cancel()
+    assert ui.recorder.capture == .Idle
+    assert !ui.recorder.hold(ALT)
+}
+
+test "the agent hears when a recording starts and ends" {
+    let ui = listening("grow")
+    assert std.mem.take(mut ui.recorder.tell) == .Some(true)
+    ui.recorder.begin("shrink")
+    assert std.mem.take(mut ui.recorder.tell) == .Some(true)
+    ui.record("shrink", us(0x05, NONE))
+    assert std.mem.take(mut ui.recorder.tell) == .None
+    ui.record("shrink", us(0x05, mods(true, true, false, false)))
+    assert std.mem.take(mut ui.recorder.tell) == .Some(false)
+    ui.recorder.cancel()
+    assert ui.recorder.tell == .None
+}
+
+test "a chord that could not be saved leaves no checkmark" {
+    let ui = listening("grow")
+    ui.recorder.saved(false)
+    assert ui.recorder.capture == .Idle
+}
+
+test "saved capture expires" {
+    let ui = listening("focus-left")
+    ui.recorder.saved(true)
+    let at: u64 = 10_000_000_000
+    assert !ui.recorder.expire(at)
+    assert ui.recorder.saved_at == .Some(at)
+    assert !ui.recorder.expire(at + SAVED_HOLD - 1)
+    assert ui.recorder.capture == Capture.Saved { action: "focus-left" }
+    assert ui.recorder.expire(at + SAVED_HOLD)
+    assert ui.recorder.capture == .Idle
+    assert ui.recorder.saved_at == .None
+}
+
+/// The chords left to Focus left once `presses` are recorded.
+fn focus_left_after(presses: [(str, Press)]) -> (Vec<str>, Bench) {
+    let ui = bench("version = 1\n")
+    for (action, outcome) in presses { ui.record(action, outcome) }
+    ([chord.source() for chord in spaceman.unwrap(find("focus-left")).chords(ui.doc.shortcuts(), [])], ui)
+}
+
+test "a press records the held modifiers and its key" {
+    assert us(0x25, ALT) == records("alt+l")
+    assert us(0x25, mods(true, true, true, true)) == records("ctrl+alt+shift+cmd+l")
+    assert us(0x1d, ALT) == records("alt+0")
+    assert us(0x7b, mods(false, true, false, false)) == records("ctrl+left")
+    assert us(0x31, mods(true, false, true, false)) == records("alt+shift+space")
+    assert us(0x2c, ALT) == records("alt+/")
+    assert us(0x60, mods(false, false, false, true)) == records("cmd+f5")
+    assert us(0x33, ALT) == records("alt+backspace")
+    // The active layout names a character key: AZERTY types `a` on the US Q key.
+    assert press(0xc, ALT, { key => if key == 0xc { .Some('A') } else { .None } }) == records("alt+a")
+}
+
+test "bare and shift only keys are refused" {
+    assert us(0x25, NONE) == .Refused(NEEDS_MODIFIER)
+    assert us(0x25, mods(false, false, true, false)) == .Refused(SHIFT_ALONE)
+    assert us(0x38, mods(false, false, true, false)) == .Ignore
+    assert us(0x3d, ALT) == .Ignore
+}
+
+test "keypad keys are refused rather than bound to their main key" {
+    let ctrl_alt = mods(true, true, false, false)
+    assert us(0x4c, ctrl_alt) == .Refused(UNSUPPORTED)
+    // Even when the layout says the keypad key types `1`, it isn't the number row's `1`.
+    assert press(0x53, ctrl_alt, { key => if key == 0x53 { .Some('1') } else { .None } }) == .Refused(UNSUPPORTED)
+    assert us(0x24, ctrl_alt) == records("ctrl+alt+return")
+}
+
+test "escape cancels and a bare delete unbinds" {
+    assert us(0x35, NONE) == .Cancel
+    assert us(0x35, mods(false, false, true, false)) == .Cancel
+    assert us(0x35, ALT) == records("alt+escape")
+    assert us(0x35, mods(true, true, false, false)) == records("ctrl+alt+escape")
+    assert us(0x33, NONE) == .Unbind
+    assert us(0x75, mods(false, false, true, false)) == .Unbind
+}
+
+test "recording saves the chord and moves the built in off its old one" {
+    let ui = listening("focus-left")
+    ui.record("focus-left", us(0x4, mods(true, true, false, false)))
+    assert ui.recorder.capture == Capture.Saved { action: "focus-left" }
+    let shortcuts = ui.doc.shortcuts()
+    let focus_left = spaceman.unwrap(find("focus-left"))
+    assert focus_left.chords(shortcuts, []) == [chord("ctrl+alt+h")]
+    assert shortcuts.binding(chord("alt+h")) == .Some(.None)
+}
+
+test "a chord another shortcut uses is refused by name" {
+    let ui = listening("focus-left")
+    ui.record("focus-left", us(0x25, ALT))
+    assert ui.recorder.capture.message() == .Some("Used by Focus right")
+    ui.record("focus-left", us(0x14, mods(true, false, true, false)))
+    assert ui.recorder.capture.message() == .Some("Used by Move window to workspace 3")
+    assert ui.doc.shortcuts() == spaceman.shortcuts.Shortcuts.initial()
+    // Its own chord is no conflict: recording it keeps the built-in.
+    ui.record("focus-left", us(0x4, ALT))
+    assert ui.recorder.capture == Capture.Saved { action: "focus-left" }
+    assert !ui.doc.has_custom_shortcuts()
+}
+
+test "a refusal keeps listening and escape leaves everything as it was" {
+    let ui = listening("float")
+    ui.record("float", us(0x9, NONE))
+    assert ui.recorder.capture.message() == .Some(NEEDS_MODIFIER)
+    ui.record("float", us(0x35, NONE))
+    assert ui.recorder.capture == .Idle
+    assert !ui.doc.has_custom_shortcuts()
+}
+
+test "delete unbinds to none" {
+    let ui = listening("float")
+    ui.record("float", us(0x33, NONE))
+    let shortcuts = ui.doc.shortcuts()
+    assert spaceman.unwrap(find("float")).chords(shortcuts, []).is_empty()
+    assert shortcuts.binding(
+        chord("alt+shift+space")
+    ) == .Some(.None)
+}
+
+test "pressing the listening shortcut again cancels" {
+    let ui = listening("grow")
+    ui.recorder.begin("grow")
+    assert ui.recorder.capture == .Idle
+    ui.recorder.begin("grow")
+    ui.recorder.begin("shrink")
+    assert ui.recorder.capture.listening() == .Some("shrink")
+}
+
+test "a refusal stays while a two modifier chord is released" {
+    let ui = listening("focus-right")
+    let before = ui.doc.source()
+    let ctrl_alt = mods(true, true, false, false)
+    assert ui.recorder.hold(ctrl_alt)
+    ui.record("focus-right", us(0x4c, ctrl_alt))
+    assert ui.recorder.capture.message() == .Some(UNSUPPORTED)
+    // Control comes up first, leaving Option alone: still a bindable hold, but no new press.
+    assert ui.recorder.hold(ALT)
+    assert ui.recorder.capture.message() == .Some(UNSUPPORTED)
+    assert ui.recorder.hold(NONE)
+    assert ui.recorder.capture.message() == .Some(UNSUPPORTED)
+    assert ui.recorder.capture.listening() == .Some("focus-right")
+    assert ui.doc.source() == before
+    // Pressing a modifier again starts the next attempt.
+    assert ui.recorder.hold(ALT)
+    assert ui.recorder.capture.message() == .None
+}
+
+test "recording refuses an enabled named workspace chord and accepts it when absent" {
+    let ui = listening("balance")
+    ui.doc = spaceman.agent.rules.Doc.parse("version = 1\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n")
+    let before = ui.doc.source()
+    ui.record("balance", us(0x0, ALT))
+    assert ui.recorder.capture.listening() == .Some("balance")
+    assert ui.recorder.capture.message() == .Some("Used by Switch to workspace A")
+    assert ui.doc.source() == before
+    ui.record("balance", us(0x0, mods(true, false, true, false)))
+    assert ui.recorder.capture.listening() == .Some("balance")
+    assert ui.recorder.capture.message() == .Some("Used by Move window to workspace A")
+    assert ui.doc.source() == before
+    // Named workspace enabled via [[rules]] is also refused, and an overlapping letter (H)
+    // refuses Option+H for Focus left without writing an unbind over workspace H on rebind.
+    let ruled = listening("focus-left")
+    ruled.doc = spaceman.agent.rules.Doc.parse(
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\naction = 'route'\nworkspace = 'H'\n"
+    )
+    ruled.record("focus-left", us(0x4, ALT))
+    assert ruled.recorder.capture.listening() == .Some("focus-left")
+    assert ruled.recorder.capture.message() == .Some("Used by Switch to workspace H")
+    ruled.record("focus-left", us(0x4, mods(true, true, false, false)))
+    assert ruled.recorder.capture == Capture.Saved { action: "focus-left" }
+    assert ruled.doc.shortcuts().binding(chord("alt+h")) == .None
+    // Control: when workspace A is absent, Option+A is free for Balance layout.
+    let absent = listening("balance")
+    absent.doc = spaceman.agent.rules.Doc.parse("version = 1\n")
+    absent.record("balance", us(0x0, ALT))
+    assert absent.recorder.capture == Capture.Saved { action: "balance" }
+    assert absent.doc.shortcuts().binding(
+        chord("alt+a")
+    ) == .Some(.Some(.Balance))
+}
+
+test "a workspace enabled after startup leaves its letter with the running built in" {
+    let h = spaceman.unwrap_ok(spaceman.WorkspaceId.named('H'))
+    let ui = listening("focus-right")
+    ui.doc = spaceman.agent.rules.Doc.parse("version = 1\n[[workspaces]]\nworkspace = 'H'\nmonitor = 'main'\n")
+    // H was added after startup: Option+H still runs Focus left.
+    ui.agent = .Some(spaceman.app.UiAgentSnapshot { shortcut_workspaces: .Some([]) })
+    let focus_left = spaceman.unwrap(find("focus-left"))
+    let named = running_named_workspaces(ui.doc, ui.agent)
+    assert named.is_empty()
+    assert focus_left.chords(ui.doc.shortcuts(), named) == [
+        chord("alt+h")
+    ]
+    ui.record("focus-right", us(0x4, ALT))
+    assert ui.recorder.capture.message() == .Some("Used by Focus left")
+    // H registered at startup keeps its letter.
+    ui.agent = .Some(spaceman.app.UiAgentSnapshot { shortcut_workspaces: .Some([h]) })
+    assert running_named_workspaces(ui.doc, ui.agent) == [h]
+    ui.record("focus-right", us(0x4, ALT))
+    assert ui.recorder.capture.message() == .Some("Used by Switch to workspace H")
+}
+
+fn ctrl_cmd(key: u32) -> Press { us(key, mods(false, true, false, true)) }
+
+test "a cleared shortcut stays cleared after its old chord is reused" {
+    let (chords, ui) = focus_left_after(
+        [("focus-left", .Unbind), ("balance", us(0x4, ALT)), ("balance", ctrl_cmd(0xb))]
+    )
+    assert chords == []
+    assert ui.doc.shortcuts().binding(chord("alt+h")) == .Some(.None)
+    // Moving Focus left back to its built-in chord still restores it cleanly.
+    ui.record("focus-left", us(0x4, ALT))
+    assert [c.source() for c in spaceman.unwrap(find("focus-left")).chords(ui.doc.shortcuts(), [])] == ["alt+h"]
+    // Reset to defaults restores every built-in shortcut.
+    ui.doc.reset_shortcuts()
+    assert !ui.doc.has_custom_shortcuts()
+}
+
+test "a moved shortcut keeps one chord after its old chord is reused" {
+    let (chords, ui) = focus_left_after(
+        [("focus-left", ctrl_cmd(0x4)), ("balance", us(0x4, ALT)), ("balance", .Unbind)]
+    )
+    assert chords == ["ctrl+cmd+h"]
+    assert ui.doc.shortcuts().binding(chord("alt+h")) == .Some(.None)
+}
+
+test "control an unrelated chord changes nothing" {
+    let (chords, _) = focus_left_after(
+        [("focus-left", .Unbind), ("balance", ctrl_cmd(0x5)), ("balance", ctrl_cmd(0xb))]
+    )
+    assert chords == []
+}
+
+test "a shift chord bound under its typed character is refused" {
+    let ui = listening("focus-left")
+    ui.doc = spaceman.agent.rules.Doc.parse("version = 1\n[shortcuts.bindings]\n\"alt++\" = \"layout\"\n")
+    let before = ui.doc.source()
+    // Option+Shift+`=` types `+`: the same keys as `alt++`, which flips the split.
+    ui.record("focus-left", us(0x18, mods(true, false, true, false)))
+    assert ui.recorder.capture.listening() == .Some("focus-left")
+    assert ui.recorder.capture.message() == .Some("Used by Flip split")
+    assert ui.doc.source() == before
+    // An unused Shift chord still records.
+    ui.record("focus-left", us(0x2c, mods(true, false, true, false)))
+    assert ui.recorder.capture == Capture.Saved { action: "focus-left" }
+    assert ui.doc.shortcuts().binding(
+        chord("alt+shift+/")
+    ) == .Some(.Some(.Focus(.Left)))
+}
+
+test "only a shifted symbol has a twin spelling" {
+    let twin: fn(str) -> Option<spaceman.shortcuts.Chord> = { source: str =>
+        shifted_twin(chord(source), { key => us_shifted(key) })
+    }
+    assert twin("alt+shift+=") == .Some(chord("alt++"))
+    assert twin("ctrl+alt+shift+1") == .Some(chord("ctrl+alt+!"))
+    assert twin("alt+=") == .None
+    assert twin("alt+shift+h") == .None
+    assert twin("alt+shift+left") == .None
+}

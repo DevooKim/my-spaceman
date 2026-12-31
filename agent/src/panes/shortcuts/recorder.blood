@@ -1,0 +1,289 @@
+/// Click-to-record: a shortcut's keys, pressed, listen for a new chord. The global hotkeys are
+/// held off meanwhile (`Recorder.tell`), so the chord reaches the recorder rather than moving
+/// windows. Esc on its own cancels, ⌫ unbinds, and a chord without ⌥, ⌃ or ⌘, or one another
+/// shortcut uses (under either spelling of a Shift chord, `alt+shift+=` or `alt++`), keeps
+/// listening and says why.
+namespace spaceman.agent.panes.shortcuts
+
+/// What Settings › Shortcuts' recorder is doing.
+@derive(Eq, Show)
+pub enum Capture {
+    Idle
+    /// Listening for `action`'s new chord, with the modifiers held so far and why the last
+    /// chord was refused.
+    Listening { action: str, held: spaceman.shortcuts.Modifiers, message: Option<str> }
+    /// `action` just took a new chord (or none).
+    Saved { action: str }
+}
+
+impl Default for Capture { fn default() -> Capture { .Idle } }
+
+pub fn Capture.listening(me: Capture) -> Option<str> {
+    if me is .Listening { action, .. } { .Some(action.clone()) } else { .None }
+}
+
+/// Why the last chord was refused.
+pub fn Capture.message(me: Capture) -> Option<str> {
+    if me is .Listening { message, .. } { message.clone() } else { .None }
+}
+
+/// A key pressed while listening, before it is checked against `[shortcuts]`.
+@derive(Eq, Show)
+pub enum Press {
+    /// A modifier on its own: the held keys show it.
+    Ignore
+    Cancel
+    Unbind
+    Chord(spaceman.shortcuts.Chord)
+    Refused(str)
+}
+
+pub const NEEDS_MODIFIER: str = "Add ⌥, ⌃ or ⌘"
+
+pub const SHIFT_ALONE: str = "⇧ alone isn't enough: add ⌥, ⌃ or ⌘"
+
+pub const UNSUPPORTED: str = "That key can't be a shortcut"
+
+/// How long the saved checkmark stays beside a newly recorded shortcut before returning to idle.
+pub const SAVED_HOLD: u64 = spaceman.seconds(2)
+
+// macOS virtual key codes (`kVK_*`) the recorder treats apart.
+const DELETE: u32 = 0x33
+const ESCAPE: u32 = 0x35
+const FORWARD_DELETE: u32 = 0x75
+/// What a US layout types on key codes 0 to 0x32, a space where it types nothing.
+const US_KEYS: str = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `"
+
+/// What pressing the key with virtual key code `code` while `held` are down records. `character`
+/// names the character the active keyboard layout types on a character key, so a binding
+/// follows the key's legend as `config.toml`'s characters do.
+pub fn press(code: u32, held: spaceman.shortcuts.Modifiers, character: u32 -> Option<u32>) -> Press {
+    if is_modifier(code) { return .Ignore }
+    if !held.can_bind() {
+        if code == ESCAPE { return .Cancel }
+        if code == DELETE || code == FORWARD_DELETE { return .Unbind }
+    }
+    let .Some(name) = key_name(code, character) else { return .Refused(UNSUPPORTED) }
+    if !held.can_bind() { return .Refused(if held.shift { SHIFT_ALONE } else { NEEDS_MODIFIER }) }
+    match spaceman.shortcuts.parse_chord("${held.source()}+$name") {
+        .Ok(chord) => .Chord(chord)
+        .Err(_) => .Refused(UNSUPPORTED)
+    }
+}
+
+/// ⌘, ⇧, ⇪, ⌥, ⌃ and fn, left or right.
+priv fn is_modifier(code: u32) -> bool { code >= 0x36 && code <= 0x3f }
+
+/// Whether the key is on the numeric keypad. `[shortcuts]` names no keypad key, so `return` or
+/// `1` would register on the main key.
+priv fn is_keypad(code: u32) -> bool { code >= 0x41 && code <= 0x5c }
+
+priv fn key_name(code: u32, character: u32 -> Option<u32>) -> Option<str> {
+    if is_keypad(code) && spaceman.shortcuts.code_name(code.to_u16()).is_none() { return .None }
+    if spaceman.shortcuts.code_name(code.to_u16()) is .Some(name) { return .Some(name) }
+    let us: Option<u32> = if code.to_u64() < US_KEYS.len() && US_KEYS.byte(code.to_u64()) != ' ' {
+        .Some(US_KEYS.byte(code.to_u64()).to_u32())
+    } else { .None }
+    // The number row counts by position, whatever the layout types there.
+    if us is .Some(digit) && spaceman.is_ascii_digit(digit) { return .Some(std.text.from_scalar(digit)) }
+    let typed = if character(code) is .Some(found) { found } else { us? }
+    .Some(std.text.lower(std.text.from_scalar(typed)))
+}
+
+/// The character the active keyboard layout types on the key.
+pub fn layout_character(code: u32) -> Option<u32> {
+    let .Ok(layout) = spaceman.keyboard_layout.LayoutSnapshot.current() else { return .None }
+    layout.base_character(code)
+}
+
+/// The chord a pressed key spells on the active keyboard layout, if it could be a shortcut.
+pub fn pressed_chord(code: u32, held: spaceman.shortcuts.Modifiers) -> Option<spaceman.shortcuts.Chord> {
+    if press(code, held, { code => layout_character(code) }) is .Chord(chord) { .Some(chord) } else { .None }
+}
+
+/// Named workspaces enabled in `config.toml` or active in the live agent snapshot.
+pub fn enabled_named_workspaces(
+    doc: spaceman.agent.rules.Doc,
+    agent: Option<spaceman.app.UiAgentSnapshot>
+) -> Vec<spaceman.WorkspaceId> {
+    let named = doc.named_workspaces()
+    if agent is .Some(agent) {
+        for workspace in agent.active_workspaces {
+            if workspace.letter().is_some() && !named.contains(workspace) { named.push(workspace) }
+        }
+    }
+    named.sort()
+    named
+}
+
+/// Named workspaces whose shortcuts run in this session: the set the agent registered at
+/// startup, or [[enabled_named_workspaces]] when no agent says. A workspace enabled by a config
+/// edit since then doesn't take its letter from a built-in shortcut until the next start.
+pub fn running_named_workspaces(
+    doc: spaceman.agent.rules.Doc,
+    agent: Option<spaceman.app.UiAgentSnapshot>
+) -> Vec<spaceman.WorkspaceId> {
+    if agent is .Some(agent) && agent.shortcut_workspaces is .Some(registered) {
+        let named = [workspace for workspace in registered if workspace.letter().is_some()]
+        named.sort()
+        named.dedup()
+        return named
+    }
+    enabled_named_workspaces(doc, agent)
+}
+
+/// The shortcut whose keys are being recorded, and the checkmark after.
+@derive(Default)
+pub struct Recorder {
+    pub capture: Capture = Capture.Idle
+    /// When the saved checkmark was first seen on screen.
+    pub saved_at: Option<u64> = .None
+    /// What the agent is still to be told: it holds the global hotkeys off while a recording
+    /// runs. The caller takes it after each call.
+    pub tell: Option<bool> = .None
+}
+
+/// Listens for `action`'s new chord; the shortcut already listening stops instead.
+pub fn Recorder.begin(mut me: Recorder, action: str) {
+    if me.capture.listening() == .Some(action.clone()) { return me.cancel() }
+    me.saved_at = .None
+    me.capture = .Listening { action: action.clone(), held: spaceman.shortcuts.Modifiers {}, message: .None }
+    me.tell = .Some(true)
+}
+
+pub fn Recorder.cancel(mut me: Recorder) { me.finish(.Idle) }
+
+priv fn Recorder.finish(mut me: Recorder, move next: Capture) {
+    if me.capture is .Listening { .. } { me.tell = .Some(false) }
+    me.capture = next
+    me.saved_at = .None
+}
+
+/// Ends the saved checkmark `SAVED_HOLD` after it was first seen; whether it went.
+pub fn Recorder.expire(mut me: Recorder, now: u64) -> bool {
+    if !(me.capture is .Saved { .. }) {
+        me.saved_at = .None
+        return false
+    }
+    let since = me.saved_at ?? now
+    me.saved_at = .Some(since)
+    if now.saturating_sub(since) < SAVED_HOLD { return false }
+    me.finish(.Idle)
+    true
+}
+
+/// The modifiers held changed. A refusal stays while the chord's keys come up, in any order;
+/// pressing a modifier again starts the next attempt. Answers whether the recorder listens.
+pub fn Recorder.hold(mut me: Recorder, now: spaceman.shortcuts.Modifiers) -> bool {
+    let .Listening { action, held, message } = me.capture else { return false }
+    let kept: Option<str> = if now.can_bind() && pressed_more(held, now) { .None } else { message.clone() }
+    me.capture = .Listening { action: action.clone(), held: now, message: kept }
+    true
+}
+
+/// Whether `after` holds a modifier `before` didn't.
+priv fn pressed_more(before: spaceman.shortcuts.Modifiers, after: spaceman.shortcuts.Modifiers) -> bool {
+    (after.command && !before.command)
+        || (after.control && !before.control)
+        || (after.option && !before.option)
+        || (after.shift && !before.shift)
+}
+
+/// A recording's edit of `[shortcuts]`.
+@derive(Eq, Show)
+pub struct Rebinding {
+    pub command: str
+    /// The chord its built-in shortcut uses.
+    pub built_in: Option<spaceman.shortcuts.Chord>
+    /// `None` unbinds it.
+    pub chord: Option<spaceman.shortcuts.Chord>
+}
+
+pub fn Rebinding.write(me: Rebinding, mut doc: spaceman.agent.rules.Doc) {
+    doc.set_shortcut(me.command, me.built_in, me.chord)
+}
+
+/// What a press recorded for the listening shortcut: the edit to save (then [[Recorder.saved]]),
+/// or `None` after a cancel or a refusal, which keeps listening and says why. `shifted` names
+/// what a key types with Shift on the active layout.
+pub fn Recorder.record(
+    mut me: Recorder,
+    doc: spaceman.agent.rules.Doc,
+    agent: Option<spaceman.app.UiAgentSnapshot>,
+    outcome: Press,
+    shifted: spaceman.shortcuts.Key -> Option<u32>
+) -> Option<Rebinding> {
+    let id = me.capture.listening()?
+    let .Some(action) = find(id) else {
+        me.cancel()
+        return .None
+    }
+    let shortcuts = doc.shortcuts()
+    // What the saved table replaces follows the config, so it stays right after a restart; what
+    // occupies a chord follows the shortcuts that run now.
+    let built_in = action.default_chord(shortcuts.modifier)
+    if built_in is .Some(chord) && named_workspace_for_key(enabled_named_workspaces(doc, agent), chord.key).is_some() {
+        built_in = .None
+    }
+    match outcome {
+        .Ignore => return .None
+        .Cancel => me.cancel()
+        .Unbind => return .Some(Rebinding { command: action.command.clone(), built_in, chord: .None })
+        .Refused(message) => me.refuse(message)
+        .Chord(chord) => {
+            let named = running_named_workspaces(doc, agent)
+            match check(shortcuts, named, action, chord, shifted_twin(chord, shifted)) {
+                .Ok(_) => return .Some(Rebinding { command: action.command.clone(), built_in, chord: .Some(chord) })
+                .Err(message) => me.refuse(message)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Recorder.refuse(mut me: Recorder, message: str) {
+    if me.capture is .Listening { action, held, .. } {
+        me.capture = .Listening { action: action.clone(), held, message: .Some(message.clone()) }
+    }
+}
+
+/// The recording's edit reached the file, or didn't: the window's banner says why then.
+pub fn Recorder.saved(mut me: Recorder, is_written: bool) {
+    let next = if is_written && me.capture.listening() is .Some(action) { Capture.Saved { action: action.clone() } } else { Capture.Idle }
+    me.finish(next)
+}
+
+/// Whether `action` may take `chord`: refused while another shortcut runs it, under this
+/// spelling or under `twin`, the other spelling of the same keys.
+pub fn check(
+    shortcuts: spaceman.shortcuts.Shortcuts,
+    named_workspaces: [spaceman.WorkspaceId],
+    action: Action,
+    chord: spaceman.shortcuts.Chord,
+    twin: Option<spaceman.shortcuts.Chord>
+) -> Result<(), str> {
+    for spelling in [Option.Some(chord), twin] {
+        let .Some(keys) = spelling else { continue }
+        let .Some(other) = occupant(shortcuts, named_workspaces, keys) else { continue }
+        if other is .Action(found) && found.id == action.id { continue }
+        return .Err("Used by ${other.title()}")
+    }
+    .Ok(())
+}
+
+/// The other spelling of a Shift chord's keys: on a US layout Option+Shift+`=` types `+`, so
+/// it is also `alt++`, and the hotkeys register both on the same key. `shifted` names what
+/// a key types with Shift held. Letters and digits have no twin: `alt+H` is `alt+h`.
+pub fn shifted_twin(
+    chord: spaceman.shortcuts.Chord,
+    shifted: spaceman.shortcuts.Key -> Option<u32>
+) -> Option<spaceman.shortcuts.Chord> {
+    if !chord.modifiers.shift { return .None }
+    let typed = shifted(chord.key)?
+    // Only symbols: a letter or digit has one spelling. A layout types no emoji or space here.
+    if typed <= ' ' || spaceman.is_ascii_alphanumeric(typed) || std.text.upper(std.text.from_scalar(typed)) != std.text.lower(std.text.from_scalar(typed)) { return .None }
+    let modifiers = spaceman.shortcuts.Modifiers { shift: false, ..chord.modifiers }
+    if !modifiers.can_bind() { return .None }
+    let twin = spaceman.shortcuts.parse_chord("${modifiers.source()}+${std.text.from_scalar(typed)}").ok()?
+    if twin.key == chord.key { .None } else { .Some(twin) }
+}

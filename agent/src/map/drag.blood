@@ -1,0 +1,104 @@
+/// Dragging an app on the Rules map: from the press, through the slop that tells a drag from a
+/// click, to the drop that rewrites its rule.
+namespace spaceman.agent.map
+
+/// An app being dragged: its rule, where it started and how far the pointer has gone.
+@derive(Eq, Show)
+pub struct Drag {
+    pub rule: u64
+    pub snapshot: spaceman.agent.rules.Rule
+    /// The dragged item's top-left in the map, and its size.
+    pub origin: (f32, f32)
+    pub size: (f32, f32)
+    /// Where in the item the press landed.
+    pub grab: (f32, f32)
+    pub delta: (f32, f32)
+    pub moved: bool
+    pub target: Option<spaceman.agent.rules.Place>
+}
+
+/// Slack mid-drag over workspace 4, for stills.
+pub fn Drag.fixture(doc: spaceman.agent.rules.Doc, width: f32) -> Option<Drag> {
+    let layout = Layout.new(doc, width)
+    let rule = doc.rules().find({ rule => rule.bundle_id == .Some("com.tinyspeck.slackmacgap") })?
+    let (origin, size) = layout.spot(rule)?
+    let grab = (size.0 / 2.0, size.1 / 2.0)
+    let to = layout.grid.tile_origin(3)
+    let tile_w = layout.grid.tile_w()
+    let delta = (to.0 + tile_w / 2.0 - origin.0 - grab.0, to.1 + TILE_H / 2.0 - origin.1 - grab.1)
+    .Some(Drag {
+        rule: rule.index,
+        snapshot: rule,
+        origin,
+        size,
+        grab,
+        delta,
+        moved: true,
+        target: layout.grid.target_at(to.0 + tile_w / 2.0, to.1 + TILE_H / 2.0)
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum DragPhase { Down, Move, Up }
+
+/// One event of a press on a rule's item: where in the item it went down, and how far it has
+/// gone since.
+@derive(Copy)
+pub struct DragEvent {
+    pub phase: DragPhase
+    pub start: (f32, f32)
+    pub delta: (f32, f32)
+    pub cancelled: bool = false
+}
+
+/// What an event of a drag leaves to do.
+@derive(Eq)
+pub enum DragOutcome {
+    /// Nothing yet.
+    Held
+    /// The press ended and its rule stays: a config reload that waited for it may run.
+    Released
+    /// The rule goes to another place.
+    Drop { rule: spaceman.agent.rules.Rule, place: spaceman.agent.rules.Place }
+}
+
+/// Follows a press on `rule`'s item, whose top-left is at `origin` in the map.
+pub fn drag_step(
+    mut drag: Option<Drag>,
+    event: DragEvent,
+    rule: spaceman.agent.rules.Rule,
+    origin: (f32, f32),
+    size: (f32, f32),
+    grid: DropGrid
+) -> DragOutcome {
+    if event.phase is .Down {
+        drag = .Some(Drag {
+            rule: rule.index,
+            snapshot: rule.clone(),
+            origin,
+            size,
+            grab: event.start,
+            delta: (0.0, 0.0),
+            moved: false,
+            target: .None
+        })
+        return .Held
+    }
+    let .Some(held) = std.mem.take(mut drag) else { return .Held }
+    if event.phase is .Move {
+        if held.rule == rule.index {
+            let (dx, dy) = event.delta
+            held.delta = event.delta
+            held.moved = held.moved || std.num.max(dx.abs(), dy.abs()) >= SLOP
+            held.target = grid.target_at(origin.0 + held.grab.0 + dx, origin.1 + held.grab.1 + dy)
+        }
+        drag = .Some(move held)
+        return .Held
+    }
+    if held.rule != rule.index { return .Held }
+    if event.cancelled || !held.moved { return .Released }
+    let .Some(place) = held.target else { return .Released }
+    let current = held.snapshot.place
+    if current == place || (place == .Float && current is .Ignore | .Pin) { return .Released }
+    .Drop { rule: held.snapshot, place }
+}

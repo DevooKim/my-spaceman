@@ -1,0 +1,290 @@
+namespace spaceman.agent.map
+
+/// The cards' width as Settings opens.
+const WIDTH: f32 = 660.0
+const STICKIES: str = "com.apple.Stickies"
+const CALCULATOR: str = "com.apple.calculator"
+
+fn fixture_doc() -> spaceman.agent.rules.Doc needs { std.sys.Fs } {
+    spaceman.agent.rules.Doc.parse(spaceman.unwrap_ok(spaceman.files.read_text("agent/fixtures/config.toml")))
+}
+
+fn tile(name: str) -> Option<spaceman.agent.rules.Place> {
+    .Some(.Workspace(spaceman.unwrap_ok(spaceman.WorkspaceId.parse(name))))
+}
+
+fn untitled_window() -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: 1 },
+        frame: spaceman.Rect { x: 0, y: 0, width: 800, height: 600 },
+        resizable: true,
+        title: .None,
+        document: .None
+    }
+}
+
+fn patch(doc: spaceman.agent.rules.Doc, bundle_id: str) -> spaceman.config.DispositionPatch {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(doc.source())).patch(bundle_id, untitled_window())
+}
+
+fn disposition(found: spaceman.config.WindowDisposition) -> spaceman.config.DispositionPatch {
+    spaceman.config.DispositionPatch.from_window_disposition(found)
+}
+
+test "the map shares out the cards width" {
+    provide { std.sys.Host } {
+        let doc = fixture_doc()
+        // The smallest window, the one Settings opens at, and the widest the cards get.
+        let items: Vec<f32> = [600.0, WIDTH, 720.0]
+        for width in items {
+            let grid = Layout.new(doc, width).grid
+            let last_tile = grid.tile_origin(COLS - 1).0 + grid.tile_w()
+            assert (last_tile - width).abs() < 0.01
+            let last_chip = grid.chip_origin(CHIPS_PER_ROW - 1).0 + grid.chip_w()
+            assert (last_chip - (width - BOX_PAD)).abs() < 0.01
+            // Six icons still fit a tile at the narrowest.
+            let (x, _) = Layout.icon_offset(ICONS_PER_ROW - 1)
+            assert x + ICON + TILE_PAD <= grid.tile_w()
+        }
+    }
+}
+
+test "hit tests tiles and the float box" {
+    provide { std.sys.Host } {
+        let doc = fixture_doc()
+        let layout = Layout.new(doc, WIDTH)
+        let grid = layout.grid
+        assert grid.tiles.len() == 11
+        assert grid.target_at(5.0, GRID_TOP + 5.0) == tile("1")
+        let (x, y) = grid.tile_origin(3)
+        assert grid.target_at(x + 50.0, y + 50.0) == tile("4")
+        let (x, y) = grid.tile_origin(9)
+        assert grid.target_at(x + 50.0, y + 50.0) == tile("10")
+        let (x, y) = grid.tile_origin(10)
+        assert grid.target_at(x + 50.0, y + 50.0) == tile("M")
+        assert grid.target_at(20.0, grid.box_top() + 10.0) == .Some(.Float)
+        assert grid.target_at(20.0, grid.height() + 100.0) == .None
+    }
+}
+
+test "rules map includes workspace 10 by default and once when referenced" {
+    let ws10 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(10))
+    let ws_m = spaceman.unwrap_ok(spaceman.WorkspaceId.named('M'))
+    // Default config shows all ten numbered workspaces and no unmentioned named ones.
+    let doc = spaceman.agent.rules.Doc.parse("version = 1\n")
+    let layout = Layout.new(doc, WIDTH)
+    let expected_numbered: Vec<spaceman.WorkspaceId> = spaceman.WorkspaceId.numbered()
+    assert layout.grid.tiles == expected_numbered
+    assert layout.grid.tiles.len() == 10
+    let (x, y) = layout.grid.tile_origin(9)
+    assert layout.grid.target_at(x + 50.0, y + 50.0) == .Some(.Workspace(ws10))
+    // Adding an app to tile 10 writes a valid route to workspace 10 and keeps 10 once.
+    doc.add("com.example.Editor", .Workspace(ws10))
+    let source = doc.source()
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(source))
+    assert config.patch("com.example.Editor", untitled_window()) == spaceman.config.DispositionPatch.from_window_disposition(.Route(ws10))
+    let after_add = Layout.new(doc, WIDTH)
+    assert after_add.grid.tiles == expected_numbered
+    assert after_add.routed[9].len() == 1
+    assert after_add.spot(doc.rules()[0]).is_some()
+    // Mentioning workspace 10 in [[workspaces]] also keeps workspace 10 once.
+    doc.set_monitor(ws10, .Some("main"))
+    assert Layout.new(doc, WIDTH).grid.tiles == expected_numbered
+    // Mentioning a named workspace appends it after workspace 10 and hit-tests it.
+    doc.set_monitor(ws_m, .Some("main"))
+    let with_named = Layout.new(doc, WIDTH)
+    assert with_named.grid.tiles.len() == 11
+    assert with_named.grid.tiles[9] == ws10
+    assert with_named.grid.tiles[10] == ws_m
+    let (mx, my) = with_named.grid.tile_origin(10)
+    assert with_named.grid.target_at(mx + 50.0, my + 50.0) == .Some(.Workspace(ws_m))
+}
+
+test "every rule has a spot" {
+    provide { std.sys.Host } {
+        let doc = fixture_doc()
+        let layout = Layout.new(doc, WIDTH)
+        for rule in move doc.rules() {
+            assert layout.spot(rule).is_some()
+        }
+    }
+}
+
+test "pin and title contains rules round trip as non app wide floats" {
+    let doc = spaceman.agent.rules.Doc.parse(
+        "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.Stickies\"\naction = \"pin\"\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Work\"\naction = \"route\"\nworkspace = 2\n"
+    )
+    assert doc.error.is_none()
+    let rules = doc.rules()
+    assert rules[0].place == .Pin
+    assert rules[0].app_wide()
+    assert rules[1].title_contains == .Some("Work")
+    assert !rules[1].app_wide()
+    assert doc.app_place("com.apple.Safari") == .None
+    assert Layout.new(doc, WIDTH).floating.len() == 1
+    // An app-wide Safari rule is added beside the title rule, never over it.
+    doc.set_app_place("com.apple.Safari", .Some(.Workspace(spaceman.WorkspaceId.ONE)))
+    let source = doc.source()
+    assert source.contains("title_contains = \"Work\"")
+    assert source.contains("action = \"pin\"")
+    let _ = spaceman.unwrap_ok(spaceman.config.Config.parse(source))
+}
+
+test "rule drag preserves external save and flushes deferred reload on cancel" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "spaceman-map-drag-${std.sys.Process.pid()}")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(dir))
+        let path = std.path.join(dir, "config.toml")
+        let initial = "version = 1\n\n[settings]\nhud = true\n\n[[rules]]\nbundle_id = \"com.apple.TextEdit\"\naction = \"route\"\nworkspace = 1\n"
+        spaceman.unwrap_ok(spaceman.files.write(path, initial))
+        let doc = spaceman.agent.rules.Doc.load_from(path.clone())
+        let layout = Layout.new(doc, WIDTH)
+        let rule = doc.rules()[0].clone()
+        let (origin, size) = spaceman.unwrap(layout.spot(rule))
+        let to = layout.grid.tile_origin(1)
+        let delta: (f32, f32) = (
+            to.0 + layout.grid.tile_w() / 2.0 - origin.0 - size.0 / 2.0,
+            to.1 + TILE_H / 2.0 - origin.1 - size.1 / 2.0
+        )
+        let down = DragEvent { phase: .Down, start: (size.0 / 2.0, size.1 / 2.0), delta: (0.0, 0.0) }
+        // 1. Hold the pointer on TextEdit, save from outside mid-drag, then drop on workspace 2.
+        let drag: Option<Drag> = .None
+        assert drag_step(mut drag, down, rule, origin, size, layout.grid) == .Held && drag.is_some()
+        spaceman.unwrap_ok(spaceman.files.write(path, initial.replace("hud = true", "hud = false")))
+        doc.mark_reload_pending()
+        assert drag_step(mut drag, DragEvent { phase: .Move, delta, ..down }, rule, origin, size, layout.grid) == .Held
+        let end = drag_step(mut drag, DragEvent { phase: .Up, delta, ..down }, rule, origin, size, layout.grid)
+        assert drag.is_none()
+        let .Drop { rule: dropped, place } = end else { return spaceman.unreachable() }
+        assert doc.edit_and_save({ mut fresh => fresh.place_matching(dropped, place) }) == .Ok(())
+        assert !doc.reload_pending()
+        let saved = spaceman.unwrap_ok(spaceman.files.read_text(path))
+        assert !spaceman.unwrap_ok(spaceman.config.Config.parse(saved)).hud()
+        assert doc.rules()[0].place == .Workspace(spaceman.WorkspaceId.TWO) && saved.contains("workspace = 2")
+        // 2. A cancelled drag lets go of the reload instead of leaving Rules stale.
+        let moved = doc.rules()[0].clone()
+        let _ = drag_step(mut drag, down, moved, origin, size, layout.grid)
+        let up = DragEvent { phase: .Up, cancelled: true, ..down }
+        assert drag_step(mut drag, up, moved, origin, size, layout.grid) == .Released && drag.is_none()
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+/// Saves `draft` as the sheet does: nothing while another rule answers for its windows.
+fn commit(draft: FilterDraft, mut doc: spaceman.agent.rules.Doc) -> bool {
+    !draft.taken(doc) && draft.write(mut doc) == .Ok(())
+}
+
+fn safari_rule(doc: spaceman.agent.rules.Doc, kind: spaceman.agent.rules.TitleMatch, text: str) -> Option<spaceman.agent.rules.Rule> {
+    doc.rule_matching(SAFARI, .Some((kind, text)), .None)
+}
+
+test "a second rule for an app takes a title filter that starts blank" {
+    provide { std.sys.Host } {
+        let one = spaceman.agent.rules.Place.Workspace(spaceman.WorkspaceId.ONE)
+        let two = spaceman.agent.rules.Place.Workspace(spaceman.WorkspaceId.TWO)
+        let doc = fixture_doc()
+        // Slack has a rule in the fixture; Safari takes one for every window at once.
+        assert has_rule(doc, "com.tinyspeck.slackmacgap") && !has_rule(doc, SAFARI)
+        doc.add_rule(SAFARI, .None, one)
+        assert has_rule(doc, SAFARI) && doc.app_place(SAFARI) == .Some(one)
+        // Its second rule asks which windows, in a field nothing has filled in. Left blank it
+        // would double the every-window rule, so nothing is written.
+        let draft = FilterDraft { bundle_id: SAFARI, place: two }
+        let before = doc.source()
+        assert !commit(draft, mut doc) && doc.source() == before
+        assert draft.covers(doc) == "Every window already has a rule"
+        // Typed, it writes a rule Spaceman's own parser accepts, ahead of the every-window rule.
+        draft.text = "  Claude "
+        assert draft.covers(doc) == "Only matching windows"
+        assert commit(draft, mut doc)
+        assert spaceman.config.Config.parse(doc.source()).is_ok()
+        assert doc.source().contains("[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Claude\"\naction = \"route\"\nworkspace = 2\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"route\"\nworkspace = 1\n")
+        // Both Safari rules are on the map, each on its workspace.
+        let layout = Layout.new(doc, WIDTH)
+        assert layout.routed[0].any({ rule => rule.bundle_id == .Some(SAFARI) && rule.app_wide() })
+        assert layout.routed[1].any({ rule => rule.bundle_id == .Some(SAFARI) && rule.title_contains == .Some("Claude") })
+        // The filtered rule's menu reopens the sheet with its own filter from config.toml.
+        let again = spaceman.unwrap(FilterDraft.edit(spaceman.unwrap(safari_rule(doc, .Contains, "Claude"))))
+        assert again.text == "Claude"
+        again.text = "Docs"
+        assert commit(again, mut doc)
+        assert safari_rule(doc, .Contains, "docs") is .Some(docs) && docs.place == two
+        assert safari_rule(doc, .Contains, "Claude").is_none()
+        // My Spaceman: Exact writes `title` in place of `title_contains`, and reopens as Exact.
+        let exact = spaceman.unwrap(FilterDraft.edit(spaceman.unwrap(safari_rule(doc, .Contains, "Docs"))))
+        exact.kind = .Exact
+        assert commit(exact, mut doc)
+        let docs = spaceman.unwrap(safari_rule(doc, .Exact, "Docs"))
+        assert docs.title_contains.is_none() && docs.place == two
+        // Clearing it would collide with the every-window rule: the sheet stays, the file too.
+        let cleared = spaceman.unwrap(FilterDraft.edit(docs))
+        assert cleared.kind == .Exact && cleared.text == "Docs"
+        cleared.text = ""
+        let unchanged = doc.source()
+        assert !commit(cleared, mut doc) && doc.source() == unchanged
+    }
+}
+
+fn chips(doc: spaceman.agent.rules.Doc, running: [str]) -> Vec<(str, bool)> {
+    [(item.bundle_id.clone(), item.tiled) for item in Layout.with_running(doc, WIDTH, running).defaults]
+}
+
+fn on_map(doc: spaceman.agent.rules.Doc, bundle_id: str) -> Option<spaceman.agent.rules.Place> {
+    for rule in Layout.new(doc, WIDTH).floating { if rule.bundle_id is .Some(id) && id == bundle_id { return .Some(rule.place) } }
+    .None
+}
+
+test "built in floats are default chips and take a tile or pin override" {
+    provide { std.sys.Host } {
+        let doc = fixture_doc()
+        let running: Vec<str> = [STICKIES, CALCULATOR, "com.apple.systempreferences", SAFARI]
+        // Running built-in floats show as chips. System Settings has a float rule of its own in
+        // the fixture, so it is on the map as that rule, and Safari is no built-in float.
+        assert chips(doc, running) == [(STICKIES, false), (CALCULATOR, false)]
+        assert on_map(doc, "com.apple.systempreferences") == .Some(.Float)
+        // A chip is not a rule: nothing about Stickies is in the file, and it floats anyway.
+        assert on_map(doc, STICKIES) == .None && !doc.source().contains(STICKIES)
+        assert patch(doc, STICKIES) == disposition(.Floating)
+        // The chips sit under the map and change none of its drop targets.
+        assert Layout.with_running(doc, WIDTH, running).grid.height() == Layout.new(doc, WIDTH).grid.height()
+        // Tile writes the override, and the chip says so, with Stickies running or not.
+        doc.set_app_place(STICKIES, .Some(.Tile))
+        assert doc.source().contains("[[rules]]\nbundle_id = \"com.apple.Stickies\"\naction = \"tile\"\n")
+        assert patch(doc, STICKIES) == disposition(.Tiled)
+        assert chips(doc, running) == [(STICKIES, true), (CALCULATOR, false)]
+        assert chips(doc, []) == [(STICKIES, true)]
+        // Float takes the rule away again: the default needs none.
+        doc.set_app_place(STICKIES, .None)
+        assert !doc.source().contains(STICKIES) && chips(doc, []).is_empty()
+        // Pin on all workspaces is a rule of the user's, so it joins the float box.
+        doc.set_app_place(STICKIES, .Some(.Pin))
+        assert doc.source().contains("action = \"pin\"")
+        assert patch(doc, STICKIES) == disposition(.Pinned)
+        assert chips(doc, [STICKIES]).is_empty() && on_map(doc, STICKIES) == .Some(.Pin)
+    }
+}
+
+test "tidy drops blanks and repeats and caps in order" {
+    let titles: Vec<str> = ["", "Inbox", "  ", "Inbox", "inbox"]
+    for n in 0..20 { titles.push("Tab $n") }
+    let kept = tidy(move titles)
+    assert kept.len() == CAP
+    assert kept[0] == "Inbox" && kept[1] == "inbox" && kept[2] == "Tab 0" && kept[CAP - 1] == "Tab 9"
+}
+
+test "an empty or unreadable answer is none" {
+    assert OpenTitles.landed(.None) == .None
+    assert OpenTitles.landed(.Some([])) == .None
+    assert OpenTitles.landed(.Some(["Inbox"])) == .Titles(["Inbox"])
+}
+
+test "landed titles reach only the open sheet" {
+    let draft: Option<FilterDraft> = .None
+    assert !land_titles(mut draft, .Some(["Inbox"]))
+    draft = .Some(FilterDraft { bundle_id: SAFARI, place: .Float, titles: .Loading })
+    assert land_titles(mut draft, .Some(["Inbox"]))
+    assert draft is .Some(open) && open.titles == .Titles(["Inbox"])
+    // Titles that land late change nothing.
+    assert !land_titles(mut draft, .Some(["Other"]))
+}
