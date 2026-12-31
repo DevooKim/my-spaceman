@@ -1,5 +1,11 @@
 # My Spaceman changelog
 
+## 0.15.2 (upstream 0.3.11)
+
+- Fixed: reading the keyboard layout let macOS write 4 bytes past a variable (MY-154).
+  `UCKeyTranslate` takes 8-byte lengths and was declared with 4-byte ones, so whatever lay behind was
+  zeroed, and a dead key or a key's name could have been read wrong. No symptom was seen.
+
 ## 0.15.1 (upstream 0.3.11)
 
 - Fixed: `column center` did nothing on the first and the last Scroll column, or while the whole

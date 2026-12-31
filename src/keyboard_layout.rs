@@ -400,8 +400,9 @@ mod macos {
             keyboard_type: u32,
             options: u32,
             dead_key_state: *mut u32,
-            max_string_length: u32,
-            actual_string_length: *mut u32,
+            // My Spaceman (MY-154): `UniCharCount` is 8 bytes, and macOS writes all of them.
+            max_string_length: usize,
+            actual_string_length: *mut usize,
             unicode_string: *mut u16,
         ) -> i32;
         fn LMGetKbdType() -> u8;
@@ -603,7 +604,7 @@ mod macos {
         options: u32,
     ) -> Result<Translation, ResolveError> {
         let mut dead_key_state = 0;
-        let mut actual_length = 0;
+        let mut actual_length = 0_usize;
         let mut utf16 = [0_u16; 16];
         // SAFETY: `layout` points to retained `UCKeyboardLayout` bytes and all out-pointers
         // reference stack storage valid for the call.
@@ -616,7 +617,7 @@ mod macos {
                 u32::from(LMGetKbdType()),
                 options,
                 &raw mut dead_key_state,
-                utf16.len() as u32,
+                utf16.len(),
                 &raw mut actual_length,
                 utf16.as_mut_ptr(),
             )
@@ -626,17 +627,16 @@ mod macos {
                 "UCKeyTranslate failed for virtual key {key_code:#04x} ({status})"
             )));
         }
-        let length = usize::try_from(actual_length)
-            .ok()
-            .filter(|length| *length <= utf16.len())
+        let units = utf16
+            .get(..actual_length)
             .ok_or_else(|| ResolveError::System("UCKeyTranslate returned invalid length".into()))?;
-        if length == 0 {
+        if units.is_empty() {
             return Ok(Translation {
                 text: None,
                 dead_key_state,
             });
         }
-        let text = String::from_utf16(&utf16[..length]).map_err(|_| {
+        let text = String::from_utf16(units).map_err(|_| {
             ResolveError::System(format!(
                 "UCKeyTranslate returned invalid UTF-16 for virtual key {key_code:#04x}"
             ))
