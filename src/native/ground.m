@@ -2,6 +2,7 @@
 // ownership rules: src/macos/sys/*.blood.
 #include <ApplicationServices/ApplicationServices.h>
 #include <libproc.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <sys/proc_info.h>
 #include <sys/wait.h>
@@ -29,6 +30,19 @@ extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *window)
 bool sp_has_window_id(void) { return _AXUIElementGetWindow != NULL; }
 
 int32_t sp_window_id(AXUIElementRef element, uint32_t *window) { return _AXUIElementGetWindow(element, window); }
+
+static _Atomic(CFArrayRef) g_attribute_names;
+
+// The attribute names of a batch read, one array for every thread; NULL until it is made.
+CFArrayRef sp_attribute_names(void) { return atomic_load(&g_attribute_names); }
+
+// Takes `names` for good, or gives them up when another thread was first. Answers the array kept.
+CFArrayRef sp_keep_attribute_names(CFArrayRef names) {
+    CFArrayRef kept = NULL;
+    if (atomic_compare_exchange_strong(&g_attribute_names, &kept, names)) return names;
+    CFRelease(names);
+    return kept;
+}
 
 uint64_t sp_process_start_ms(int32_t pid) {
     struct proc_bsdinfo info;
