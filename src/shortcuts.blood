@@ -19,21 +19,52 @@ pub struct Shortcuts {
     pub scratchpad: bool
 }
 
-pub fn Shortcuts.initial() -> Shortcuts { spaceman.shortcuts.Shortcuts.initial() }
+pub fn Shortcuts.initial() -> Shortcuts {
+    Shortcuts {
+        defaults: true,
+        modifier: Modifiers.OPTION,
+        option_click_keep_visible: true,
+        bindings: [],
+        scratchpad: false
+    }
+}
 
 impl Default for Shortcuts { fn default() -> Shortcuts { Shortcuts.initial() } }
 
 /// How many `[shortcuts]` bindings stop working while Secure Event Input is held.
-pub fn Shortcuts.bindings_paused_by_secure_input(me: Shortcuts) -> u64 { me.bindings_paused_by_secure_input() }
+pub fn Shortcuts.bindings_paused_by_secure_input(me: Shortcuts) -> u64 {
+    me.bindings.count { binding =>
+        binding.command.is_some() && !binding.chord.modifiers.works_during_secure_input()
+    }
+}
 
 /// Whether `other` registers different hotkeys: the same chords and commands spelled
 /// another way (`alt+h` or `option+H`), in another order, or changing
 /// `option_click_keep_visible` (which applies live without re-registering Carbon
 /// hotkeys) are no change.
-pub fn Shortcuts.differs_from(me: Shortcuts, other: Shortcuts) -> bool { me.differs_from(other) }
+pub fn Shortcuts.differs_from(me: Shortcuts, other: Shortcuts) -> bool {
+    me.defaults != other.defaults
+        || me.modifier != other.modifier
+        || me.scratchpad != other.scratchpad
+        || meaning(me) != meaning(other)
+}
+
+priv fn meaning(shortcuts: Shortcuts) -> Vec<(Chord, Option<str>)> {
+    let bindings = [(binding.chord, described(binding)) for binding in shortcuts.bindings]
+    bindings.sort()
+    bindings
+}
+
+priv fn described(binding: Binding) -> Option<str> {
+    if binding.command is .Some(command) { .Some(command.description()) } else { .None }
+}
 
 /// The command a binding gives `chord`: `Some(None)` when it is unbound with `none`.
-pub fn Shortcuts.binding(me: Shortcuts, chord: Chord) -> Option<Option<view Command>> { me.binding(chord) }
+pub fn Shortcuts.binding(me: Shortcuts, chord: Chord) -> Option<Option<view Command>> {
+    if spaceman.find_view(me.bindings, { binding => binding.chord == chord }) is .Some(binding) {
+        .Some(spaceman.borrowed(binding.command))
+    } else { .None }
+}
 
 @derive(Eq, Show)
 pub struct Binding {
@@ -61,35 +92,103 @@ pub struct Modifiers {
 pub const Modifiers.OPTION: Modifiers = Modifiers { command: false, control: false, option: true, shift: false }
 
 /// These modifiers with Shift held too.
-pub fn Modifiers.with_shift(me: Modifiers) -> Modifiers { me.with_shift() }
+pub fn Modifiers.with_shift(me: Modifiers) -> Modifiers { Modifiers { shift: true, ..me } }
 
 /// Whether a shortcut holding these keeps working while Secure Event Input is held (a
 /// password field has focus): macOS skips every chord without ⌘ or ⌃ then.
-pub fn Modifiers.works_during_secure_input(me: Modifiers) -> bool { me.works_during_secure_input() }
+pub fn Modifiers.works_during_secure_input(me: Modifiers) -> bool { me.command || me.control }
 
 /// Whether a chord holding these can be a global shortcut: one of ⌥, ⌘ or ⌃.
-pub fn Modifiers.can_bind(me: Modifiers) -> bool { me.can_bind() }
+pub fn Modifiers.can_bind(me: Modifiers) -> bool { me.option || me.command || me.control }
 
 /// In `config.toml` spelling, `ctrl+alt+shift+cmd`, without a trailing `+`.
-pub fn Modifiers.source(me: Modifiers) -> str { me.source() }
+pub fn Modifiers.source(me: Modifiers) -> str {
+    let names: Vec<str> = []
+    if me.control { names.push("ctrl") }
+    if me.option { names.push("alt") }
+    if me.shift { names.push("shift") }
+    if me.command { names.push("cmd") }
+    std.text.join(names, "+")
+}
 
 /// The keycaps macOS prints for them, in its order: ⌃ ⌥ ⇧ ⌘.
-pub fn Modifiers.keycaps(me: Modifiers) -> Vec<str> { me.keycaps() }
+pub fn Modifiers.keycaps(me: Modifiers) -> Vec<str> {
+    let caps: Vec<str> = []
+    if me.control { caps.push("⌃") }
+    if me.option { caps.push("⌥") }
+    if me.shift { caps.push("⇧") }
+    if me.command { caps.push("⌘") }
+    caps
+}
 
 /// The chord in `config.toml` spelling, which [`parse_chord`] reads back as the same chord.
-pub fn Chord.source(me: Chord) -> str { me.source() }
+pub fn Chord.source(me: Chord) -> str {
+    let key = match me.key {
+        .Character(character) => std.text.from_scalar(character)
+        .Number(10) => "0"
+        .Number(number) => "$number"
+        .Code(code) => code_name(code) ?? "$code"
+    }
+    "${me.modifiers.source()}+$key"
+}
 
 /// The chord's keycaps, modifiers first: `⌃ ⌥ H`, `⌥ ⇧ Space`, `⌘ ←`.
-pub fn Chord.keycaps(me: Chord) -> Vec<str> { me.keycaps() }
+pub fn Chord.keycaps(me: Chord) -> Vec<str> {
+    let caps = me.modifiers.keycaps()
+    caps.push(match me.key {
+        .Character(character) => uppercase(character)
+        .Number(10) => "0"
+        .Number(number) => "$number"
+        .Code(code) => code_keycap(code)
+    })
+    caps
+}
+
+/// The capital a keycap shows for `character`: `ß` has no single one, so it is `SS`.
+pub fn uppercase(character: u32) -> str {
+    if character == 'ß' { "SS" } else { std.text.upper(std.text.from_scalar(character)) }
+}
 
 /// The name `config.toml` uses for a key that types no character.
-pub fn code_name(code: u16) -> Option<str> { spaceman.shortcuts.code_name(code) }
+pub fn code_name(code: u16) -> Option<str> {
+    if FUNCTION_KEY_CODES.find_index({ known => known == code }) is .Some(index) { return .Some("f${index + 1}") }
+    for (name, known) in NAMED_KEY_CODES { if known == code { return .Some(name.clone()) } }
+    .None
+}
 
-pub fn code_keycap(code: u16) -> str { spaceman.shortcuts.code_keycap(code) }
+pub fn code_keycap(code: u16) -> str {
+    let .Some(name) = code_name(code) else { return "#$code" }
+    match name {
+        "left" => "←"
+        "right" => "→"
+        "down" => "↓"
+        "up" => "↑"
+        "return" => "↩"
+        "tab" => "Tab"
+        "space" => "Space"
+        "backspace" => "⌫"
+        "escape" => "esc"
+        "forwarddelete" => "⌦"
+        "home" => "↖"
+        "end" => "↘"
+        "pageup" => "⇞"
+        "pagedown" => "⇟"
+        function => std.text.ascii_upper_str(function)
+    }
+}
 
 /// Parses `[shortcuts] modifier`: `alt`, `ctrl+alt` or `ctrl+alt+cmd`. Shift is left for the
 /// built-in Move shortcuts, which add it.
-pub fn parse_modifier(source: str) -> Result<Modifiers, str> { spaceman.shortcuts.parse_modifier(source) }
+pub fn parse_modifier(source: str) -> Result<Modifiers, str> {
+    let chord = match parse_chord("$source+a") {
+        .Ok(chord) => chord
+        .Err(error) => return .Err("modifier ${spaceman.quoted(source)} $error")
+    }
+    if chord.modifiers.shift {
+        return .Err("modifier ${spaceman.quoted(source)} can't include shift; the built-in Move shortcuts add it")
+    }
+    .Ok(chord.modifiers)
+}
 
 /// Single source of truth for non-workspace built-in default shortcuts: `(command, shift, key)`.
 ///
@@ -112,12 +211,12 @@ pub const BUILT_IN_ACTION_DEFAULTS: [(str, bool, Key); 19] = [
     ("resize shrink", false, .Character('-')),
     ("resize grow", false, .Character('=')),
     ("float", true, .Code(0x31)),
+    // My Spaceman: `⌥⇧F` went from `fullscreen` to `column-width full` (MY-136).
     ("column-width full", true, .Character('f')),
     ("column-width next", false, .Character('.')),
     ("column-width prev", false, .Character(','))
 ]
 
-// My Spaceman: `⌥⇧F` went from `fullscreen` to `column-width full` (MY-136).
 /// My Spaceman: the `column` commands' built-in chords (MY-137), `(command, shift, control, key)`:
 /// the base modifier, plus Shift and Control where set. Home, End and the arrows are free in
 /// [`BUILT_IN_ACTION_DEFAULTS`], and so is `>` (Shift with `.`).
@@ -134,41 +233,74 @@ pub const BUILT_IN_COLUMN_DEFAULTS: [(str, bool, bool, Key); 7] = [
 /// The modifiers of a [`BUILT_IN_COLUMN_DEFAULTS`] chord under `base`. None when `base` holds
 /// Control already and the chord adds only that: it would be the same chord as the command
 /// without Control, which keeps it.
-pub fn column_default_modifiers(
-    base: Modifiers,
-    shift: bool,
-    control: bool
-) -> Option<Modifiers> { spaceman.shortcuts.column_default_modifiers(base, shift, control) }
+pub fn column_default_modifiers(base: Modifiers, shift: bool, control: bool) -> Option<Modifiers> {
+    if control && base.control && !shift { return .None }
+    .Some(Modifiers { shift: base.shift || shift, control: base.control || control, ..base })
+}
 
 /// The built-in `(shift, control, key)` default of `command`: [`built_in_action_default`]'s, or
-/// [`BUILT_IN_COLUMN_DEFAULTS`]'. Const, so the Settings catalog is.
-pub fn built_in_default(command: str) -> Option<(bool, bool, Key)> { spaceman.shortcuts.built_in_default(command) }
+/// [`BUILT_IN_COLUMN_DEFAULTS`]'.
+pub fn built_in_default(command: str) -> Option<(bool, bool, Key)> {
+    if built_in_action_default(command) is .Some((shift, key)) { return .Some((shift, false, key)) }
+    for (candidate, shift, control, key) in BUILT_IN_COLUMN_DEFAULTS {
+        if candidate == command { return .Some((shift, control, key)) }
+    }
+    .None
+}
 
 /// The built-in shortcut `chord` is under `old`, as the chord it becomes under `new`; None
 /// when it has none there.
-pub fn rebased_built_in(
-    chord: Chord,
-    old: Modifiers,
-    new: Modifiers
-) -> Option<Chord> { spaceman.shortcuts.rebased_built_in(chord, old, new) }
+pub fn rebased_built_in(chord: Chord, old: Modifiers, new: Modifiers) -> Option<Chord> {
+    if column_default(chord, old) is .Some((shift, control)) {
+        let modifiers = column_default_modifiers(new, shift, control)?
+        return .Some(Chord { modifiers, key: chord.key })
+    }
+    let modifiers = if chord.modifiers.shift { new.with_shift() } else { new }
+    .Some(Chord { modifiers, key: chord.key })
+}
+
+/// The `(shift, control)` of the [`BUILT_IN_COLUMN_DEFAULTS`] entry `chord` is under `base`.
+priv fn column_default(chord: Chord, base: Modifiers) -> Option<(bool, bool)> {
+    for (_, shift, control, key) in BUILT_IN_COLUMN_DEFAULTS {
+        if key == chord.key && column_default_modifiers(base, shift, control) == .Some(chord.modifiers) {
+            return .Some((shift, control))
+        }
+    }
+    .None
+}
 
 /// Returns the built-in `(shift, Key)` default for `command`, if any.
-pub fn built_in_action_default(
-    command: str
-) -> Option<(bool, Key)> { spaceman.shortcuts.built_in_action_default(command) }
-
-pub fn str_eq(left: str, right: str) -> bool { spaceman.shortcuts.str_eq(left, right) }
+pub fn built_in_action_default(command: str) -> Option<(bool, Key)> {
+    for (candidate, shift, key) in BUILT_IN_ACTION_DEFAULTS {
+        if candidate == command { return .Some((shift, key)) }
+    }
+    .None
+}
 
 /// Whether `chord` is a built-in default shortcut under `base` (with `named_workspaces`
 /// enabled) — i.e. a shortcut that moves when `[shortcuts] modifier` changes.
 ///
 /// Fixed Lab chords such as Scratchpad's `alt+\` and `alt+shift+\` do not follow
 /// `[shortcuts] modifier` and return `false`.
-pub fn is_built_in_chord(
-    chord: Chord,
-    base: Modifiers,
-    named_workspaces: [spaceman.WorkspaceId]
-) -> bool { spaceman.shortcuts.is_built_in_chord(chord, base, named_workspaces) }
+pub fn is_built_in_chord(chord: Chord, base: Modifiers, named_workspaces: [spaceman.WorkspaceId]) -> bool {
+    if column_default(chord, base).is_some() { return true }
+    let shift = chord.modifiers != base
+    if shift && chord.modifiers != base.with_shift() { return false }
+    if chord.key is .Number(number) && number >= 1 && number <= 10 { return true }
+    if chord.key is .Character(character) && names_workspace(character, named_workspaces) { return true }
+    for (_, default_shift, default_key) in BUILT_IN_ACTION_DEFAULTS {
+        if default_shift == shift && default_key == chord.key { return true }
+    }
+    false
+}
+
+priv fn names_workspace(character: u32, workspaces: [spaceman.WorkspaceId]) -> bool {
+    let wanted = spaceman.to_ascii_lowercase(character)
+    for workspace in workspaces {
+        if workspace.letter() is .Some(letter) && spaceman.to_ascii_lowercase(letter) == wanted { return true }
+    }
+    false
+}
 
 @derive(Copy, Eq, Ord, Show)
 pub enum Key {
@@ -221,38 +353,251 @@ pub enum Command {
 pub const COMMAND_USAGE: str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|column center|focus first|last|move left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|pin|retile|none"
 
 /// `[shortcuts]` as written.
+@derive(Default, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct RawShortcuts {
-    pub defaults: bool
-    pub modifier: Option<str>
-    pub option_click_keep_visible: bool
-    pub bindings: std.BTreeMap<str, str>
+    pub defaults: bool = true
+    pub modifier: Option<str> = .None
+    pub option_click_keep_visible: bool = true
+    pub bindings: Map<str, str> = Map.new()
 }
 
-pub fn default_true() -> bool { spaceman.shortcuts.default_true() }
-
-pub fn RawShortcuts.initial() -> RawShortcuts { spaceman.shortcuts.RawShortcuts.initial() }
-
-impl Default for RawShortcuts { fn default() -> RawShortcuts { RawShortcuts.initial() } }
-
-pub fn RawShortcuts.parse(move me: RawShortcuts) -> Result<Shortcuts, str> { me.parse() }
+pub fn RawShortcuts.parse(move me: RawShortcuts) -> Result<Shortcuts, str> {
+    let modifier = if me.modifier is .Some(source) {
+        match parse_modifier(source) {
+            .Ok(modifiers) => modifiers
+            .Err(error) => return .Err("shortcuts.$error")
+        }
+    } else { Modifiers.OPTION }
+    let sources = me.bindings.keys()
+    sources.sort()
+    let bindings: Vec<Binding> = Vec.with_capacity(sources.len())
+    for source in move sources {
+        let chord = match parse_chord(source) {
+            .Ok(chord) => chord
+            .Err(error) => return .Err("shortcut ${spaceman.quoted(source)}: $error")
+        }
+        if spaceman.find_view(bindings, { binding => binding.chord == chord }) is .Some(existing) {
+            return .Err("shortcuts ${spaceman.quoted(existing.source)} and ${spaceman.quoted(source)} are the same chord")
+        }
+        let command = match parse_command(spaceman.at_view(me.bindings, source)) {
+            .Ok(command) => command
+            .Err(error) => return .Err("shortcut ${spaceman.quoted(source)}: $error")
+        }
+        bindings.push(Binding { chord, command, source })
+    }
+    // Automatic tiling needs at least one shortcut, so an empty keymap is a config error
+    // rather than a silently paused agent.
+    if !me.defaults && bindings.all({ binding => binding.command.is_none() }) {
+        return .Err("shortcuts.defaults = false needs at least one binding with a command")
+    }
+    .Ok(Shortcuts {
+        defaults: me.defaults,
+        modifier,
+        option_click_keep_visible: me.option_click_keep_visible,
+        bindings,
+        scratchpad: false
+    })
+}
 
 /// What the key `key` names types with Shift held on the active keyboard layout: `+` for `=`
-/// on a US layout. `None` when it types nothing else, the layout can't say, or off macOS.
-pub fn shifted_character(key: Key) -> Option<u32> { spaceman.shortcuts.shifted_character(key) }
+/// on a US layout. `None` when it types nothing else or the layout can't say.
+pub fn shifted_character(key: Key) -> Option<u32> {
+    let logical = match key {
+        .Character(character) => spaceman.keyboard_layout.LogicalKey.Character(character)
+        .Number(number) => spaceman.keyboard_layout.LogicalKey.Semantic(.Workspace(number))
+        .Code(_) => return .None
+    }
+    let .Ok(layout) = spaceman.keyboard_layout.LayoutSnapshot.current() else { return .None }
+    layout.shifted(logical)
+}
 
 /// Parses `alt+shift+left`, `cmd+ctrl+1`, `alt+-`, or `option+=`: modifiers and one key,
 /// joined by `+`. A trailing `++` is the `+` key.
-pub fn parse_chord(source: str) -> Result<Chord, str> { spaceman.shortcuts.parse_chord(source) }
+pub fn parse_chord(source: str) -> Result<Chord, str> {
+    let compact = ""
+    for character in source.chars() {
+        if !std.text.is_whitespace(character) { compact.push_char(std.text.lower_char(character)) }
+    }
+    // The key starts after the last `+` that joins it, so `alt++` holds the `+` key.
+    let key_at = if compact.ends_with("++") { compact.len() - 1 } else if (try compact.rfind("+")) is .Ok(plus) { plus + 1 } else { 0 }
+    let modifiers = Modifiers {}
+    let held = compact[..key_at].clone()
+    for name in std.text.split_views(held, "+") {
+        if name.is_empty() { continue }
+        let repeated = match name {
+            "alt" | "opt" | "option" => std.mem.replace(mut modifiers.option, true)
+            "cmd" | "command" => std.mem.replace(mut modifiers.command, true)
+            "ctrl" | "control" => std.mem.replace(mut modifiers.control, true)
+            "shift" => std.mem.replace(mut modifiers.shift, true)
+            other => return .Err("unknown modifier ${spaceman.quoted(other)}; expected alt, cmd, ctrl, or shift")
+        }
+        if repeated { return .Err("modifier ${spaceman.quoted(name)} appears twice") }
+    }
+    if !modifiers.can_bind() { return .Err("needs at least one of alt, cmd, or ctrl") }
+    let key = parse_key(compact[key_at..])?
+    .Ok(Chord { modifiers, key })
+}
 
-pub fn parse_key(name: str) -> Result<Key, str> { spaceman.shortcuts.parse_key(name) }
+pub fn parse_key(name: str) -> Result<Key, str> {
+    if name.is_empty() { return .Err("is missing a key") }
+    let first = std.text.decode_char(name, 0)
+    if first.len == name.len() {
+        let character: u32 = first.c
+        return .Ok(if character == '0' { .Number(10) }
+            else if spaceman.is_ascii_digit(character) { .Number((character - '0').to_u8()) }
+            else { .Character(character) })
+    }
+    if name.starts_with("f")
+        && spaceman.parse_u64(name[1..]) is .Ok(number)
+        && number >= 1
+        && number <= FUNCTION_KEY_CODES.len() { return .Ok(.Code(FUNCTION_KEY_CODES[number - 1])) }
+    for (known, code) in NAMED_KEY_CODES { if known == name { return .Ok(.Code(code)) } }
+    .Err("unknown key ${spaceman.quoted(name)}")
+}
+
+/// macOS virtual key codes (`kVK_*`) of the keys that type no character. Of a key's names, the
+/// first is the one [`Chord.source`] writes.
+pub const NAMED_KEY_CODES: [(str, u16); 17] = [
+    ("left", 0x7b),
+    ("right", 0x7c),
+    ("down", 0x7d),
+    ("up", 0x7e),
+    ("return", 0x24),
+    ("enter", 0x24),
+    ("tab", 0x30),
+    ("space", 0x31),
+    ("backspace", 0x33),
+    ("delete", 0x33),
+    ("escape", 0x35),
+    ("esc", 0x35),
+    ("forwarddelete", 0x75),
+    ("home", 0x73),
+    ("end", 0x77),
+    ("pageup", 0x74),
+    ("pagedown", 0x79)
+]
 
 pub const FUNCTION_KEY_CODES: [u16; 12] = [0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f]
 
 /// Parses a command in `spaceman ctl` syntax, or `none` to unbind.
-pub fn parse_command(source: str) -> Result<Option<Command>, str> { spaceman.shortcuts.parse_command(source) }
+pub fn parse_command(source: str) -> Result<Option<Command>, str> {
+    let trimmed = source.trim()
+    if trimmed.starts_with("move-workspace") {
+        let rest = trimmed["move-workspace".len()..]
+        if rest.is_empty() || std.text.is_ascii_space(rest.byte(0)) {
+            return .Ok(.Some(.MoveWorkspace(match rest.trim() {
+                "" | "next" => .Next
+                "prev" => .Prev
+                display => .Selector(spaceman.DisplaySelector.parse(display))
+            })))
+        }
+    }
+    let words = std.text.words_views(trimmed)
+    if words.is_empty() { return .Err(unknown_command(trimmed)) }
+    let arguments = words[1..]
+    .Ok(.Some(match (words[0], arguments.len()) {
+        ("none", 0) => return .Ok(.None)
+        ("switch", 1) => match spaceman.WorkspaceStep.parse(arguments[0]) {
+            .Some(step) => .SwitchStep(step)
+            .None => .Switch(spaceman.WorkspaceId.parse(arguments[0])?)
+        }
+        ("move", 1) => match spaceman.WorkspaceStep.parse(arguments[0]) {
+            .Some(step) => .MoveStep(step)
+            .None => .Move(spaceman.WorkspaceId.parse(arguments[0])?)
+        }
+        ("move", 2) if follows(arguments) => match spaceman.WorkspaceStep.parse(followed(arguments)) {
+            .Some(step) => .MoveStepFollow(step)
+            .None => .MoveFollow(spaceman.WorkspaceId.parse(followed(arguments))?)
+        }
+        ("move-tab", 1) => .MoveTab(spaceman.WorkspaceId.parse(arguments[0])?)
+        ("move-tab", 2) if follows(arguments) => .MoveTabFollow(spaceman.WorkspaceId.parse(followed(arguments))?)
+        ("back-and-forth", 0) => .BackAndForth
+        ("focus", 1) => match arguments[0] {
+            "next" => .FocusNext
+            "prev" => .FocusPrev
+            "recent" => .FocusRecent
+            direction => .Focus(spaceman.Direction.from_str(direction)?)
+        }
+        ("move-direction", 1) => .MoveDirection(spaceman.Direction.from_str(arguments[0])?)
+        ("layout", 0) => .Layout
+        ("fullscreen", 0) => .Fullscreen
+        ("float", 0) => .Float
+        ("pin", 0) => .Pin
+        ("resize", 1) if arguments[0] == "shrink" => .Resize(.Shrink)
+        ("resize", 1) if arguments[0] == "grow" => .Resize(.Grow)
+        ("resize", 2) => {
+            let (axis, points) = spaceman.parse_resize_to(arguments[0], arguments[1])?
+            .ResizeTo(axis, points)
+        }
+        ("balance", 0) => .Balance
+        ("retile", 0) => .Retile
+        ("column-width", 1) => .ColumnWidth(spaceman.column_width.ColumnWidthChange.parse(arguments[0])?)
+        ("column", _) => .Column(spaceman.column_command.ColumnCommand.parse(arguments)?)
+        _ => return .Err(unknown_command(trimmed))
+    }))
+}
+
+priv fn unknown_command(source: str) -> str {
+    "unknown command ${spaceman.quoted(source)}; expected $COMMAND_USAGE"
+}
+
+/// Whether one of a move's two arguments is `--follow`.
+priv fn follows(arguments: [view str]) -> bool { arguments[0] == "--follow" || arguments[1] == "--follow" }
+
+/// The argument beside `--follow`.
+priv fn followed(arguments: [view str]) -> view str { if arguments[1] == "--follow" { arguments[0] } else { arguments[1] } }
 
 /// The workspace this command needs enabled, if any.
-pub fn Command.workspace(me: Command) -> Option<spaceman.WorkspaceId> { me.workspace() }
+pub fn Command.workspace(me: Command) -> Option<spaceman.WorkspaceId> {
+    match me {
+        .Switch(workspace)
+        | .Move(workspace)
+        | .MoveFollow(workspace)
+        | .MoveTab(workspace)
+        | .MoveTabFollow(workspace) => .Some(workspace)
+        .Column(command) => command.workspace()
+        _ => .None
+    }
+}
 
 /// A short description for logs, matching the built-in shortcuts' wording.
-pub fn Command.description(me: Command) -> str { me.description() }
+pub fn Command.description(me: Command) -> str {
+    match me {
+        .Switch(workspace) => "switch workspace $workspace"
+        .Move(workspace) => "move window to workspace $workspace"
+        .MoveFollow(workspace) => "move window to workspace $workspace and follow"
+        .SwitchStep(.Next) => "switch to next workspace on display"
+        .SwitchStep(.Prev) => "switch to previous workspace on display"
+        .MoveStep(.Next) => "move window to next workspace on display"
+        .MoveStep(.Prev) => "move window to previous workspace on display"
+        .MoveStepFollow(.Next) => "move window to next workspace on display and follow"
+        .MoveStepFollow(.Prev) => "move window to previous workspace on display and follow"
+        .MoveTab(workspace) => "move tab to workspace $workspace"
+        .MoveTabFollow(workspace) => "move tab to workspace $workspace and follow"
+        .BackAndForth => "workspace back-and-forth"
+        .MoveWorkspace(.Next) => "move workspace to next display"
+        .MoveWorkspace(.Prev) => "move workspace to previous display"
+        .MoveWorkspace(.Selector(selector)) => "move workspace to display ${selector.as_str()}"
+        .Focus(direction) => "focus $direction"
+        .FocusNext => "cycle workspace windows"
+        .FocusPrev => "cycle workspace windows backward"
+        .FocusRecent => "focus the last used window"
+        .MoveDirection(direction) => "move window $direction"
+        .Layout => "toggle layout"
+        .Fullscreen => "toggle fullscreen layout"
+        .Float => "toggle floating window"
+        .Pin => "toggle pinned window"
+        .Resize(.Shrink) => "shrink layout"
+        .Resize(.Grow) => "grow layout"
+        .ResizeTo(.Horizontal, points) => "resize focused window to $points wide"
+        .ResizeTo(.Vertical, points) => "resize focused window to $points tall"
+        .Balance => "balance layout"
+        .Retile => "retile"
+        .Column(command) => command.description()
+        .ColumnWidth(change) => match change.as_str() {
+            .Some(change) => "column width $change"
+            .None => "column width"
+        }
+    }
+}

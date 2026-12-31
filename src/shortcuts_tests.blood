@@ -1,0 +1,213 @@
+namespace spaceman.shortcuts
+
+/// `[shortcuts]` holding the TOML `source`.
+fn table(source: str) -> Result<Shortcuts, str> {
+    let value = toml.parse(source) catch { error => return .Err("$error") }
+    let raw: RawShortcuts = spaceman.decode<RawShortcuts>(toml.encode_json(value, false))?
+    raw.parse()
+}
+
+fn chord(option: bool, shift: bool, control: bool, command: bool, key: Key) -> Chord {
+    Chord { modifiers: Modifiers { command, control, option, shift }, key }
+}
+
+test "chords parse modifiers in any order and spelling" {
+    assert spaceman.unwrap_ok(parse_chord("alt+left")) == chord(true, false, false, false, .Code(0x7b))
+    assert spaceman.unwrap_ok(parse_chord("Shift + Option + Ctrl + Down")) == chord(
+        true,
+        true,
+        true,
+        false,
+        .Code(0x7d)
+    )
+    assert spaceman.unwrap_ok(parse_chord("cmd+ctrl+J")) == chord(false, false, true, true, .Character('j'))
+    assert spaceman.unwrap_ok(parse_chord("alt+shift+0")) == chord(true, true, false, false, .Number(10))
+    assert spaceman.unwrap_ok(parse_chord("alt+-")) == chord(true, false, false, false, .Character('-'))
+    assert spaceman.unwrap_ok(parse_chord("alt++")) == chord(true, false, false, false, .Character('+'))
+    assert spaceman.unwrap_ok(parse_chord("ctrl+f12")) == chord(false, false, true, false, .Code(0x6f))
+    assert spaceman.unwrap_ok(parse_chord("alt+return")) == spaceman.unwrap_ok(parse_chord("alt+enter"))
+}
+
+test "chords reject unknown names and shift only chords" {
+    let items: Vec<(str, str)> = [
+        ("super+q", "unknown modifier"),
+        ("alt+banana", "unknown key"),
+        ("shift+left", "needs at least one"),
+        ("left", "needs at least one"),
+        ("alt+alt+left", "appears twice"),
+        ("alt+", "missing a key"),
+        ("alt+f13", "unknown key")
+    ]
+    for item in items {
+        let error = spaceman.unwrap_err(parse_chord(item.0))
+        assert error.contains(item.1)
+    }
+}
+
+test "commands use the ctl vocabulary" {
+    let three = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    let s = spaceman.unwrap_ok(spaceman.WorkspaceId.named('S'))
+    let items: Vec<(str, Option<Command>)> = [
+        ("switch 3", .Some(.Switch(three))),
+        ("move S", .Some(.Move(s))),
+        ("move S --follow", .Some(.MoveFollow(s))),
+        ("move --follow 3", .Some(.MoveFollow(three))),
+        ("move-tab 3", .Some(.MoveTab(three))),
+        ("move-tab S --follow", .Some(.MoveTabFollow(s))),
+        ("move-tab --follow 3", .Some(.MoveTabFollow(three))),
+        ("focus left", .Some(.Focus(.Left))),
+        ("focus next", .Some(.FocusNext)),
+        ("focus prev", .Some(.FocusPrev)),
+        ("focus recent", .Some(.FocusRecent)),
+        ("switch next", .Some(.SwitchStep(.Next))),
+        ("switch prev", .Some(.SwitchStep(.Prev))),
+        ("move next", .Some(.MoveStep(.Next))),
+        ("move prev --follow", .Some(.MoveStepFollow(.Prev))),
+        ("move --follow next", .Some(.MoveStepFollow(.Next))),
+        ("move-direction up", .Some(.MoveDirection(.Up))),
+        ("layout", .Some(.Layout)),
+        ("float", .Some(.Float)),
+        ("pin", .Some(.Pin)),
+        ("balance", .Some(.Balance)),
+        ("resize width 1200", .Some(.ResizeTo(.Horizontal, 1200))),
+        ("resize  height   480", .Some(.ResizeTo(.Vertical, 480))),
+        ("move-workspace", .Some(.MoveWorkspace(.Next))),
+        ("move-workspace prev", .Some(.MoveWorkspace(.Prev))),
+        ("resize grow", .Some(.Resize(.Grow))),
+        ("none", .None)
+    ]
+    for item in items {
+        assert spaceman.unwrap_ok(parse_command(item.0)) == item.1
+    }
+    assert parse_command("explode").is_err()
+    assert parse_command("switch 11").is_err()
+    assert parse_command("switch previous").is_err()
+    assert parse_command("move-tab next").is_err()
+    assert parse_command("focus sideways").is_err()
+    let items: Vec<str> = ["resize width", "resize width -5", "resize width 99999", "balance now"]
+    for invalid in items {
+        assert parse_command(invalid).is_err()
+    }
+}
+
+test "table rejects two spellings of one chord" {
+    let error = spaceman.unwrap_err(table("[bindings]\n\"alt+v\" = \"float\"\n\"option+V\" = \"layout\""))
+    assert error.contains("same chord")
+}
+
+test "table defaults to keeping built in shortcuts" {
+    let shortcuts = spaceman.unwrap_ok(table("[bindings]\n\"alt+j\" = \"layout\"\n\"alt+h\" = \"none\""))
+    assert shortcuts.defaults && shortcuts.bindings.len() == 2
+    assert shortcuts.bindings.any({ binding => binding.source == "alt+h" && binding.command.is_none() })
+}
+
+test "chord source reads back as the same chord" {
+    let items: Vec<str> = [
+        "alt+h",
+        "ctrl+alt+shift+cmd+left",
+        "alt+0",
+        "alt+7",
+        "ctrl+f12",
+        "alt+shift+space",
+        "alt+-",
+        "alt++",
+        "cmd+alt+return",
+        "alt+`"
+    ]
+    for source in items {
+        let chord = spaceman.unwrap_ok(parse_chord(source))
+        assert spaceman.unwrap_ok(parse_chord(chord.source())) == chord
+    }
+    assert spaceman.unwrap_ok(parse_chord("Shift+Option+H")).source() == "alt+shift+h"
+    assert spaceman.unwrap_ok(parse_chord("option+enter")).source() == "alt+return"
+}
+
+fn keycaps(source: str) -> Vec<str> { spaceman.unwrap_ok(parse_chord(source)).keycaps() }
+
+test "chord keycaps follow macos order and glyphs" {
+    assert keycaps("cmd+shift+alt+ctrl+h") == ["⌃", "⌥", "⇧", "⌘", "H"]
+    assert keycaps("alt+shift+space") == ["⌥", "⇧", "Space"]
+    assert keycaps("alt+left") == ["⌥", "←"]
+    assert keycaps("alt+0") == ["⌥", "0"]
+    assert keycaps("ctrl+f5") == ["⌃", "F5"]
+    assert keycaps("alt+/") == ["⌥", "/"]
+}
+
+test "modifier names the built in shortcuts base and refuses shift" {
+    assert spaceman.unwrap_ok(table("")).modifier == Modifiers.OPTION
+    let hyper = spaceman.unwrap_ok(table("modifier = \"ctrl+alt+cmd\"")).modifier
+    assert hyper.control && hyper.option && hyper.command && !hyper.shift
+    let items: Vec<(str, str)> = [
+        ("modifier = \"ctrl+shift\"", "can't include shift"),
+        ("modifier = \"shift\"", "needs at least one"),
+        ("modifier = \"hyper\"", "unknown modifier")
+    ]
+    for item in items {
+        let error = spaceman.unwrap_err(table(item.0))
+        assert error.contains(item.1)
+    }
+}
+
+fn parsed(source: str) -> Shortcuts { spaceman.unwrap_ok(table(source)) }
+
+test "shortcuts differ only when they register something else" {
+    let base = parsed("[bindings]\n\"alt+h\" = \"none\"\n\"alt+v\" = \"float\"")
+    let respelled = parsed("[bindings]\n\"option+V\" = \"float\"\n\"alt+H\" = \"none\"")
+    assert !base.differs_from(respelled)
+    assert !base.differs_from(base.clone())
+    let rebound = parsed("[bindings]\n\"alt+h\" = \"none\"\n\"alt+v\" = \"layout\"")
+    assert base.differs_from(rebound)
+    let moved = parsed("[bindings]\n\"alt+h\" = \"none\"\n\"ctrl+alt+v\" = \"float\"")
+    assert base.differs_from(moved)
+    let modifier = parsed("modifier = \"ctrl+alt\"\n[bindings]\n\"alt+h\" = \"none\"\n\"alt+v\" = \"float\"")
+    assert base.differs_from(modifier)
+    assert Shortcuts.default().differs_from(base)
+    let scratchpad = Shortcuts { scratchpad: true, ..base.clone() }
+    assert base.differs_from(scratchpad)
+    let keep_visible_off = Shortcuts { option_click_keep_visible: false, ..base.clone() }
+    assert !base.differs_from(keep_visible_off)
+}
+
+test "option click keep visible defaults true and parses explicit bool" {
+    assert Shortcuts.default().option_click_keep_visible
+    assert parsed("").option_click_keep_visible
+    assert parsed("option_click_keep_visible = true").option_click_keep_visible
+    assert !parsed("option_click_keep_visible = false").option_click_keep_visible
+    assert table("option_click_keep_visible = \"no\"").is_err()
+}
+
+test "is built in chord matches base shortcuts and excludes fixed scratchpad chords" {
+    let base = Modifiers.OPTION
+    let named: [spaceman.WorkspaceId; 2] = [
+        spaceman.unwrap_ok(spaceman.WorkspaceId.named('A')),
+        spaceman.unwrap_ok(spaceman.WorkspaceId.named('F'))
+    ]
+    let items: Vec<str> = [
+        "alt+1",
+        "alt+shift+0",
+        "alt+h",
+        "alt+shift+l",
+        "alt+shift+f",
+        "alt+shift+space",
+        "alt+tab",
+        "alt+shift+tab",
+        "alt+/",
+        "alt+`",
+        "alt+shift+`",
+        "alt+-",
+        "alt+=",
+        "alt+a",
+        "alt+shift+a",
+        "alt+f"
+    ]
+    for source in items {
+        assert is_built_in_chord(spaceman.unwrap_ok(parse_chord(source)), base, named)
+    }
+    let items: Vec<str> = ["alt+\\", "alt+shift+\\", "alt+space", "alt+shift+/", "alt+b", "ctrl+alt+h"]
+    for source in items {
+        assert !is_built_in_chord(spaceman.unwrap_ok(parse_chord(source)), base, named)
+    }
+    // Without workspace F enabled, plain Option+F is not a built-in (only Option+Shift+F is).
+    assert !is_built_in_chord(spaceman.unwrap_ok(parse_chord("alt+f")), base, [])
+    assert is_built_in_chord(spaceman.unwrap_ok(parse_chord("alt+shift+f")), base, [])
+}
