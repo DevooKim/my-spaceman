@@ -1,3 +1,5 @@
+/// The control socket: `spaceman ctl COMMAND` sends one line to the running agent and prints its
+/// answer, `ok` or `error` and then the message.
 namespace spaceman.control
 
 pub const MAX_REQUEST_BYTES: u64 = 4 * 1024
@@ -7,6 +9,12 @@ pub const REQUEST_READ_TIMEOUT: u64 = spaceman.millis(250)
 pub const RESPONSE_TIMEOUT: u64 = spaceman.seconds(5)
 
 pub const CLIENT_TIMEOUT: u64 = spaceman.seconds(6)
+
+/// Maximum simultaneous control socket clients so a stalled reader or slow command
+/// never blocks `spaceman ctl status` while bounding thread creation.
+pub const MAX_CONCURRENT_CLIENTS: u64 = 4
+
+priv const BACKLOG: i32 = 128
 
 pub const COMMAND_USAGE: str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|column-width next|prev|full|column center|focus first|last|move left|right|first|last|move-to WORKSPACE|consume-or-expel left|right|pin|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit"
 
@@ -28,63 +36,503 @@ pub enum Command {
     RestoreCommandTab
 }
 
-pub struct Request {
+/// One command waiting for its answer. Linear: every request is answered, or dropped on purpose.
+pub linear struct Request {
     pub command: Command
     pub response: std.sync.Sink<Result<str, str>>
 }
 
-pub fn Request.respond(move me: Request, move response: Result<str, str>) { me.respond(move response) }
-
-pub struct Server {
-    pub path: str
-    pub _lock: spaceman.Foreign
+pub fn Request.respond(move me: Request, move response: Result<str, str>) {
+    let Request { response: client, .. } = move me
+    // Client timed out or closed its socket before the reply was ready.
+    let _ = client.try_send(move response)
+    client.release()
 }
 
-pub fn Server.drop(mut me: Server) needs { std.sys.Fs } { me.drop() }
+/// The listening agent: its socket, the lock that keeps a second agent out, and the thread that
+/// serves clients.
+pub linear struct Server {
+    pub path: str
+    priv lock: std.os.Fd
+    priv stop: std.sys.Waker
+    priv thread: std.sys.Thread<()>
+}
+
+/// Removes the socket and ends the server thread. Answer or drop every pending [[Request]] first:
+/// this waits for the clients still being served.
+pub fn Server.close(move me: Server) needs { std.sys.Fs } {
+    let Server { path, lock, stop, thread } = move me
+    let _ = spaceman.files.remove(path)
+    stop.wake()
+    thread.join()
+    stop.release()
+    std.sys.Fs.close_quiet(move lock)
+}
 
 pub fn listen(
-    move requests: std.sync.Sink<spaceman.control.Request>
-) -> Result<Server, str> needs { std.sys.Env, std.sys.Fs } { spaceman.control.listen(move requests) }
-
-pub fn listen_at(
-    move path: str,
-    move requests: std.sync.Sink<spaceman.control.Request>
-) -> Result<Server, str> needs { std.sys.Fs } { spaceman.control.listen_at(move path, move requests) }
-
-pub fn send(arguments: [str]) -> Result<str, str> needs { std.sys.Env } { spaceman.control.send(arguments) }
-
-/// Maximum simultaneous control socket clients so a stalled reader or slow command
-/// never blocks `spaceman ctl status` while bounding thread creation.
-pub const MAX_CONCURRENT_CLIENTS: u64 = 4
-
-pub struct ClientPermit {
-    pub raw: std.sync.Atomic<u64>
+    move requests: std.sync.Sink<Request>
+) -> Result<Server, str> needs { std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+    match socket_path() {
+        .Ok(path) => listen_at(path, move requests)
+        .Err(error) => {
+            requests.release()
+            .Err(error.clone())
+        }
+    }
 }
 
-pub fn ClientPermit.try_acquire(
-    active: std.sync.Atomic<u64>
-) -> Option<ClientPermit> { spaceman.control.ClientPermit.try_acquire(active) }
+pub fn listen_at(
+    path: str,
+    move requests: std.sync.Sink<Request>
+) -> Result<Server, str> needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+    let lock = match move lock_socket(path) {
+        .Ok(lock) => lock
+        .Err(error) => {
+            requests.release()
+            return .Err(error)
+        }
+    }
+    match move start(path, move requests) {
+        .Ok(started) => {
+            let Started { stop, thread } = move started
+            .Ok(Server { path: path.clone(), lock: move lock, stop: move stop, thread: move thread })
+        }
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move lock)
+            .Err(error)
+        }
+    }
+}
 
-pub fn ClientPermit.drop(mut me: ClientPermit) { me.drop() }
+/// Makes the socket's private folder and takes the lock only one agent can hold, then clears a
+/// socket a dead agent left behind.
+priv fn lock_socket(path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let parent = std.path.parent(path) catch { _ => return .Err("control socket path has no parent") }
+    if spaceman.files.make_dir_all(parent) is .Err(error) {
+        return .Err("failed to create control socket directory: ${spaceman.files.reason(error)}")
+    }
+    if spaceman.files.set_mode(parent, 0o700) is .Err(error) {
+        return .Err("failed to secure control socket directory: ${spaceman.files.reason(error)}")
+    }
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path(path)), .ReadWriteCreate, 0o600) catch {
+        error => return .Err("failed to open control socket lock: ${spaceman.files.reason(error)}")
+    }
+    match claim(path, lock) {
+        .Ok(_) => .Ok(move lock)
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move lock)
+            .Err(error.clone())
+        }
+    }
+}
 
-pub fn serve(
-    move listener: spaceman.Foreign,
-    move requests: std.sync.Sink<spaceman.control.Request>
-) { spaceman.control.serve(move listener, move requests) }
+priv fn claim(path: str, lock: std.os.Fd) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+        return .Err("another Spaceman agent is already starting or running")
+    }
+    if (try std.sys.set_file_mode(lock, 0o600)) is .Err(error) {
+        return .Err("failed to secure control socket lock: ${spaceman.files.reason(error)}")
+    }
+    if move (try std.sys.Unix.connect(path)) is .Ok(running) {
+        std.sys.Net.close_quiet(move running)
+        return .Err("another Spaceman agent is already running")
+    }
+    match spaceman.files.remove(path) {
+        .Err(error) if !(error.kind is .NotFound) => {
+            .Err("failed to remove stale control socket: ${spaceman.files.reason(error)}")
+        }
+        _ => .Ok(())
+    }
+}
 
-pub fn handle_client(
-    move stream: spaceman.Foreign,
-    requests: std.sync.Sink<spaceman.control.Request>,
-    move permit: ClientPermit
-) { spaceman.control.handle_client(move stream, requests, move permit) }
+/// `control.lock`, beside the socket.
+pub fn lock_path(path: str) -> str { "${spaceman.strip_suffix(path, ".sock") ?? path.clone()}.lock" }
 
-pub fn read_command(move reader: spaceman.Foreign) -> Result<str, str> { spaceman.control.read_command(move reader) }
+priv linear struct Started {
+    stop: std.sys.Waker
+    thread: std.sys.Thread<()>
+}
 
-pub fn socket_path() -> Result<str, str> needs { std.sys.Env } { spaceman.control.socket_path() }
+/// What the server thread owns.
+priv linear struct Listener {
+    socket: std.os.Fd
+    poll: std.sys.Poller
+    requests: std.sync.Sink<Request>
+}
 
-pub fn parse_line(line: str) -> Result<Command, str> { spaceman.control.parse_line(line) }
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
+priv const STOP: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn start(
+    path: str,
+    move requests: std.sync.Sink<Request>
+) -> Result<Started, str> needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+    let socket = std.sys.Unix.listen_with_mode(path, BACKLOG, 0o600) catch {
+        error => {
+            requests.release()
+            return .Err("failed to bind control socket: ${spaceman.files.reason(error)}")
+        }
+    }
+    let failure = match move watch(socket) {
+        .Ok(watched) => {
+            let Watched { poll, stop } = move watched
+            let listener = Listener { socket: move socket, poll: move poll, requests: move requests }
+            match move std.sys.Thread.spawn(move listener, std.sys.Thread.Options { name: .Some("spaceman-control") }, serve) {
+                .Ok(thread) => return .Ok(Started { stop: move stop, thread: move thread })
+                .Err(refused) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move refused
+                    arg.close()
+                    stop.release()
+                    error
+                }
+            }
+        }
+        .Err(error) => {
+            std.sys.Net.close_quiet(move socket)
+            requests.release()
+            error
+        }
+    }
+    let _ = spaceman.files.remove(path)
+    .Err("failed to start control server: ${spaceman.files.reason(failure)}")
+}
+
+priv linear struct Watched {
+    poll: std.sys.Poller
+    stop: std.sys.Waker
+}
+
+priv fn watch(socket: std.os.Fd) -> Result<Watched, std.sys.IoError> needs { std.sys.Poll, std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        let poll = std.sys.Poll.open()?
+        errdefer std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Poll.register_fd(mut poll, socket.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+        let stop = poll.waker(STOP)?
+        Watched { poll: move poll, stop: move stop }
+    }
+}
+
+priv fn Listener.close(move me: Listener) needs { std.sys.Poll, std.sys.Net } {
+    let Listener { socket, poll, requests } = move me
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move socket)
+    requests.release()
+}
+
+/// Accepts clients until told to stop, each served on its own thread.
+priv fn serve(move listener: Listener) needs { std.sys.Poll, std.sys.Net, std.sys.Threads } {
+    let active = Shared.new_atomic<u64>(0)
+    let clients = Vec.new_linear<std.sys.Thread<()>>()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut listener.poll, mut events, .None) ?? 0
+        if events.any({ event => event.token.raw == STOP.raw }) { break }
+        let stream = std.sys.Net.accept_nonblocking(listener.socket) catch { _ => continue }
+        if active.with({ count => count.load(.Acquire) }) >= MAX_CONCURRENT_CLIENTS {
+            let _ = write_text(stream, "error\nSpaceman control server is busy; retry shortly\n", REQUEST_READ_TIMEOUT)
+            std.sys.Net.close_quiet(move stream)
+            continue
+        }
+        let _ = active.with({ count => count.fetch_add(1, .AcqRel) })
+        clients = join_finished(move clients)
+        let client = Client { stream: move stream, requests: listener.requests.share(), active: active.share() }
+        match move std.sys.Thread.spawn(move client, std.sys.Thread.Options { name: .Some("spaceman-control-client") }, handle_client) {
+            .Ok(thread) => clients.push_linear(move thread)
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                arg.close()
+            }
+        }
+    }
+    listener.close()
+    clients.drain_with({ move thread => thread.join() })
+    active.release_atomic()
+}
+
+priv fn join_finished(move clients: Vec<std.sys.Thread<()>>) -> Vec<std.sys.Thread<()>> {
+    let running = Vec.new_linear<std.sys.Thread<()>>()
+    clients.drain_with({ move thread => if thread.is_finished() { thread.join() } else { running.push_linear(move thread) } })
+    running
+}
+
+/// One connection, holding one of the `active` permits.
+priv linear struct Client {
+    stream: std.os.Fd
+    requests: std.sync.Sink<Request>
+    active: Shared<std.sync.Atomic<u64>>
+}
+
+/// Gives the permit back strictly before closing `stream` (which delivers EOF to the client), so a
+/// client immediately reconnecting after EOF never sees a spurious busy error.
+priv fn Client.close(move me: Client) needs { std.sys.Net } {
+    let Client { stream, requests, active } = move me
+    requests.release()
+    let _ = active.with({ count => count.fetch_sub(1, .AcqRel) })
+    active.release_atomic()
+    std.sys.Net.close_quiet(move stream)
+}
+
+priv fn handle_client(move client: Client) needs { std.sys.Poll, std.sys.Net } {
+    let reply = match answer(client) { .Ok(message) => "ok\n$message\n", .Err(error) => "error\n$error\n" }
+    let _ = write_text(client.stream, reply, REQUEST_READ_TIMEOUT)
+    client.close()
+}
+
+priv fn answer(client: Client) -> Result<str, str> needs { std.sys.Poll, std.sys.Net } {
+    let command = parse_line(read_command(client.stream, REQUEST_READ_TIMEOUT)?)?
+    let replies = std.sync.Channel.new<Result<str, str>>(1)
+    defer std.sync.Channel.release(move replies)
+    match move client.requests.send(Request { command: move command, response: replies.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => {
+            item.drop()
+            return .Err("Spaceman agent is stopping")
+        }
+    }
+    match move replies.recv_timeout(RESPONSE_TIMEOUT) {
+        .Ok(reply) => reply
+        .Err(_) => .Err("Spaceman did not respond to the control command")
+    }
+}
+
+/// Gives up on answering; the client hears that Spaceman did not respond.
+pub fn Request.drop(move me: Request) {
+    let Request { response, .. } = move me
+    response.release()
+}
+
+/// Sends `arguments` to the running agent and returns its answer.
+pub fn send(arguments: Vec<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    let command = std.text.join(arguments, " ")
+    let _ = parse_line(command)?
+    let stream = std.sys.Unix.connect(socket_path()?) catch { _ => return .Err("Spaceman agent is not running") }
+    defer std.sys.Net.close_quiet(move stream)
+    if write_text(stream, "$command\n", CLIENT_TIMEOUT) is .Err(error) {
+        return .Err("failed to send control command: ${spaceman.files.reason(error)}")
+    }
+    if (try std.sys.Net.shutdown_write(stream)) is .Err(error) {
+        return .Err("failed to finish control command: ${spaceman.files.reason(error)}")
+    }
+    let response = read_to_end(stream, CLIENT_TIMEOUT) catch {
+        error => return .Err("failed to read control response: ${spaceman.files.reason(error)}")
+    }
+    let text = response.to_str() catch {
+        _ => return .Err("failed to read control response: stream did not contain valid UTF-8")
+    }
+    if spaceman.strip_prefix(text, "ok\n") is .Some(value) { return .Ok(value.trim_end()) }
+    if spaceman.strip_prefix(text, "error\n") is .Some(error) { return .Err(error.trim_end()) }
+    .Err("Spaceman returned an invalid control response")
+}
+
+/// The request line on `stream`, waiting at most `timeout` for each part of it.
+pub fn read_command(stream: std.os.Fd, timeout: u64) -> Result<str, str> needs { std.sys.Poll, std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= MAX_REQUEST_BYTES && !spaceman.contains(bytes.view_of(), '\n') {
+        let read = receive(stream, mut bytes, MAX_REQUEST_BYTES + 1 - bytes.len(), timeout) catch {
+            error => return .Err("failed to read control command: ${spaceman.files.reason(error)}")
+        }
+        if read == 0 { break }
+    }
+    command_text(bytes)
+}
+
+/// The first line of `bytes`, newline included, when it is a whole request.
+pub fn command_text(bytes: [u8]) -> Result<str, str> {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    if end >= MAX_REQUEST_BYTES { return .Err("control command is too large") }
+    if end == bytes.len() { return .Err("control command must end with a newline") }
+    let text = std.text.from_utf8_slice(bytes[..end + 1]) catch { _ => return .Err("control command is not valid UTF-8") }
+    .Ok(text)
+}
+
+priv fn read_to_end(
+    stream: std.os.Fd,
+    timeout: u64
+) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while receive(stream, mut bytes, 64 * 1024, timeout)? > 0 {}
+    bytes
+}
+
+/// Reads up to `most` bytes, 0 at the end, or fails `WouldBlock` when none came within `timeout`.
+priv fn receive(
+    stream: std.os.Fd,
+    mut bytes: std.bytes.Bytes,
+    most: u64,
+    timeout: u64
+) -> u64 needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    await_ready(stream, .Readable, timeout)?
+    std.sys.Net.recv_upto(stream, mut bytes, most)?
+}
+
+/// Writes all of `text`, waiting at most `timeout` for each part of it.
+priv fn write_text(
+    stream: std.os.Fd,
+    text: str,
+    timeout: u64
+) -> Result<(), std.sys.IoError> needs { std.sys.Poll, std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(stream, true)?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(text)
+        let sent: u64 = 0
+        while sent < bytes.len() {
+            await_ready(stream, .Writable, timeout)?
+            sent += std.sys.Net.send_from(stream, bytes, sent)?
+        }
+    }
+}
+
+priv fn await_ready(
+    stream: std.os.Fd,
+    flag: std.sys.InterestFlag,
+    timeout: u64
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, stream.borrow(), SOCKET, std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(timeout))? == 0 { fail spaceman.files.error(.WouldBlock, "") }
+}
+
+pub fn socket_path() -> Result<str, str> needs { std.sys.Env } {
+    match spaceman.config.application_support_path("control.sock") {
+        .Some(path) => .Ok(path)
+        .None => .Err("HOME is unavailable")
+    }
+}
+
+pub fn parse_line(line: str) -> Result<Command, str> {
+    let trimmed = line.trim()
+    if spaceman.strip_prefix(trimmed, "move-workspace") is .Some(rest) && (rest.is_empty() || rest.trim_start() != rest) {
+        let target = match rest.trim() {
+            "" | "next" => spaceman.DisplayTarget.Next
+            "prev" => spaceman.DisplayTarget.Prev
+            display => spaceman.DisplayTarget.Selector(spaceman.DisplaySelector.parse(display))
+        }
+        return .Ok(.Queue(.MoveWorkspaceToDisplay(target)))
+    }
+    let parts = spaceman.words(trimmed)
+    match parts.len() {
+        0 => .Err("expected $COMMAND_USAGE")
+        1 => parse_word(parts[0])
+        _ => match parse_action(parts[0], parts[1..])? { .Some(command) => .Ok(command), .None => .Err("expected $COMMAND_USAGE") }
+    }
+}
+
+/// A command without arguments.
+priv fn parse_word(word: str) -> Result<Command, str> {
+    let action: spaceman.app.WorkerAction = match word {
+        "status" => return .Ok(.Status)
+        "debug" => return .Ok(.Debug)
+        "settings" => return .Ok(.Settings)
+        "open-settings" => return .Ok(.App(.Ui(.OpenSettings)))
+        "open-accessibility" => return .Ok(.App(.Ui(.OpenAccessibility)))
+        "check-for-updates" => return .Ok(.App(.Ui(.CheckForUpdates)))
+        "toggle-launch-at-login" => return .Ok(.App(.Ui(.ToggleLaunchAtLogin)))
+        "pause" => return .Ok(.Pause)
+        "resume" => return .Ok(.Resume)
+        "restart" => return .Ok(.Restart)
+        "quit" => return .Ok(.Quit)
+        "restore-command-tab" => return .Ok(.RestoreCommandTab)
+        "back-and-forth" => .WorkspaceBackAndForth
+        "layout" => .ToggleLayout
+        "fullscreen" => .ToggleFullscreenLayout
+        "float" => .ToggleFloat
+        "pin" => .TogglePin
+        "balance" => .Balance
+        "column" => .Column(spaceman.column_command.ColumnCommand.parse([])?)
+        "retile" => .Retile
+        "wrong" => .MarkWrong(.None)
+        _ => return .Err("expected $COMMAND_USAGE")
+    }
+    .Ok(.Queue(action))
+}
+
+/// A command with `arguments`, or `None` when it takes no such arguments.
+priv fn parse_action(name: str, arguments: [str]) -> Result<Option<Command>, str> {
+    let first = arguments[0]
+    let action: spaceman.app.WorkerAction = match (name, arguments.len()) {
+        ("open", 1) => match spaceman.deep_link.parse_input(first) {
+            .Ok(link) => return .Ok(.Some(.Open(link.clone())))
+            .Err(error) => return .Err("$error")
+        }
+        ("switch", 1) => match spaceman.WorkspaceStep.parse(first) {
+            .Some(step) => .StepWorkspace(step)
+            .None => .SwitchWorkspace(spaceman.WorkspaceId.parse(first)?)
+        }
+        ("switch-target", _) => .SwitchTarget {
+            workspace: spaceman.WorkspaceId.parse(first)?
+            target: parse_switch_target(arguments[1..])?
+            from_control: true
+        }
+        ("move", 1 | 2) => {
+            let .Some((target, follow)) = parse_follow(arguments) else { return .Ok(.None) }
+            match spaceman.WorkspaceStep.parse(target) {
+                .Some(step) => .MoveFocusedStep { step, follow }
+                .None if follow => .MoveFocusedFollow(spaceman.WorkspaceId.parse(target)?)
+                .None => .MoveFocused(spaceman.WorkspaceId.parse(target)?)
+            }
+        }
+        ("move-tab", 1 | 2) => {
+            let .Some((target, follow)) = parse_follow(arguments) else { return .Ok(.None) }
+            .MoveTab { target: spaceman.WorkspaceId.parse(target)?, follow }
+        }
+        ("move-app", 2) => .MoveApp(first.clone(), spaceman.WorkspaceId.parse(arguments[1])?)
+        ("focus", 1) => match first {
+            "next" => .CycleFocus
+            "prev" => .CycleFocusPrevious
+            "recent" => .FocusRecent
+            direction => .Focus(spaceman.Direction.from_str(direction)?)
+        }
+        ("move-direction", 1) => .Reorder(spaceman.Direction.from_str(first)?)
+        ("resize", 1) if first == "shrink" => .Resize(.Shrink)
+        ("resize", 1) if first == "grow" => .Resize(.Grow)
+        ("resize", 2) => {
+            let (axis, points) = spaceman.parse_resize_to(first, arguments[1])?
+            .ResizeTo(axis, points)
+        }
+        ("column-width", 1) => .ColumnWidth(spaceman.column_width.ColumnWidthChange.parse(first)?)
+        ("column", _) => .Column(spaceman.column_command.ColumnCommand.parse(arguments)?)
+        ("scratchpad", 1) => match spaceman.scratchpad.ScratchpadCommand.parse(first) {
+            .Some(command) => .Scratchpad(command)
+            .None => return .Err("expected scratchpad toggle|mark")
+        }
+        _ => return .Ok(.None)
+    }
+    .Ok(.Some(.Queue(action)))
+}
+
+/// `TARGET [--follow]`, in either order: the target and whether to follow. A lone `--follow` is
+/// the target, which no workspace is named.
+priv fn parse_follow(arguments: [str]) -> Option<(str, bool)> {
+    if arguments.len() == 1 { return .Some((arguments[0].clone(), false)) }
+    if arguments[1] == "--follow" { return .Some((arguments[0].clone(), true)) }
+    if arguments[0] == "--follow" { .Some((arguments[1].clone(), true)) } else { .None }
+}
 
 /// `switch-target`'s optional window: `--slot ID` for a tile, `--window ID` for any window.
-pub fn parse_switch_target(
-    arguments: [view str]
-) -> Result<Option<spaceman.window_mru.SwitchWindowTarget>, str> { spaceman.control.parse_switch_target(arguments) }
+pub fn parse_switch_target(arguments: [str]) -> Result<Option<spaceman.window_mru.SwitchWindowTarget>, str> {
+    if arguments.is_empty() { return .Ok(.None) }
+    if arguments.len() == 2 {
+        let value = arguments[1]
+        match arguments[0] {
+            "--slot" => return .Ok(.Some(.Slot(spaceman.SlotId { raw: parse_number(value)? })))
+            "--window" => {
+                let number = parse_number(value)?
+                if number > std.u32.MAX.to_u64() { return .Err("window number out of range: $value") }
+                return .Ok(.Some(.Window(number.to_u32())))
+            }
+            _ => {}
+        }
+    }
+    .Err("expected switch-target WORKSPACE [--slot ID | --window ID]")
+}
+
+priv fn parse_number(value: str) -> Result<u64, str> {
+    if spaceman.parse_u64(value) is .Ok(number) { .Ok(number) } else {
+        .Err("expected a number, got ${spaceman.quoted(value)}")
+    }
+}

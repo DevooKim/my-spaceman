@@ -1,0 +1,271 @@
+namespace spaceman.control
+
+/// A request as the socket would deliver it, and where its answer arrives.
+fn Request.for_test(move command: Command) -> (Request, std.sync.Channel<Result<str, str>>) {
+    let replies = std.sync.Channel.new<Result<str, str>>(1)
+    (Request { command: move command, response: replies.sink() }, move replies)
+}
+
+priv fn queued(line: str) -> spaceman.app.WorkerAction {
+    match parse_line(line) {
+        .Ok(.Queue(action)) => action.clone()
+        _ => spaceman.unreachable()
+    }
+}
+
+test "parses switch target" {
+    let three = spaceman.WorkspaceId.THREE
+    assert queued("switch-target 3") == spaceman.app.WorkerAction.SwitchTarget {
+        workspace: three,
+        target: .None,
+        from_control: true
+    }
+    assert queued("switch-target 3 --slot 12") == spaceman.app.WorkerAction.SwitchTarget {
+        workspace: three,
+        target: .Some(.Slot(spaceman.SlotId { raw: 12 })),
+        from_control: true
+    }
+    assert queued("switch-target D --window 4021") == spaceman.app.WorkerAction.SwitchTarget {
+        workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.named('D')),
+        target: .Some(.Window(4021)),
+        from_control: true
+    }
+    assert parse_line("switch-target").is_err()
+    assert parse_line("switch-target 11").is_err()
+    assert parse_line("switch-target 3 --slot").is_err()
+    assert parse_line("switch-target 3 --slot x").is_err()
+    assert parse_line("switch-target 3 --window 99999999999").is_err()
+    assert parse_line("switch-target 3 --slot 1 --window 2").is_err()
+}
+
+test "parses control commands" {
+    assert spaceman.unwrap_ok(parse_line("status")) == .Status
+    assert queued("wrong") == .MarkWrong(.None)
+    assert queued("back-and-forth") == .WorkspaceBackAndForth
+    assert queued("move-workspace") == .MoveWorkspaceToDisplay(.Next)
+    assert queued("move-workspace next") == .MoveWorkspaceToDisplay(.Next)
+    assert queued("move-workspace prev") == .MoveWorkspaceToDisplay(.Prev)
+    assert queued("move-workspace main") == .MoveWorkspaceToDisplay(.Selector(.Main))
+    assert queued("move-workspace secondary") == .MoveWorkspaceToDisplay(.Selector(.Secondary))
+    assert queued("move-workspace Studio Display") == .MoveWorkspaceToDisplay(.Selector(.Preferred("Studio Display")))
+    assert parse_line("move-workspace-extra").is_err()
+    assert queued("switch 10") == .SwitchWorkspace(spaceman.unwrap_ok(spaceman.WorkspaceId.new(10)))
+    assert parse_line("move 11").is_err()
+    assert queued("switch next") == .StepWorkspace(.Next)
+    assert queued("switch prev") == .StepWorkspace(.Prev)
+    assert queued("move next") == spaceman.app.WorkerAction.MoveFocusedStep { step: .Next, follow: false }
+    assert queued("move --follow prev") == spaceman.app.WorkerAction.MoveFocusedStep { step: .Prev, follow: true }
+    assert parse_line("switch previous").is_err()
+    assert parse_line("move-tab next").is_err()
+    assert queued("move 2 --follow") == .MoveFocusedFollow(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+    assert queued("move --follow D") == .MoveFocusedFollow(spaceman.unwrap_ok(spaceman.WorkspaceId.named('D')))
+    assert queued("switch D") == .SwitchWorkspace(spaceman.unwrap_ok(spaceman.WorkspaceId.named('D')))
+    assert queued("move-tab 2") == spaceman.app.WorkerAction.MoveTab {
+        target: spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)),
+        follow: false
+    }
+    assert queued("move-tab 2 --follow") == spaceman.app.WorkerAction.MoveTab {
+        target: spaceman.WorkspaceId.TWO,
+        follow: true
+    }
+    assert queued("move-tab --follow D") == spaceman.app.WorkerAction.MoveTab {
+        target: spaceman.unwrap_ok(spaceman.WorkspaceId.named('D')),
+        follow: true
+    }
+    assert parse_line("move-tab 11").is_err()
+    assert parse_line("move-tab").is_err()
+    assert queued("move-app com.example.App 3") == .MoveApp(
+        "com.example.App",
+        spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    )
+    assert parse_line("resume now").is_err()
+    assert spaceman.unwrap_ok(parse_line("restart")) == .Restart
+    assert queued("focus left") == .Focus(.Left)
+    assert queued("move-direction right") == .Reorder(.Right)
+    assert queued("layout") == .ToggleLayout
+    assert queued("resize shrink") == .Resize(.Shrink)
+    assert queued("resize grow") == .Resize(.Grow)
+    assert queued("resize width 1200") == .ResizeTo(.Horizontal, 1200)
+    assert queued("resize height 600") == .ResizeTo(.Vertical, 600)
+    assert parse_line("resize width").is_err()
+    assert parse_line("resize width 0").is_err()
+    assert parse_line("resize width wide").is_err()
+    assert parse_line("resize depth 600").is_err()
+    assert queued("balance") == .Balance
+    assert queued("column-width full") == .ColumnWidth(.Full)
+    assert parse_line("column-width wider").is_err()
+    assert parse_line("balance now").is_err()
+    assert queued("focus next") == .CycleFocus
+    assert queued("focus prev") == .CycleFocusPrevious
+    assert queued("focus recent") == .FocusRecent
+    assert queued("fullscreen") == .ToggleFullscreenLayout
+    assert queued("float") == .ToggleFloat
+    assert queued("pin") == .TogglePin
+    assert queued("scratchpad toggle") == .Scratchpad(.Toggle)
+    assert queued("scratchpad mark") == .Scratchpad(.Mark)
+    assert parse_line("scratchpad").is_err()
+    assert parse_line("scratchpad show").is_err()
+    assert spaceman.unwrap_ok(parse_line("open spaceman://settings/workspaces")) == .Open(.Settings {
+        pane: .Some(.Workspaces),
+        unknown_pane: .None,
+        focus: .None
+    })
+    assert spaceman.unwrap_ok(parse_line("open labs/scrolling-strip")) == .Open(.Labs { slug: .Some("scrolling-strip") })
+    assert parse_line("open https://evil.example/labs").is_err()
+    assert parse_line("open labs/%2e%2e").is_err()
+}
+
+priv fn temporary_socket_path(label: str) -> str needs { std.sys.Env, std.sys.Process } {
+    std.path.join(std.sys.temp_dir(), "sm-$label-${std.sys.Process.pid()}/control.sock")
+}
+
+priv fn remove_folder(socket: str) needs { std.sys.Fs } {
+    let _ = spaceman.files.remove_tree(std.path.parent(socket) ?? "/nonexistent")
+}
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } { spaceman.unwrap_ok(spaceman.files.stat(path)).mode.to_u32() & 0o777 }
+
+priv fn serve_at(
+    path: str,
+    requests: std.sync.Channel<Request>
+) -> Server needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Threads } {
+    match move listen_at(path, requests.sink()) {
+        .Ok(server) => move server
+        .Err(_) => spaceman.unreachable()
+    }
+}
+
+priv fn connect(path: str) -> std.os.Fd needs { std.sys.Unix } {
+    std.sys.Unix.connect(path) catch { _ => spaceman.unreachable() }
+}
+
+/// Connects and sends `line`, as a client that then waits for its answer.
+priv fn ask(path: str, line: str) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } {
+    let stream = connect(path)
+    assert (try std.sys.Net.send(stream, std.bytes.of_str("$line\n"))).is_ok()
+    assert (try std.sys.Net.shutdown_write(stream)).is_ok()
+    move stream
+}
+
+priv fn reply(move stream: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move stream)
+    let bytes = read_to_end(stream, spaceman.seconds(2)) catch { _ => spaceman.unreachable() }
+    bytes.to_str() ?? "not UTF-8"
+}
+
+/// The next request, which must be `command`.
+priv fn next(requests: std.sync.Channel<Request>, command: Command) -> Request {
+    match move requests.recv_timeout(spaceman.seconds(2)) {
+        .Ok(request) => {
+            assert request.command == command
+            move request
+        }
+        .Err(_) => spaceman.unreachable()
+    }
+}
+
+test "the control socket lock prevents a second server from removing the first socket" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = temporary_socket_path("lock")
+        remove_folder(path)
+        let requests = std.sync.Channel.unbounded<Request>()
+        let server = serve_at(path, requests)
+        match move listen_at(path, requests.sink()) {
+            .Ok(second) => {
+                second.close()
+                assert false
+            }
+            .Err(error) => assert error == "another Spaceman agent is already starting or running"
+        }
+        std.sys.Net.close_quiet(connect(path))
+        assert mode(std.path.parent(path) ?? "") == 0o700
+        assert mode(path) == 0o600 && mode(lock_path(path)) == 0o600
+        server.close()
+        assert !spaceman.files.exists(path)
+        requests.close_drain({ move request => request.drop() })
+        remove_folder(path)
+    }
+}
+
+test "a partial request read is bounded" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair()?
+        assert (try std.sys.Net.send(client, std.bytes.of_str("sta"))).is_ok()
+        assert read_command(server, spaceman.millis(20))
+            == .Err("failed to read control command: Resource temporarily unavailable (os error 35)")
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+    }
+}
+
+test "command input requires a newline and has a fixed limit" {
+    assert command_text(std.bytes.of_str("status\n")) == .Ok("status\n")
+    assert command_text(std.bytes.of_str("status")) == .Err("control command must end with a newline")
+    assert command_text(Vec.filled<u8>(MAX_REQUEST_BYTES + 1, 'x')) == .Err("control command is too large")
+}
+
+test "a slow client does not block a concurrent status request" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = temporary_socket_path("slow")
+        remove_folder(path)
+        let requests = std.sync.Channel.unbounded<Request>()
+        let server = serve_at(path, requests)
+        // Client 1 sends a request whose response is held open (simulating a slow worker command).
+        let slow = ask(path, "debug")
+        let held = next(requests, .Debug)
+        // Client 2 sends `status` while client 1 is still blocked waiting on its response.
+        let fast = ask(path, "status")
+        next(requests, .Status).respond(.Ok("alive"))
+        assert reply(move fast) == "ok\nalive\n"
+        // Now complete client 1 cleanly.
+        held.respond(.Ok("done"))
+        assert reply(move slow) == "ok\ndone\n"
+        server.close()
+        requests.close_drain({ move request => request.drop() })
+        remove_folder(path)
+    }
+}
+
+test "the control server rejects excess concurrent clients and releases permits" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = temporary_socket_path("busy")
+        remove_folder(path)
+        let requests = std.sync.Channel.unbounded<Request>()
+        let server = serve_at(path, requests)
+        // Occupy every permit by waiting for each request to arrive, which leaves its thread
+        // blocked on `RESPONSE_TIMEOUT`.
+        let streams = Vec.new_linear<std.os.Fd>()
+        let held = Vec.new_linear<Request>()
+        for _ in 0..MAX_CONCURRENT_CLIENTS {
+            streams.push_linear(ask(path, "status"))
+            held.push_linear(next(requests, .Status))
+        }
+        // The next client receives the immediate busy error instead of hanging.
+        assert reply(connect(path)) == "error\nSpaceman control server is busy; retry shortly\n"
+        // Answer all held requests and read their EOFs so every client gives its permit back.
+        held.drain_with({ move request => request.respond(.Ok("ok")) })
+        streams.drain_with({ move stream => assert reply(move stream) == "ok\nok\n" })
+        // Permits are released: a subsequent client succeeds cleanly.
+        let after = ask(path, "status")
+        next(requests, .Status).respond(.Ok("recovered"))
+        assert reply(move after) == "ok\nrecovered\n"
+        server.close()
+        requests.close_drain({ move request => request.drop() })
+        remove_folder(path)
+    }
+}
+
+test "a dropped request tells its client that Spaceman did not respond" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = temporary_socket_path("drop")
+        remove_folder(path)
+        let requests = std.sync.Channel.unbounded<Request>()
+        let server = serve_at(path, requests)
+        let client = ask(path, "status")
+        next(requests, .Status).drop()
+        assert reply(move client) == "error\nSpaceman did not respond to the control command\n"
+        server.close()
+        requests.close_drain({ move request => request.drop() })
+        remove_folder(path)
+    }
+}
