@@ -10,7 +10,12 @@ pub enum RestoreKind {
 }
 
 /// Two requests for one restoration: an undo includes a plain restore.
-pub fn RestoreKind.and(me: RestoreKind, other: RestoreKind) -> RestoreKind { me.and(other) }
+pub fn RestoreKind.and(me: RestoreKind, other: RestoreKind) -> RestoreKind {
+    match (me, other) {
+        (.Restore, .Restore) => .Restore
+        _ => .Undo
+    }
+}
 
 /// What follows the ordinary command in flight.
 @derive(Copy, Eq, Show)
@@ -37,7 +42,7 @@ pub enum WorkerLifecycle {
     /// The last restoration left windows parked; the app loop's timer retries it.
     RestoreRetryDue(RestoreKind)
     /// A restoration is owed and nothing is in flight: the next
-    /// [`WorkerDispatch::start_pending_restore`] sends it.
+    /// [[WorkerDispatch.start_pending_restore]] sends it.
     RestorePending(RestoreKind)
     /// A restoration is still in flight on the worker thread after its caller
     /// cancelled it (such as a timed-out `ctl restart`). When its result
@@ -45,26 +50,35 @@ pub enum WorkerLifecycle {
     CancellingRestore
 }
 
-pub struct WorkerDispatch {
-    pub commands: std.sync.Sink<spaceman.app.WorkerCommand>
+pub linear struct WorkerDispatch {
+    pub commands: std.sync.Sink<WorkerCommand>
     pub lifecycle: WorkerLifecycle
     /// Terminal flag set once the worker channel disconnects or rejects a send;
     /// prevents resuming a dead worker into a silent zombie.
     pub gone: bool
 }
 
-pub fn WorkerDispatch.new(
-    move commands: std.sync.Sink<spaceman.app.WorkerCommand>
-) -> WorkerDispatch { spaceman.app.WorkerDispatch.new(move commands) }
+pub fn WorkerDispatch.new(move commands: std.sync.Sink<WorkerCommand>) -> WorkerDispatch {
+    WorkerDispatch { commands, lifecycle: .Idle, gone: false }
+}
+
+pub fn WorkerDispatch.release(move me: WorkerDispatch) {
+    let WorkerDispatch { commands, .. } = me
+    std.sync.Sink.release(move commands)
+}
 
 /// True once the worker thread has disconnected; this state is terminal.
-pub fn WorkerDispatch.is_gone(me: WorkerDispatch) -> bool { me.is_gone() }
+pub fn WorkerDispatch.is_gone(me: WorkerDispatch) -> bool { me.gone }
 
-pub fn WorkerDispatch.is_busy(me: WorkerDispatch) -> bool { me.is_busy() }
+pub fn WorkerDispatch.is_busy(me: WorkerDispatch) -> bool {
+    me.lifecycle is .Running { .. } | .Restoring { .. } | .CancellingRestore
+}
 
-pub fn WorkerDispatch.is_cancelling_restore(me: WorkerDispatch) -> bool { me.is_cancelling_restore() }
+pub fn WorkerDispatch.is_cancelling_restore(me: WorkerDispatch) -> bool { me.lifecycle is .CancellingRestore }
 
-pub fn WorkerDispatch.is_interruptible_busy(me: WorkerDispatch) -> bool { me.is_interruptible_busy() }
+pub fn WorkerDispatch.is_interruptible_busy(me: WorkerDispatch) -> bool {
+    me.lifecycle is .Running { interruptible: true, .. }
+}
 
 /// Input just queued stops a background cycle or preview in flight, as an
 /// activation or a finished drag does, so a cycle stalled on unresponsive
@@ -73,61 +87,165 @@ pub fn WorkerDispatch.is_interruptible_busy(me: WorkerDispatch) -> bool { me.is_
 /// held input (#770) is the one interruptible command that starts with input
 /// already queued (`queued_before`): newer input leaves it be, or the held
 /// input would run against unbound windows.
-pub fn WorkerDispatch.preempt_for_input(
-    me: WorkerDispatch,
-    queued_before: bool,
-    cancelled: std.sync.Atomic<bool>
-) { me.preempt_for_input(queued_before, cancelled) }
+pub fn WorkerDispatch.preempt_for_input(me: WorkerDispatch, queued_before: bool, cancelled: std.sync.Atomic<bool>) {
+    if me.is_interruptible_busy() && !queued_before { cancelled.store(true, std.sync.Ordering.Release) }
+}
 
 /// A restoration is running or waiting for its retry.
-pub fn WorkerDispatch.is_restoring(me: WorkerDispatch) -> bool { me.is_restoring() }
+pub fn WorkerDispatch.is_restoring(me: WorkerDispatch) -> bool {
+    me.lifecycle is .Restoring { .. } | .RestoreRetryDue(_) | .Running { then: .RetryRestore(_), .. }
+}
 
 /// A restoration is running, waiting for its retry, or owed.
-pub fn WorkerDispatch.is_restoring_or_pending(me: WorkerDispatch) -> bool { me.is_restoring_or_pending() }
+pub fn WorkerDispatch.is_restoring_or_pending(me: WorkerDispatch) -> bool {
+    !(me.lifecycle is .Idle | .Running { then: .Nothing, .. })
+}
 
 /// An initial restoration pass has not started yet (unlike `RestoreRetryDue`,
 /// where a first pass already ran and ordinary inspection commands like
 /// `ctl debug` may run between retries).
-pub fn WorkerDispatch.has_pending_initial_restore(me: WorkerDispatch) -> bool { me.has_pending_initial_restore() }
+pub fn WorkerDispatch.has_pending_initial_restore(me: WorkerDispatch) -> bool {
+    me.lifecycle is .RestorePending(_) | .Running { then: .StartRestore(_), .. }
+}
 
 /// Sends an ordinary command. Callers send only while the worker is not
 /// busy; a restoration owed stays owed until the command finishes.
-pub fn WorkerDispatch.send(mut me: WorkerDispatch, move command: WorkerCommand) -> bool { me.send(move command) }
+pub fn WorkerDispatch.send(mut me: WorkerDispatch, move command: WorkerCommand) -> bool {
+    if me.gone { return false }
+    let interruptible = command.interruptible()
+    if me.commands.try_send(move command).is_err() {
+        me.reset_disconnected()
+        return false
+    }
+    me.lifecycle = match me.lifecycle {
+        .Idle => WorkerLifecycle.Running { interruptible, then: .Nothing }
+        .Running { then, .. } => WorkerLifecycle.Running { interruptible, then }
+        .Restoring { .. } | .CancellingRestore => me.lifecycle
+        .RestoreRetryDue(kind) => WorkerLifecycle.Running { interruptible, then: .RetryRestore(kind) }
+        .RestorePending(kind) => WorkerLifecycle.Running { interruptible, then: .StartRestore(kind) }
+    }
+    true
+}
 
 pub fn WorkerDispatch.send_with_outputs(
     mut me: WorkerDispatch,
     command: (move spaceman.macos.DisplayOutputs) -> WorkerCommand
-) -> bool { me.send_with_outputs(command) }
+) -> bool {
+    match spaceman.macos.outputs() {
+        .Ok(outputs) => me.send(command(move outputs))
+        .Err(error) => {
+            spaceman.status_item.set_status("Display error: $error")
+            false
+        }
+    }
+}
 
 /// Sends the restoration owed (a plain one when none is), returning whether
 /// the worker took it. A worker that cannot take it owes nothing more.
-pub fn WorkerDispatch.send_restore(mut me: WorkerDispatch) -> bool { me.send_restore() }
+pub fn WorkerDispatch.send_restore(mut me: WorkerDispatch) -> bool {
+    let kind = match me.lifecycle {
+        .RestoreRetryDue(kind) | .RestorePending(kind) => kind
+        .Restoring { kind, again } => if again is .Some(again) { kind.and(again) } else { kind }
+        .Running { then: .StartRestore(kind) | .RetryRestore(kind), .. } => kind
+        .Idle | .CancellingRestore | .Running { then: .Nothing, .. } => RestoreKind.Restore
+    }
+    me.send_restore_of(kind)
+}
 
-pub fn WorkerDispatch.send_restore_of(mut me: WorkerDispatch, kind: RestoreKind) -> bool { me.send_restore_of(kind) }
+pub fn WorkerDispatch.send_restore_of(mut me: WorkerDispatch, kind: RestoreKind) -> bool {
+    if me.gone { return false }
+    let outputs = spaceman.macos.outputs().ok()
+    let command = match kind {
+        .Restore => WorkerCommand.RestoreAll(outputs)
+        .Undo => WorkerCommand.UndoArrangement(outputs)
+    }
+    if me.commands.try_send(move command).is_err() {
+        me.reset_disconnected()
+        return false
+    }
+    me.lifecycle = .Restoring { kind, again: .None }
+    true
+}
 
 /// Restore every window now, or once the command in flight finishes.
-pub fn WorkerDispatch.request_restore(mut me: WorkerDispatch, kind: RestoreKind) { me.request_restore(kind) }
+pub fn WorkerDispatch.request_restore(mut me: WorkerDispatch, kind: RestoreKind) {
+    if me.gone { return }
+    match me.lifecycle {
+        .Running { interruptible, then } => {
+            let kind = match then {
+                .Nothing => kind
+                .StartRestore(owed) | .RetryRestore(owed) => owed.and(kind)
+            }
+            me.lifecycle = WorkerLifecycle.Running { interruptible, then: .StartRestore(kind) }
+        }
+        .Restoring { kind: running, again } => me.lifecycle = WorkerLifecycle.Restoring {
+            kind: running,
+            again: .Some(if again is .Some(again) { again.and(kind) } else { kind })
+        }
+        .Idle => { let _ = me.send_restore_of(kind) }
+        .RestoreRetryDue(owed) | .RestorePending(owed) => { let _ = me.send_restore_of(owed.and(kind)) }
+        .CancellingRestore => me.lifecycle = WorkerLifecycle.Restoring { kind, again: .Some(kind) }
+    }
+}
 
 /// The ordinary command in flight finished.
-pub fn WorkerDispatch.finish_command(mut me: WorkerDispatch) { me.finish_command() }
+pub fn WorkerDispatch.finish_command(mut me: WorkerDispatch) {
+    if me.lifecycle is .Running { then, .. } {
+        me.lifecycle = match then {
+            .Nothing => .Idle
+            .StartRestore(kind) => .RestorePending(kind)
+            .RetryRestore(kind) => .RestoreRetryDue(kind)
+        }
+    }
+}
 
 /// The restoration in flight put every window back (or the app loop gave
 /// up on it). A restoration requested meanwhile is still owed.
-pub fn WorkerDispatch.finish_restore(mut me: WorkerDispatch) { me.finish_restore() }
+pub fn WorkerDispatch.finish_restore(mut me: WorkerDispatch) {
+    me.lifecycle = match me.lifecycle {
+        .Restoring { again: .Some(kind), .. }
+        | .Running { then: .StartRestore(kind), .. }
+        | .RestorePending(kind) => .RestorePending(kind)
+        _ => .Idle
+    }
+}
 
 /// The restoration in flight left windows parked; retry it on the timer.
-pub fn WorkerDispatch.defer_restore_retry(mut me: WorkerDispatch) { me.defer_restore_retry() }
+pub fn WorkerDispatch.defer_restore_retry(mut me: WorkerDispatch) {
+    if me.gone { return }
+    me.lifecycle = match me.lifecycle {
+        .Restoring { kind, again: .Some(again) } => .RestorePending(kind.and(again))
+        .Restoring { kind, again: .None }
+        | .RestoreRetryDue(kind)
+        | .Running { then: .RetryRestore(kind), .. } => .RestoreRetryDue(kind)
+        .RestorePending(kind) | .Running { then: .StartRestore(kind), .. } => .RestorePending(kind)
+        .CancellingRestore => .Idle
+        .Idle | .Running { then: .Nothing, .. } => .RestoreRetryDue(.Restore)
+    }
+}
 
 /// Cancels an active or owed restoration (for example, when a `ctl restart`
 /// deadline expires). If a restoration is currently executing on the worker
-/// thread, keeps `is_busy()` true in [`WorkerLifecycle::CancellingRestore`]
+/// thread, keeps `is_busy()` true in [[WorkerLifecycle.CancellingRestore]]
 /// until its result arrives so the next command never races behind it.
-pub fn WorkerDispatch.cancel_restore(mut me: WorkerDispatch) { me.cancel_restore() }
+pub fn WorkerDispatch.cancel_restore(mut me: WorkerDispatch) {
+    me.lifecycle = match me.lifecycle {
+        .Idle | .RestoreRetryDue(_) | .RestorePending(_) => .Idle
+        .Running { interruptible, .. } => WorkerLifecycle.Running { interruptible, then: .Nothing }
+        .Restoring { .. } | .CancellingRestore => .CancellingRestore
+    }
+}
 
 /// Sends a restoration owed while nothing is in flight. `None` when there
 /// is none to send; otherwise whether the worker took it.
-pub fn WorkerDispatch.start_pending_restore(mut me: WorkerDispatch) -> Option<bool> { me.start_pending_restore() }
+pub fn WorkerDispatch.start_pending_restore(mut me: WorkerDispatch) -> Option<bool> {
+    let .RestorePending(kind) = me.lifecycle else { return .None }
+    .Some(me.send_restore_of(kind))
+}
 
-pub fn WorkerDispatch.reset_disconnected(mut me: WorkerDispatch) { me.reset_disconnected() }
+pub fn WorkerDispatch.reset_disconnected(mut me: WorkerDispatch) {
+    me.lifecycle = .Idle
+    me.gone = true
+}
 
-pub fn WorkerDispatch.stop(me: WorkerDispatch) { me.stop() }
+pub fn WorkerDispatch.stop(me: WorkerDispatch) { let _ = me.commands.try_send(.Stop) }
