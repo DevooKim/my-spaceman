@@ -176,6 +176,10 @@ void sp_status_item_set_tooltip(const void *item, const uint8_t *text, size_t le
     @autoreleasepool { status_of(item).button.toolTip = length ? string(text, length) : nil; }
 }
 
+static uint64_t g_kept;
+uint64_t sp_status_item_kept(void) { return g_kept; }
+void sp_status_item_keep(uint64_t state) { g_kept = state; }
+
 // The width of `text` in AppKit's default font.
 double sp_text_width(const uint8_t *text, size_t length) {
     @autoreleasepool { return [string(text, length) sizeWithAttributes:nil].width; }

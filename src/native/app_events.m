@@ -32,6 +32,9 @@ const void *sp_termination_hook(uint32_t (*decide)(uint64_t), uint64_t context) 
     }
 }
 
+// The context of the hook, 0 before there is one.
+uint64_t sp_termination_context(void) { return g_gate; }
+
 void sp_termination_reply(bool should_terminate) {
     @autoreleasepool { [NSApplication.sharedApplication replyToApplicationShouldTerminate:should_terminate]; }
 }
