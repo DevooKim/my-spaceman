@@ -1,0 +1,64 @@
+namespace spaceman.macos
+
+test "core foundation strings, arrays and numbers round trip" {
+    provide { Native } {
+        let long = "Fenêtre – 창 🪟, longer than one buffer: ${"x".repeat(600)}"
+        for text in ["", "AXWindow", long] {
+            let string = cf_string(text)
+            defer release(move string)
+            assert cf_text(string.borrow()) == text
+        }
+        let first = cf_string("a")
+        defer release(move first)
+        let second = cf_string("b")
+        defer release(move second)
+        let array = cf_array([first.borrow(), second.borrow()])
+        defer release(move array)
+        assert [cf_text(item) for item in cf_array_items<CFString>(array.borrow())] == ["a", "b"]
+        assert cf_array_items<CFNumber>(array.borrow()).is_empty()
+        assert cast<CFArray>(array.borrow().any()).is_some() && cast<CFString>(array.borrow().any()).is_none()
+        assert CoreFoundation.boolean_value(CoreFoundation.boolean(true)) && !CoreFoundation.boolean_value(CoreFoundation.boolean(false))
+    }
+}
+
+test "accessibility values hold what they were made from" {
+    provide { Native } {
+        let point = spaceman.unwrap(ax_value_bits(CGPoint { x: -12.5, y: 40.0 }))
+        assert point == CGPoint { x: -12.5, y: 40.0 }
+    }
+}
+
+priv fn ax_value_bits(point: CGPoint) -> Option<CGPoint> needs { Native } {
+    let value = ax_value_from_point(point)?
+    defer release(move value)
+    if ax_size(value.borrow()).is_some() || embedded_error(value.borrow()).is_some() { return .None }
+    ax_point(value.borrow())
+}
+
+test "a waker ends another thread's wait" {
+    provide { Native, std.sys.Host, std.sys.Threads.Live } {
+        let waker = std.sync.Shared.new(RunLoopWaker.new())
+        let started = std.sys.Clock.now()
+        match move std.sys.Thread.spawn(waker.share(), std.sys.Thread.Options {}, wait_for_wake) {
+            .Ok(thread) => {
+                spaceman.sleep(spaceman.millis(20))
+                waker.with { waker => waker.wake() }
+                assert thread.join()
+            }
+            .Err(failed) => {
+                let std.sys.Thread.SpawnError { arg, .. } = failed
+                std.sync.Shared.release_with(move arg) { move waker => waker.close() }
+                assert false
+            }
+        }
+        assert std.sys.Clock.now() - started < spaceman.seconds(5)
+        std.sync.Shared.release_with(move waker) { move waker => waker.close() }
+    }
+}
+
+priv fn wait_for_wake(move waker: std.sync.Shared<RunLoopWaker>) -> bool needs { CoreFoundation, RunLoops } {
+    waker.with { waker => waker.attach() }
+    run_loop_for(spaceman.seconds(10))
+    std.sync.Shared.release_with(move waker) { move waker => waker.close() }
+    true
+}

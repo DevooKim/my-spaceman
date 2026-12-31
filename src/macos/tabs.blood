@@ -36,19 +36,70 @@ pub const TRAILING_MENUS: u64 = 4
 /// Whether the key window of `window`'s application currently holds more than
 /// one native tab (`moveTabToNewWindow:` exists and is enabled). Read-only:
 /// never presses the item.
-pub fn window_has_multiple_tabs(
-    window: spaceman.PhysicalWindowId
-) -> bool { spaceman.macos.window_has_multiple_tabs(window) }
+pub fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool needs { Native } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    let application = autorelease(application_element(window.app.pid))
+    move_tab_item(application) is .Ok(.Some(item)) && bool_attribute(item, "AXEnabled") == .Ok(true)
+}
 
 /// Presses the "Move Tab to New Window" item of `window`'s application,
 /// which acts on its key window: the focused `window`.
-pub fn detach_tab(window: spaceman.PhysicalWindowId) -> TabDetachResult { spaceman.macos.detach_tab(window) }
+pub fn detach_tab(window: spaceman.PhysicalWindowId) -> TabDetachResult needs { Native } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    let application = autorelease(application_element(window.app.pid))
+    let item = match move_tab_item(application) {
+        .Ok(.Some(item)) => item
+        .Ok(.None) => return .SingleTabOrUnsupported
+        .Err(error) => return .Error("AXMenuBar: $error")
+    }
+    match bool_attribute(item, "AXEnabled") {
+        .Ok(false) => return .SingleTabOrUnsupported
+        .Ok(true) | .Err(.NoValue | .AttributeUnsupported) => ()
+        .Err(error) => return .Error("AXEnabled: $error")
+    }
+    match perform_action(item, "AXPress") {
+        .Success => .Detached
+        error => .Error("AXPress: $error")
+    }
+}
 
 /// The first trailing-menu item whose identifier is AppKit's selector, or else
-/// the first whose title is a known translation of the command.
-pub fn move_tab_item(
-    application: spaceman.Foreign
-) -> Result<Option<spaceman.Foreign>, spaceman.Foreign> { spaceman.macos.move_tab_item(application) }
+/// the first whose title is a known translation of the command. The item belongs to the caller's
+/// autorelease pool.
+pub fn move_tab_item(application: Ref<AXUIElement>) -> Result<Option<Ref<AXUIElement>>, AXError> needs { Native } {
+    let bar = autorelease(attribute<AXUIElement>(application, "AXMenuBar")?)
+    set_ax_timeout(bar)
+    let bar_items = cf_array_items<AXUIElement>(autorelease(attribute<CFArray>(bar, "AXChildren")?))
+    let localized = localized_titles()
+    let by_title: Option<Ref<AXUIElement>> = .None
+    let first = bar_items.len().saturating_sub(TRAILING_MENUS)
+    for back in 0..bar_items.len() - first {
+        for menu in child_elements(bar_items[bar_items.len() - 1 - back])? {
+            for item in child_elements(menu)? {
+                set_ax_timeout(item)
+                let identifier = string_attribute(item, "AXIdentifier")?
+                let title = if by_title.is_none() { string_attribute(item, "AXTitle")? } else { Option<str>.None }
+                match classify_item(spaceman.borrowed(identifier), spaceman.borrowed(title), localized) {
+                    .Selector => return .Ok(.Some(item))
+                    .Title => if by_title.is_none() { by_title = .Some(item) }
+                    .Other => ()
+                }
+            }
+        }
+    }
+    .Ok(by_title)
+}
+
+/// `element`'s children, none when it has no readable list. They belong to the autorelease pool.
+priv fn child_elements(element: Ref<AXUIElement>) -> Result<Vec<Ref<AXUIElement>>, AXError> needs { Native } {
+    set_ax_timeout(element)
+    match move attribute<CFArray>(element, "AXChildren") {
+        .Ok(children) => .Ok(cf_array_items<AXUIElement>(autorelease(children)))
+        .Err(error) => if is_transient_ax_error(error) { .Err(error) } else { .Ok([]) }
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub enum ItemMatch {
@@ -57,25 +108,51 @@ pub enum ItemMatch {
     Other
 }
 
-pub fn classify_item(
-    identifier: Option<view str>,
-    title: Option<view str>,
-    localized: Set<str>
-) -> ItemMatch { spaceman.macos.classify_item(identifier, title, localized) }
+pub fn classify_item(identifier: Option<view str>, title: Option<view str>, localized: Set<str>) -> ItemMatch {
+    if identifier is .Some(identifier) && identifier == MOVE_TAB_SELECTOR { return .Selector }
+    let .Some(title) = title else { return .Other }
+    let title = std.text.trim(title)
+    if ENGLISH_TITLES.any({ english => std.text.eq_ignore_ascii_case(english, title) }) || localized.contains(title) {
+        .Title
+    } else { .Other }
+}
 
-pub fn ignore_non_transient<T>(move result: Result<T, spaceman.Foreign>) -> Result<Option<T>, spaceman.Foreign> { spaceman.todo() }
+/// `result`, with every failure but a transient one read as "not there".
+pub fn ignore_non_transient<T>(move result: Result<T, AXError>) -> Result<Option<T>, AXError> {
+    match move result {
+        .Ok(value) => .Ok(.Some(value))
+        .Err(error) => if is_transient_ax_error(error) { .Err(error) } else { .Ok(.None) }
+    }
+}
 
-pub fn optional_attribute<T>(
-    element: spaceman.Foreign,
-    move name: str
-) -> Result<Option<spaceman.Foreign>, spaceman.Foreign> { spaceman.todo() }
-
-pub fn string_attribute(
-    element: spaceman.Foreign,
-    move name: str
-) -> Result<Option<str>, spaceman.Foreign> { spaceman.macos.string_attribute(element, move name) }
+pub fn string_attribute(element: Ref<AXUIElement>, name: str) -> Result<Option<str>, AXError> needs { Native } {
+    ignore_non_transient(text_attribute(element, name))
+}
 
 /// Every translation AppKit ships of "Move Tab to New Window", read once.
-pub fn localized_titles() -> Set<str> { spaceman.macos.localized_titles() }
+pub fn localized_titles() -> Set<str> needs { Native } {
+    if TabTitles.known() is .Some(titles) { return titles }
+    let titles = load_localized_titles()
+    TabTitles.remember(titles)
+    titles
+}
 
-pub fn load_localized_titles() -> Option<Set<str>> { spaceman.macos.load_localized_titles() }
+pub fn load_localized_titles() -> Set<str> needs { Native } {
+    let titles: Set<str> = Set.new()
+    let .Some(found) = AppKit.loctable_strings(MENU_COMMANDS, ENGLISH_TITLES[0]) else { return titles }
+    defer release(move found)
+    for title in cf_array_items<CFString>(found.borrow()) { let _ = titles.insert(cf_text(title)) }
+    titles
+}
+
+/// Remembers [[localized_titles]] for the process.
+pub shareable service TabTitles {
+    fn known() -> Option<Set<str>>
+    fn remember(titles: Set<str>)
+}
+
+pub layer TabTitles.Live(): TabTitles {
+    let state: std.sync.Shared<std.sync.Mutex<Option<Set<str>>>> = std.sync.Shared.new_mutex<Option<Set<str>>>(.None)
+    fn known() -> Option<Set<str>> { std.sync.Shared.with_mutex(state) { mut titles => titles.clone() } }
+    fn remember(titles: Set<str>) { std.sync.Shared.with_mutex(state) { mut known => known = .Some(titles.clone()) } }
+}

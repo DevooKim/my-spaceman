@@ -8,37 +8,81 @@ pub enum WindowObservation {
 }
 
 pub const MAX_LOGGED_OBSERVE_DIAGNOSTICS: u64 = 256
-
 pub const MAX_AX_TOKEN_LOG_LEN: u64 = 64
 
 /// Sanitizes an app-supplied Accessibility token (like `AXRole` or `AXSubrole`) before writing
 /// it to `agent.log`, stripping control characters and capping length.
-pub fn sanitize_ax_token(raw: str) -> str { spaceman.macos.sanitize_ax_token(raw) }
+pub fn sanitize_ax_token(raw: str) -> str {
+    let out = ""
+    let left = MAX_AX_TOKEN_LOG_LEN
+    for c in raw.chars() {
+        if left == 0 { break }
+        left -= 1
+        if spaceman.is_control(c) { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
 
 @derive(Default)
 pub struct ObserveDiagnosticLog {
     pub seen: Set<(spaceman.AppInstanceId, str)> = Set.new()
 }
 
+/// Whether this app instance is seen with this `kind: detail` for the first time.
 pub fn ObserveDiagnosticLog.record_once(
     mut me: ObserveDiagnosticLog,
     app: spaceman.AppInstanceId,
     kind: str,
     detail: str
-) -> bool { me.record_once(app, kind, detail) }
+) -> bool {
+    let key = (app, "$kind:$detail")
+    if me.seen.contains(key) { return false }
+    if me.seen.len() >= MAX_LOGGED_OBSERVE_DIAGNOSTICS { me.seen.clear() }
+    me.seen.insert(key)
+}
 
-pub fn is_transient_ax_error(move error: spaceman.Foreign) -> bool { spaceman.macos.is_transient_ax_error(move error) }
+/// Remembers for the process what [[log_observe_once]] has said.
+pub shareable service ObserveLog {
+    fn record_once(app: spaceman.AppInstanceId, kind: str, detail: str) -> bool
+}
+
+pub layer ObserveLog.Live(): ObserveLog {
+    let state: std.sync.Shared<std.sync.Mutex<ObserveDiagnosticLog>> =
+        std.sync.Shared.new_mutex<ObserveDiagnosticLog>(ObserveDiagnosticLog {})
+    fn record_once(app: spaceman.AppInstanceId, kind: str, detail: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut log => log.record_once(app, kind, detail) }
+    }
+}
+
+/// Whether the app did not answer, rather than answering with a failure.
+pub fn is_transient_ax_error(error: AXError) -> bool { error is .CannotComplete | .APIDisabled }
 
 /// Aborts before `is_settable("AXPosition")` when reading the frame already hit a transient
 /// Accessibility failure (e.g. hung-app `CannotComplete` timeout), avoiding a second timeout.
-pub fn frame_before_settable(
-    move result: Result<Option<spaceman.Rect>, spaceman.Foreign>
-) -> Result<Option<spaceman.Rect>, spaceman.Foreign> { spaceman.macos.frame_before_settable(move result) }
+pub fn frame_before_settable(result: Result<Option<spaceman.Rect>, AXError>) -> Result<Option<spaceman.Rect>, AXError> {
+    match result {
+        .Ok(frame) => .Ok(frame)
+        .Err(error) => if is_transient_ax_error(error) { .Err(error) } else { .Ok(.None) }
+    }
+}
 
-pub fn loggable_ignored_frame(
-    attributes: WindowAttributes,
-    output: spaceman.Rect
-) -> bool { spaceman.macos.loggable_ignored_frame(attributes, output) }
+/// `value`, or `fallback` when the app answered without one.
+priv fn or_unless_transient<T>(move value: Result<T, AXError>, move fallback: T) -> Result<T, AXError> {
+    match move value {
+        .Ok(value) => .Ok(value)
+        .Err(error) => if is_transient_ax_error(error) { .Err(error) } else { .Ok(fallback) }
+    }
+}
+
+priv fn is_manageable(frame: spaceman.Rect) -> bool {
+    frame.width >= MIN_MANAGEABLE_WINDOW_DIMENSION && frame.height >= MIN_MANAGEABLE_WINDOW_DIMENSION
+}
+
+/// Whether an ignored window is one the user can see and might wonder about.
+pub fn loggable_ignored_frame(attributes: WindowAttributes, output: spaceman.Rect) -> bool needs { Native } {
+    if attributes.optional_bool(.Minimized) == .Ok(true) || attributes.optional_bool(.FullScreen) == .Ok(true) { return false }
+    attributes.frame() is .Some(frame) && is_manageable(frame) && output.contains_center(frame)
+}
 
 /// Logs a title-free observation skip or failure at most once per `(app_incarnation, detail)`
 /// so apps whose windows are skipped or unreadable are diagnosable from `agent.log` without
@@ -48,7 +92,9 @@ pub fn log_observe_once(
     bundle_id: str,
     kind: str,
     detail: str
-) needs { std.sys.Fs } { spaceman.macos.log_observe_once(app, bundle_id, kind, detail) }
+) needs { Native, spaceman.Log } {
+    if ObserveLog.record_once(app, kind, detail) { spaceman.Log.untimed("spaceman: observe $kind: $bundle_id (pid=${app.pid}): $detail") }
+}
 
 /// Whether an off-screen unmanaged `AXUIElement` is a genuine movable, visible, non-ignored
 /// window (such as a modal exit dialog) rather than a minimized/fullscreen window or buttonless
@@ -57,61 +103,275 @@ pub fn is_rescuable_window_element(
     bundle_id: str,
     accessory: bool,
     layer: i64,
-    window: spaceman.Foreign
-) -> Result<bool, spaceman.Foreign> { spaceman.macos.is_rescuable_window_element(bundle_id, accessory, layer, window) }
+    window: Ref<AXUIElement>
+) -> Result<bool, AXError> needs { Native } {
+    let attributes = WindowAttributes.read(window)
+    defer attributes.close()
+    let role = or_unless_transient(attributes.text(.Role), "")?
+    if role != "AXWindow" { return .Ok(false) }
+    let .Some(subrole) = WindowSubrole.parse(or_unless_transient(attributes.text(.Subrole), "")?) else { return .Ok(false) }
+    let minimized = or_unless_transient(attributes.optional_bool(.Minimized), false)?
+    let fullscreen_native = or_unless_transient(attributes.optional_bool(.FullScreen), false)?
+    if minimized || fullscreen_native { return .Ok(false) }
+    let .Some(frame) = frame_before_settable(attributes.frame_result())? else { return .Ok(false) }
+    if !is_manageable(frame) { return .Ok(false) }
+    if !or_unless_transient(attributes.is_settable("AXPosition"), false)? { return .Ok(false) }
+    let document = match ignore_non_transient(attributes.text(.Document))? {
+        .Some(document) => spaceman.window_memory.normalize_document(document)
+        .None => Option<str>.None
+    }
+    let modal = or_unless_transient(attributes.optional_bool(.Modal), false)?
+    let hint = DialogHint {
+        file_panel: is_file_panel_identifier(or_unless_transient(attributes.text(.Identifier), "")?)
+        cancel_button: ignore_non_transient(attributes.has_element(.CancelButton))?.is_some()
+        default_button: ignore_non_transient(attributes.has_element(.DefaultButton))?.is_some()
+        browser_popup: is_chromium_popup(
+            bundle_id,
+            ignore_non_transient(attributes.has_element(.TitleUiElement))?.is_some(),
+            spaceman.borrowed(document)
+        )
+    }
+    let close_enabled = title_button_result(attributes, .CloseButton)?
+    let close = match subrole {
+        .Standard => present_button_result(attributes, .CloseButton)?
+        .Dialog | .Floating => close_enabled
+    }
+    let fullscreen = if accessory {
+        title_button_result(attributes, .FullScreenButton)?
+    } else { present_button_result(attributes, .FullScreenButton)? }
+    let floating_standard = layer == 3 && !accessory && subrole == .Standard
+    let zoom = if floating_standard { title_button_result(attributes, .ZoomButton)? } else { TitleButton.Absent }
+    let minimize_enabled = if floating_standard { element_button_result(window, "AXMinimizeButton")? } else { TitleButton.Absent }
+    .Ok(is_rescuable_offscreen_dialog(OffscreenDialogTraits {
+        layer, accessory, subrole, modal, bar: TitleBar { fullscreen, zoom, close }, close_enabled, minimize_enabled, hint
+    }))
+}
 
 // Matches the smallest tile the layout makes (and `resize` accepts), so a tile
 // sized down to it stays managed instead of dropping out of its workspace (#702).
 pub const MIN_MANAGEABLE_WINDOW_DIMENSION: i32 = spaceman.layout_tree.MIN_TILE_EXTENT
 
-pub fn application_bundle_id(
-    application: spaceman.Foreign
-) -> str { spaceman.macos.application_bundle_id(application) }
+pub fn application_bundle_id(application: Ref<NSRunningApplication>) -> str needs { Native } { app_bundle_id(application) ?? "unknown" }
 
+/// The app's windows that are on screen in `output`, or why they could not be read; `.None` for
+/// an app Spaceman leaves alone. `onscreen` is its part of [[onscreen_windows]].
 pub fn observe_application(
-    application: spaceman.Foreign,
+    application: Ref<NSRunningApplication>,
     pid: i32,
-    onscreen: Map<spaceman.Foreign, i64>,
+    onscreen: Map<u32, i64>,
     output: spaceman.Rect,
     screen_locked: bool
-) -> Option<spaceman.AppObservation> needs { std.sys.Fs, std.sys.Process } { spaceman.macos.observe_application(application, pid, onscreen, output, screen_locked) }
+) -> Option<spaceman.AppObservation> needs { Native, spaceman.Log } {
+    if pid <= 0 || pid == AppKit.own_pid() || is_own_application(application) || AppKit.app_is_hidden(application) { return .None }
+    let id = app_instance_with_pid(application, pid)
+    let policy = app_policy(application)
+    let bundle_id = application_bundle_id(application)
+    if bundle_id == LOCK_SCREEN_BUNDLE_ID { return .None }
+    if screen_locked { return .Some(.Unavailable { app: id, error: "screen is locked" }) }
+    match observe_windows(id, bundle_id, policy, onscreen, output) {
+        .Ok(observation) => .Some(observation)
+        .Err(error) => {
+            log_observe_once(id, bundle_id, "unavailable", error)
+            .Some(.Unavailable { app: id, error })
+        }
+    }
+}
+
+priv fn observe_windows(
+    id: spaceman.AppInstanceId,
+    bundle_id: str,
+    policy: ActivationPolicy,
+    onscreen: Map<u32, i64>,
+    output: spaceman.Rect
+) -> Result<spaceman.AppObservation, str> needs { Native, spaceman.Log } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    let regular = policy == .Regular
+    let app_element = autorelease(application_element(id.pid))
+    let listed = cf_array_items<AXUIElement>(autorelease(named(attribute<CFArray>(app_element, "AXWindows"), "AXWindows")?))
+    let focused_element: Option<Ref<AXUIElement>> = match move attribute<AXUIElement>(app_element, "AXFocusedWindow") {
+        .Ok(window) => .Some(autorelease(window))
+        .Err(.NoValue | .AttributeUnsupported) => .None
+        .Err(error) => return .Err("AXFocusedWindow: $error")
+    }
+    let focused_id: Option<spaceman.PhysicalWindowId> =
+        if focused_element is .Some(window) { physical_window_id(id, window) } else { .None }
+    let elements: Vec<Ref<AXUIElement>> = []
+    if focused_element is .Some(window) { elements.push(window) }
+    elements.append_copy(listed)
+
+    let observed: Vec<spaceman.ObservedWindow> = []
+    let current_windows: Set<spaceman.PhysicalWindowId> = Set.new()
+    let skipped_without_wid: u64 = 0
+    let matched_onscreen_layer0 = false
+    for at in 0..elements.len() {
+        let window = elements[at]
+        set_ax_timeout(window)
+        let known = if at == 0 && focused_element.is_some() { focused_id } else { Option<spaceman.PhysicalWindowId>.None }
+        let .Some(window_id) = (if known.is_some() { known } else { physical_window_id(id, window) }) else {
+            if !is_non_standard_window_element(window) { return .Err("physical window ID unavailable") }
+            skipped_without_wid += 1
+            continue
+        }
+        if !current_windows.insert(window_id) { continue }
+        if onscreen.get_cloned(window_id.window_id) == .Some(0) { matched_onscreen_layer0 = true }
+        if observe_window(window_id, bundle_id, regular, policy == .Accessory, window, onscreen, output)? is .Observed(observation) {
+            cache_managed_window(window_id, window)
+            observed.push(observation.clone())
+        }
+    }
+    prune_managed_app(id, current_windows)
+
+    if regular && observed.is_empty() && !matched_onscreen_layer0 && onscreen.values_view().any({ layer => layer == 0 }) {
+        log_observe_once(id, bundle_id, "ignored", if elements.is_empty() {
+            "AXWindows empty (0 entries) while CG reports layer-0 window(s)"
+        } else if skipped_without_wid > 0 {
+            "AXWindows had $skipped_without_wid non-standard element(s) without CGWindowID while CG reports layer-0 window(s)"
+        } else { "AXWindows listed no on-screen CG layer-0 window" })
+    }
+    if id.launched_at == 0 && !observed.is_empty() { return .Err("application launch date is unavailable") }
+    .Ok(.Complete {
+        app: spaceman.ObservedApplication { id, bundle_id: bundle_id.clone() }
+        focused: if focused_id is .Some(window) && onscreen.contains(window.window_id) { focused_id } else { .None }
+        windows: observed
+    })
+}
+
+/// `result`, its error worded as the failure of `what`.
+priv fn named<T: ?Discard>(move result: Result<T, AXError>, what: str) -> Result<T, str> {
+    match move result { .Ok(value) => .Ok(value), .Err(error) => .Err("$what: $error") }
+}
 
 pub fn observe_window(
     id: spaceman.PhysicalWindowId,
     bundle_id: str,
     regular: bool,
     accessory: bool,
-    window: spaceman.Foreign,
-    onscreen: Map<spaceman.Foreign, i64>,
+    window: Ref<AXUIElement>,
+    onscreen: Map<u32, i64>,
     output: spaceman.Rect
-) -> Result<WindowObservation, str> needs { std.sys.Fs } { spaceman.macos.observe_window(id, bundle_id, regular, accessory, window, onscreen, output) }
+) -> Result<WindowObservation, str> needs { Native, spaceman.Log } {
+    // Every normal macOS window lives on layer 0 (`kCGNormalWindowLevel`).
+    // Always-on-top overlays (e.g. Slack Huddle, PiP, floating panels on
+    // layer != 0) must be ignored even when they expose a close or fullscreen
+    // button, otherwise tiling fights their floating bounds.
+    if onscreen.get_cloned(id.window_id) != .Some(0) { return .Ok(.Ignored) }
+    // One round trip for every attribute below; each keeps the result (and
+    // error) its own `AXUIElementCopyAttributeValue` would have given.
+    let attributes = WindowAttributes.read(window)
+    defer attributes.close()
+    let role = named(attributes.text(.Role), "AXRole")?
+    if role != "AXWindow" {
+        if regular && loggable_ignored_frame(attributes, output) {
+            log_observe_once(id.app, bundle_id, "ignored", "AXRole=${sanitize_ax_token(role)}")
+        }
+        return .Ok(.Ignored)
+    }
+    let subrole = match attributes.text(.Subrole) {
+        .Ok(token) => {
+            let .Some(subrole) = WindowSubrole.parse(token) else {
+                if regular && loggable_ignored_frame(attributes, output) {
+                    log_observe_once(id.app, bundle_id, "ignored", "AXSubrole=${sanitize_ax_token(token)}")
+                }
+                return .Ok(.Ignored)
+            }
+            subrole
+        }
+        .Err(error) => {
+            if !(error is .NoValue | .AttributeUnsupported) { return .Err("AXSubrole: $error") }
+            if regular && loggable_ignored_frame(attributes, output) {
+                log_observe_once(id.app, bundle_id, "ignored", "AXSubrole=$error")
+            }
+            return .Ok(.Ignored)
+        }
+    }
 
-pub fn optional_attr<T>(
-    attributes: WindowAttributes,
-    attr: WindowAttribute
-) -> Result<Option<spaceman.Foreign>, spaceman.Foreign> { spaceman.todo() }
+    if named(attributes.optional_bool(.Minimized), "AXMinimized")?
+        || named(attributes.optional_bool(.FullScreen), "AXFullScreen")? { return .Ok(.Ignored) }
+    let frame = named(frame_before_settable(attributes.frame_result()), "AX frame")?
+    if frame is .Some(frame) {
+        // My Spaceman: a Scroll tile past a free display edge (MY-139).
+        if !is_manageable(frame) || (!output.contains_center(frame) && !placed(id, frame)) { return .Ok(.Ignored) }
+    }
+    if !named(attributes.is_settable("AXPosition"), "AXPosition settable")? {
+        if regular && frame.is_some() { log_observe_once(id.app, bundle_id, "ignored", "AXPosition not settable") }
+        return .Ok(.Ignored)
+    }
+    let .Some(frame) = frame else { return .Err("AX frame was unavailable") }
+
+    let document = match attributes.text(.Document) {
+        .Ok(document) => spaceman.window_memory.normalize_document(document)
+        .Err(_) => Option<str>.None
+    }
+    let modal = attributes.optional_bool(.Modal) == .Ok(true)
+    let hint = DialogHint {
+        file_panel: attributes.text(.Identifier) is .Ok(identifier) && is_file_panel_identifier(identifier)
+        cancel_button: attributes.has_element(.CancelButton).is_ok()
+        default_button: attributes.has_element(.DefaultButton).is_ok()
+        browser_popup: is_chromium_popup(
+            bundle_id, attributes.has_element(.TitleUiElement).is_ok(), spaceman.borrowed(document)
+        )
+    }
+    // Standard windows only ask whether `AXCloseButton` exists; dialog and
+    // floating subroles also check `AXEnabled` so borderless search bars with
+    // disabled standard buttons (Xcode's `Open Quickly`) stay ignored (#705).
+    // Likewise, only accessory apps distinguish an enabled fullscreen button
+    // from a disabled one; regular apps only check whether it exists.
+    let close = if subrole == .Standard { present_button(attributes, .CloseButton) } else { title_button(attributes, .CloseButton) }
+    let fullscreen = if accessory {
+        title_button(attributes, .FullScreenButton)
+    } else { present_button(attributes, .FullScreenButton) }
+    let bar = TitleBar { fullscreen, zoom: .Absent, close }
+    if is_ignored(accessory, subrole, modal, bar, hint) {
+        if regular {
+            log_observe_once(
+                id.app, bundle_id, "ignored",
+                "classified ignored (subrole=$subrole, modal=$modal, close=$close, fullscreen=$fullscreen)"
+            )
+        }
+        return .Ok(.Ignored)
+    }
+    if needs_zoom_button(accessory, subrole, modal, bar, hint) { bar.zoom = title_button(attributes, .ZoomButton) }
+    let resizable = !is_dialog(accessory, subrole, modal, bar, hint) && named(attributes.is_settable("AXSize"), "AXSize settable")?
+    .Ok(.Observed(spaceman.ObservedWindow { id, frame, resizable, title: attributes.text(.Title).ok(), document }))
+}
 
 pub fn present_button_result(
     attributes: WindowAttributes,
     button: WindowAttribute
-) -> Result<TitleButton, spaceman.Foreign> { spaceman.macos.present_button_result(attributes, button) }
+) -> Result<TitleButton, AXError> needs { Native } {
+    .Ok(if ignore_non_transient(attributes.has_element(button))?.is_some() { .Enabled } else { .Absent })
+}
 
 pub fn title_button_result(
     attributes: WindowAttributes,
     button: WindowAttribute
-) -> Result<TitleButton, spaceman.Foreign> { spaceman.macos.title_button_result(attributes, button) }
+) -> Result<TitleButton, AXError> needs { Native } {
+    button_result(attributes.get<AXUIElement, Result<bool, AXError>>(button, { button => button_enabled(button) }))
+}
 
-pub fn element_button_result(
-    window: spaceman.Foreign,
-    move name: str
-) -> Result<TitleButton, spaceman.Foreign> { spaceman.macos.element_button_result(window, move name) }
+pub fn element_button_result(window: Ref<AXUIElement>, name: str) -> Result<TitleButton, AXError> needs { Native } {
+    button_result(read_attribute<AXUIElement, Result<bool, AXError>>(window, name, { button => button_enabled(button) }))
+}
 
-pub fn present_button(
-    attributes: WindowAttributes,
-    button: WindowAttribute
-) -> TitleButton { spaceman.macos.present_button(attributes, button) }
+priv fn button_enabled(button: Ref<AXUIElement>) -> Result<bool, AXError> needs { Native } {
+    set_ax_timeout(button)
+    optional_bool_attribute(button, "AXEnabled")
+}
 
-pub fn title_button(
-    attributes: WindowAttributes,
-    button: WindowAttribute
-) -> TitleButton { spaceman.macos.title_button(attributes, button) }
+/// The state of a button from reading it, and then its `AXEnabled`.
+priv fn button_result(read: Result<Result<bool, AXError>, AXError>) -> Result<TitleButton, AXError> {
+    let .Some(enabled) = ignore_non_transient(read)? else { return .Ok(.Absent) }
+    .Ok(if ignore_non_transient(enabled)? == .Some(true) { .Enabled } else { .Disabled })
+}
+
+pub fn present_button(attributes: WindowAttributes, button: WindowAttribute) -> TitleButton needs { Native } {
+    if attributes.has_element(button).is_ok() { .Enabled } else { .Absent }
+}
+
+pub fn title_button(attributes: WindowAttributes, button: WindowAttribute) -> TitleButton needs { Native } {
+    match attributes.get<AXUIElement, Result<bool, AXError>>(button, { button => button_enabled(button) }) {
+        .Ok(enabled) => if enabled == .Ok(true) { .Enabled } else { .Disabled }
+        .Err(_) => .Absent
+    }
+}

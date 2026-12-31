@@ -1,6 +1,5 @@
-/// The attributes [`super::observe_window`] reads, fetched in one Accessibility
-/// round trip (`AXUIElementCopyMultipleAttributeValues`) instead of one per
-/// attribute.
+/// The attributes [[observe_window]] reads, fetched in one Accessibility round trip
+/// (`AXUIElementCopyMultipleAttributeValues`) instead of one per attribute.
 namespace spaceman.macos
 
 @derive(Copy, Show)
@@ -23,7 +22,7 @@ pub enum WindowAttribute {
     TitleUiElement
 }
 
-/// Indexed by `WindowAttribute as usize`.
+/// In the order of [[WindowAttribute]].
 pub const NAMES: [str; 16] = [
     "AXRole",
     "AXSubrole",
@@ -43,65 +42,143 @@ pub const NAMES: [str; 16] = [
     "AXTitleUIElement"
 ]
 
-pub fn WindowAttribute.name(me: WindowAttribute) -> str { me.name() }
+/// Where the attribute is in [[NAMES]].
+priv fn WindowAttribute.index(me: WindowAttribute) -> u64 {
+    match me {
+        .Role => 0
+        .Subrole => 1
+        .Minimized => 2
+        .FullScreen => 3
+        .Position => 4
+        .Size => 5
+        .FullScreenButton => 6
+        .ZoomButton => 7
+        .CloseButton => 8
+        .Modal => 9
+        .Title => 10
+        .Document => 11
+        .Identifier => 12
+        .CancelButton => 13
+        .DefaultButton => 14
+        .TitleUiElement => 15
+    }
+}
+
+/// [[NAMES]] as the array the batch call takes, made once.
+pub shareable service AttributeNames {
+    fn array() -> Ref<CFArray>
+}
+
+pub layer AttributeNames.Live(): AttributeNames needs { CoreFoundation } {
+    let names: Ref<CFArray> = attribute_name_array()
+    fn array() -> Ref<CFArray> { names }
+}
+
+priv fn attribute_name_array() -> Ref<CFArray> needs { CoreFoundation } {
+    let names: Vec<Ref<CFString>> = []
+    for name in NAMES {
+        let Owned { raw } = cf_string(name)
+        names.push(Ref<CFString> { raw })
+    }
+    let Owned { raw } = cf_array(names)
+    for name in names { release_ref(name) }
+    Ref<CFArray> { raw }
+}
 
 pub enum Values {
     /// One value (or `CFNull`, or an `AXValue` of `kAXValueAXErrorType`) per name.
-    Batch(spaceman.Foreign)
+    Batch(Owned<CFArray>)
     /// The batch call timed out or messaging failed. Every attribute reports
     /// that error, as its own read would have, without waiting out the timeout
     /// again.
-    Failed(spaceman.Foreign)
+    Failed(AXError)
     /// The app rejected the batch call itself; read each attribute on its own.
     Single
 }
 
-pub struct WindowAttributes {
-    pub element: view spaceman.Foreign
+/// One window's attributes as they were at [[WindowAttributes.read]]. Good while the borrowed
+/// `element` is; `close` it when done.
+pub linear struct WindowAttributes {
+    pub element: Ref<AXUIElement>
     pub values: Values
 }
 
-pub fn WindowAttributes.read(
-    element: spaceman.Foreign
-) -> WindowAttributes { spaceman.macos.WindowAttributes.read(element) }
+pub fn WindowAttributes.read(element: Ref<AXUIElement>) -> WindowAttributes needs { Native } {
+    WindowAttributes { element, values: copy_multiple(element, AttributeNames.array()) }
+}
 
-/// The same result [`super::ax::attribute`] gives for that attribute.
-pub fn WindowAttributes.get<T>(
+pub fn WindowAttributes.close(move me: WindowAttributes) needs { Native } {
+    let WindowAttributes { values, .. } = me
+    if move values is .Batch(array) { release(move array) }
+}
+
+/// What `use_value` makes of the attribute, with the errors [[read_attribute]] gives.
+pub fn WindowAttributes.get<T: CFConcrete, R>(
     me: WindowAttributes,
-    attribute_name: WindowAttribute
-) -> Result<spaceman.Foreign, spaceman.Foreign> { spaceman.todo() }
+    attribute_name: WindowAttribute,
+    use_value: Ref<T> -> R
+) -> Result<R, AXError> needs { Native } {
+    let value = match me.values {
+        .Batch(values) => CoreFoundation.array_value(values.borrow(), attribute_name.index().to_i64())
+        .Failed(error) => return .Err(error)
+        .Single => return read_attribute<T, R>(me.element, NAMES[attribute_name.index()], use_value)
+    }
+    let .Some(value) = value else { return .Err(.NoValue) }
+    if cast<T>(value) is .Some(found) {
+        if T.kind() is .Value && cast<AXValue>(value) is .Some(wrapped) && embedded_error(wrapped) is .Some(error) {
+            return .Err(error)
+        }
+        return .Ok(use_value(found))
+    }
+    if cast<CFNull>(value).is_some() { return .Err(.NoValue) }
+    if cast<AXValue>(value) is .Some(wrapped) && embedded_error(wrapped) is .Some(error) { return .Err(error) }
+    .Err(.IllegalArgument)
+}
 
-/// The same result [`super::ax::optional_bool_attribute`] gives.
+pub fn WindowAttributes.text(me: WindowAttributes, attribute_name: WindowAttribute) -> Result<str, AXError> needs { Native } {
+    me.get<CFString, str>(attribute_name, { text => cf_text(text) })
+}
+
+/// Whether the attribute names another element, such as a button.
+pub fn WindowAttributes.has_element(me: WindowAttributes, attribute_name: WindowAttribute) -> Result<(), AXError> needs { Native } {
+    me.get<AXUIElement, ()>(attribute_name, { _ => () })
+}
+
+/// The same result [[optional_bool_attribute]] gives.
 pub fn WindowAttributes.optional_bool(
     me: WindowAttributes,
     attribute_name: WindowAttribute
-) -> Result<bool, spaceman.Foreign> { me.optional_bool(attribute_name) }
+) -> Result<bool, AXError> needs { Native } {
+    absent_is_false(me.get<CFBoolean, bool>(attribute_name, { value => CoreFoundation.boolean_value(value) }))
+}
 
 /// Returns the batch failure when `copy_multiple` already timed out or could not complete,
 /// avoiding a second Accessibility timeout on the same hung app.
-pub fn WindowAttributes.is_settable(
-    me: WindowAttributes,
-    move attribute_name: str
-) -> Result<bool, spaceman.Foreign> { me.is_settable(move attribute_name) }
+pub fn WindowAttributes.is_settable(me: WindowAttributes, attribute_name: str) -> Result<bool, AXError> needs { Native } {
+    if me.values is .Failed(error) { return .Err(error) }
+    is_settable(me.element, attribute_name)
+}
 
-/// The same result [`super::ax::window_frame`] gives.
-pub fn WindowAttributes.frame(me: WindowAttributes) -> Option<spaceman.Rect> { me.frame() }
+/// The same result [[window_frame]] gives.
+pub fn WindowAttributes.frame(me: WindowAttributes) -> Option<spaceman.Rect> needs { Native } {
+    match me.frame_result() { .Ok(frame) => frame, .Err(_) => .None }
+}
 
 /// Reads position and size while preserving any Accessibility error on either attribute.
-pub fn WindowAttributes.frame_result(
-    me: WindowAttributes
-) -> Result<Option<spaceman.Rect>, spaceman.Foreign> { me.frame_result() }
+pub fn WindowAttributes.frame_result(me: WindowAttributes) -> Result<Option<spaceman.Rect>, AXError> needs { Native } {
+    let .Some(origin) = me.get<AXValue, Option<CGPoint>>(.Position, { value => ax_point(value) })? else { return .Ok(.None) }
+    let .Some(size) = me.get<AXValue, Option<CGSize>>(.Size, { value => ax_size(value) })? else { return .Ok(.None) }
+    .Ok(.Some(CGRect { origin, size }.rounded()))
+}
 
-pub fn WindowAttributes.ax_value_result<T: std.Copy>(
-    me: WindowAttributes,
-    attribute_name: WindowAttribute,
-    move kind: spaceman.Foreign,
-    move zero: T
-) -> Result<Option<T>, spaceman.Foreign> { spaceman.todo() }
-
-pub fn copy_multiple(
-    element: spaceman.Foreign,
-    names: spaceman.Foreign
-) -> Values { spaceman.macos.copy_multiple(element, names) }
-
-pub fn embedded_error(value: spaceman.Foreign) -> Option<spaceman.Foreign> { spaceman.macos.embedded_error(value) }
+pub fn copy_multiple(element: Ref<AXUIElement>, names: Ref<CFArray>) -> Values needs { Native } {
+    let raw: u64 = 0
+    // Options 0 (`kAXCopyMultipleAttributeOptionNone`) report per-attribute errors inside the array.
+    let error = AXError.from_code(Accessibility.copy_attributes(element, names, 0, mut raw))
+    if error == .CannotComplete { return .Failed(error) }
+    if error != .Success { return .Single }
+    let .Some(values) = owned_from_raw<CFArray>(raw) else { return .Single }
+    if CoreFoundation.array_len(values.borrow()) == NAMES.len().to_i64() { return .Batch(values) }
+    release(move values)
+    .Single
+}

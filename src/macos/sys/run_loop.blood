@@ -1,0 +1,93 @@
+/// Run loops: how a thread waits for the callbacks of an `AXObserver` or an event tap.
+///
+/// Callbacks run on the thread whose loop holds the source, inside [[run_loop_for]] (or, on the
+/// main thread, inside the app's own loop). Another thread interrupts the wait through a
+/// [[RunLoopWaker]].
+namespace spaceman.macos
+
+/// Which modes a source is served in: `Default`, or `Common` to keep it alive while a menu tracks.
+@derive(Copy)
+pub enum RunLoopMode {
+    Default
+    Common
+}
+
+pub shareable extern service RunLoops {
+    fn current() -> Option<Ref<CFRunLoop>> = "CFRunLoopGetCurrent"
+    fn main() -> Option<Ref<CFRunLoop>> = "CFRunLoopGetMain"
+    fn add_source(run_loop: Ref<CFRunLoop>, source: Ref<CFRunLoopSource>, mode: Ref<CFString>) = "CFRunLoopAddSource"
+    fn remove_source(run_loop: Ref<CFRunLoop>, source: Ref<CFRunLoopSource>, mode: Ref<CFString>) = "CFRunLoopRemoveSource"
+    fn run_in_mode(mode: Ref<CFString>, seconds: f64, return_after_source: bool) -> i32 = "CFRunLoopRunInMode"
+    fn signal(source: Ref<CFRunLoopSource>) = "CFRunLoopSourceSignal"
+    fn wake_up(run_loop: Ref<CFRunLoop>) = "CFRunLoopWakeUp"
+    fn port_source(
+        allocator: Option<std.ffi.Ptr<u8>>,
+        port: Ref<CFMachPort>,
+        order: i64
+    ) -> Option<Owned<CFRunLoopSource>> = "CFMachPortCreateRunLoopSource"
+    fn invalidate_port(port: Ref<CFMachPort>) = "CFMachPortInvalidate"
+    /// `kCFRunLoopCommonModes` or `kCFRunLoopDefaultMode`: never released.
+    fn mode(common: bool) -> Ref<CFString> = "sp_run_loop_mode"
+    /// A source that does nothing when served: signalling it ends a wait.
+    fn wake_source() -> Owned<CFRunLoopSource> = "sp_wake_source"
+}
+
+fn mode_name(mode: RunLoopMode) -> Ref<CFString> needs { RunLoops } { RunLoops.mode(mode is .Common) }
+
+pub fn add_source(
+    run_loop: Ref<CFRunLoop>,
+    source: Ref<CFRunLoopSource>,
+    mode: RunLoopMode
+) needs { RunLoops } { RunLoops.add_source(run_loop, source, mode_name(mode)) }
+
+pub fn remove_source(
+    run_loop: Ref<CFRunLoop>,
+    source: Ref<CFRunLoopSource>,
+    mode: RunLoopMode
+) needs { RunLoops } { RunLoops.remove_source(run_loop, source, mode_name(mode)) }
+
+/// Serves this thread's sources in the default mode for at most `ns`, returning after the first
+/// one that fires. Callbacks run inside this call.
+pub fn run_loop_for(ns: u64) needs { RunLoops } {
+    let _ = RunLoops.run_in_mode(mode_name(.Default), ns.to_f64() / 1e9, true)
+}
+
+/// Ends another thread's [[run_loop_for]] early. A wake that comes before the wait, or before
+/// the thread attached itself, is not lost. Not `linear`, because `std.sync.Shared` takes no
+/// linear value: whoever drops the last share calls `close`.
+pub struct RunLoopWaker {
+    priv source: u64
+    /// The waiting thread's run loop, 0 before it attaches.
+    priv run_loop: std.sync.Atomic<u64>
+}
+
+pub fn RunLoopWaker.new() -> RunLoopWaker needs { RunLoops } {
+    let Owned { raw } = RunLoops.wake_source()
+    RunLoopWaker { source: raw, run_loop: std.sync.Atomic.new(0) }
+}
+
+/// Makes the calling thread the one `wake` wakes. Once per waker.
+pub fn RunLoopWaker.attach(me: RunLoopWaker) needs { CoreFoundation, RunLoops } {
+    let .Some(run_loop) = RunLoops.current() else { return }
+    add_source(run_loop, Ref<CFRunLoopSource> { raw: me.source }, .Default)
+    me.run_loop.store(retain_ref(run_loop).raw, .Release)
+}
+
+/// For any thread.
+pub fn RunLoopWaker.wake(me: RunLoopWaker) needs { RunLoops } {
+    RunLoops.signal(Ref<CFRunLoopSource> { raw: me.source })
+    let run_loop = me.run_loop.load(.Acquire)
+    if run_loop != 0 { RunLoops.wake_up(Ref<CFRunLoop> { raw: run_loop }) }
+}
+
+/// Once the waiting thread is done and nobody can wake it.
+pub fn RunLoopWaker.close(move me: RunLoopWaker) needs { CoreFoundation, RunLoops } {
+    let RunLoopWaker { source, run_loop } = me
+    let source = Ref<CFRunLoopSource> { raw: source }
+    let run_loop = Ref<CFRunLoop> { raw: std.sync.Atomic.into_inner(move run_loop) }
+    if run_loop.raw != 0 {
+        remove_source(run_loop, source, .Default)
+        release_ref(run_loop)
+    }
+    release_ref(source)
+}

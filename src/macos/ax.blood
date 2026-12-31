@@ -1,5 +1,8 @@
+/// Reading and writing one window: Accessibility attributes, and the window server's list of
+/// windows, whose frames are right at once where an app's Accessibility answers may lag.
 namespace spaceman.macos
 
+/// How many seconds a call to another app may take before it fails with `CannotComplete`.
 pub const AX_MESSAGING_TIMEOUT: f32 = 0.5
 
 @derive(Copy, Eq, Show)
@@ -11,16 +14,38 @@ pub struct WindowServerWindow {
     pub frame: spaceman.Rect
 }
 
-pub fn set_position(
-    window: spaceman.Foreign,
-    frame: spaceman.Rect
-) -> spaceman.Foreign { spaceman.macos.set_position(window, frame) }
+pub fn set_position(window: Ref<AXUIElement>, frame: spaceman.Rect) -> AXError needs { Native } {
+    set_ax_value(window, "AXPosition", ax_value_from_point(CGPoint { x: frame.x.to_f64(), y: frame.y.to_f64() }))
+}
 
-pub fn set_size(window: spaceman.Foreign, frame: spaceman.Rect) -> spaceman.Foreign { spaceman.macos.set_size(window, frame) }
+pub fn set_size(window: Ref<AXUIElement>, frame: spaceman.Rect) -> AXError needs { Native } {
+    set_ax_value(window, "AXSize", ax_value_from_size(CGSize { width: frame.width.to_f64(), height: frame.height.to_f64() }))
+}
 
-pub fn window_frame(window: spaceman.Foreign) -> Option<spaceman.Rect> { spaceman.macos.window_frame(window) }
+priv fn set_ax_value(window: Ref<AXUIElement>, name: str, move value: Option<Owned<AXValue>>) -> AXError needs { Native } {
+    let .Some(value) = value else { return .Failure }
+    defer release(move value)
+    set_attribute(window, name, value.borrow().any())
+}
 
-pub fn onscreen_windows() -> Option<Map<i32, Map<spaceman.Foreign, i64>>> { spaceman.macos.onscreen_windows() }
+pub fn window_frame(window: Ref<AXUIElement>) -> Option<spaceman.Rect> needs { Native } {
+    let .Ok(.Some(origin)) = read_attribute<AXValue, Option<CGPoint>>(window, "AXPosition", { value => ax_point(value) }) else { return .None }
+    let .Ok(.Some(size)) = read_attribute<AXValue, Option<CGSize>>(window, "AXSize", { value => ax_size(value) }) else { return .None }
+    .Some(CGRect { origin, size }.rounded())
+}
+
+/// The layer of every ordinary window on screen, by process and window ID.
+pub fn onscreen_windows() -> Option<Map<i32, Map<u32, i64>>> needs { Native } {
+    let list = CoreGraphics.window_info(WINDOWS_ON_SCREEN | WINDOWS_EXCLUDE_DESKTOP, 0)?
+    defer release(move list)
+    let windows: Map<i32, Map<u32, i64>> = Map.new()
+    for entry in cf_array_items<CFDictionary>(list.borrow()) {
+        let .Some((pid, id, layer)) = window_server_identity(entry) else { continue }
+        let _ = windows.ensure(pid, Map.new())
+        let _ = windows.modify(pid, { mut layers => layers.insert(id, layer) })
+    }
+    .Some(windows)
+}
 
 /// The window server's authoritative frame for a window. Accessibility frame
 /// reads can lag behind reality for apps with asynchronous accessibility
@@ -28,9 +53,10 @@ pub fn onscreen_windows() -> Option<Map<i32, Map<spaceman.Foreign, i64>>> { spac
 /// My Spaceman (MY-143): the window is described by its ID, because the
 /// single-window list (`kCGWindowListOptionIncludingWindow`) silently returns
 /// nothing for some applications' windows.
-pub fn window_server_frame(
-    id: spaceman.PhysicalWindowId
-) -> Option<spaceman.Rect> { spaceman.macos.window_server_frame(id) }
+pub fn window_server_frame(id: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> needs { Native } {
+    let ListedWindow { window: listed, .. } = window(id.window_id)?
+    if listed.pid == id.app.pid && is_ordinary_layer(listed.layer) { .Some(listed.frame) } else { .None }
+}
 
 /// `Dock` draws its Exposé surface here through macOS 26; `WindowManager` draws
 /// its Show Desktop overlay here on macOS 27+.
@@ -72,30 +98,46 @@ pub const WINDOW_MANAGER_BUNDLE_ID: str = "com.apple.WindowManager"
 @derive(Show)
 pub struct StackedWindow {
     pub pid: i32
-    pub id: spaceman.Foreign
+    pub id: u32
     pub layer: i64
     pub alpha: f64
     pub frame: spaceman.Rect
-    pub owner_name: Option<view str>
-    pub owner_bundle: Option<view str>
+    pub owner_name: Option<str>
+    pub owner_bundle: Option<str>
 }
 
-pub fn is_visible_alpha(alpha: f64) -> bool { spaceman.macos.is_visible_alpha(alpha) }
+pub fn is_visible_alpha(alpha: f64) -> bool { !alpha.is_nan() && alpha > 0.0 }
 
-pub fn is_dock_owner(
-    owner_bundle: Option<view str>,
-    owner_name: Option<view str>
-) -> bool { spaceman.macos.is_dock_owner(owner_bundle, owner_name) }
+pub fn is_dock_owner(owner_bundle: Option<view str>, owner_name: Option<view str>) -> bool {
+    match owner_bundle {
+        .Some(bundle) => bundle == DOCK_BUNDLE_ID
+        .None => owner_name == .Some("Dock")
+    }
+}
 
-pub fn is_window_manager_owner(
-    owner_bundle: Option<view str>,
-    owner_name: Option<view str>
-) -> bool { spaceman.macos.is_window_manager_owner(owner_bundle, owner_name) }
+pub fn is_window_manager_owner(owner_bundle: Option<view str>, owner_name: Option<view str>) -> bool {
+    match owner_bundle {
+        .Some(bundle) => bundle == WINDOW_MANAGER_BUNDLE_ID
+        .None => owner_name == .Some("WindowManager")
+    }
+}
 
-pub fn covers_any_screen(
-    frame: spaceman.Rect,
-    screens: [spaceman.Rect]
-) -> bool { spaceman.macos.covers_any_screen(frame, screens) }
+/// Whether `frame` covers one of `screens`, give or take a point at each edge.
+pub fn covers_any_screen(frame: spaceman.Rect, screens: [spaceman.Rect]) -> bool {
+    if frame.width <= 0 || frame.height <= 0 { return false }
+    let left = frame.x.to_i64()
+    let top = frame.y.to_i64()
+    let right = left + frame.width.to_i64()
+    let bottom = top + frame.height.to_i64()
+    screens.any { screen =>
+        screen.width > 0
+            && screen.height > 0
+            && left <= screen.x.to_i64() + 1
+            && top <= screen.y.to_i64() + 1
+            && right + 1 >= screen.x.to_i64() + screen.width.to_i64()
+            && bottom + 1 >= screen.y.to_i64() + screen.height.to_i64()
+    }
+}
 
 /// Whether an on-screen window entry is a live Mission Control, App Exposé, or
 /// Show Desktop overlay surface:
@@ -112,35 +154,80 @@ pub fn is_expose_overlay_surface(
     screens: [spaceman.Rect],
     owner_bundle: Option<view str>,
     owner_name: Option<view str>
-) -> bool { spaceman.macos.is_expose_overlay_surface(layer, frame, screens, owner_bundle, owner_name) }
+) -> bool {
+    if !covers_any_screen(frame, screens) { return false }
+    match layer {
+        EXPOSE_DOCK_LAYER => is_dock_owner(owner_bundle, owner_name)
+            || is_window_manager_owner(owner_bundle, owner_name)
+        EXPOSE_SHIELD_LAYER => is_window_manager_owner(owner_bundle, owner_name)
+        _ => false
+    }
+}
 
-pub fn owner_bundle_for_pid(pid: i32) -> Option<str> { spaceman.macos.owner_bundle_for_pid(pid) }
+pub fn owner_bundle_for_pid(pid: i32) -> Option<str> needs { Native } {
+    if pid <= 0 { return .None }
+    let app = AppKit.app_with_pid(pid)?
+    defer release(move app)
+    app_bundle_id(app.borrow())
+}
 
 /// Whether Mission Control, App Exposé, or Show Desktop is currently on screen.
-pub fn mission_control_active(
-    screens: [spaceman.Rect]
-) -> bool needs { std.sys.Clock } { spaceman.macos.mission_control_active(screens) }
+pub fn mission_control_active(screens: [spaceman.Rect]) -> bool needs { Native, std.sys.Clock } {
+    let active = !screens.is_empty() && expose_overlay_on_screen(screens)
+    if active { note_mission_control() }
+    active
+}
+
+priv fn expose_overlay_on_screen(screens: [spaceman.Rect]) -> bool needs { Native } {
+    let .Some(list) = CoreGraphics.window_info(WINDOWS_ON_SCREEN | WINDOWS_EXCLUDE_DESKTOP, 0) else { return false }
+    defer release(move list)
+    for entry in cf_array_items<CFDictionary>(list.borrow()) {
+        let .Some((pid, _, layer)) = window_server_entry(entry) else { continue }
+        if (layer != EXPOSE_DOCK_LAYER && layer != EXPOSE_SHIELD_LAYER) || pid <= 0 { continue }
+        let .Some(frame) = window_server_bounds(entry) else { continue }
+        if !covers_any_screen(frame, screens) { continue }
+        let bundle = owner_bundle_for_pid(pid)
+        let name = window_server_owner_name(entry)
+        if is_expose_overlay_surface(layer, frame, screens, spaceman.borrowed(bundle), spaceman.borrowed(name)) { return true }
+    }
+    false
+}
 
 /// Transparent overlays (`alpha <= 0`), Spaceman's own click-through visual
 /// overlays at [CLICK_THROUGH_OVERLAY_LEVEL], and macOS 26/27's full-display
 /// Dock backdrop at layer 20 do not intercept pointer focus (#729, #886). Narrow
 /// Dock strips, menus, popovers, Spotlight and Spaceman's interactive windows
 /// (HUD, Settings, Window Overlay, Desk Switcher) still block.
-pub fn skip_hover_overlay(
-    window: StackedWindow,
-    own_pid: i32
-) -> bool { spaceman.macos.skip_hover_overlay(window, own_pid) }
+pub fn skip_hover_overlay(window: StackedWindow, own_pid: i32) -> bool {
+    if !is_visible_alpha(window.alpha) { return true }
+    if window.pid == own_pid && (window.layer == CLICK_THROUGH_OVERLAY_LEVEL || window.layer == GHOST_OVERLAY_LEVEL) { return true }
+    window.layer == DOCK_LAYER
+        && is_dock_owner(spaceman.borrowed(window.owner_bundle), spaceman.borrowed(window.owner_name))
+        && window.frame.width > DOCK_STRIP_MAX_THICKNESS
+        && window.frame.height > DOCK_STRIP_MAX_THICKNESS
+}
 
-pub fn has_expose_overlay(
-    stack: [StackedWindow],
-    screens: [spaceman.Rect]
-) -> bool { spaceman.macos.has_expose_overlay(stack, screens) }
+pub fn has_expose_overlay(stack: [StackedWindow], screens: [spaceman.Rect]) -> bool {
+    stack.any { window =>
+        is_expose_overlay_surface(
+            window.layer,
+            window.frame,
+            screens,
+            spaceman.borrowed(window.owner_bundle),
+            spaceman.borrowed(window.owner_name)
+        )
+    }
+}
 
-pub fn hover_target_unchecked(
-    stack: [StackedWindow],
-    point: (i32, i32),
-    own_pid: i32
-) -> Option<spaceman.Foreign> { spaceman.macos.hover_target_unchecked(stack, point, own_pid) }
+/// The front-most interactive window at `point`, when it is an ordinary window of another process
+/// and no menu is open. `stack` is front to back.
+pub fn hover_target_unchecked(stack: [StackedWindow], point: (i32, i32), own_pid: i32) -> Option<u32> {
+    if stack.any({ window => window.layer == POP_UP_MENU_LAYER && is_visible_alpha(window.alpha) }) { return .None }
+    let front = spaceman.find_view(stack, { window =>
+        window.frame.contains(point.0, point.1) && !skip_hover_overlay(window, own_pid)
+    })?
+    if front.layer == 0 && front.pid != own_pid { .Some(front.id) } else { .None }
+}
 
 /// [`hover_target`] over the windows on screen now. Core Graphics and PID
 /// bundle lookup only: no Accessibility calls, so the main thread may ask on
@@ -148,7 +235,27 @@ pub fn hover_target_unchecked(
 pub fn hover_window_at(
     point: (i32, i32),
     screens: [spaceman.Rect]
-) -> Option<u32> needs { std.sys.Clock, std.sys.Process } { spaceman.macos.hover_window_at(point, screens) }
+) -> Option<u32> needs { Native, std.sys.Clock } {
+    let list = CoreGraphics.window_info(WINDOWS_ON_SCREEN | WINDOWS_EXCLUDE_DESKTOP, 0)?
+    defer release(move list)
+    let stack: Vec<StackedWindow> = []
+    for entry in cf_array_items<CFDictionary>(list.borrow()) {
+        let .Some((pid, id, layer)) = window_server_entry(entry) else { continue }
+        let .Some(frame) = window_server_bounds(entry) else { continue }
+        let owner_bundle = match layer {
+            EXPOSE_DOCK_LAYER | EXPOSE_SHIELD_LAYER | DOCK_LAYER => owner_bundle_for_pid(pid)
+            _ => Option<str>.None
+        }
+        stack.push(StackedWindow {
+            pid, id, layer, frame, owner_bundle, alpha: window_server_alpha(entry), owner_name: window_server_owner_name(entry)
+        })
+    }
+    if has_expose_overlay(stack, screens) {
+        note_mission_control()
+        return .None
+    }
+    hover_target_unchecked(stack, point, AppKit.own_pid())
+}
 
 /// How far outside its frame the pointer can still grab a window's edge to
 /// resize it. macOS puts much of a window's resize border outside the frame,
@@ -159,145 +266,222 @@ pub const RESIZE_BORDER_REACH: i32 = 10
 /// frame: the window under the point and any whose resize border reaches it.
 /// Hit-tests window-server geometry, without synchronous AX calls or native
 /// handles crossing the main-thread/worker boundary.
-pub fn windows_at_point(
-    point: (i32, i32)
-) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> { spaceman.macos.windows_at_point(point) }
+pub fn windows_at_point(point: (i32, i32)) -> Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> needs { Native } {
+    let found: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let .Some(windows) = window_server_windows(WINDOWS_ON_SCREEN) else { return found }
+    for window in windows_reaching_point(windows, point) {
+        let .Some(application) = AppKit.app_with_pid(window.pid) else { continue }
+        defer release(move application)
+        let app = app_instance_with_pid(application.borrow(), window.pid)
+        if app.launched_at != 0 { found.push((spaceman.PhysicalWindowId { app, window_id: window.id }, window.frame)) }
+    }
+    found
+}
 
-pub fn windows_reaching_point(
-    windows: [WindowServerWindow],
-    point: (i32, i32)
-) -> Vec<WindowServerWindow> { spaceman.macos.windows_reaching_point(windows, point) }
+pub fn windows_reaching_point(windows: [WindowServerWindow], point: (i32, i32)) -> Vec<WindowServerWindow> {
+    [window for window in windows if window.frame.contains_within(point.0, point.1, RESIZE_BORDER_REACH)]
+}
 
 /// Window-server frames for every ordinary window in one list copy. Use this
 /// instead of [`window_server_frame`] when checking more than one window.
-pub fn window_server_frames() -> Option<Map<u32, spaceman.Rect>> { spaceman.macos.window_server_frames() }
+pub fn window_server_frames() -> Option<Map<u32, spaceman.Rect>> needs { Native } { window_server_frame_map(WINDOWS_ALL) }
 
 /// On-screen window-server IDs, front-most first.
-pub fn onscreen_window_order() -> Option<Vec<u32>> { spaceman.macos.onscreen_window_order() }
+pub fn onscreen_window_order() -> Option<Vec<u32>> needs { Native } {
+    .Some([window.id for window in window_server_windows(WINDOWS_ON_SCREEN)?])
+}
 
 /// Window layers eligible for off-screen modal dialog rescue (#894):
 /// - `0` (`kCGNormalWindowLevel`): normal dialogs and sheets
 /// - `3` (`NSFloatingWindowLevel`): JetBrains Runtime owned `JDialog`s (IntelliJ Confirm Exit)
 /// - `8` (`NSModalPanelWindowLevel`): AppKit `runModalForWindow:` / `NSAlert` panels
-pub fn is_modal_rescue_layer(layer: i64) -> bool { spaceman.macos.is_modal_rescue_layer(layer) }
+pub fn is_modal_rescue_layer(layer: i64) -> bool { layer == 0 || layer == 3 || layer == 8 }
 
 /// Visible-alpha windows on modal-rescue layers (0, 3, 8) across the full window server list.
-pub fn modal_window_server_windows() -> Option<Vec<WindowServerWindow>> { spaceman.macos.modal_window_server_windows() }
+pub fn modal_window_server_windows() -> Option<Vec<WindowServerWindow>> needs { Native } {
+    .Some([listed.window for listed in all_windows()? if is_modal_rescue_layer(listed.window.layer) && is_visible_alpha(listed.alpha)])
+}
 
 /// Frame and layer of `id` if it is a visible-alpha window on a modal-rescue layer (0, 3, 8).
-pub fn modal_window_server_entry(
-    id: spaceman.PhysicalWindowId
-) -> Option<(spaceman.Rect, i64)> { spaceman.macos.modal_window_server_entry(id) }
+pub fn modal_window_server_entry(id: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)> needs { Native } {
+    let ListedWindow { window: listed, alpha } = window(id.window_id)?
+    if listed.pid == id.app.pid && is_modal_rescue_layer(listed.layer) && is_visible_alpha(alpha) {
+        .Some((listed.frame, listed.layer))
+    } else { .None }
+}
 
 /// Window-server frames for every ordinary window currently on screen. A
 /// window listed here exists and is visible even when an app's Accessibility
 /// snapshot momentarily omits it.
-pub fn onscreen_window_frames() -> Option<Map<u32, spaceman.Rect>> { spaceman.macos.onscreen_window_frames() }
+pub fn onscreen_window_frames() -> Option<Map<u32, spaceman.Rect>> needs { Native } { window_server_frame_map(WINDOWS_ON_SCREEN) }
 
-pub fn window_server_windows(
-    move options: spaceman.Foreign
-) -> Option<Vec<WindowServerWindow>> { spaceman.macos.window_server_windows(move options) }
+/// Every ordinary window `options` lists ([[WINDOWS_ALL]] or [[WINDOWS_ON_SCREEN]]), front to back
+/// when they are on screen.
+pub fn window_server_windows(options: u32) -> Option<Vec<WindowServerWindow>> needs { Native } {
+    if options == WINDOWS_ALL {
+        return .Some([listed.window for listed in all_windows()? if is_ordinary_layer(listed.window.layer)])
+    }
+    let list = CoreGraphics.window_info(options | WINDOWS_EXCLUDE_DESKTOP, 0)?
+    defer release(move list)
+    let windows: Vec<WindowServerWindow> = []
+    for entry in cf_array_items<CFDictionary>(list.borrow()) {
+        let .Some((pid, id, layer)) = window_server_identity(entry) else { continue }
+        let .Some(frame) = window_server_bounds(entry) else { continue }
+        windows.push(WindowServerWindow { pid, id, layer, frame })
+    }
+    .Some(windows)
+}
 
-pub fn window_server_frame_map(
-    move options: spaceman.Foreign
-) -> Option<Map<u32, spaceman.Rect>> { spaceman.macos.window_server_frame_map(move options) }
+pub fn window_server_frame_map(options: u32) -> Option<Map<u32, spaceman.Rect>> needs { Native } {
+    .Some(spaceman.map_of([(window.id, window.frame) for window in window_server_windows(options)?]))
+}
 
 /// Layers 0 (normal) and 3 (floating) only.
-pub fn is_ordinary_layer(layer: i64) -> bool { spaceman.macos.is_ordinary_layer(layer) }
+pub fn is_ordinary_layer(layer: i64) -> bool { layer == 0 || layer == 3 }
 
 /// An ordinary window's owner, ID and layer.
-pub fn window_server_identity(
-    entry: spaceman.Foreign
-) -> Option<(i32, u32, i64)> { spaceman.macos.window_server_identity(entry) }
+pub fn window_server_identity(entry: Ref<CFDictionary>) -> Option<(i32, u32, i64)> needs { Native } {
+    let (pid, id, layer) = window_server_entry(entry)?
+    if is_ordinary_layer(layer) { .Some((pid, id, layer)) } else { .None }
+}
 
 /// Any on-screen window's owner, ID and layer, menus and the menu bar included.
-pub fn window_server_entry(
-    entry: spaceman.Foreign
-) -> Option<(i32, u32, i64)> { spaceman.macos.window_server_entry(entry) }
+pub fn window_server_entry(entry: Ref<CFDictionary>) -> Option<(i32, u32, i64)> needs { Native } {
+    let layer = dictionary_number(entry, WindowKey.Layer.name())?
+    let id = spaceman.fits_u32(dictionary_number(entry, WindowKey.Number.name())?)?
+    let pid = spaceman.fits_i32(dictionary_number(entry, WindowKey.OwnerPid.name())?)?
+    .Some((pid, id, layer))
+}
 
-pub fn window_server_bounds(
-    entry: spaceman.Foreign
-) -> Option<spaceman.Rect> { spaceman.macos.window_server_bounds(entry) }
+pub fn window_server_bounds(entry: Ref<CFDictionary>) -> Option<spaceman.Rect> needs { Native } {
+    let bounds = dictionary_value<CFDictionary>(entry, WindowKey.Bounds.name())?
+    let frame = CGRect {}
+    if CoreGraphics.rect_from_dictionary(bounds, mut frame) { .Some(frame.rounded()) } else { .None }
+}
 
-pub fn dictionary_value<T>(dictionary: spaceman.Foreign, key: spaceman.Foreign) -> Option<view T> { spaceman.todo() }
+pub fn window_server_alpha(entry: Ref<CFDictionary>) -> f64 needs { Native } {
+    let .Some(alpha) = dictionary_value<CFNumber>(entry, WindowKey.Alpha.name()) else { return 1.0 }
+    cf_f64(alpha) ?? 1.0
+}
 
-pub fn window_server_alpha(entry: spaceman.Foreign) -> f64 { spaceman.macos.window_server_alpha(entry) }
+pub fn window_server_owner_name(entry: Ref<CFDictionary>) -> Option<str> needs { Native } {
+    .Some(cf_text(dictionary_value<CFString>(entry, WindowKey.OwnerName.name())?))
+}
 
-pub fn window_server_owner_name(
-    entry: spaceman.Foreign
-) -> Option<str> { spaceman.macos.window_server_owner_name(entry) }
-
-pub fn dictionary_number(
-    dictionary: spaceman.Foreign,
-    key: spaceman.Foreign
-) -> Option<i64> { spaceman.macos.dictionary_number(dictionary, key) }
-
+/// The window server's ID of `element`, a window of `app`.
 pub fn physical_window_id(
     app: spaceman.AppInstanceId,
-    element: spaceman.Foreign
-) -> Option<spaceman.PhysicalWindowId> needs { std.sys.Fs } { spaceman.macos.physical_window_id(app, element) }
+    element: Ref<AXUIElement>
+) -> Option<spaceman.PhysicalWindowId> needs { Native, spaceman.Log } {
+    if !Accessibility.has_window_id() {
+        if Once.first("_AXUIElementGetWindow") {
+            spaceman.Log.untimed("spaceman: private symbol _AXUIElementGetWindow is unavailable; Accessibility window ID matching is disabled")
+        }
+        return .None
+    }
+    let window_id: u32 = 0
+    let error = Accessibility.window_id(element, mut window_id)
+    if error == 0 && window_id != 0 { .Some(spaceman.PhysicalWindowId { app, window_id }) } else { .None }
+}
 
-pub fn should_ignore_missing_window_id(
-    role: Option<view str>,
-    subrole: Option<view str>
-) -> bool { spaceman.macos.should_ignore_missing_window_id(role, subrole) }
+/// Whether an element without a window ID is no window anyway, so its app was still read whole.
+pub fn should_ignore_missing_window_id(role: Option<view str>, subrole: Option<view str>) -> bool {
+    match role {
+        .Some("AXWindow") => subrole is .Some(subrole) && subrole != "AXStandardWindow"
+        .Some(_) => true
+        .None => false
+    }
+}
 
 /// Returns true when an Accessibility entry in `AXWindows` / `AXFocusedWindow` that has no
 /// `CGWindowID` is demonstrably not a standard window (for example Finder's `AXScrollArea` /
 /// `AXDesktop` entry), so callers can skip it instead of marking the entire app unavailable.
-pub fn is_non_standard_window_element(
-    element: spaceman.Foreign
-) -> bool { spaceman.macos.is_non_standard_window_element(element) }
+pub fn is_non_standard_window_element(element: Ref<AXUIElement>) -> bool needs { Native } {
+    let role = text_attribute(element, "AXRole").ok()
+    if role is .Some(role) && role != "AXWindow" { return true }
+    let subrole = text_attribute(element, "AXSubrole").ok()
+    should_ignore_missing_window_id(spaceman.borrowed(role), spaceman.borrowed(subrole))
+}
 
 /// Whether an Accessibility role/subrole pair names Finder's desktop (`AXDesktop`).
-pub fn is_desktop_role(
-    role: Option<view str>,
-    subrole: Option<view str>
-) -> bool { spaceman.macos.is_desktop_role(role, subrole) }
+pub fn is_desktop_role(role: Option<view str>, subrole: Option<view str>) -> bool {
+    role == .Some("AXDesktop") || subrole == .Some("AXDesktop")
+}
 
 /// Whether `element` is Finder's desktop: selecting a desktop item makes it Finder's
 /// `AXFocusedWindow`, which has no `CGWindowID` (#991).
-pub fn is_desktop_element(element: spaceman.Foreign) -> bool { spaceman.macos.is_desktop_element(element) }
+pub fn is_desktop_element(element: Ref<AXUIElement>) -> bool needs { Native } {
+    let role = text_attribute(element, "AXRole").ok()
+    let subrole = text_attribute(element, "AXSubrole").ok()
+    is_desktop_role(spaceman.borrowed(role), spaceman.borrowed(subrole))
+}
 
-pub fn is_settable(
-    element: spaceman.Foreign,
-    move name: str
-) -> Result<bool, spaceman.Foreign> { spaceman.macos.is_settable(element, move name) }
+pub fn is_settable(element: Ref<AXUIElement>, name: str) -> Result<bool, AXError> needs { Native } {
+    let name = cf_string(name)
+    defer release(move name)
+    let settable = false
+    let error = AXError.from_code(Accessibility.is_settable(element, name.borrow(), mut settable))
+    if error == .Success { .Ok(settable) } else { .Err(error) }
+}
 
-pub fn optional_bool_attribute(
-    element: spaceman.Foreign,
-    move name: str
-) -> Result<bool, spaceman.Foreign> { spaceman.macos.optional_bool_attribute(element, move name) }
+/// The attribute `name`, checked to be a `T`. Prefer [[read_attribute]] when only its contents
+/// matter.
+pub fn attribute<T: CFConcrete>(element: Ref<AXUIElement>, name: str) -> Result<Owned<T>, AXError> needs { Native } {
+    let name = cf_string(name)
+    defer release(move name)
+    let raw: u64 = 0
+    let error = AXError.from_code(Accessibility.copy_attribute(element, name.borrow(), mut raw))
+    if error != .Success { return .Err(error) }
+    let .Some(value) = owned_from_raw<CFType>(raw) else { return .Err(.NoValue) }
+    match cast_owned<T>(move value) { .Some(value) => .Ok(value), .None => .Err(.IllegalArgument) }
+}
 
-pub fn attribute<T>(element: spaceman.Foreign, move name: str) -> Result<spaceman.Foreign, spaceman.Foreign> { spaceman.todo() }
+/// What `read` makes of the attribute `name`, which is released afterwards.
+pub fn read_attribute<T: CFConcrete, R>(
+    element: Ref<AXUIElement>,
+    name: str,
+    read: Ref<T> -> R
+) -> Result<R, AXError> needs { Native } {
+    let value = attribute<T>(element, name)?
+    defer release(move value)
+    .Ok(read(value.borrow()))
+}
 
-pub fn cf_array_items<T>(array: spaceman.Foreign) -> Vec<T> { spaceman.todo() }
+pub fn text_attribute(element: Ref<AXUIElement>, name: str) -> Result<str, AXError> needs { Native } {
+    read_attribute<CFString, str>(element, name, { text => cf_text(text) })
+}
 
-pub fn application_element(pid: i32) -> spaceman.Foreign { spaceman.macos.application_element(pid) }
+pub fn bool_attribute(element: Ref<AXUIElement>, name: str) -> Result<bool, AXError> needs { Native } {
+    read_attribute<CFBoolean, bool>(element, name, { value => CoreFoundation.boolean_value(value) })
+}
 
-pub fn set_ax_timeout(element: spaceman.Foreign) { spaceman.macos.set_ax_timeout(element) }
+/// [[bool_attribute]], false when the element does not have it.
+pub fn optional_bool_attribute(element: Ref<AXUIElement>, name: str) -> Result<bool, AXError> needs { Native } {
+    absent_is_false(bool_attribute(element, name))
+}
 
-pub fn set_attribute(
-    element: spaceman.Foreign,
-    move name: str,
-    value: spaceman.Foreign
-) -> spaceman.Foreign { spaceman.macos.set_attribute(element, move name, value) }
+pub fn absent_is_false(value: Result<bool, AXError>) -> Result<bool, AXError> {
+    match value { .Err(.NoValue | .AttributeUnsupported) => .Ok(false), other => other }
+}
 
-pub fn ax_value<T>(move kind: spaceman.Foreign, move value: T) -> Option<spaceman.Foreign> { spaceman.todo() }
+pub fn application_element(pid: i32) -> Owned<AXUIElement> needs { Native } {
+    let application = Accessibility.application(pid)
+    set_ax_timeout(application.borrow())
+    application
+}
 
-pub fn ax_value_get<T: std.Copy>(
-    element: spaceman.Foreign,
-    move name: str,
-    move kind: spaceman.Foreign,
-    move zero: T
-) -> Option<T> { spaceman.todo() }
+pub fn set_ax_timeout(element: Ref<AXUIElement>) needs { Native } {
+    let _ = Accessibility.set_timeout(element, AX_MESSAGING_TIMEOUT)
+}
 
-pub fn ax_point(
-    element: spaceman.Foreign,
-    move name: str
-) -> Option<spaceman.Foreign> { spaceman.macos.ax_point(element, move name) }
+pub fn set_attribute(element: Ref<AXUIElement>, name: str, value: Ref<CFType>) -> AXError needs { Native } {
+    let name = cf_string(name)
+    defer release(move name)
+    AXError.from_code(Accessibility.set_attribute(element, name.borrow(), value))
+}
 
-pub fn ax_size(
-    element: spaceman.Foreign,
-    move name: str
-) -> Option<spaceman.Foreign> { spaceman.macos.ax_size(element, move name) }
+pub fn perform_action(element: Ref<AXUIElement>, action: str) -> AXError needs { Native } {
+    let action = cf_string(action)
+    defer release(move action)
+    AXError.from_code(Accessibility.perform_action(element, action.borrow()))
+}

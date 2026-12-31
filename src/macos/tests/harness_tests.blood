@@ -1,0 +1,457 @@
+namespace spaceman.macos
+
+/// The running applications by process ID, as if each had a window on screen.
+fn running_pids() -> Map<i32, ()> needs { Native } {
+    let running = AppKit.running_apps()
+    defer release(move running)
+    spaceman.map_of([(AppKit.app_pid(app), ()) for app in running_application_items(running.borrow())])
+}
+
+/// MY-143: windows found together are tiled in this order.
+test "applications on screen are listed in launch order" {
+    provide { Native } {
+        let pool = open_pool()
+        let listed = onscreen_applications(running_pids(), { _ => .None })
+        for at in 1..listed.len() { assert listed[at - 1].launched_at <= listed[at].launched_at }
+        close_pool(move pool)
+    }
+}
+
+/// MY-143: the lookup by process ID can miss a live application (#735), and one left out of a
+/// snapshot loses its tiles.
+test "an application the lookup by process id misses is still found" {
+    provide { Native } {
+        let pool = open_pool()
+        let onscreen = running_pids()
+        let found = [app.pid for app in onscreen_applications(onscreen, { _ => .None })]
+        let expected = [pid for pid in onscreen.keys_view() if pid > 0]
+        found.sort()
+        expected.sort()
+        assert found == expected
+        close_pool(move pool)
+    }
+}
+
+/// Title bars measured on macOS 27.2 with `AXFullScreenButton`, `AXZoomButton`
+/// and `AXCloseButton`.
+fn bar(fullscreen: TitleButton, zoom: TitleButton, close: TitleButton) -> TitleBar {
+    TitleBar { fullscreen, zoom, close }
+}
+
+test "launch times match within the clock tolerance" {
+    // `launchDate` and the kernel start time disagree by a few milliseconds (#735).
+    assert same_launch(1_000_000, 1_000_000)
+    assert same_launch(1_000_008, 1_000_000)
+    assert same_launch(1_000_000, 1_000_250)
+    assert !same_launch(1_000_000, 1_000_251)
+    assert !same_launch(0, 100)
+    assert !same_launch(100, 0)
+    assert same_launch(0, 0)
+}
+
+test "primary windows without a working fullscreen button still tile" {
+    let none = DialogHint {}
+    // FaceTime (16:10 landscape), Phone, News, Podcasts, Games, Shortcuts and
+    // System Settings: no fullscreen button, an enabled zoom button.
+    assert !is_dialog(false, .Standard, false, bar(.Absent, .Enabled, .Enabled), none)
+    // FaceTime (2:3 portrait), or any window while it shows a sheet: all
+    // traffic lights disabled, but the fullscreen button is there.
+    assert !is_dialog(false, .Standard, false, bar(.Disabled, .Disabled, .Disabled), none)
+    // An ordinary document window.
+    assert !is_dialog(false, .Standard, false, bar(.Enabled, .Enabled, .Enabled), none)
+    // Borderless regular-app windows (Ghostty without decorations).
+    assert !is_dialog(false, .Standard, false, bar(.Absent, .Absent, .Absent), none)
+    // A primary window that happens to expose a default Return button still tiles.
+    let default_only = DialogHint { default_button: true, ..none }
+    assert !is_dialog(false, .Standard, false, bar(.Enabled, .Enabled, .Enabled), default_only)
+    assert !is_dialog(false, .Standard, false, bar(.Absent, .Enabled, .Enabled), default_only)
+}
+
+test "settings windows modals and accessory panels still float" {
+    let none = DialogHint {}
+    // TextEdit Settings and Calculator: no fullscreen button, zoom disabled.
+    assert is_dialog(false, .Standard, false, bar(.Absent, .Disabled, .Enabled), none)
+    // A closable window with neither button.
+    assert is_dialog(false, .Standard, false, bar(.Absent, .Absent, .Enabled), none)
+    // Modal windows always float.
+    assert is_dialog(false, .Standard, true, bar(.Enabled, .Enabled, .Enabled), none)
+    // Accessory apps' windows tile only with an enabled fullscreen button; an
+    // enabled zoom button is not enough.
+    assert is_dialog(true, .Standard, false, bar(.Absent, .Enabled, .Enabled), none)
+    assert is_dialog(true, .Standard, false, bar(.Disabled, .Disabled, .Enabled), none)
+    assert !is_dialog(true, .Standard, false, bar(.Enabled, .Enabled, .Enabled), none)
+    // Their buttonless windows are ignored outright.
+    assert is_ignored(true, .Standard, false, bar(.Absent, .Absent, .Absent), none)
+    assert !is_ignored(true, .Standard, false, bar(.Absent, .Absent, .Enabled), none)
+    assert !is_ignored(false, .Standard, false, bar(.Absent, .Absent, .Absent), none)
+}
+
+test "open save panels and button bar dialogs float" {
+    let none = DialogHint {}
+    assert is_file_panel_identifier("open-panel")
+    assert is_file_panel_identifier("save-panel")
+    assert is_file_panel_identifier("OPEN-PANEL")
+    assert is_file_panel_identifier("NSOpenPanel")
+    assert is_file_panel_identifier("NSSavePanel")
+    assert !is_file_panel_identifier("")
+    assert !is_file_panel_identifier("main-window")
+    let buttonless = bar(.Absent, .Absent, .Absent)
+    let primary = bar(.Enabled, .Enabled, .Enabled)
+    // Standalone NSOpenPanel / NSSavePanel (no traffic lights, non-modal,
+    // AXStandardWindow or AXDialog): observed and floats on AXIdentifier,
+    // AXCancelButton, or buttonless AXDefaultButton.
+    for subrole in [WindowSubrole.Standard, .Dialog] {
+        let items: Vec<DialogHint> = [
+            DialogHint { file_panel: true, ..none },
+            DialogHint { cancel_button: true, ..none },
+            DialogHint { default_button: true, ..none }
+        ]
+        for hint in items {
+            assert !is_ignored(false, subrole, false, buttonless, hint)
+            assert is_dialog(false, subrole, false, buttonless, hint)
+        }
+    }
+    // Even if a file panel or cancel-button dialog exposes traffic lights, it floats.
+    assert is_dialog(false, .Standard, false, primary, DialogHint { file_panel: true, ..none })
+    assert is_dialog(false, .Standard, false, primary, DialogHint { cancel_button: true, ..none })
+    assert is_dialog(true, .Standard, false, primary, DialogHint { file_panel: true, ..none })
+}
+
+test "chromium extension and web popups float while browsers pwas and devtools tile" {
+    let primary = bar(.Enabled, .Enabled, .Enabled)
+    let bitwarden_popup = "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout"
+    let onepassword_popup = "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/app/app.html#/page/unlock"
+    let oauth_popup = "https://accounts.google.com/o/oauth2/v2/auth"
+    let devtools_doc = "devtools://devtools/bundled/devtools_app.html?remoteBase=https://chrome-devtools-frontend.appspot.com/"
+    let items: Vec<str> = [
+        "com.google.Chrome",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.canary",
+        "com.google.Chrome.app.abcdef",
+        "org.chromium.Chromium",
+        "com.brave.Browser",
+        "com.brave.Browser.nightly",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.Dev",
+        "net.imput.helium",
+        "company.thebrowser.Browser",
+        "company.thebrowser.dia",
+        "com.operasoftware.Opera",
+        "com.operasoftware.OperaGX"
+    ]
+    for browser in items {
+        // #485: extension pop-out windows and `window.open(..., "popup")` windows expose
+        // `AXTitleUIElement` alongside enabled fullscreen/zoom buttons, and float.
+        let items: Vec<Option<str>> = [
+            .Some(bitwarden_popup.clone()),
+            .Some(onepassword_popup.clone()),
+            .Some(oauth_popup.clone()),
+            .Some("about:blank"),
+            .None
+        ]
+        for doc in items {
+            assert is_chromium_popup(browser, true, spaceman.borrowed(doc))
+            let hint = DialogHint { browser_popup: is_chromium_popup(browser, true, spaceman.borrowed(doc)) }
+            assert is_dialog(false, .Standard, false, primary, hint)
+            assert !needs_zoom_button(false, .Standard, false, bar(.Absent, .Absent, .Enabled), hint)
+        }
+        // Normal tabbed browser and PWA windows hide the native NSWindow title
+        // (`AXTitleUIElement` absent) and still tile — even when the active tab visits a
+        // `chrome-extension://` page!
+        let items: Vec<Option<str>> = [
+            .Some("https://example.com"),
+            .Some("chrome://newtab/"),
+            .Some(bitwarden_popup.clone()),
+            .None
+        ]
+        for doc in items {
+            assert !is_chromium_popup(browser, false, spaceman.borrowed(doc))
+            let hint = DialogHint { browser_popup: is_chromium_popup(browser, false, spaceman.borrowed(doc)) }
+            assert !is_dialog(false, .Standard, false, primary, hint)
+        }
+        // Undocked DevTools (`TYPE_DEVTOOLS`) exposes `AXTitleUIElement` too, but reports
+        // `devtools://` in `AXDocument` and continues to tile.
+        let items: Vec<str> = [devtools_doc.clone(), "chrome-devtools://devtools/bundled/inspector.html"]
+        for doc in items {
+            assert !is_chromium_popup(browser, true, .Some(doc))
+        }
+    }
+    // `needs_zoom_button` short-circuits on `Dialog | Floating` subroles and on
+    // buttonless `Standard` windows without a default button, avoiding extra AX IPC.
+    assert needs_zoom_button(false, .Standard, false, bar(.Absent, .Absent, .Enabled), DialogHint {})
+    assert !needs_zoom_button(false, .Standard, false, bar(.Absent, .Absent, .Absent), DialogHint {})
+    for subrole in [WindowSubrole.Dialog, .Floating] {
+        assert !needs_zoom_button(false, subrole, false, bar(.Absent, .Absent, .Enabled), DialogHint {})
+    }
+    // Vivaldi has an optional "Use Native Window" mode that exposes `AXTitleUIElement` on
+    // normal browser windows, so only extension URLs count as popups there.
+    assert is_chromium_popup("com.vivaldi.Vivaldi", true, .Some(bitwarden_popup))
+    assert is_chromium_popup(
+        "com.vivaldi.Vivaldi.snapshot",
+        true,
+        .Some("extension://nngceckbapebfimnlniiiahkandclblb/popup.html")
+    )
+    assert !is_chromium_popup("com.vivaldi.Vivaldi", false, .Some(bitwarden_popup))
+    assert !is_chromium_popup("com.vivaldi.Vivaldi", true, .Some("https://vivaldi.com"))
+    assert !is_chromium_popup("com.vivaldi.Vivaldi", true, .None)
+    // Native apps with standard macOS title bars expose `AXTitleUIElement` on primary
+    // windows and must never be mistaken for Chromium popups; non-ASCII strings never slice
+    // across UTF-8 character boundaries.
+    let items: Vec<str> = [
+        "com.apple.Safari",
+        "org.mozilla.firefox",
+        "com.apple.Terminal",
+        "com.mitchellh.ghostty",
+        "com.google.ChromeX",
+        "com.google.Chromé",
+        ""
+    ]
+    for app in items {
+        assert !is_chromium_popup(app, true, .Some(bitwarden_popup))
+        assert !is_chromium_popup(app, true, .Some("é"))
+    }
+}
+
+/// #705: Little Ardia (`AXSystemFloatingWindow`), Little Arc (`AXSystemDialog`),
+/// Settings windows (`AXDialog`), and normal-level inspectors (`AXFloatingWindow`)
+/// are observed as workspace-owned floats (tiling under an explicit `tile` rule),
+/// while buttonless or transient chrome popups remain ignored.
+test "little browser popups and dialogs observe as floats while chrome popups ignore" {
+    let none = DialogHint {}
+    assert WindowSubrole.parse("AXStandardWindow") == .Some(.Standard)
+    assert WindowSubrole.parse("AXDialog") == .Some(.Dialog)
+    assert WindowSubrole.parse("AXSystemDialog") == .Some(.Dialog)
+    assert WindowSubrole.parse("AXFloatingWindow") == .Some(.Floating)
+    assert WindowSubrole.parse("AXSystemFloatingWindow") == .Some(.Floating)
+    // Browser extension popups, Find-in-Page, tooltips, Finder desktop, Quick Look.
+    let items: Vec<str> = ["AXUnknown", "AXDesktop", "Quick Look", ""]
+    for non_window in items {
+        assert WindowSubrole.parse(non_window) == .None
+    }
+    // Little Ardia (`AXSystemFloatingWindow` with full traffic lights) and
+    // Little Arc (`AXSystemDialog` with close/minimize): observed, float by default.
+    let little_ardia = bar(.Enabled, .Enabled, .Enabled)
+    assert !is_ignored(false, .Floating, false, little_ardia, none)
+    assert is_dialog(false, .Floating, false, little_ardia, none)
+    // Little Ardia while a sheet disables its traffic lights stays observed.
+    let sheet_attached = bar(.Disabled, .Disabled, .Disabled)
+    assert !is_ignored(false, .Floating, false, sheet_attached, none)
+    assert is_dialog(false, .Floating, false, sheet_attached, none)
+    let little_arc = bar(.Absent, .Absent, .Enabled)
+    assert !is_ignored(false, .Dialog, false, little_arc, none)
+    assert is_dialog(false, .Dialog, false, little_arc, none)
+    // Xcode / Ardia Settings (`AXDialog`, enabled close + zoom) and Transmission's
+    // Torrent Inspector (`AXFloatingWindow`, enabled close + zoom): observed, float.
+    let settings_or_inspector = bar(.Absent, .Enabled, .Enabled)
+    for subrole in [WindowSubrole.Dialog, .Floating] {
+        assert !is_ignored(false, subrole, false, settings_or_inspector, none)
+        assert is_dialog(false, subrole, false, settings_or_inspector, none)
+    }
+    // Transient non-window overlays at layer 0 stay ignored even under a `tile` rule:
+    // - Emacs `corfu`/`posframe` child frames (`AXFloatingWindow`, buttonless)
+    // - macOS screen-share purple pill (`AXDialog`, buttonless)
+    let buttonless = bar(.Absent, .Absent, .Absent)
+    assert is_ignored(false, .Floating, false, buttonless, none)
+    assert is_ignored(false, .Dialog, false, buttonless, none)
+    // - Xcode `Open Quickly` / `Quick Actions` (`AXDialog`, disabled close, no fullscreen)
+    let open_quickly = bar(.Absent, .Enabled, .Disabled)
+    assert is_ignored(false, .Dialog, false, open_quickly, none)
+    assert is_ignored(false, .Floating, false, open_quickly, none)
+    // - Accessory menu-bar popovers with non-standard subroles stay ignored without an
+    //   enabled close or fullscreen button, even if they carry default/cancel buttons.
+    for subrole in [WindowSubrole.Dialog, .Floating] {
+        let items: Vec<DialogHint> = [none, DialogHint { cancel_button: true, default_button: true, ..none }]
+        for hint in items {
+            assert is_ignored(true, subrole, false, buttonless, hint)
+            assert is_ignored(true, subrole, false, bar(.Absent, .Absent, .Disabled), hint)
+        }
+    }
+}
+
+test "processes without a launch date are identified by their kernel start time" {
+    provide { Native, std.sys.Clock.Live } {
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+        let started = spaceman.unwrap(process_start_time(AppKit.own_pid()))
+        assert started <= now && now - started < 3_600_000
+        assert process_start_time(AppKit.own_pid()) == .Some(started)
+        assert process_start_time(0) == .None
+    }
+}
+
+test "pointer hit testing uses front to back geometry without ax focus" {
+    let front = WindowServerWindow {
+        pid: 1,
+        id: 10,
+        layer: 0,
+        frame: spaceman.Rect { x: -1000, y: -200, width: 400, height: 300 }
+    }
+    let behind = WindowServerWindow { pid: 2, id: 20, layer: 0, frame: spaceman.Rect { width: 800, ..front.frame } }
+    let windows: [WindowServerWindow; 2] = [front, behind]
+    assert ids((-900, -100), windows) == [10, 20]
+    assert ids((-500, -100), windows) == [20]
+    assert ids((100, 100), windows).is_empty()
+}
+
+/// The windows at or near `point`, front to back.
+priv fn ids(point: (i32, i32), windows: [WindowServerWindow]) -> Vec<u32> {
+    [window.id for window in windows_reaching_point(windows, point)]
+}
+
+test "pointer hit testing includes windows whose resize border reaches a gap" {
+    let left = WindowServerWindow {
+        pid: 1,
+        id: 10,
+        layer: 0,
+        frame: spaceman.Rect { x: 0, y: 0, width: 500, height: 800 }
+    }
+    // An 8-point gap: the pointer at x 504 is over neither window.
+    let right = WindowServerWindow { pid: 2, id: 20, layer: 0, frame: spaceman.Rect { x: 508, ..left.frame } }
+    let windows: [WindowServerWindow; 2] = [right, left]
+    assert ids((504, 400), windows) == [20, 10]
+    // Just past the left window's edge, inside the right one.
+    assert ids((509, 400), windows) == [20, 10]
+    assert ids((300, 400), windows) == [10]
+    assert ids((540, 900), windows).is_empty()
+}
+
+test "pointer hit testing handles extreme i32 coordinates without overflow" {
+    let at_min = WindowServerWindow {
+        pid: 1,
+        id: 1,
+        layer: 0,
+        frame: spaceman.Rect { x: std.i32.MIN, y: std.i32.MIN, width: 100, height: 100 }
+    }
+    let at_max = WindowServerWindow {
+        pid: 2,
+        id: 2,
+        layer: 0,
+        frame: spaceman.Rect { x: std.i32.MAX - 5, y: std.i32.MAX - 5, width: std.i32.MAX, height: std.i32.MAX }
+    }
+    let negative_size = WindowServerWindow {
+        pid: 3,
+        id: 3,
+        layer: 0,
+        frame: spaceman.Rect { x: std.i32.MIN, y: std.i32.MIN, width: std.i32.MIN, height: std.i32.MIN }
+    }
+    let windows: [WindowServerWindow; 3] = [at_min, at_max, negative_size]
+    assert ids((std.i32.MIN, std.i32.MIN), windows) == [1]
+    assert ids((std.i32.MIN + 110, std.i32.MIN), windows).is_empty()
+    assert ids((std.i32.MAX, std.i32.MAX), windows) == [2]
+    assert ids((std.i32.MAX - 15, std.i32.MAX - 15), windows) == [2]
+    assert ids((0, 0), windows).is_empty()
+}
+
+test "position only validation ignores window size" {
+    let target = spaceman.Rect { x: 100, y: 200, width: 800, height: 600 }
+    let differently_sized = spaceman.Rect { width: 320, height: 240, ..target }
+    assert position_matches(differently_sized, target)
+}
+
+test "managed layout reads each app window list once" {
+    let app = spaceman.AppInstanceId { pid: 1, launched_at: 1 }
+    let placements = [(spaceman.PhysicalWindowId { app, window_id: window_id.to_u32() }, spaceman.Rect {}) for window_id in 1..=256u64]
+    let groups = group_placements_by_app(placements)
+    assert groups.len() == 1
+    assert groups[0].0 == app
+    assert groups[0].1.len() == 256
+}
+
+test "arbitrary display topology resolves preferences and fallbacks" {
+    let outputs = spaceman.unwrap_ok(DisplayOutputs.new(
+        [
+            DisplayOutput { id: "main-id", name: "Built-in", frame: spaceman.Rect.default(), is_main: true },
+            DisplayOutput {
+                id: "second-id",
+                name: "Studio Display",
+                frame: spaceman.Rect { x: 100 },
+                is_main: false
+            },
+            DisplayOutput { id: "third-id", name: "Projector", frame: spaceman.Rect { x: 200 }, is_main: false }
+        ]
+    ))
+    assert outputs.displays().len() == 3
+    assert outputs.resolve(.Preferred("third-id")).id == "third-id"
+    assert outputs.resolve(.Preferred("missing")).id == "main-id"
+}
+
+test "worker thread queries drain objective c autorelease pool" {
+    provide { Native, std.sys.Threads.Live } {
+        match move std.sys.Thread.spawn((), std.sys.Thread.Options {}, query_growth) {
+            .Ok(thread) => assert thread.join() < 2 * 1024 * 1024
+            .Err(_) => assert false
+        }
+    }
+}
+
+/// How many bytes 400 rounds of queries leave behind on a thread without a pool of its own.
+priv fn query_growth(move _nothing: ()) -> u64 needs { Sys } {
+    provide { Memory } {
+        query_rounds(10)
+        let baseline = AppKit.memory_footprint()
+        query_rounds(400)
+        AppKit.memory_footprint().saturating_sub(baseline)
+    }
+}
+
+priv fn query_rounds(rounds: u64) needs { Native } {
+    for _ in 0..rounds {
+        let _ = frontmost_application()
+        for app in running_application_instances() { let _ = is_process_incarnation_running(app).black_box() }
+    }
+}
+
+test "window event monitor wakes parked run loop on refresh and drop" {
+    provide { Native, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let monitor = WindowEventMonitor.new()
+        assert monitor.take_dirty()
+        // Let the AX event thread park inside `CFRunLoop::run_in_mode` (24h timeout).
+        spaceman.sleep(spaceman.millis(25))
+        monitor.refresh_applications()
+        spaceman.sleep(spaceman.millis(10))
+        let stop_started = std.sys.Clock.now()
+        monitor.drop()
+        assert (std.sys.Clock.now() - stop_started) < spaceman.seconds(2)
+    }
+}
+
+test "missing window id skips non standard elements like finders desktop" {
+    // Finder reports the desktop as an AXScrollArea / AXDesktop entry without a CGWindowID.
+    assert should_ignore_missing_window_id(.Some("AXScrollArea"), .Some("AXDesktop"))
+    assert should_ignore_missing_window_id(.Some("AXScrollArea"), .None)
+    assert should_ignore_missing_window_id(.Some("AXWindow"), .Some("AXDesktop"))
+    // Standard windows or unreadable elements stay conservative (Unavailable).
+    assert !should_ignore_missing_window_id(.Some("AXWindow"), .Some("AXStandardWindow"))
+    assert !should_ignore_missing_window_id(.Some("AXWindow"), .None)
+    assert !should_ignore_missing_window_id(.None, .None)
+}
+
+test "finders desktop is recognized as the desktop" {
+    // #991: selecting a desktop item makes this Finder's focused element.
+    assert is_desktop_role(.Some("AXScrollArea"), .Some("AXDesktop"))
+    assert !is_desktop_role(.Some("AXWindow"), .Some("AXStandardWindow"))
+    assert !is_desktop_role(.Some("AXScrollArea"), .None)
+    assert !is_desktop_role(.None, .None)
+}
+
+test "any held mouse button counts as down" {
+    // #422: the right (or middle) button held blocks a pointer warp like the left.
+    assert !any_button_down({ _ => false })
+    for held in [MOUSE_LEFT, MOUSE_RIGHT, MOUSE_CENTER] {
+        assert any_button_down({ button => button == held })
+    }
+}
+
+test "held modifiers combines hid and session flags" {
+    let empty = 0u64
+    let none = spaceman.shortcuts.Modifiers { command: false, control: false, option: false, shift: false }
+    assert modifiers_from_flags(empty, empty) == none
+    // Physical Option+Shift survives Option being stripped from CombinedSessionState (#930).
+    let hid = FLAG_ALTERNATE | FLAG_SHIFT
+    let session = FLAG_SHIFT
+    assert modifiers_from_flags(hid, session) == spaceman.shortcuts.Modifiers { option: true, shift: true, ..none }
+    // Software-injected Command (Screen Sharing, Universal Control) still reads as held.
+    assert modifiers_from_flags(empty, FLAG_COMMAND) == spaceman.shortcuts.Modifiers {
+        command: true,
+        ..none
+    }
+}

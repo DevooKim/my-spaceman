@@ -1,0 +1,279 @@
+/// Core Foundation and Objective-C objects as typed handles, and the calls every other part of
+/// the macOS layer builds on.
+///
+/// Two handle types, one rule each:
+/// - [[Owned]] holds one retain count (the C function's name says Create, Copy or Retain). It is
+///   `linear`: give it to [[release]] exactly once, normally with `defer release(move x)` right
+///   after it is created.
+/// - [[Ref]] is borrowed: `x.borrow()` of an owner, an item of an array the caller holds, or an
+///   argument of a callback. It is copyable and good only while its owner is alive, so never
+///   store one, return one past its owner, or send one to another thread; [[retain]] it instead.
+///
+/// The type parameter is a phantom: [[cast]] checks it against the object's real type.
+namespace spaceman.macos
+
+@repr(transparent) pub linear struct Owned<T> { priv raw: u64 }
+
+@derive(Copy) @repr(transparent) pub struct Ref<T> { priv raw: u64 }
+
+/// Any object: `CFTypeRef`.
+@derive(Copy) pub struct CFType {}
+@derive(Copy) pub struct CFArray {}
+@derive(Copy) pub struct CFBoolean {}
+@derive(Copy) pub struct CFDictionary {}
+@derive(Copy) pub struct CFNull {}
+@derive(Copy) pub struct CFNumber {}
+@derive(Copy) pub struct CFString {}
+@derive(Copy) pub struct CFMachPort {}
+@derive(Copy) pub struct CFRunLoop {}
+@derive(Copy) pub struct CFRunLoopSource {}
+
+/// The types [[cast]] can tell apart.
+@derive(Copy)
+pub enum CFKind {
+    Array
+    Boolean
+    Dictionary
+    Null
+    Number
+    String
+    Element
+    Value
+}
+
+/// A type whose objects can be checked at run time.
+pub trait CFConcrete {
+    fn kind() -> CFKind
+}
+
+impl CFConcrete for CFArray { fn kind() -> CFKind { .Array } }
+impl CFConcrete for CFBoolean { fn kind() -> CFKind { .Boolean } }
+impl CFConcrete for CFDictionary { fn kind() -> CFKind { .Dictionary } }
+impl CFConcrete for CFNull { fn kind() -> CFKind { .Null } }
+impl CFConcrete for CFNumber { fn kind() -> CFKind { .Number } }
+impl CFConcrete for CFString { fn kind() -> CFKind { .String } }
+impl CFConcrete for AXUIElement { fn kind() -> CFKind { .Element } }
+impl CFConcrete for AXValue { fn kind() -> CFKind { .Value } }
+
+@derive(Copy) @repr(C)
+pub struct CFRange { pub location: i64, pub length: i64 }
+
+/// An autorelease pool that is open on this thread.
+pub linear struct Pool { priv token: u64 }
+
+/// Opens an autorelease pool. Rust's `autoreleasepool(|_| …)` is `let pool = open_pool()` and
+/// `defer close_pool(move pool)`. A long-lived thread needs one per turn of its loop.
+pub fn open_pool() -> Pool needs { CoreFoundation } { Pool { token: CoreFoundation.pool_push() } }
+
+pub fn close_pool(move pool: Pool) needs { CoreFoundation } {
+    let Pool { token } = pool
+    CoreFoundation.pool_pop(token)
+}
+
+pub shareable extern service CoreFoundation {
+    fn retain(object: Ref<CFType>) -> Owned<CFType> = "CFRetain"
+    fn release(object: Ref<CFType>) = "CFRelease"
+    fn autorelease(object: Ref<CFType>) -> Ref<CFType> = "CFAutorelease"
+    fn equal(a: Ref<CFType>, b: Ref<CFType>) -> bool = "CFEqual"
+    fn type_of(object: Ref<CFType>) -> u64 = "CFGetTypeID"
+
+    fn array_type() -> u64 = "CFArrayGetTypeID"
+    fn boolean_type() -> u64 = "CFBooleanGetTypeID"
+    fn dictionary_type() -> u64 = "CFDictionaryGetTypeID"
+    fn null_type() -> u64 = "CFNullGetTypeID"
+    fn number_type() -> u64 = "CFNumberGetTypeID"
+    fn string_type() -> u64 = "CFStringGetTypeID"
+
+    fn array_len(array: Ref<CFArray>) -> i64 = "CFArrayGetCount"
+    fn array_value(array: Ref<CFArray>, index: i64) -> Option<Ref<CFType>> = "CFArrayGetValueAtIndex"
+    /// The item itself, for arrays that hold plain numbers in place of objects.
+    fn array_word(array: Ref<CFArray>, index: i64) -> u64 = "CFArrayGetValueAtIndex"
+    /// `callbacks` is `.None` for plain numbers, [[array_callbacks]] to retain objects.
+    fn array_new(
+        allocator: Option<std.ffi.Ptr<u8>>,
+        values: [u64],
+        callbacks: Option<std.ffi.Ptr<u8>>
+    ) -> Option<Owned<CFArray>> = "CFArrayCreate"
+    @c_symbol("kCFTypeArrayCallBacks")
+    fn array_callbacks() -> std.ffi.Ptr<u8>
+
+    fn dictionary_get(dictionary: Ref<CFDictionary>, key: Ref<CFString>) -> Option<Ref<CFType>> = "CFDictionaryGetValue"
+
+    fn boolean_value(value: Ref<CFBoolean>) -> bool = "CFBooleanGetValue"
+    fn number_i64(number: Ref<CFNumber>, kind: i64, mut out: i64) -> bool = "CFNumberGetValue"
+    fn number_f64(number: Ref<CFNumber>, kind: i64, mut out: f64) -> bool = "CFNumberGetValue"
+
+    fn string_new(
+        allocator: Option<std.ffi.Ptr<u8>>,
+        bytes: [u8],
+        encoding: u32,
+        external: bool
+    ) -> Option<Owned<CFString>> = "CFStringCreateWithBytes"
+    fn string_len(text: Ref<CFString>) -> i64 = "CFStringGetLength"
+    fn string_bytes(
+        text: Ref<CFString>,
+        move range: CFRange,
+        encoding: u32,
+        loss_byte: u8,
+        external: bool,
+        mut buffer: [u8],
+        mut used: i64
+    ) -> i64 = "CFStringGetBytes"
+
+    /// `kCFBooleanTrue` or `kCFBooleanFalse`: never released.
+    fn boolean(value: bool) -> Ref<CFBoolean> = "sp_boolean"
+
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(token: u64) = "objc_autoreleasePoolPop"
+}
+
+const ENCODING_UTF8: u32 = 0x0800_0100
+const NUMBER_SINT64: i64 = 4
+const NUMBER_FLOAT64: i64 = 6
+
+fn cf_type_id(kind: CFKind) -> u64 needs { CoreFoundation, Accessibility } {
+    match kind {
+        .Array => CoreFoundation.array_type()
+        .Boolean => CoreFoundation.boolean_type()
+        .Dictionary => CoreFoundation.dictionary_type()
+        .Null => CoreFoundation.null_type()
+        .Number => CoreFoundation.number_type()
+        .String => CoreFoundation.string_type()
+        .Element => Accessibility.element_type()
+        .Value => Accessibility.value_type()
+    }
+}
+
+pub fn Owned.borrow<T>(me: Owned<T>) -> Ref<T> { Ref<T> { raw: me.raw } }
+
+/// The same object seen as any object.
+pub fn Ref.any<T>(me: Ref<T>) -> Ref<CFType> { Ref<CFType> { raw: me.raw } }
+
+/// Gives back the retain count `object` holds.
+pub fn release<T>(move object: Owned<T>) needs { CoreFoundation } {
+    let Owned { raw } = object
+    CoreFoundation.release(Ref<CFType> { raw })
+}
+
+/// An owner of its own for a borrowed object, to keep it past its lender.
+pub fn retain<T>(object: Ref<T>) -> Owned<T> needs { CoreFoundation } {
+    let Owned { raw } = CoreFoundation.retain(object.any())
+    Owned<T> { raw }
+}
+
+/// [[retain]] for a table: a `Map` or `Vec` cannot hold a `linear` value. Whoever takes the
+/// object out of the table gives it to [[release_ref]].
+pub fn retain_ref<T>(object: Ref<T>) -> Ref<T> needs { CoreFoundation } {
+    let Owned { raw } = CoreFoundation.retain(object.any())
+    Ref<T> { raw }
+}
+
+pub fn release_ref<T>(object: Ref<T>) needs { CoreFoundation } { CoreFoundation.release(object.any()) }
+
+/// Hands `object` to the innermost open autorelease pool, which releases it when it closes: for
+/// a list of objects that a function needs until it returns.
+pub fn autorelease<T>(move object: Owned<T>) -> Ref<T> needs { CoreFoundation } {
+    let Owned { raw } = object
+    let _ = CoreFoundation.autorelease(Ref<CFType> { raw })
+    Ref<T> { raw }
+}
+
+/// `CFEqual`: two handles of one Accessibility element are equal, whoever made them.
+pub fn cf_equal<T>(a: Ref<T>, b: Ref<T>) -> bool needs { CoreFoundation } { CoreFoundation.equal(a.any(), b.any()) }
+
+/// `object` as a `T`, when it is one.
+pub fn cast<T: CFConcrete>(object: Ref<CFType>) -> Option<Ref<T>> needs { CoreFoundation, Accessibility } {
+    if CoreFoundation.type_of(object) == cf_type_id(T.kind()) { .Some(Ref<T> { raw: object.raw }) } else { .None }
+}
+
+/// `object` as a `T`; released when it is something else.
+pub fn cast_owned<T: CFConcrete>(move object: Owned<CFType>) -> Option<Owned<T>> needs { CoreFoundation, Accessibility } {
+    if cast<T>(object.borrow()).is_none() {
+        release(move object)
+        return .None
+    }
+    let Owned { raw } = object
+    .Some(Owned<T> { raw })
+}
+
+/// The object a `Copy` or `Create` function wrote to its pointer result.
+fn owned_from_raw<T>(raw: u64) -> Option<Owned<T>> { if raw == 0 { .None } else { .Some(Owned<T> { raw }) } }
+
+/// An object Core Foundation makes unless memory is out.
+fn made<T>(move object: Option<Owned<T>>) -> Owned<T> {
+    match move object { .Some(object) => object, .None => spaceman.unreachable() }
+}
+
+pub fn cf_string(text: str) -> Owned<CFString> needs { CoreFoundation } {
+    made(CoreFoundation.string_new(.None, text, ENCODING_UTF8, false))
+}
+
+/// The text of `string`; code units that are no character come out as `U+FFFD`.
+pub fn cf_text(string: Ref<CFString>) -> str needs { CoreFoundation } {
+    let len = CoreFoundation.string_len(string)
+    let bytes = std.bytes.Bytes.with_capacity(len.to_u64())
+    let buffer = [0u8; 256]
+    let at: i64 = 0
+    while at < len {
+        let used: i64 = 0
+        let read = CoreFoundation.string_bytes(
+            string, move CFRange { location: at, length: len - at }, ENCODING_UTF8, 0, false, mut buffer, mut used
+        )
+        if read <= 0 {
+            bytes.push_str("\u{FFFD}")
+            at += 1
+        } else {
+            bytes.push_bytes(buffer[..used.to_u64()])
+            at += read
+        }
+    }
+    bytes.into_str() ?? ""
+}
+
+/// Whether `string` is exactly `text`.
+pub fn cf_text_is(string: Ref<CFString>, text: str) -> bool needs { CoreFoundation } { cf_text(string) == text }
+
+/// The items of `array` that are a `T`. They live as long as `array`.
+pub fn cf_array_items<T: CFConcrete>(array: Ref<CFArray>) -> Vec<Ref<T>> needs { CoreFoundation, Accessibility } {
+    let len = CoreFoundation.array_len(array)
+    let wanted = cf_type_id(T.kind())
+    let items: Vec<Ref<T>> = Vec.with_capacity(len.to_u64())
+    for index in 0..len {
+        if CoreFoundation.array_value(array, index) is .Some(item) && CoreFoundation.type_of(item) == wanted {
+            items.push(Ref<T> { raw: item.raw })
+        }
+    }
+    items
+}
+
+/// An array that retains `items`.
+pub fn cf_array<T>(items: [Ref<T>]) -> Owned<CFArray> needs { CoreFoundation } {
+    let words = [item.raw for item in items]
+    made(CoreFoundation.array_new(.None, words, .Some(CoreFoundation.array_callbacks())))
+}
+
+/// The value under `key`, when it is a `T`. It lives as long as `dictionary`.
+pub fn dictionary_value<T: CFConcrete>(
+    dictionary: Ref<CFDictionary>,
+    key: Ref<CFString>
+) -> Option<Ref<T>> needs { CoreFoundation, Accessibility } {
+    cast<T>(CoreFoundation.dictionary_get(dictionary, key)?)
+}
+
+pub fn dictionary_number(
+    dictionary: Ref<CFDictionary>,
+    key: Ref<CFString>
+) -> Option<i64> needs { CoreFoundation, Accessibility } {
+    cf_i64(dictionary_value<CFNumber>(dictionary, key)?)
+}
+
+/// `number` as an integer, unless that would lose something.
+pub fn cf_i64(number: Ref<CFNumber>) -> Option<i64> needs { CoreFoundation } {
+    let out: i64 = 0
+    if CoreFoundation.number_i64(number, NUMBER_SINT64, mut out) { .Some(out) } else { .None }
+}
+
+pub fn cf_f64(number: Ref<CFNumber>) -> Option<f64> needs { CoreFoundation } {
+    let out: f64 = 0.0
+    if CoreFoundation.number_f64(number, NUMBER_FLOAT64, mut out) { .Some(out) } else { .None }
+}

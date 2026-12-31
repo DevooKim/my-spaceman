@@ -1,3 +1,5 @@
+/// What Spaceman asks macOS: a snapshot of every app's windows, and who runs, what is in front and
+/// what the user holds down. The rest of the layer is in `macos/`, the raw calls in `macos/sys/`.
 namespace spaceman.macos
 
 @derive(Copy)
@@ -12,25 +14,43 @@ pub enum SnapshotError {
 }
 
 impl Show for SnapshotError {
-    fn show(me: SnapshotError, mut formatter: str) {}
+    fn show(me: SnapshotError, mut s: str) {
+        s.push(match me {
+            .AccessibilityPermissionRequired => "${spaceman.permission_guide.list_name()} permission is required for live snapshots"
+            .MainThreadRequired => "snapshot must run on the main thread"
+            .MainScreenUnavailable => "the main display is unavailable"
+            .WindowListUnavailable => "the on-screen window list is unavailable"
+            .TargetWindowUnavailable => "the target window is unavailable on attached displays"
+            .Cancelled => "snapshot cancelled"
+        })
+    }
 }
 
 pub fn snapshot(
     cycle: u64
-) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { std.sys.Fs, std.sys.Process } { spaceman.macos.snapshot(cycle) }
+) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { Native, spaceman.Log } {
+    if !accessibility_trusted() { return .Err(.AccessibilityPermissionRequired) }
+    snapshot_in_output(cycle, main_output()?)
+}
 
 /// Spaceman's own windows (Settings, Onboarding, HUD) are never managed, even when `spaceman` CLI
 /// observes `Spaceman.app` from a second process.
 pub fn is_own_application(
-    application: spaceman.Foreign
-) -> bool { spaceman.macos.is_own_application(application) }
+    application: Ref<NSRunningApplication>
+) -> bool needs { Native } {
+    app_bundle_id(application) is .Some(id) && spaceman.fork.is_own_bundle_id(id)
+}
 
-pub fn accessibility_trusted() -> bool { spaceman.macos.accessibility_trusted() }
+pub fn accessibility_trusted() -> bool needs { Native } {
+    Accessibility.is_trusted()
+}
 
 pub fn snapshot_in_outputs(
     cycle: u64,
     outputs: DisplayOutputs
-) -> Result<spaceman.NativeObservation, SnapshotError> needs { std.sys.Fs, std.sys.Process } { spaceman.macos.snapshot_in_outputs(cycle, outputs) }
+) -> Result<spaceman.NativeObservation, SnapshotError> needs { Native, spaceman.Log } {
+    snapshot_in_outputs_while(cycle, outputs, { => true })
+}
 
 /// [`snapshot_in_outputs`], asking `keep_going` before reading each app and
 /// returning [`SnapshotError::Cancelled`] once it says no.
@@ -38,79 +58,215 @@ pub fn snapshot_in_outputs_while(
     cycle: u64,
     outputs: DisplayOutputs,
     keep_going: () -> bool
-) -> Result<spaceman.NativeObservation, SnapshotError> needs { std.sys.Fs, std.sys.Process } { spaceman.todo() }
+) -> Result<spaceman.NativeObservation, SnapshotError> needs { Native, spaceman.Log } {
+    // Full bounds: a new window centered over the topmost display's menu bar strip is on
+    // screen, though above every usable frame (#586).
+    observe_output(cycle, outputs.screen_union(), keep_going)
+}
 
 pub fn snapshot_for_window(
     cycle: u64,
     window_id: u32
-) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { std.sys.Fs, std.sys.Process } { spaceman.macos.snapshot_for_window(cycle, window_id) }
+) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { Native, spaceman.Log } {
+    if !accessibility_trusted() { return .Err(.AccessibilityPermissionRequired) }
+    let outputs = outputs()?
+    let (observation, _) = snapshot_in_output(cycle, outputs.union())?
+    let .Some(frame) = observed_frame(observation, window_id) else { return .Err(.TargetWindowUnavailable) }
+    let .Some(output) = spaceman.find(outputs.frames(), { output => output.contains_center(frame) }) else {
+        return .Err(.TargetWindowUnavailable)
+    }
+    snapshot_in_output(cycle, output)
+}
 
 pub fn snapshot_in_output(
     cycle: u64,
     output: spaceman.Rect
-) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { std.sys.Fs, std.sys.Process } { spaceman.macos.snapshot_in_output(cycle, output) }
+) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { Native, spaceman.Log } {
+    snapshot_in_output_while(cycle, output, { => true })
+}
+
+priv fn observed_frame(observation: spaceman.NativeObservation, window_id: u32) -> Option<spaceman.Rect> {
+    for app in observation.applications {
+        if app is .Complete { windows, .. } {
+            for window in windows { if window.id.window_id == window_id { return .Some(window.frame) } }
+        }
+    }
+    .None
+}
+
+/// An application that owns windows on screen.
+@derive(Copy)
+pub struct OnscreenApplication {
+    pub launched_at: u64
+    pub pid: i32
+    /// The autorelease pool's.
+    pub application: Ref<NSRunningApplication>
+}
 
 /// My Spaceman (MY-143): the applications of the processes in `onscreen`, in launch order as
 /// `NSWorkspace.runningApplications` lists them. Finding them there asks LaunchServices for the
 /// process ID of every application again each time: 15 ms with 170 running. So that list is read
 /// only for a process `by_pid` misses, which can be a live one (#735), and an application left
-/// out of a snapshot counts as exited.
+/// out of a snapshot counts as exited. The applications belong to the caller's autorelease pool.
 pub fn onscreen_applications<W>(
     onscreen: Map<i32, W>,
-    by_pid: (i32) -> Option<spaceman.Foreign>
-) -> Vec<(i32, spaceman.Foreign, W)> { spaceman.todo() }
+    by_pid: (i32) -> Option<Ref<NSRunningApplication>>
+) -> Vec<OnscreenApplication> needs { Native } {
+    let listed: Option<Vec<Ref<NSRunningApplication>>> = .None
+    let applications: Vec<OnscreenApplication> = []
+    for pid in onscreen.keys_view() {
+        if pid <= 0 { continue }
+        let found = by_pid(pid)
+        if found.is_none() {
+            if listed.is_none() { listed = .Some(running_application_items(autorelease(AppKit.running_apps()))) }
+            if listed is .Some(apps) { found = spaceman.find(apps, { app => AppKit.app_pid(app) == pid }) }
+        }
+        if found is .Some(application) {
+            applications.push(OnscreenApplication { launched_at: launch_time(application, pid), pid, application })
+        }
+    }
+    applications.sort_by_key({ app => (app.launched_at, app.pid) })
+    applications
+}
 
 pub fn snapshot_in_output_while(
     cycle: u64,
     output: spaceman.Rect,
     keep_going: () -> bool
-) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { std.sys.Fs, std.sys.Process } { spaceman.todo() }
+) -> Result<(spaceman.NativeObservation, spaceman.Settings), SnapshotError> needs { Native, spaceman.Log } {
+    let observation = observe_output(cycle, output, keep_going)?
+    .Ok((observation, spaceman.Settings.for_output(output)))
+}
+
+priv fn observe_output(
+    cycle: u64,
+    output: spaceman.Rect,
+    keep_going: () -> bool
+) -> Result<spaceman.NativeObservation, SnapshotError> needs { Native, spaceman.Log } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    if !accessibility_trusted() { return .Err(.AccessibilityPermissionRequired) }
+    let .Some(onscreen) = onscreen_windows() else { return .Err(.WindowListUnavailable) }
+    let screen_locked = is_screen_locked()
+    let applications: Vec<spaceman.AppObservation> = []
+    for app in onscreen_applications(onscreen, { pid => app_in_pool(pid) }) {
+        if !keep_going() { return .Err(.Cancelled) }
+        let windows = spaceman.at_view(onscreen, app.pid)
+        if observe_application(app.application, app.pid, windows, output, screen_locked) is .Some(observation) {
+            applications.push(observation.clone())
+        }
+    }
+    .Ok(spaceman.NativeObservation { cycle, mouse_down: mouse_down(), applications })
+}
+
+/// The application of process `pid`, for as long as the caller's autorelease pool is open.
+pub fn app_in_pool(pid: i32) -> Option<Ref<NSRunningApplication>> needs { Native } {
+    match move AppKit.app_with_pid(pid) { .Some(app) => .Some(autorelease(app)), .None => .None }
+}
 
 /// Launches or reopens the application identified by `bundle_id` via Launch Services
 /// (`/usr/bin/open -b <bundle_id>`) without blocking the caller or invoking a shell.
 pub fn launch_application(
     bundle_id: str
-) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.macos.launch_application(bundle_id) }
+) -> bool needs { Native, std.sys.Process } {
+    if spaceman.config.validate_bundle_id(bundle_id).is_err() { return false }
+    let command = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut command, "-b")
+    std.sys.arg(mut command, bundle_id)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let .Ok(child) = (try std.sys.spawn_io(command, options)) else { return false }
+    match move child.detach() {
+        .Ok(pid) => AppKit.reap(pid.to_i32())
+        .Err(kept) => {
+            let std.sys.IoDetachError { child, .. } = kept
+            child.abort()
+        }
+    }
+    true
+}
 
 /// When launched as an app bundle, stderr goes nowhere. Redirect it to a
 /// size-capped, owner-only log file so runtime diagnostics survive. Terminal
 /// launches keep stderr on the terminal.
-pub fn redirect_stderr_to_log() needs { std.sys.Env, std.sys.Fs, spaceman.agent_log.Descriptors } { spaceman.macos.redirect_stderr_to_log() }
+pub fn redirect_stderr_to_log() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, spaceman.agent_log.Descriptors } {
+    if std.sys.Stdio.is_tty(2) { return }
+    if spaceman.config.application_support_path("agent.log") is .Some(path) { spaceman.agent_log.redirect_stderr(path) }
+}
 
-pub fn focused_window() -> Option<spaceman.PhysicalWindowId> needs { std.sys.Fs } { spaceman.macos.focused_window() }
+pub fn focused_window() -> Option<spaceman.PhysicalWindowId> needs { Native, spaceman.Log } {
+    let id = frontmost_application()?
+    let element = application_element(id.pid)
+    defer release(move element)
+    let .Ok(focused) = attribute<AXUIElement>(element.borrow(), "AXFocusedWindow") else { return .None }
+    defer release(move focused)
+    physical_window_id(id, focused.borrow())
+}
 
 /// Whether the frontmost app's focused element is Finder's desktop, which has no
 /// window ID: a click on a desktop item focuses it (#991).
-pub fn frontmost_focus_is_desktop() -> bool { spaceman.macos.frontmost_focus_is_desktop() }
+pub fn frontmost_focus_is_desktop() -> bool needs { Native } {
+    let .Some(id) = frontmost_application() else { return false }
+    let element = application_element(id.pid)
+    defer release(move element)
+    read_attribute<AXUIElement, bool>(element.borrow(), "AXFocusedWindow", { focused => is_desktop_element(focused) }) == .Ok(true)
+}
 
-pub fn frontmost_application() -> Option<spaceman.AppInstanceId> { spaceman.macos.frontmost_application() }
+pub fn frontmost_application() -> Option<spaceman.AppInstanceId> needs { Native } {
+    let application = AppKit.frontmost_app()?
+    defer release(move application)
+    if is_lock_screen(application.borrow()) { return .None }
+    let pid = resolve_application_pid(application.borrow())?
+    .Some(app_instance_with_pid(application.borrow(), pid))
+}
 
 pub const LOCK_SCREEN_BUNDLE_ID: str = "com.apple.loginwindow"
 
-pub fn is_lock_screen(application: spaceman.Foreign) -> bool { spaceman.macos.is_lock_screen(application) }
+pub fn is_lock_screen(application: Ref<NSRunningApplication>) -> bool needs { Native } {
+    app_bundle_id(application) == .Some(LOCK_SCREEN_BUNDLE_ID)
+}
 
 /// Whether the lock screen (`loginwindow`) is the frontmost application.
-pub fn is_screen_locked() -> bool { spaceman.macos.is_screen_locked() }
+pub fn is_screen_locked() -> bool needs { Native } {
+    let .Some(application) = AppKit.frontmost_app() else { return false }
+    defer release(move application)
+    is_lock_screen(application.borrow())
+}
 
-pub fn mouse_down() -> bool { spaceman.macos.mouse_down() }
+pub fn mouse_down() -> bool needs { Native } {
+    CoreGraphics.button_state(HID_SYSTEM_STATE, MOUSE_LEFT)
+}
 
 /// The modifier keys held now, combining the HID hardware state and the login session state:
 /// no Accessibility, cheap enough for every main-thread tick. Combining both keeps physical keys
 /// held even if a session-level `CGEventTap` (such as `OptionClickGuard`) strips `Option` from
 /// a cross-app `LeftMouseDown` (#930), while still observing software-injected modifiers from
 /// Screen Sharing, Universal Control, or automation tools.
-pub fn held_modifiers() -> spaceman.shortcuts.Modifiers { spaceman.macos.held_modifiers() }
+pub fn held_modifiers() -> spaceman.shortcuts.Modifiers needs { Native } {
+    modifiers_from_flags(CoreGraphics.flags_state(HID_SYSTEM_STATE), CoreGraphics.flags_state(COMBINED_SESSION_STATE))
+}
 
 pub fn modifiers_from_flags(
-    move hid: spaceman.Foreign,
-    move session: spaceman.Foreign
-) -> spaceman.shortcuts.Modifiers { spaceman.macos.modifiers_from_flags(move hid, move session) }
+    hid: u64,
+    session: u64
+) -> spaceman.shortcuts.Modifiers {
+    let flags = hid | session
+    spaceman.shortcuts.Modifiers {
+        command: flags & FLAG_COMMAND != 0
+        control: flags & FLAG_CONTROL != 0
+        option: flags & FLAG_ALTERNATE != 0
+        shift: flags & FLAG_SHIFT != 0
+    }
+}
 
 /// Whether any mouse button is held: left, right or middle. A pointer warp
 /// under a held button would yank a drag or a context menu away (#422).
-pub fn any_mouse_button_down() -> bool { spaceman.macos.any_mouse_button_down() }
+pub fn any_mouse_button_down() -> bool needs { Native } {
+    any_button_down({ button => CoreGraphics.button_state(HID_SYSTEM_STATE, button) })
+}
 
-pub fn any_button_down(pressed: (move spaceman.Foreign) -> bool) -> bool { spaceman.todo() }
+pub fn any_button_down(pressed: (u32) -> bool) -> bool {
+    pressed(MOUSE_LEFT) || pressed(MOUSE_RIGHT) || pressed(MOUSE_CENTER)
+}
 
 /// How long ago the user last typed, clicked, or changed modifiers, and
 /// whether Command is held. Tells Command-Tab apart from an app activating
@@ -124,33 +280,71 @@ pub struct RecentInput {
 }
 
 impl Show for RecentInput {
-    fn show(me: RecentInput, mut f: str) {}
+    fn show(me: RecentInput, mut s: str) {
+        let command = if me.command_held { "held" } else { "up" }
+        s.push("key ${spaceman.fixed(me.key_down, 2)}s ago, click ${spaceman.fixed(me.mouse_down, 2)}s ago, ")
+        s.push("modifiers ${spaceman.fixed(me.modifiers_changed, 2)}s ago, command $command")
+    }
 }
 
-pub fn recent_input() -> RecentInput { spaceman.macos.recent_input() }
+pub fn recent_input() -> RecentInput needs { Native } {
+    RecentInput {
+        key_down: CoreGraphics.seconds_since(HID_SYSTEM_STATE, EVENT_KEY_DOWN)
+        mouse_down: std.num.min(
+            CoreGraphics.seconds_since(HID_SYSTEM_STATE, EVENT_LEFT_MOUSE_DOWN),
+            CoreGraphics.seconds_since(HID_SYSTEM_STATE, EVENT_RIGHT_MOUSE_DOWN)
+        )
+        modifiers_changed: CoreGraphics.seconds_since(HID_SYSTEM_STATE, EVENT_FLAGS_CHANGED)
+        command_held: CoreGraphics.flags_state(HID_SYSTEM_STATE) & FLAG_COMMAND != 0
+    }
+}
 
-pub fn mouse_position() -> Option<(i32, i32)> { spaceman.macos.mouse_position() }
+pub fn mouse_position() -> Option<(i32, i32)> needs { Native } {
+    // My Spaceman (MY-144): where the user left it, also while Gemini has it.
+    pointer_as_left({ => pointer_position() })
+}
 
-pub fn pointer_position() -> Option<(i32, i32)> { spaceman.macos.pointer_position() }
+pub fn pointer_position() -> Option<(i32, i32)> needs { Native } {
+    let event = CoreGraphics.event_new(.None)?
+    defer release(move event)
+    let point = CoreGraphics.event_location(event.borrow())
+    .Some((point.x.round().to_i32(), point.y.round().to_i32()))
+}
 
 pub fn running_application(
     id: spaceman.AppInstanceId
-) -> Option<spaceman.Foreign> { spaceman.macos.running_application(id) }
+) -> Option<Owned<NSRunningApplication>> needs { Native } {
+    let application = AppKit.app_with_pid(id.pid)?
+    if same_launch(launch_time(application.borrow(), id.pid), id.launched_at) { return .Some(application) }
+    release(move application)
+    .None
+}
 
 /// How far apart two reads of one process's launch time may be. `launchDate` and the
 /// kernel start time it falls back to differ by a few milliseconds (#735); a reused pid
 /// starts long after the process it replaces has exited.
 pub const LAUNCH_TIME_TOLERANCE_MS: u64 = 250
 
-pub fn same_launch(observed: u64, recorded: u64) -> bool { spaceman.macos.same_launch(observed, recorded) }
+pub fn same_launch(observed: u64, recorded: u64) -> bool {
+    observed == recorded
+        || (observed != 0 && recorded != 0 && spaceman.abs_diff_u64(observed, recorded) <= LAUNCH_TIME_TOLERANCE_MS)
+}
 
 pub fn process_incarnation_matches(
     id: spaceman.AppInstanceId
-) -> bool { spaceman.macos.process_incarnation_matches(id) }
+) -> bool needs { Native } {
+    let .Some(application) = running_application(id) else { return false }
+    release(move application)
+    true
+}
 
 pub fn is_process_incarnation_running(
     id: spaceman.AppInstanceId
-) -> bool { spaceman.macos.is_process_incarnation_running(id) }
+) -> bool needs { Native } {
+    let running = process_incarnation_matches(id)
+    if !running { evict_managed_app(id) }
+    running
+}
 
 /// The running application instance owning each of `window_ids`, per the window server.
 /// Windows it no longer lists, windows off the normal layer (always-on-top windows, which
@@ -158,7 +352,23 @@ pub fn is_process_incarnation_running(
 /// process, or processes that are not a running application, are left out.
 pub fn window_owners(
     window_ids: Set<u32>
-) -> Map<u32, spaceman.AppInstanceId> { spaceman.macos.window_owners(window_ids) }
+) -> Map<u32, spaceman.AppInstanceId> needs { Native } {
+    let owners: Map<u32, spaceman.AppInstanceId> = Map.new()
+    let .Some(windows) = window_server_windows(WINDOWS_ALL) else { return owners }
+    for window in windows {
+        if window.pid <= 0 || window.layer != 0 || !window_ids.contains(window.id) { continue }
+        if window_owner(window.pid) is .Some(app) { owners.insert(window.id, app) }
+    }
+    owners
+}
+
+/// The application instance running as `pid`, unless it is a background process or Spaceman's own.
+priv fn window_owner(pid: i32) -> Option<spaceman.AppInstanceId> needs { Native } {
+    let application = AppKit.app_with_pid(pid)?
+    defer release(move application)
+    let app = application.borrow()
+    if app_policy(app) == .Prohibited || is_own_application(app) { .None } else { .Some(app_instance_with_pid(app, pid)) }
+}
 
 /// A visible-alpha window-server entry on a modal-rescue layer (0, 3, or 8) owned by a running
 /// non-prohibited application (#894).
@@ -171,17 +381,34 @@ pub struct ModalWindowCandidate {
 
 /// Visible-alpha windows on layers 0, 3 (JetBrains `JDialog`), and 8 (AppKit modal panels)
 /// across all running non-prohibited applications.
-pub fn modal_window_candidates() -> Option<Vec<ModalWindowCandidate>> { spaceman.macos.modal_window_candidates() }
+pub fn modal_window_candidates() -> Option<Vec<ModalWindowCandidate>> needs { Native } {
+    let windows = modal_window_server_windows()?
+    let apps: Map<i32, Option<spaceman.AppInstanceId>> = Map.new()
+    let candidates: Vec<ModalWindowCandidate> = []
+    for window in windows {
+        if window.pid <= 0 { continue }
+        if !apps.contains(window.pid) { apps.insert(window.pid, window_owner(window.pid)) }
+        let .Some(app) = spaceman.at(apps, window.pid) else { continue }
+        candidates.push(ModalWindowCandidate {
+            window: spaceman.PhysicalWindowId { app, window_id: window.id }, frame: window.frame, layer: window.layer
+        })
+    }
+    .Some(candidates)
+}
 
 /// Frame and layer of `id` if it is a visible-alpha window on a modal-rescue layer (0, 3, 8).
 pub fn modal_window_frame(
     id: spaceman.PhysicalWindowId
-) -> Option<(spaceman.Rect, i64)> { spaceman.macos.modal_window_frame(id) }
+) -> Option<(spaceman.Rect, i64)> needs { Native } {
+    if process_incarnation_matches(id.app) { modal_window_server_entry(id) } else { .None }
+}
 
 pub fn app_instance_with_pid(
-    application: spaceman.Foreign,
+    application: Ref<NSRunningApplication>,
     pid: i32
-) -> spaceman.AppInstanceId { spaceman.macos.app_instance_with_pid(application, pid) }
+) -> spaceman.AppInstanceId needs { Native } {
+    spaceman.AppInstanceId { pid, launched_at: launch_time(application, pid) }
+}
 
 /// Trampoline-launched bundles (such as Xcode's `DeviceHub.app`, whose
 /// `CFBundleExecutable` is `DevicesTrampoline`) can register an `LSASN` whose
@@ -189,30 +416,62 @@ pub fn app_instance_with_pid(
 /// process owns windows in the window server. Match against window-server
 /// owner PIDs to recover the real process identifier.
 pub fn resolve_application_pid(
-    application: spaceman.Foreign
-) -> Option<i32> { spaceman.macos.resolve_application_pid(application) }
+    application: Ref<NSRunningApplication>
+) -> Option<i32> needs { Native } {
+    let pid = AppKit.app_pid(application)
+    if pid > 0 { return .Some(pid) }
+    let checked: Set<i32> = Set.new()
+    for window in window_server_windows(WINDOWS_ALL)? {
+        if window.pid <= 0 || !checked.insert(window.pid) { continue }
+        let .Some(candidate) = AppKit.app_with_pid(window.pid) else { continue }
+        defer release(move candidate)
+        if cf_equal(candidate.borrow(), application) { return .Some(window.pid) }
+    }
+    .None
+}
 
 /// Processes started outside LaunchServices (a bare executable run from a
 /// terminal) have no `launchDate`; their kernel start time identifies the
 /// process incarnation instead.
 pub fn launch_time(
-    application: spaceman.Foreign,
+    application: Ref<NSRunningApplication>,
     pid: i32
-) -> u64 { spaceman.macos.launch_time(application, pid) }
+) -> u64 needs { Native } {
+    let seconds: f64 = 0.0
+    if AppKit.app_launch_date(application, mut seconds) { (seconds * 1000.0).round().to_u64() } else { process_start_time(pid) ?? 0 }
+}
 
-pub fn process_start_time(pid: i32) -> Option<u64> { spaceman.macos.process_start_time(pid) }
+pub fn process_start_time(pid: i32) -> Option<u64> needs { Native } {
+    let started = AppKit.process_start_ms(pid)
+    if started > 0 { .Some(started) } else { .None }
+}
 
 /// A fresh, unfiltered empty AXWindows list can confirm that an ordered-out
 /// surface is stale. A hidden or unresponsive app provides no such evidence.
-pub fn confirms_no_windows(id: spaceman.AppInstanceId) -> bool { spaceman.macos.confirms_no_windows(id) }
+pub fn confirms_no_windows(id: spaceman.AppInstanceId) -> bool needs { Native } {
+    let .Some(application) = running_application(id) else { return false }
+    defer release(move application)
+    if AppKit.app_is_hidden(application.borrow()) { return false }
+    let element = application_element(id.pid)
+    defer release(move element)
+    // Bound this optional request so an unresponsive app cannot hold up neighboring frame writes.
+    if Accessibility.set_timeout(element.borrow(), 0.05) != 0 { return false }
+    read_attribute<CFArray, i64>(element.borrow(), "AXWindows", { windows => CoreFoundation.array_len(windows) }) == .Ok(0)
+}
 
 /// The user set the window aside: its app is hidden (⌘H) or the window is
 /// minimized (⌘M). Its ordered-out surface then proves it left the layout,
 /// unlike a snapshot that merely omitted it.
-pub fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.confirms_set_aside(window) }
+pub fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool needs { Native } {
+    let .Some(application) = running_application(window.app) else { return false }
+    defer release(move application)
+    AppKit.app_is_hidden(application.borrow()) || cached_window_is_minimized(window)
+}
 
 /// The window is in macOS native fullscreen, on its own Space. Observation
 /// skips such a window, so its tile leaves the layout until it exits (#740).
 pub fn confirms_native_fullscreen(
     window: spaceman.PhysicalWindowId
-) -> bool { spaceman.macos.confirms_native_fullscreen(window) }
+) -> bool needs { Native } {
+    process_incarnation_matches(window.app) && cached_window_is_fullscreen(window)
+}

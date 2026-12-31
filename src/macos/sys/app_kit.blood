@@ -1,0 +1,140 @@
+/// The pieces of AppKit and Foundation the macOS layer uses, through `native/app_kit.m`. Every
+/// call opens its own autorelease pool; objects come back as [[Owned]].
+namespace spaceman.macos
+
+/// `NSRunningApplication`: safe to read from any thread.
+@derive(Copy) pub struct NSRunningApplication {}
+/// `CADisplayLink`: main thread only.
+@derive(Copy) pub struct CADisplayLink {}
+/// A token of the workspace's notification center.
+@derive(Copy) pub struct NotificationToken {}
+
+/// `NSApplicationActivationPolicy`
+@derive(Copy, Eq, Show)
+pub enum ActivationPolicy {
+    /// In the Dock and `⌘Tab`.
+    Regular
+    /// Menu bar apps and agents.
+    Accessory
+    /// Background and XPC processes.
+    Prohibited
+}
+
+/// The `NSWorkspace` notifications Spaceman listens to, all posted on the main thread.
+@derive(Copy, Eq, Show)
+pub enum WorkspaceNotification {
+    DidActivateApplication
+    ActiveSpaceDidChange
+    ScreensDidWake
+    DidHideApplication
+    DidUnhideApplication
+    DidLaunchApplication
+    DidTerminateApplication
+}
+
+/// One `NSScreen`, in AppKit's coordinates: the origin is the bottom left of the primary screen.
+@derive(Copy, Show, Default) @repr(C)
+pub struct ScreenInfo {
+    pub frame: CGRect = CGRect {}
+    pub visible_frame: CGRect = CGRect {}
+    /// `NSScreenNumber`, 0 when AppKit reports none.
+    pub display_id: u32 = 0
+    priv _padding: u32 = 0
+}
+
+pub shareable extern service AppKit {
+    fn is_main_thread() -> bool = "sp_is_main_thread"
+
+    fn app_with_pid(pid: i32) -> Option<Owned<NSRunningApplication>> = "sp_app_with_pid"
+    fn frontmost_app() -> Option<Owned<NSRunningApplication>> = "sp_frontmost_app"
+    /// `NSWorkspace.runningApplications`: read with [[running_application_at]].
+    fn running_apps() -> Owned<CFArray> = "sp_running_apps"
+    fn apps_with_bundle_id(bundle_id: [u8]) -> Owned<CFArray> = "sp_apps_with_bundle_id"
+    fn app_pid(app: Ref<NSRunningApplication>) -> i32 = "sp_app_pid"
+    fn app_bundle_id(app: Ref<NSRunningApplication>) -> Option<Owned<CFString>> = "sp_app_bundle_id"
+    fn app_policy(app: Ref<NSRunningApplication>) -> i64 = "sp_app_policy"
+    fn app_is_hidden(app: Ref<NSRunningApplication>) -> bool = "sp_app_is_hidden"
+    /// Seconds since 1970, or false for a process started outside LaunchServices.
+    fn app_launch_date(app: Ref<NSRunningApplication>, mut seconds: f64) -> bool = "sp_app_launch_date"
+    fn app_activate(app: Ref<NSRunningApplication>, options: u64) -> bool = "sp_app_activate"
+    fn app_hide(app: Ref<NSRunningApplication>) -> bool = "sp_app_hide"
+    fn app_terminate(app: Ref<NSRunningApplication>) -> bool = "sp_app_terminate"
+
+    fn observe_workspace(
+        notification: u32,
+        callback: std.ffi.CFn<fn(u64) -> ()>,
+        context: u64
+    ) -> Owned<NotificationToken> = "sp_observe_workspace"
+    fn stop_observing_workspace(token: Ref<NotificationToken>) = "sp_stop_observing_workspace"
+
+    /// Fills `screens` and returns how many screens there are; 0 off the main thread.
+    fn screens(mut screens: [ScreenInfo]) -> u64 = "sp_screens"
+    fn screen_name(display_id: u32) -> Option<Owned<CFString>> = "sp_screen_name"
+
+    /// A paused link on the screen `display_id` (the main screen when it is 0 or not connected)
+    /// that calls `callback(context, timestamp, target_timestamp)`. Main thread only.
+    fn display_link_new(
+        display_id: u32,
+        callback: std.ffi.CFn<fn(u64, f64, f64) -> ()>,
+        context: u64
+    ) -> Option<Owned<CADisplayLink>> = "sp_display_link_new"
+    fn display_link_set_paused(link: Ref<CADisplayLink>, paused: bool) = "sp_display_link_set_paused"
+    fn display_link_is_paused(link: Ref<CADisplayLink>) -> bool = "sp_display_link_is_paused"
+    fn display_link_invalidate(link: Ref<CADisplayLink>) = "sp_display_link_invalidate"
+
+    /// The string under `key` in each dictionary value of the property list at `path`, or `.None`
+    /// when it cannot be read.
+    fn loctable_strings(path: [u8], key: [u8]) -> Option<Owned<CFArray>> = "sp_loctable_strings"
+
+    /// The kernel's start time of `pid` in milliseconds since 1970, 0 when it is gone.
+    fn process_start_ms(pid: i32) -> u64 = "sp_process_start_ms"
+    /// This process's physical memory in bytes, as Activity Monitor counts it.
+    fn memory_footprint() -> u64 = "sp_memory_footprint"
+    fn own_pid() -> i32 = "getpid"
+    /// Collects the exit of the child `pid` whenever it comes, so that it does not stay a zombie.
+    fn reap(pid: i32) = "sp_reap"
+}
+
+pub fn app_policy(app: Ref<NSRunningApplication>) -> ActivationPolicy needs { AppKit } {
+    match AppKit.app_policy(app) { 0 => .Regular, 1 => .Accessory, _ => .Prohibited }
+}
+
+pub fn app_bundle_id(app: Ref<NSRunningApplication>) -> Option<str> needs { AppKit, CoreFoundation } {
+    owned_text(AppKit.app_bundle_id(app))
+}
+
+/// The applications of `running_apps` or `apps_with_bundle_id`. They live as long as `apps`.
+pub fn running_application_items(apps: Ref<CFArray>) -> Vec<Ref<NSRunningApplication>> needs { CoreFoundation } {
+    [Ref<NSRunningApplication> { raw: CoreFoundation.array_word(apps, index) } for index in 0..CoreFoundation.array_len(apps)]
+}
+
+/// The text of a string this code owns, releasing it.
+fn owned_text(move string: Option<Owned<CFString>>) -> Option<str> needs { CoreFoundation } {
+    let .Some(found) = string else { return .None }
+    defer release(move found)
+    .Some(cf_text(found.borrow()))
+}
+
+/// Calls `callback(context)` on the main thread at every `notification` until
+/// [[stop_observing_workspace]].
+pub fn observe_workspace_notification(
+    notification: WorkspaceNotification,
+    callback: std.ffi.CFn<fn(u64) -> ()>,
+    context: u64
+) -> Owned<NotificationToken> needs { AppKit } {
+    let index: u32 = match notification {
+        .DidActivateApplication => 0
+        .ActiveSpaceDidChange => 1
+        .ScreensDidWake => 2
+        .DidHideApplication => 3
+        .DidUnhideApplication => 4
+        .DidLaunchApplication => 5
+        .DidTerminateApplication => 6
+    }
+    AppKit.observe_workspace(index, callback, context)
+}
+
+pub fn stop_observing_workspace(move token: Owned<NotificationToken>) needs { AppKit, CoreFoundation } {
+    AppKit.stop_observing_workspace(token.borrow())
+    release(move token)
+}
