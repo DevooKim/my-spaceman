@@ -84,7 +84,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
 mkdir -p "$root/target/release"
 build() {
-  "$root/scripts/blood" build "$1" --release --symbols -o "$root/target/release/$2"
+  "$root/scripts/blood" build "$1" --release --lto thin --symbols -o "$root/target/release/$2"
   built_target=$(/usr/bin/vtool -show-build "$root/target/release/$2" | awk '/minos/ { print $2; exit }')
   [ "$built_target" = "$deployment_target" ] || {
     echo "$2 was built for macOS $built_target, but app/Info.plist declares $deployment_target." >&2
