@@ -1,0 +1,168 @@
+/// Send Tab to Workspace (`move-tab`): presses the app's own "Move Tab to New
+/// Window", then claims the window that press opens for the target workspace
+/// the first time an observation sees it. A window with a single tab (or an
+/// app without native tabs) moves whole, like `move`.
+namespace spaceman.app
+
+/// How long a pressed detach waits for its new window before it is dropped.
+pub const TAB_DETACH_TIMEOUT: u64 = spaceman.millis(800)
+
+/// How soon to observe again while a detach waits for its window.
+pub const TAB_DETACH_RECHECK: u64 = spaceman.millis(15)
+
+/// Frames within this many points are the same place on screen.
+pub const SAME_PLACE: i32 = 8
+
+/// A pressed "Move Tab to New Window" awaiting the window it opens.
+@derive(Eq)
+pub struct PendingTabDetach {
+    pub app: spaceman.AppInstanceId
+    pub source_window: spaceman.PhysicalWindowId
+    pub source_workspace: spaceman.WorkspaceId
+    pub target_workspace: spaceman.WorkspaceId
+    pub follow: bool
+    pub expires_at: u64
+    /// Where `source_window` was before the press.
+    pub source_frame: Option<spaceman.Rect>
+    /// Every window on screen before the press; none of them is the new one.
+    /// `None` when the window server could not be read before the press.
+    pub onscreen_before: Option<Set<u32>>
+    /// Where focus goes once a detach without `--follow` settles.
+    pub settle_focus: SettleFocus
+    pub phase: DetachPhase
+}
+
+/// Where a detach without `--follow` leaves focus.
+@derive(Copy, Eq, Show)
+pub enum SettleFocus {
+    /// The press went to the focused window: focus stays with its tabs.
+    Remaining
+    /// Keying the source moved focus off this window (#597): it gets it back.
+    HandBack { window: spaceman.PhysicalWindowId, shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> }
+    /// Keying moved focus off nothing reported: leave it alone.
+    Keep
+}
+
+/// `move_tab` focused the window to press on, away from `left`.
+@derive(Copy, Eq, Show)
+pub struct Keyed {
+    pub left: Option<spaceman.PhysicalWindowId>
+    /// Live `shown_focus` for `left` before keying the source, so handing focus
+    /// back to a pinned or unmanaged window restores its display workspace.
+    pub left_shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+    /// The window was parked on a hidden workspace and keyed under a
+    /// departure guard, without a focus request.
+    pub parked: bool
+}
+
+/// A settled tab detach: `detached` went to its target and `remaining` took
+/// over the source slot at `settled_at`.
+@derive(Copy, Eq, Show)
+pub struct TabDetachHandoff {
+    pub detached: spaceman.PhysicalWindowId
+    pub remaining: spaceman.PhysicalWindowId
+    pub settled_at: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DetachPhase {
+    /// The press went through; no new window has been observed yet.
+    Awaiting
+    /// This cycle routed `detached` to the target; `remaining` holds the
+    /// source slot. Focus settles at the end of the cycle.
+    Claimed { detached: spaceman.PhysicalWindowId, remaining: spaceman.PhysicalWindowId }
+}
+
+pub fn WorkspaceRuntime.move_tab(
+    mut me: WorkspaceRuntime,
+    target: spaceman.WorkspaceId,
+    follow: bool,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.move_tab(target, follow, move outputs, cancelled) }
+
+/// The app's menu command acts on its key window. After an earlier
+/// `--follow` that is the tab it sent away, not the tab group this command
+/// means (#597), so key `window` first and return the focus it took from
+/// another window. A window on a shown workspace takes focus as usual; one
+/// parked on a hidden workspace is keyed without letting focus follow chase
+/// it. Fails if `window` cannot be focused, rather than pressing on another.
+pub fn WorkspaceRuntime.key_window_for_detach(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.WorkspaceId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Result<Option<Keyed>, str> needs { spaceman.Log, WorkspaceBackend } { me.key_window_for_detach(window, source, outputs) }
+
+/// Undoes `key_window_for_detach` when the press detached nothing.
+pub fn WorkspaceRuntime.hand_back_keyed(
+    mut me: WorkspaceRuntime,
+    keyed: Keyed,
+    window: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { WorkspaceBackend } { me.hand_back_keyed(keyed, window, outputs) }
+
+/// Restores prior `shown_focus` when handing focus back to a pinned or unmanaged window,
+/// because `request_focus` only records owned windows that follow their workspace.
+pub fn WorkspaceRuntime.restore_hand_back_shown_focus(
+    mut me: WorkspaceRuntime,
+    left: spaceman.PhysicalWindowId,
+    left_shown: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { WorkspaceBackend } { me.restore_hand_back_shown_focus(left, left_shown, outputs) }
+
+/// A newer `move-tab` lets an earlier detach still waiting for its window
+/// finish first: it observes until that window is claimed and sent to its
+/// own target, or the detach expires, so the earlier tab keeps its
+/// destination (#570). Returns `(detached, remaining)` if the pending
+/// detach settled while waiting, or settled in the moments before this
+/// command ran, while it was already queued (#597).
+pub fn WorkspaceRuntime.finish_pending_tab_detach(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<Option<(spaceman.PhysicalWindowId, spaceman.PhysicalWindowId)>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.finish_pending_tab_detach(outputs, cancelled) }
+
+/// Before `app`'s window affinities freeze: its first window that was not on
+/// screen before the press and unowned came from the detach.
+/// Returns the window to route to the target and the target.
+///
+/// Chromium opens the tab in that new window. An AppKit tab group instead
+/// moves the tab's own window (`source_window`) out and shows its next
+/// tab's window in place, so that one takes over the source slot — unless
+/// an Ignore rule matches it: then the slot closes and it stays unmanaged.
+pub fn WorkspaceRuntime.claim_detached_tab(
+    mut me: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    windows: [spaceman.ObservedWindow]
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> needs { spaceman.Log, WorkspaceBackend } { me.claim_detached_tab(app, windows) }
+
+/// Gives `from`'s tile or float to `to`, leaving `from` unowned.
+pub fn WorkspaceRuntime.hand_slot_to(
+    mut me: WorkspaceRuntime,
+    from: spaceman.PhysicalWindowId,
+    to: spaceman.PhysicalWindowId
+) -> bool { me.hand_slot_to(from, to) }
+
+/// Removes `window`'s tile or float, leaving it unowned.
+pub fn WorkspaceRuntime.release_slot(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) -> bool { me.release_slot(window) }
+
+/// Per-window evidence about `window` on `workspace`, which no longer owns it.
+pub fn WorkspaceRuntime.forget_window_state(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId
+) { me.forget_window_state(workspace, window) }
+
+/// At the end of a cycle: hands focus where `move-tab` promised once the
+/// detached window is claimed, keeps waiting (with a prompt re-observation)
+/// until the detach expires, and then drops it.
+pub fn WorkspaceRuntime.settle_tab_detach(
+    mut me: WorkspaceRuntime,
+    move status: CycleStatus,
+    outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.settle_tab_detach(move status, outputs, cancelled) }

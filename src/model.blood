@@ -1,0 +1,106 @@
+namespace spaceman
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct AppInstanceId {
+    pub pid: i32
+    pub launched_at: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PhysicalWindowId {
+    pub app: AppInstanceId
+    pub window_id: u32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SlotId {
+    pub raw: u64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "state", rename_all: "snake_case")
+pub enum BindingState {
+    Bound { @std.Json(flatten: true) value: PhysicalWindowId }
+    Unresolved { previous: PhysicalWindowId, candidates: Vec<PhysicalWindowId>, since: u64 }
+}
+
+/// A tile's identity and the window bound to it. Its size lives only in the
+/// workspace's layout tree; the saved state projects it back out per slot.
+@derive(Eq, Show, std.Json)
+pub struct Slot {
+    pub id: SlotId
+    pub binding: BindingState
+}
+
+pub fn Slot.bound(id: SlotId, window: PhysicalWindowId) -> Slot { Slot { id, binding: .Bound(window) } }
+
+pub fn Slot.bound_window(me: Slot) -> Option<PhysicalWindowId> {
+    match me.binding {
+        .Bound(window) => .Some(window)
+        .Unresolved { .. } => .None
+    }
+}
+
+pub fn Slot.belongs_to(me: Slot, app: AppInstanceId) -> bool { me.identity_window().app == app }
+
+pub fn Slot.identity_window(me: Slot) -> PhysicalWindowId {
+    match me.binding {
+        .Bound(window) => window
+        .Unresolved { previous, .. } => previous
+    }
+}
+
+namespace spaceman.model
+
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct AppContinuity {
+    pub previous_focused: Option<spaceman.PhysicalWindowId> = .None
+}
+
+/// A workspace's tiles in slot order. Its split axis and weights live only in
+/// the engine's layout tree.
+@derive(Eq, Show, Default, std.Json)
+pub struct Workspace {
+    pub slots: Vec<spaceman.Slot> = []
+}
+
+namespace spaceman
+
+// PORT: needs `impl std.Json` by hand
+@derive(Eq, Show)
+pub struct Model {
+    pub workspace: spaceman.model.Workspace
+    // PORT: serde with = crate::serde_map
+    pub continuity: Map<AppInstanceId, spaceman.model.AppContinuity>
+    pub next_slot_id: u64
+}
+
+pub fn Model.initial() -> Model {
+    Model { workspace: spaceman.model.Workspace.default(), continuity: Map.new(), next_slot_id: 1 }
+}
+
+impl Default for Model { fn default() -> Model { Model.initial() } }
+
+pub fn Model.slot(me: Model, id: SlotId) -> Option<view Slot> {
+    spaceman.find_view(me.workspace.slots, { item => item.id == id })
+}
+
+pub fn Model.validate(me: Model) -> Result<(), str> {
+    let slot_ids = Set.new()
+    let windows = Set.new()
+    for slot in me.workspace.slots {
+        if !slot_ids.insert(slot.id) { return .Err("duplicate slot ID ${slot.id.raw}") }
+        let window = slot.identity_window()
+        if !windows.insert(window) { return .Err("window ${window.window_id} is owned more than once") }
+        match slot.binding {
+            .Bound(_) => ()
+            .Unresolved { previous, candidates, .. } => if candidates.any({ item => item.app != previous.app }) {
+                return .Err("slot ${slot.id.raw} has cross-application candidates")
+            }
+        }
+    }
+    if me.workspace.slots.any({ item => item.id.raw >= me.next_slot_id }) {
+        return .Err("next_slot_id does not exceed every existing slot ID")
+    }
+    .Ok(())
+}

@@ -1,0 +1,206 @@
+namespace spaceman.app
+
+/// How long a newly launched application's windows may claim its remembered
+/// placements. Windows it opens later are adopted normally.
+pub const RECALL_WINDOW: u64 = spaceman.seconds(60)
+
+/// How soon after an application quits a new instance of it counts as a
+/// relaunch (an update or restart) that returns to its remembered placements.
+pub const RELAUNCH_WINDOW: u64 = spaceman.seconds(30)
+
+/// How long a changed arrangement must hold before it replaces an
+/// application's memory. Quitting closes windows one by one before the
+/// process exits; those intermediate states must not overwrite the memory.
+pub const MEMORY_SETTLE: u64 = spaceman.seconds(10)
+
+/// The placement fields a recalled window needs once it has claimed an entry.
+pub struct RecalledPlacement {
+    pub workspace: spaceman.WorkspaceId
+    pub frame: spaceman.Rect
+    pub floating: bool
+    pub tile: Option<spaceman.window_memory.RememberedTile>
+}
+
+/// Last observed local `AXDocument` and title for a live window, retained while
+/// the window is parked off-screen so inactive workspaces keep their identity.
+@derive(Default)
+pub struct WindowIdentity {
+    pub document: Option<str> = .None
+    /// The full observed title: title rules match all of it, so it is bounded to
+    /// [`MAX_TITLE_LEN`] only when it is written to window memory (#650).
+    pub title: Option<str> = .None
+}
+
+/// One relaunched application instance claiming its remembered placements.
+pub struct Recall {
+    pub bundle_id: str
+    pub opened: u64
+    /// Remembered placements not yet claimed by a window.
+    pub remaining: Vec<spaceman.window_memory.RememberedWindow>
+    pub claimed: Map<spaceman.PhysicalWindowId, RecalledPlacement>
+}
+
+/// Where and why Spaceman put a window it just saw, kept for
+/// [`CORRECTION_WINDOW`] so a hand move can be recognized as a correction.
+@derive(Copy)
+pub struct Placement {
+    pub source: spaceman.journal.PlacementSource
+    pub workspace: spaceman.WorkspaceId
+    pub at: u64
+}
+
+@derive(Default)
+pub struct MemoryState {
+    pub memory: spaceman.window_memory.WindowMemory = spaceman.window_memory.WindowMemory {}
+    pub recalls: Map<spaceman.AppInstanceId, Recall> = Map.new()
+    pub pending: Map<str, (Vec<spaceman.window_memory.RememberedWindow>, u64)> = Map.new()
+    /// Every observed instance's bundle. An instance without an open recall
+    /// may have its ownership recorded.
+    pub bundles: Map<spaceman.AppInstanceId, str> = Map.new()
+    /// When window memory was restored for this agent run. Placement recall
+    /// applies only during the startup window after Spaceman launches.
+    pub started_at: Option<u64> = .None
+    /// Bundles already seen in this session; mid-session launches open on
+    /// the active workspace instead of recalling historical placements.
+    pub seen_bundles: Set<str> = Set.new()
+    /// When an instance of each bundle last quit. A new instance within
+    /// [`RELAUNCH_WINDOW`] is a relaunch and recalls the placements.
+    pub departed: Map<str, u64> = Map.new()
+    /// Instances already considered for a recall, on their first observation
+    /// with windows.
+    pub considered: Set<spaceman.AppInstanceId> = Set.new()
+    /// Recent placements of newly seen windows.
+    pub placements: Map<spaceman.PhysicalWindowId, Placement> = Map.new()
+    /// Last observed local `AXDocument` and title for managed windows.
+    pub identities: Map<spaceman.PhysicalWindowId, WindowIdentity> = Map.new()
+}
+
+/// The last title observed for `window`, kept while it is parked.
+pub fn MemoryState.last_title(
+    me: MemoryState,
+    window: spaceman.PhysicalWindowId
+) -> Option<view str> { me.last_title(window) }
+
+/// Record the title read for `window` from its running app when no observation in this
+/// run has listed it; a later observation replaces it.
+pub fn MemoryState.note_probed_title(
+    mut me: MemoryState,
+    window: spaceman.PhysicalWindowId,
+    move title: Option<str>
+) { me.note_probed_title(window, move title) }
+
+pub fn MemoryState.recalled(
+    me: MemoryState,
+    window: spaceman.PhysicalWindowId
+) -> Option<view RecalledPlacement> { me.recalled(window) }
+
+/// Close recalls whose window lapsed, whose placements are all claimed and
+/// joined, or whose process exited. A claimed window no workspace holds yet (its
+/// first park failed) keeps the recall open so a later cycle sends it to the
+/// placement it claimed instead of the workspace on screen (#689).
+pub fn WorkspaceRuntime.close_recalls(
+    mut me: WorkspaceRuntime
+) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.close_recalls() }
+
+/// Decide whether an observed application instance is a relaunch that may
+/// recall remembered placements, and assign them to its unowned windows.
+pub fn WorkspaceRuntime.prepare_recall(
+    mut me: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    windows: [spaceman.ObservedWindow],
+    visible: [ResolvedWorkspace]
+) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.prepare_recall(app, windows, visible) }
+
+/// Record that an instance quit, so a new instance of its bundle soon
+/// after is treated as a relaunch.
+pub fn WorkspaceRuntime.note_departure(
+    mut me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId
+) needs { WorkspaceBackend } { me.note_departure(app) }
+
+/// The native snapshot never reports a quit app; it simply stops listing
+/// it. Note the departure of every known instance that is absent and no
+/// longer running, whichever workspace its windows were on.
+pub fn WorkspaceRuntime.note_absent_departures(
+    mut me: WorkspaceRuntime,
+    observation: spaceman.NativeObservation
+) needs { WorkspaceBackend } { me.note_absent_departures(observation) }
+
+/// Remember why a newly seen window landed on `workspace`.
+pub fn WorkspaceRuntime.note_placement(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    source: spaceman.journal.PlacementSource,
+    workspace: spaceman.WorkspaceId
+) needs { WorkspaceBackend } { me.note_placement(window, source, workspace) }
+
+/// The user moved `window` from `from` to `to` by hand. Soon after Spaceman
+/// placed it there, that placement was wrong: journal it, and when the
+/// window had opened on the active workspace, make its app return to its
+/// remembered placements from now on.
+pub fn WorkspaceRuntime.note_hand_move(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    from: spaceman.WorkspaceId,
+    to: spaceman.WorkspaceId
+) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.note_hand_move(window, from, to) }
+
+/// Whether a new instance replaces one of its bundle: another instance
+/// quit within [`RELAUNCH_WINDOW`], or still owns windows (a relaunch that
+/// starts the new process before quitting the old one).
+pub fn WorkspaceRuntime.relaunched(
+    mut me: WorkspaceRuntime,
+    app: spaceman.ObservedApplication
+) -> bool needs { WorkspaceBackend } { me.relaunched(app) }
+
+/// Open a recall for an instance that owns no windows yet and whose bundle
+/// has remembered placements it may claim: one seen for the first time
+/// during startup, a relaunch, any new instance of a returning app, or one
+/// restoring a multi-workspace arrangement however long it was closed.
+pub fn WorkspaceRuntime.open_recall(
+    mut me: WorkspaceRuntime,
+    app: spaceman.ObservedApplication,
+    first_seen: bool,
+    presented: u64
+) needs { spaceman.Log, WorkspaceBackend } { me.open_recall(app, first_seen, presented) }
+
+/// Whether a new instance presenting `presented` windows at once is macOS restoring a
+/// multi-workspace arrangement: it opened two or more windows together and its memory spans
+/// two or more workspaces. A cold launch opens one window, which stays on the active
+/// workspace.
+pub fn WorkspaceRuntime.restores_arrangement(
+    me: WorkspaceRuntime,
+    bundle_id: str,
+    presented: u64
+) -> bool { me.restores_arrangement(bundle_id, presented) }
+
+pub fn WorkspaceRuntime.can_recall_to(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId
+) -> bool { me.can_recall_to(workspace) }
+
+/// Fold settled ownership back into the memory once it has held for
+/// [`MEMORY_SETTLE`], then persist any change.
+pub fn WorkspaceRuntime.record_window_memory(
+    mut me: WorkspaceRuntime,
+    server_frames: Map<u32, spaceman.Rect>,
+    observation: spaceman.NativeObservation
+) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.record_window_memory(server_frames, observation) }
+
+/// Whether two placement lists hold the same placements in any order.
+pub fn same_placement_set(
+    left: [spaceman.window_memory.RememberedWindow],
+    right: [spaceman.window_memory.RememberedWindow]
+) -> bool { spaceman.app.same_placement_set(left, right) }
+
+/// Trim and bound an observed `Arc<str>` without allocating when it is already
+/// clean and within `max_chars`.
+pub fn normalize_arc(
+    raw: Option<view str>,
+    max_chars: u64
+) -> Option<str> { spaceman.app.normalize_arc(raw, max_chars) }
+
+/// Bare executables without a macOS bundle identifier all observe as `"unknown"`.
+/// Pooling them under one placement-memory key would make unrelated programs recall
+/// each other's workspaces as relaunches.
+pub fn is_rememberable_bundle_id(bundle_id: str) -> bool { spaceman.app.is_rememberable_bundle_id(bundle_id) }

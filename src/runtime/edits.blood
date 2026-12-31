@@ -1,0 +1,220 @@
+/// Structural and weight edits on an [`Engine`]'s layout tree.
+namespace spaceman
+
+pub fn Engine.toggle_axis(mut me: Engine) {
+    if (if me.ghost_stage is .Some(stage) {
+        Option.Some(stage.layout.clone())
+    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(layout) {
+        layout.toggle_root_axis()
+        me.commit_ghost_stage_layout(layout)
+        return
+    }
+    me.layout.toggle_root_axis()
+    me.commit_layout()
+}
+
+pub fn Engine.swap_windows(mut me: Engine, first: PhysicalWindowId, second: PhysicalWindowId) -> bool {
+    let .Some(second) = me.slot_for_window(second) else { return false }
+    me.edit_requested(first, { mut layout, first => layout.swap(first, second) })
+}
+
+/// Reads a window the user resized to `current` as the split boundaries it moved.
+pub fn Engine.resize_window(
+    mut me: Engine,
+    window: PhysicalWindowId,
+    current: Rect,
+    settings: Settings,
+    minimums: Map<PhysicalWindowId, (i32, i32)>
+) -> bool {
+    let canvas = settings.canvas()
+    let current = settings.spacing.untile(current)
+    me.edit_weights(
+        window,
+        settings,
+        minimums,
+        { mut layout, slot, floors => layout.resize_within(slot, current, canvas, floors) }
+    )
+}
+
+pub fn Engine.resize_focused_tile(
+    mut me: Engine,
+    window: PhysicalWindowId,
+    direction: ResizeDirection,
+    amount: i32,
+    settings: Settings,
+    minimums: Map<PhysicalWindowId, (i32, i32)>
+) -> bool {
+    let canvas = settings.canvas()
+    me.edit_weights(
+        window,
+        settings,
+        minimums,
+        { mut layout, slot, floors => layout.resize_by_within(slot, direction, amount, canvas, floors) }
+    )
+}
+
+pub fn Engine.balance_focused_parent(
+    mut me: Engine,
+    window: PhysicalWindowId,
+    settings: Settings,
+    minimums: Map<PhysicalWindowId, (i32, i32)>
+) -> bool {
+    // My Spaceman: a strip's columns have widths, not shares (`balance_columns`, MY-152).
+    if me.column_windows(window).len() < 2 && me.tiles_in_view(settings).is_some() { return false }
+    let canvas = settings.canvas()
+    me.edit_weights(
+        window,
+        settings,
+        minimums,
+        { mut layout, slot, floors => layout.balance_within(slot, canvas, floors) }
+    )
+}
+
+/// Resize the focused window so its frame is `points` along `axis`: the tile's cell is the
+/// window plus the inner gap.
+pub fn Engine.resize_focused_tile_to(
+    mut me: Engine,
+    window: PhysicalWindowId,
+    axis: Axis,
+    points: i32,
+    settings: Settings,
+    minimums: Map<PhysicalWindowId, (i32, i32)>
+) -> bool {
+    let canvas = settings.canvas()
+    let cell = settings.spacing.untile(Rect { x: 0, y: 0, width: points, height: points })
+    let target = match axis {
+        .Horizontal => cell.width
+        .Vertical => cell.height
+    }
+    me.edit_weights(
+        window,
+        settings,
+        minimums,
+        { mut layout, slot, floors => layout.resize_to_within(slot, axis, target, canvas, floors) }
+    )
+}
+
+/// Splits or re-orients the requested layout along `direction` only when
+/// doing so changes its split structure. A temporary minimum-width fit can
+/// make an outward directional move look perpendicular while recreating the
+/// same saved shape; returning `false` lets `reorder_focused` cross displays.
+pub fn Engine.create_implicit_split(mut me: Engine, window: PhysicalWindowId, direction: Direction) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    if (if me.ghost_stage is .Some(stage) {
+        Option.Some(stage.layout.clone())
+    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(base) {
+        let layout = base.clone()
+        if !layout.create_implicit_split(slot, direction) || !layout.regroups(base) { return false }
+        me.commit_ghost_stage_layout(layout)
+        return true
+    }
+    let layout = me.layout.clone()
+    if !layout.create_implicit_split(slot, direction) || !layout.regroups(me.layout) { return false }
+    me.layout = layout
+    me.commit_layout()
+    true
+}
+
+/// Docks `window` into a full-span half-size column or row along `direction`.
+pub fn Engine.dock_window_at_edge(mut me: Engine, window: PhysicalWindowId, direction: Direction) -> bool {
+    me.edit_requested(window, { mut layout, slot => layout.create_implicit_split(slot, direction) })
+}
+
+pub fn Engine.move_window_relative(
+    mut me: Engine,
+    moved: PhysicalWindowId,
+    target: PhysicalWindowId,
+    direction: Direction
+) -> bool {
+    let .Some(target) = me.slot_for_window(target) else { return false }
+    me.edit_requested(moved, { mut layout, moved => layout.move_relative(moved, target, direction) })
+}
+
+/// Edits the layout on display, a fit included, and saves it. Only for
+/// size edits through a fit that keeps the requested grouping (see
+/// `edit_weights`); structural edits go through `edit_requested`.
+pub fn Engine.edit_shown(
+    mut me: Engine,
+    slot: SlotId,
+    op: (mut spaceman.layout_tree.LayoutTree, SlotId) -> bool
+) -> bool {
+    let layout = me.display_layout().to_owned()
+    if !op(mut layout, slot) { return false }
+    if me.ghost_stage.is_some() {
+        me.commit_ghost_stage_layout(layout)
+        return true
+    }
+    me.layout = layout
+    me.commit_layout()
+    true
+}
+
+/// Edits the requested layout, never the temporary fit on display, so a
+/// structural edit made while a fit stacks tiles does not save the stack.
+pub fn Engine.edit_requested(
+    mut me: Engine,
+    window: PhysicalWindowId,
+    op: (mut spaceman.layout_tree.LayoutTree, SlotId) -> bool
+) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    if (if me.ghost_stage is .Some(stage) {
+        Option.Some(stage.layout.clone())
+    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(layout) {
+        if !op(mut layout, slot) { return false }
+        me.commit_ghost_stage_layout(layout)
+        return true
+    }
+    let layout = me.layout.clone()
+    if !op(mut layout, slot) { return false }
+    me.layout = layout
+    me.commit_layout()
+    true
+}
+
+/// Edits tile sizes. While the display shows an automatic grouping the
+/// requested layout lacks, the edit changes only that temporary fit:
+/// saving it would make the grouping permanent.
+///
+/// Every tile keeps its window's known minimum size and, past the inner
+/// gap, at least `MIN_TILE_EXTENT` of its own frame (#407, #408, #409).
+pub fn Engine.edit_weights(
+    mut me: Engine,
+    window: PhysicalWindowId,
+    settings: Settings,
+    minimums: Map<PhysicalWindowId, (i32, i32)>,
+    op: (mut spaceman.layout_tree.LayoutTree, SlotId, spaceman.layout_tree.Minimums) -> bool
+) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    let known = me.slot_minimums(settings, minimums)
+    let floors = spaceman.layout_tree.Minimums {
+        known: .Some(known),
+        floor: spaceman.layout_tree.MIN_TILE_EXTENT + std.num.max(settings.spacing.inner, 0)
+    }
+    if me.ghost_stage is .Some(stage) {
+        if (if (if stage.fit is .Some(fit) {
+            fit.tree
+        } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(tree) && tree.regroups(
+            stage.layout
+        ) { Option.Some(tree) } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(tree) {
+            let edited = tree.clone()
+            if !op(mut edited, slot, floors) { return false }
+            tree = edited
+            me.invalidate()
+            return true
+        }
+        return me.edit_shown(slot, { mut layout, slot => op(mut layout, slot, floors) })
+    }
+    let requested = me.layout
+    let .Some(tree) = (if (if me.fit is .Some(fit) {
+        fit.tree
+    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(tree) && tree.regroups(
+        requested
+    ) { Option.Some(tree) } else { Option<spaceman.layout_tree.LayoutTree>.None }) else {
+        return me.edit_shown(slot, { mut layout, slot => op(mut layout, slot, floors) })
+    }
+    let edited = tree.clone()
+    if !op(mut edited, slot, floors) { return false }
+    tree = edited
+    me.invalidate()
+    true
+}

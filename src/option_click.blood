@@ -1,0 +1,111 @@
+/// Pure decision logic for keeping the current application visible when
+/// Option-clicking another application's window.
+///
+/// macOS hides the frontmost app on Option-click (and hides all other apps on
+/// Option+Command-click) when the click lands on a window belonging to another
+/// app. Spaceman strips `Option` from that `LeftMouseDown` event only when the
+/// click lands on another app's normal/floating window — never inside a menu
+/// bar strip, system chrome, popup menu, Dock, desktop wallpaper, or the
+/// already-frontmost app itself.
+namespace spaceman.option_click
+
+/// `kCGDockWindowLevel`: the Dock window sits at layer 20.
+pub const DOCK_LAYER: i64 = 20
+
+/// `kCGMainMenuWindowLevel`: menu bar (24), status items (25), and overlays above it.
+pub const MAIN_MENU_LAYER: i64 = 24
+
+/// `kCGPopUpMenuWindowLevel`: open menu bar and context menus.
+pub const POP_UP_MENU_LAYER: i64 = 101
+
+pub const SYSTEM_CHROME_OWNERS: [str; 11] = [
+    "Dock",
+    "Control Center",
+    "ControlCenter",
+    "SystemUIServer",
+    "Notification Center",
+    "NotificationCenter",
+    "Window Server",
+    "WindowServer",
+    "Wallpaper",
+    "Spotlight",
+    "loginwindow"
+]
+
+pub const SYSTEM_CHROME_BUNDLES: [str; 7] = [
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.systemuiserver",
+    "com.apple.notificationcenterui",
+    "com.apple.Spotlight",
+    "com.apple.wallpaper.agent",
+    "com.apple.loginwindow"
+]
+
+/// One on-screen window-server window in front-to-back order, read purely from
+/// Core Graphics (`CGWindowListCopyWindowInfo`) without Accessibility calls.
+@derive(Copy, Eq, Show)
+pub struct HitWindow {
+    pub owner_pid: i32
+    pub layer: i64
+    pub alpha: f64
+    pub frame: spaceman.Rect
+    /// Whether this window passes mouse events through to windows underneath
+    /// (`NSWindow.ignoresMouseEvents`), known for Spaceman's own windows.
+    pub ignores_mouse_events: bool
+    /// `kCGWindowOwnerName` as reported by WindowServer, if present.
+    pub owner_name: Option<view str>
+    /// Application bundle identifier when known (handles localized owner names).
+    pub bundle_id: Option<view str>
+}
+
+/// Snapshot of a `LeftMouseDown` click used to decide whether `Option` should
+/// be stripped from its modifier flags.
+pub struct OptionClickContext {
+    pub enabled: bool
+    pub option_held: bool
+    pub point: (i32, i32)
+    pub frontmost_pid: Option<i32>
+    pub self_pid: i32
+    pub menu_bar_strips: [spaceman.Rect]
+    /// On-screen windows in front-to-back order.
+    pub windows: [HitWindow]
+}
+
+/// Whether `owner_name` or `bundle_id` belongs to macOS system chrome whose
+/// Option-click behavior must always stay untouched.
+pub fn is_system_chrome(owner_name: Option<view str>, bundle_id: Option<view str>) -> bool {
+    owner_name is .Some(name) && spaceman.contains(SYSTEM_CHROME_OWNERS, name)
+        || bundle_id is .Some(bundle) && spaceman.contains(SYSTEM_CHROME_BUNDLES, bundle)
+}
+
+/// Decides whether Spaceman should strip `kCGEventFlagMaskAlternate` from a
+/// `LeftMouseDown` event while passing the click through untouched.
+pub fn should_strip_option(ctx: OptionClickContext) -> bool {
+    if !ctx.enabled || !ctx.option_held { return false }
+    if ctx.menu_bar_strips.any({ item => item.contains(ctx.point.0, ctx.point.1) }) { return false }
+    let .Some(frontmost_pid) = ctx.frontmost_pid else { return false }
+    for window in ctx.windows {
+        if !window.frame.contains(ctx.point.0, ctx.point.1) { continue }
+        // Skip fully transparent / invisible overlay windows.
+        if window.alpha.is_nan() || window.alpha <= 0.0 { continue }
+        // Never strip Option on open popup menus, including Spaceman's own menu.
+        if window.layer >= POP_UP_MENU_LAYER { return false }
+        // Skip Spaceman's own click-through overlay windows (pass-through Window
+        // Overlay dim, Focus Border/Dim, Drag Outline, Ghost Slots) so they never
+        // mask the real app window underneath. Interactive Spaceman overlay panels
+        // (`!ignores_mouse_events`, such as a Window Overlay card, clickable HUD,
+        // or Desk Switcher) handle the click themselves, so they fall through to
+        // the `layer >= DOCK_LAYER` check below and preserve Option (#930).
+        if window.owner_pid == ctx.self_pid && window.ignores_mouse_events { continue }
+        // Stop on desktop/wallpaper (layer < 0), Dock (layer 20), menu bar /
+        // status bar / overlays (layer >= 24), or any system chrome window.
+        if window.layer < 0 || window.layer >= DOCK_LAYER { return false }
+        if is_system_chrome(window.owner_name, window.bundle_id) { return false }
+        // Normal or floating app window: strip Option only when switching to a
+        // *different* app, keeping all in-app Option-clicks intact.
+        return window.owner_pid > 0
+            && window.owner_pid != frontmost_pid
+    }
+    false
+}

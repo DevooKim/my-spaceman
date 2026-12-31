@@ -1,0 +1,71 @@
+namespace spaceman.app
+
+/// What a request for the workspace that is already up on its display does.
+///
+/// A repeat press of the active workspace's shortcut (`Option+2` while on
+/// Space 2) walks the focus through that workspace's live shown windows (tiles,
+/// then floats, matching `Option+backtick`), so floats buried under Fullscreen
+/// Layout remain reachable. A menu-bar or HUD click on the same workspace is a
+/// re-selection, not a repeat: it leaves focus where it is.
+@derive(Copy, Eq, Show)
+pub enum RepeatSwitch {
+    CycleFocus
+    KeepFocus
+}
+
+/// The windows of a workspace already on screen that selecting it may
+/// focus. Still-parked windows and windows the user minimized (⌘M) or
+/// whose app they hid (⌘H) are left out: focusing them would target an
+/// off-screen window or bring back a set-aside one (#633). Only windows
+/// the window server does not show are asked, so an ordinary selection
+/// makes no extra Accessibility reads.
+pub fn WorkspaceRuntime.shown_focus_candidates(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId
+) -> Vec<spaceman.PhysicalWindowId> needs { WorkspaceBackend } {
+    let windows = me.workspaces.windows(workspace)
+    windows.retain({ window => !me.parked.contains_key(window) })
+    let .Some(onscreen) = WorkspaceBackend.onscreen_window_frames() else { return windows }
+    windows.retain({ window => onscreen.contains(window.window_id) || !WorkspaceBackend.confirms_set_aside(window) })
+    windows
+}
+
+/// Step focus to the next live shown window of an already-focused workspace
+/// (tiles in stable order, then floats, excluding parked and minimized or
+/// hidden windows — the same ring `Option+backtick` walks), wrapping at the
+/// end. A workspace with one live window (or none) has nowhere to go, and a
+/// failed focus falls back to the plain re-focus, so this reports whether
+/// it moved focus at all.
+pub fn WorkspaceRuntime.cycle_focus_on_repeat(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    focused: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs,
+    origin: CommandOrigin
+) -> Result<bool, str> needs { spaceman.Log, WorkspaceBackend } {
+    let windows = me.shown_focus_candidates(workspace)
+    let target = match windows.find_index({ item => item == focused }) {
+        .Some(_) if windows.len() < 2 => return .Ok(false)
+        .Some(index) => windows[(index + 1) % windows.len()]
+        // Focus is outside the live ring (for example a freshly shown or
+        // excluded window): enter at the remembered window, or the first one.
+        .None => match (if (if me.workspaces.preferred_focus(
+            workspace
+        ) is .Some(window) && windows.contains(window) { Option.Some(window) } else { Option<spaceman.PhysicalWindowId>.None }) is .Some(found) { Option.Some(found) } else {
+            windows.get_cloned(0)
+        }) {
+            .Some(target) if target != focused => target
+            _ => return .Ok(false)
+        }
+    }
+    if me.focus_tile(.Some(focused), target, outputs, origin) is .Err(error) {
+        spaceman.Log.line("repeat switch focus failed: workspace $workspace: $error")
+        return .Ok(false)
+    }
+    me.workspaces.remember_focus(workspace, target)
+    me.record_focused_workspace(workspace)
+    me.focus.settle_fullscreen(workspace)
+    me.persist_workspace_state_if_changed()?
+    spaceman.Log.line("repeat switch cycled: workspace $workspace window $target")
+    .Ok(true)
+}

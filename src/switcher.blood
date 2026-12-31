@@ -1,0 +1,283 @@
+/// `[labs] command_tab`: one `⌘Tab` switcher session, pure and platform-neutral like
+/// [`crate::window_overlay`]. The agent feeds it Carbon's `⌘Tab` and `⌘⇧Tab` presses, the
+/// passive key tap's `⌘` releases, the scoped HID tap's keys, a `⌘` reading each tick, and the
+/// time; it answers with what to switch to and whether what the switcher shows changed.
+///
+/// | Phase    | Shown        | Scoped key tap | Leaves when                                           |
+/// | -------- | ------------ | -------------- | ----------------------------------------------------- |
+/// | `Closed` | nothing      | off            | `⌘Tab`: `Armed` (`⌘` already up: a quick switch)      |
+/// | `Armed`  | nothing      | off            | `⌘` up: quick switch; held 120 ms or a 2nd `Tab`: Open |
+/// | `Open`   | the switcher | on             | `⌘` up: commit; `Esc`, a hold or a tap timeout: cancel |
+///
+/// A quick tap never shows anything: it goes straight to the most recent window other than the
+/// focused one, in one `switch-target`. While open, `Tab` / `⇧Tab` step through the apps most
+/// recent first (each at its most recent window), `\`` / `⇧\`` through the selected app's
+/// windows, `D` keeps only the current workspace's, `←/→` (`H`/`L`) move between workspaces,
+/// `↓` (`J`) moves into the desk tray and then between one workspace's windows, `↑` (`K`) back
+/// to the apps, `1`-`9` pick a workspace, `M` brings the window to the current workspace, `F`
+/// floats or tiles it in place, `Q` quits its app and `⇧H` hides it. A pointer drop moves a
+/// window to another workspace, or floats or tiles it, and the switcher stays open on it.
+namespace spaceman.switcher
+
+/// How long `⌘` stays down after `⌘Tab` before the switcher shows.
+pub const HOLD_TO_OPEN: u64 = spaceman.millis(120)
+
+/// A Carbon `Tab` this soon after the scoped tap's own is the same press.
+pub const SAME_PRESS: u64 = spaceman.millis(30)
+
+/// A window the switcher can go to.
+@derive(Eq, Show)
+pub struct Choice {
+    pub workspace: spaceman.WorkspaceId
+    pub target: spaceman.window_mru.SwitchWindowTarget
+    /// Its app, for `Q` and `⇧H`, and the app it groups under.
+    pub bundle: Option<str>
+    /// Its window number: the selection follows it when a move or float changes its target.
+    pub window: u32
+}
+
+/// What one session chooses from, read once as it starts.
+@derive(Eq, Show, Default)
+pub struct Choices {
+    /// Managed windows, most recently focused first, then the ones never focused.
+    pub windows: Vec<Choice> = []
+    /// The focused window, in `windows`, while its workspace shows.
+    pub active: Option<u64> = .None
+    /// The workspaces in the switcher's order, display by display.
+    pub workspaces: Vec<spaceman.WorkspaceId> = []
+    /// The workspace the user is on: what `D` keeps and where `M` brings a window.
+    pub current: Option<spaceman.WorkspaceId> = .None
+    /// The workspaces on screen, one per display: only their windows float or tile.
+    pub shown: Vec<spaceman.WorkspaceId> = []
+}
+
+/// What the switcher points at.
+@derive(Copy, Eq, Show)
+pub enum Selection {
+    /// A window, by its place in [`Choices::windows`].
+    Window(u64)
+    /// A workspace with no window to go to.
+    Workspace(spaceman.WorkspaceId)
+}
+
+/// Which half of the switcher the keyboard is in: the app row, or the desk tray below it.
+@derive(Copy, Eq, Show)
+pub enum Zone {
+    Apps
+    Desks
+}
+
+impl Default for Zone { fn default() -> Zone { .Apps } }
+
+/// One app in the switcher's row, by bundle ID (a window without one is its own app).
+@derive(Eq, Show)
+pub struct AppGroup {
+    pub bundle: Option<str>
+    /// Its windows by their place in [`Choices::windows`], most recent first.
+    pub windows: Vec<u64>
+}
+
+/// A key the scoped tap heard while the switcher is open.
+@derive(Copy, Eq, Show)
+pub enum SwitcherKey {
+    Tab { backward: bool }
+    Escape
+    /// `\`` / `⇧\``: the selected app's next (or previous) window.
+    Grave { backward: bool }
+    /// `D`: only the current workspace's windows, or every window again.
+    ThisDesk
+    /// `F`: float the selected window in place, or tile it again.
+    Float
+    Left
+    Right
+    Up
+    Down
+    /// `1`-`9`.
+    Workspace(u8)
+    /// `M`: bring the window to the current workspace.
+    Bring
+    /// `Q`: quit the window's app.
+    Quit
+    /// `⇧H`: hide the window's app.
+    Hide
+}
+
+/// What the agent does for the user.
+@derive(Eq, Show)
+pub enum SwitcherCommand {
+    /// Show `workspace` and focus `target` on it (or its entry window) in one step.
+    Switch { workspace: spaceman.WorkspaceId, target: Option<spaceman.window_mru.SwitchWindowTarget> }
+    /// Move `target` from `workspace` to `to` and focus it there.
+    Bring {
+        workspace: spaceman.WorkspaceId,
+        target: spaceman.window_mru.SwitchWindowTarget,
+        to: spaceman.WorkspaceId
+    }
+    /// Put `target` on `to` (its own workspace too), floating (`Some(true)`), tiled
+    /// (`Some(false)`) or as it is, without switching: the switcher stays open on it.
+    Place {
+        workspace: spaceman.WorkspaceId,
+        target: spaceman.window_mru.SwitchWindowTarget,
+        to: spaceman.WorkspaceId,
+        float: Option<bool>
+    }
+    /// Quit the app with this bundle ID.
+    Quit(str)
+    /// Hide the app with this bundle ID.
+    Hide(str)
+}
+
+/// What one input did.
+@derive(Eq, Show, Default)
+pub struct Outcome {
+    pub command: Option<SwitcherCommand> = .None
+    /// What the switcher shows changed: it opened, closed, or its selection moved.
+    pub changed: bool = false
+}
+
+pub fn Outcome.changed() -> Outcome { spaceman.switcher.Outcome.changed() }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Closed
+    Armed { since: u64 }
+    Open
+}
+
+/// One `⌘Tab` session at a time.
+@derive(Show)
+pub struct Switcher {
+    pub phase: Phase
+    pub choices: Choices
+    pub selection: Option<Selection>
+    /// `D` is on: only the current workspace's windows.
+    pub current_only: bool
+    pub zone: Zone
+    /// The scoped tap's last `Tab`, to drop Carbon's report of the same press.
+    pub tap_tab_at: Option<u64>
+}
+
+pub fn Switcher.initial() -> Switcher { spaceman.switcher.Switcher.initial() }
+
+impl Default for Switcher { fn default() -> Switcher { Switcher.initial() } }
+
+/// The switcher shows, and the scoped key tap must be on.
+pub fn Switcher.is_open(me: Switcher) -> bool { me.is_open() }
+
+/// A session is under way, shown or not.
+pub fn Switcher.is_active(me: Switcher) -> bool { me.is_active() }
+
+pub fn Switcher.selection(me: Switcher) -> Option<Selection> { me.selection() }
+
+pub fn Switcher.choices(me: Switcher) -> view Choices { me.choices() }
+
+pub fn Switcher.current_only(me: Switcher) -> bool { me.current_only() }
+
+pub fn Switcher.zone(me: Switcher) -> Zone { me.zone() }
+
+/// The apps on show, in the order their most recent window was focused, each with its
+/// windows most recent first.
+pub fn Switcher.apps(me: Switcher) -> Vec<AppGroup> { me.apps() }
+
+/// Where the selection goes: its workspace and window.
+pub fn Switcher.selected(
+    me: Switcher
+) -> Option<(spaceman.WorkspaceId, Option<spaceman.window_mru.SwitchWindowTarget>)> { me.selected() }
+
+/// Carbon delivered `⌘Tab` (`backward`: `⌘⇧Tab`). `command_held` is `⌘` as read now: up
+/// already means its release arrived first, so the press was a quick tap. `choices` is read
+/// only when the press starts a session.
+pub fn Switcher.press(
+    mut me: Switcher,
+    now: u64,
+    backward: bool,
+    command_held: bool,
+    choices: () -> Choices
+) -> Outcome { me.press(now, backward, command_held, choices) }
+
+/// A key the scoped tap swallowed. Only an open switcher has keys.
+pub fn Switcher.key(mut me: Switcher, now: u64, key: SwitcherKey) -> Outcome { me.key(now, key) }
+
+/// `⌘` came up (the key tap's report, or the tick's reading): go where the selection is.
+pub fn Switcher.command_up(mut me: Switcher) -> Outcome { me.command_up() }
+
+/// One main-thread tick: opens a held session once [`HOLD_TO_OPEN`] passes, and commits one
+/// whose `⌘` release the key tap missed.
+pub fn Switcher.tick(mut me: Switcher, now: u64, command_held: bool) -> Outcome { me.tick(now, command_held) }
+
+/// Pointer hovered a tile, floating chip or workspace card while open: updates selection
+/// so releasing `⌘` commits the hovered item and subsequent `Tab` steps from it.
+pub fn Switcher.hover(
+    mut me: Switcher,
+    workspace: spaceman.WorkspaceId,
+    target: Option<spaceman.window_mru.SwitchWindowTarget>
+) -> Outcome { me.hover(workspace, target) }
+
+/// Pointer clicked a tile, floating chip or workspace card while open: closes the switcher
+/// and switches directly to that target.
+pub fn Switcher.click(
+    mut me: Switcher,
+    workspace: spaceman.WorkspaceId,
+    target: Option<spaceman.window_mru.SwitchWindowTarget>
+) -> Outcome { me.click(workspace, target) }
+
+/// A pointer drop while open: `target` goes to `to`, floating, tiled or as it is, and stays
+/// selected there. The switcher stays open.
+pub fn Switcher.place(
+    mut me: Switcher,
+    workspace: spaceman.WorkspaceId,
+    target: spaceman.window_mru.SwitchWindowTarget,
+    to: spaceman.WorkspaceId,
+    float: Option<bool>
+) -> Outcome { me.place(workspace, target, to, float) }
+
+/// Ends the session without switching: `Esc`, a hold on the hotkeys, tiling stopping, or
+/// macOS turning a tap off.
+pub fn Switcher.cancel(mut me: Switcher) -> Outcome { me.cancel() }
+
+/// The worker's newer snapshot while a session runs: the same window stays selected.
+pub fn Switcher.refresh(mut me: Switcher, move choices: Choices) -> Outcome { me.refresh(move choices) }
+
+pub fn Switcher.commit(mut me: Switcher) -> Outcome { me.commit() }
+
+pub fn Switcher.close(mut me: Switcher) -> Outcome { me.close() }
+
+/// The windows on show, most recent first.
+pub fn Switcher.visible(me: Switcher) -> Vec<u64> { me.visible() }
+
+/// Where a session starts: the most recent window other than the focused one (so a quick
+/// tap goes back and forth between the last two), or going backward the least recent app's
+/// most recent window.
+pub fn Switcher.first(me: Switcher, backward: bool) -> Option<Selection> { me.first(backward) }
+
+/// `Tab` / `⇧Tab`: the next (or previous) app, at its most recent window.
+pub fn Switcher.step(mut me: Switcher, backward: bool) { me.step(backward) }
+
+/// `\`` / `⇧\``: the selected app's next (or previous) window, most recent first.
+pub fn Switcher.step_app_window(mut me: Switcher, backward: bool) { me.step_app_window(backward) }
+
+pub fn Switcher.selected_window(me: Switcher) -> Option<view Choice> { me.selected_window() }
+
+pub fn Switcher.step_among(mut me: Switcher, among: [u64], backward: bool) { me.step_among(among, backward) }
+
+/// Every workspace in order, with any a window names but the layout did not list after.
+pub fn Switcher.order(me: Switcher) -> Vec<spaceman.WorkspaceId> { me.order() }
+
+pub fn Switcher.selected_workspace(me: Switcher) -> Option<spaceman.WorkspaceId> { me.selected_workspace() }
+
+pub fn Switcher.step_workspace(mut me: Switcher, backward: bool) { me.step_workspace(backward) }
+
+/// Selects `workspace`'s most recent window, or the workspace itself when it has none.
+pub fn Switcher.select_workspace(mut me: Switcher, workspace: spaceman.WorkspaceId) { me.select_workspace(workspace) }
+
+pub fn Switcher.step_in_workspace(mut me: Switcher, backward: bool) { me.step_in_workspace(backward) }
+
+pub fn Switcher.bring_command(me: Switcher) -> Option<SwitcherCommand> { me.bring_command() }
+
+/// `fresh` with its windows in the order `before` had them (new ones after, as they come), so
+/// the app row never reshuffles under the pointer while a session runs; its focused window
+/// follows.
+pub fn in_session_order(
+    before: [Choice],
+    move fresh: Choices
+) -> Choices { spaceman.switcher.in_session_order(before, move fresh) }

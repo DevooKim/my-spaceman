@@ -1,0 +1,95 @@
+namespace spaceman.live
+
+pub fn add_absent_applications(
+    mut observation: spaceman.NativeObservation,
+    mut known_apps: Map<spaceman.AppInstanceId, str>
+) {
+    add_absent_applications_with(
+        mut observation,
+        mut known_apps,
+        spaceman.macos.is_process_incarnation_running,
+        { _ => true }
+    )
+}
+
+pub fn add_absent_applications_with(
+    mut observation: spaceman.NativeObservation,
+    mut known_apps: Map<spaceman.AppInstanceId, str>,
+    is_running: (spaceman.AppInstanceId) -> bool,
+    has_window_server_evidence: (spaceman.AppInstanceId) -> bool
+) {
+    let present = Set.with_capacity(observation.applications.len())
+    for app in observation.applications {
+        let _ = present.insert(app.app_id())
+        if app is .Complete { app, .. } { known_apps.insert(app.id, app.bundle_id.clone()) }
+    }
+    let missing = {
+        let out: Vec<(spaceman.AppInstanceId, str)> = []
+        for at in 0..known_apps.len() {
+            if !(({
+                let app = known_apps.keys_view()[at]
+                !present.contains(app)
+            })) { continue }
+            let mapped1 = {
+                let app = known_apps.keys_view()[at]
+                let bundle_id = known_apps.values_view()[at]
+                (app, bundle_id.clone())
+            }
+            out.push(mapped1)
+        }
+        out
+    }
+    for item in move missing {
+        if !is_running(item.0) {
+            let _ = known_apps.remove(item.0)
+            observation.applications.push(spaceman.AppObservation.Terminated { app: item.0 })
+        } else if has_window_server_evidence(item.0) {
+            observation.applications.push(spaceman.AppObservation.Unavailable {
+                app: item.0,
+                error: "application was absent from the Core Graphics snapshot"
+            })
+        } else {
+            observation.applications.push(spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: item.0, bundle_id: item.1 },
+                focused: .None,
+                windows: []
+            })
+        }
+    }
+}
+
+pub fn applicable_placements(
+    observation: spaceman.NativeObservation,
+    reconciliation: spaceman.Reconciliation,
+    settings: spaceman.Settings
+) -> Vec<spaceman.Placement> {
+    let observed_frames = observed_frames(observation)
+    [placement for placement in reconciliation.placements if (needs_application(
+        placement,
+        observed_frames,
+        settings.frame_tolerance
+    ))]
+}
+
+pub fn observed_frames(observation: spaceman.NativeObservation) -> Map<spaceman.PhysicalWindowId, spaceman.Rect> {
+    let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    for app in observation.applications {
+        for inner1 in match app {
+            .Complete { windows, .. } => windows
+            .Unavailable { .. } | .Terminated { .. } => []
+        } {
+            out.insert(inner1.id, inner1.frame)
+        }
+    }
+    out
+}
+
+pub fn needs_application(
+    placement: spaceman.Placement,
+    observed_frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
+    tolerance: i32
+) -> bool {
+    (if placement.window is .Some(window) {
+        observed_frames.get_cloned(window)
+    } else { Option<spaceman.Rect>.None }) is .Some(frame) && !frame.approximately_equals(placement.frame, tolerance)
+}

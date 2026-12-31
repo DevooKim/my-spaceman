@@ -1,0 +1,133 @@
+/// Bounded restoration before a quit or an AppKit termination.
+///
+/// Quitting (`⌘Q`, `spaceman ctl quit`, a signal) and AppKit termination (logout, restart,
+/// shutdown) restore every parked window first. Restoration can stall: while the screen is
+/// locked Accessibility reports every window gone, and an app may clamp or refuse the move.
+/// Without a bound the 1 s retry runs forever and the Mac can't log out. After
+/// [`QUIT_RESTORE_DEADLINE`] Spaceman stops retrying and exits anyway. Nothing is lost: a
+/// parked window's record leaves `parked-windows.json` only once its restore succeeds and the
+/// removal is on disk, so whatever is still parked restores at the next launch. A worker that
+/// is gone can't restore at all, so the exit goes ahead at once on the same terms.
+///
+/// `Restart` and `Update` stay running instead (`restart.rs`): they would relaunch into a
+/// Mac with windows still off screen.
+namespace spaceman.app
+
+/// How long a quit or AppKit termination retries restoring parked windows before exiting
+/// with the rest left in `parked-windows.json`.
+pub const QUIT_RESTORE_DEADLINE: u64 = spaceman.seconds(15)
+
+/// How much longer a restoration already in flight at the deadline may finish.
+pub const QUIT_IN_FLIGHT_GRACE: u64 = spaceman.seconds(5)
+
+@derive(Copy, Eq, Show)
+pub struct PendingQuit {
+    pub deadline: u64
+}
+
+pub fn PendingQuit.new(now: u64) -> PendingQuit { PendingQuit { deadline: now + QUIT_RESTORE_DEADLINE } }
+
+/// Why a quit goes ahead with windows still parked.
+@derive(Copy, Eq, Show)
+pub enum QuitExpiry {
+    /// The deadline passed with no restoration in flight.
+    GaveUp
+    /// A restoration still in flight outlived the grace after the deadline.
+    Abandoned
+    /// The worker is gone, so nothing can restore.
+    WorkerGone
+}
+
+/// A quit or termination still exits when the worker can't restore: blocking it would leave
+/// Spaceman unquittable short of `kill -9`, and `parked-windows.json` is already on disk.
+pub fn exits_without_worker(exit_intent: Option<ExitIntent>, worker: WorkerDispatch) -> bool {
+    exit_intent is .Some(.Quit | .Terminate)
+        && worker.is_gone()
+}
+
+/// Ends `pending` and says why once a `Quit` or `Terminate` must exit without every
+/// window restored. Any other intent (or none) clears `pending`: it belongs to quits only.
+pub fn expire_pending_quit(
+    now: u64,
+    mut pending: Option<PendingQuit>,
+    exit_intent: Option<ExitIntent>,
+    worker: WorkerDispatch
+) -> Option<QuitExpiry> {
+    let active = pending?
+    let expiry = if !(exit_intent is .Some(.Quit | .Terminate)) {
+        pending = .None
+        return .None
+    } else if worker.is_gone() {
+        QuitExpiry.WorkerGone
+    } else if now < active.deadline {
+        return .None
+    } else if !worker.is_busy() {
+        QuitExpiry.GaveUp
+    } else if now >= active.deadline + QUIT_IN_FLIGHT_GRACE { QuitExpiry.Abandoned } else { return .None }
+    pending = .None
+    .Some(expiry)
+}
+
+/// Exits a quit or termination whose restoration can't finish; see the module docs.
+pub fn MainThreadAgent.check_quit_deadline(
+    mut me: MainThreadAgent,
+    now: u64
+) -> Option<TickOutcome> needs { spaceman.Log } {
+    let expiry = expire_pending_quit(now, mut me.pending_quit, me.exit_intent, me.worker)?
+    match expiry {
+        .GaveUp
+        | .Abandoned => spaceman.Log.line("quitting with windows still parked: restoration did not finish within ${QUIT_RESTORE_DEADLINE / 1_000_000_000}s${if expiry == .Abandoned { " (a restore was still running)" } else { "" }}; parked-windows.json keeps them for the next launch")
+        .WorkerGone => spaceman.Log.line("quitting without restoring: the worker is gone; parked-windows.json is kept on disk and restores at the next launch")
+    }
+    me.next_restore_retry = .None
+    if !me.worker.is_gone() {
+        // Its state flush follows whatever restore is in flight.
+        me.worker.stop()
+    }
+    .Some(if me.exit_intent == .Some(.Terminate) {
+        .TerminateAppKit
+    } else {
+        spaceman.termination.allow_next()
+        .Quit
+    })
+}
+
+/// The worker can't take the restoration an exit waits on. A quit or termination still
+/// exits (on the next tick, through [`Self::check_quit_deadline`]) with
+/// `parked-windows.json` untouched; a restart or update stays running.
+pub fn MainThreadAgent.cancel_unavailable_exit(mut me: MainThreadAgent) needs { std.sys.Clock } {
+    if exits_without_worker(me.exit_intent, me.worker) {
+        let _ = { let kept = me.pending_quit ?? PendingQuit.new(std.sys.Clock.now())
+        me.pending_quit = .Some(kept)
+        kept }
+        me.ui_dirty = true
+        spaceman.status_item.set_status("Quitting · parked windows restore at next launch")
+        return
+    }
+    me.pending_quit = .None
+    me.pending_restart = .None
+    me.resume_after_update = false
+    if std.mem.take(mut me.exit_intent) == .Some(.Terminate) { spaceman.termination.cancel_pending() }
+    me.last_error = .Some("Exit blocked because window restoration is unavailable")
+    me.ui_dirty = true
+    spaceman.status_item.set_status("Exit blocked · restoration unavailable")
+}
+
+/// Quitting with an update ready installs it for the next launch. Called
+/// only once every parked window is restored; a failure never holds the quit.
+pub fn MainThreadAgent.install_update_on_quit(
+    me: MainThreadAgent
+) needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match me.updater.install_on_quit() {
+        .Some(.Ok(version)) => spaceman.Log.line("update $version installed; it starts next launch")
+        .Some(.Err(error)) => spaceman.Log.line("update install at quit failed: $error")
+        .None => ()
+    }
+}
+
+/// The update couldn't be installed after windows were restored: stay
+/// running and resume tiling as it was.
+pub fn MainThreadAgent.update_failed(mut me: MainThreadAgent, error: str) needs { spaceman.Log } {
+    spaceman.Log.line("update install failed: $error")
+    me.finish_update_without_exit("$UPDATE_FAILED_PREFIX$error", true)
+}

@@ -1,0 +1,261 @@
+/// Preserving a workspace's tiled layout across a macOS Space round trip (#826).
+///
+/// Leaving a macOS desktop orders its windows out and releases their tiles so
+/// they are not laid out beside the arriving desktop's windows (#431). Without
+/// remembering the released layout, returning to that desktop with the exact
+/// same live windows open re-adopts them from scratch in observation order,
+/// scrambling nested Dwindle splits, manual rearrangements and split weights.
+///
+/// Right before a Space slide releases a workspace's tiles on a display, their
+/// slot bindings, layout tree, weights, Fullscreen Layout mode and focused-tile
+/// intent are saved in memory under `(workspace, display_id)`. When a Space
+/// slide brings every saved window back onto that workspace and display with no
+/// missing windows and no uncertain observations, the saved layout is restored
+/// first and any newly arrived windows are placed through normal tiling rules
+/// (#878); if any saved window closed, moved to another Space, floated, or
+/// joined another workspace, the snapshot is discarded and ordinary tiling runs.
+/// A tile moved in Mission Control onto the arriving desktop before the source
+/// retiled (#887), or a minority of saved tiles open on another desktop (#932),
+/// is dropped from the save as if closed so the rest keep their order.
+///
+/// A cycle that runs mid-swipe, before the swipe's hold starts, can see the
+/// returning windows beside the departing desktop's still-visible tiles. It
+/// tiles them together, so by the settled pass the departing layout is gone.
+/// That cycle saves the departing tiles' untouched layout provisionally, and
+/// the settled pass commits it when its own capture cannot (#845). Later
+/// mid-swipe cycles that still see the departing tiles keep that save rather
+/// than dropping it (#848), and an unrelated app's unavailable observation
+/// does not skip it (#850). A cycle that already sees the departing tiles off
+/// screen, with their apps not yet reported, saves the same way (#851). When
+/// the arriving desktop has no saved layout, an early cycle that sees its
+/// windows arrive from off screen beside the departing tiles saves the same
+/// provisional layout before tiling them together (#857).
+///
+/// A Control+arrow return brings the saved windows on screen moments before
+/// macOS reports the Space change, so no hold covers the cycle that sees them
+/// and the previous slide no longer counts as just settled. That cycle keeps
+/// the saved layout for the pass after the report instead of discarding it, for
+/// at most [`PRE_REPORT_HOLD`] (#862).
+namespace spaceman.app
+
+/// Mission Control supports at most 16 Desktop Spaces per display.
+pub const MAX_DEPARTED_SPACES_PER_KEY: u64 = 16
+
+/// How long a provisional save from a cycle that saw arriving windows stays
+/// the one to keep while the slide that brought them finishes (#848, #857).
+pub const PROVISIONAL_FRESH: u64 = spaceman.seconds(4)
+
+/// How long a saved layout whose windows came back on screen before macOS
+/// reported the Space change waits for that report to settle (#862).
+pub const PRE_REPORT_HOLD: u64 = spaceman.seconds(4)
+
+@derive(Default)
+pub struct DepartedSpaces {
+    pub by_target: Map<(spaceman.WorkspaceId, str), Vec<DepartedSpaceSnapshot>> = Map.new()
+    /// The departing tiles' layout saved by a mid-swipe cycle right before it
+    /// tiled them beside the returning windows (#845).
+    pub provisional: Map<(spaceman.WorkspaceId, str), DepartedSpaceSnapshot> = Map.new()
+    /// Tile positions of windows released for native fullscreen (#874).
+    pub fullscreen_tiles: FullscreenTiles = FullscreenTiles {}
+}
+
+pub struct PendingSpaceDeparture {
+    pub workspace: spaceman.WorkspaceId
+    pub display_id: str
+    pub snapshot: DepartedSpaceSnapshot
+    pub from_provisional: bool
+}
+
+pub struct SpaceReturnContext {
+    pub ticket: spaceman.CycleTicket
+    pub departing: bool
+    pub scoped_observation: view spaceman.NativeObservation
+    pub settings: spaceman.Settings
+    pub non_tab_windows: view Set<spaceman.PhysicalWindowId>
+    pub pre_focus: Option<spaceman.PhysicalWindowId>
+    pub server_frames: Option<view Map<u32, spaceman.Rect>>
+    pub onscreen_frames: Option<view Map<u32, spaceman.Rect>>
+}
+
+pub struct SpaceRestore {
+    pub restored_decisions: Vec<spaceman.Decision>
+    pub added_decisions: Vec<spaceman.Decision>
+    pub spacing_changed: bool
+}
+
+pub struct DepartedSpaceSnapshot {
+    pub windows: Set<spaceman.PhysicalWindowId>
+    pub engine: spaceman.runtime.EngineSpaceSnapshot
+    pub deck: spaceman.workspace.DeckMode
+    pub last_focused: Option<spaceman.SlotId>
+    pub spacing: spaceman.spacing.Spacing
+    pub minimum_sizes: Map<spaceman.PhysicalWindowId, (i32, i32)>
+    pub constrained: Map<spaceman.PhysicalWindowId, (spaceman.Rect, spaceman.Rect)>
+    pub saved_at: u64
+    /// When a cycle first saw these saved windows back on screen with no
+    /// slide just settled, keeping the layout for the coming report (#862).
+    pub awaiting_report_since: Option<u64>
+    /// When a return cycle already inside `SLIDE_ARRIVAL_WINDOW` first deferred
+    /// restoring because an app was `Unavailable` or departing tiles were still
+    /// on screen, bounded by `PRE_REPORT_HOLD` so a slow app recovering past 2 s
+    /// still restores without staying latched indefinitely.
+    pub return_seen_at: Option<u64>
+    /// Newly arrived windows already bound beside `windows` by an early
+    /// pre-settle pass on this return (#842, #862, #878).
+    pub pre_settled_extras: Set<spaceman.PhysicalWindowId>
+    /// Protects an off-screen snapshot whose transient return timers were
+    /// cleared while any window it claims remains bound in the engine, without
+    /// keeping `has_active_space_return`, `forget_active_return`, or
+    /// `PRE_REPORT_HOLD` expiry active.
+    pub preserve_against_departure: bool
+}
+
+pub fn DepartedSpaceSnapshot.return_seen_active(
+    me: DepartedSpaceSnapshot,
+    now: u64
+) -> bool { me.return_seen_active(now) }
+
+pub fn DepartedSpaceSnapshot.return_seen_expired(
+    me: DepartedSpaceSnapshot,
+    now: u64
+) -> bool { me.return_seen_expired(now) }
+
+pub fn DepartedSpaceSnapshot.awaiting_report_active(
+    me: DepartedSpaceSnapshot,
+    now: u64
+) -> bool { me.awaiting_report_active(now) }
+
+pub fn DepartedSpaceSnapshot.awaiting_report_expired(
+    me: DepartedSpaceSnapshot,
+    now: u64
+) -> bool { me.awaiting_report_expired(now) }
+
+pub fn DepartedSpaceSnapshot.is_deferred_return_active(
+    me: DepartedSpaceSnapshot,
+    now: u64
+) -> bool { me.is_deferred_return_active(now) }
+
+pub fn DepartedSpaceSnapshot.has_transient_return_state(
+    me: DepartedSpaceSnapshot
+) -> bool { me.has_transient_return_state() }
+
+pub fn DepartedSpaceSnapshot.sync_preserve_against_departure(
+    mut me: DepartedSpaceSnapshot,
+    currently_bound: Set<spaceman.PhysicalWindowId>
+) { me.sync_preserve_against_departure(currently_bound) }
+
+pub fn DepartedSpaceSnapshot.clear_transient_return_state(
+    mut me: DepartedSpaceSnapshot,
+    now: u64,
+    currently_bound: Set<spaceman.PhysicalWindowId>
+) { me.clear_transient_return_state(now, currently_bound) }
+
+pub fn DepartedSpaceSnapshot.clear_expired_return_state(
+    mut me: DepartedSpaceSnapshot,
+    now: u64,
+    currently_bound: Set<spaceman.PhysicalWindowId>
+) { me.clear_expired_return_state(now, currently_bound) }
+
+pub fn DepartedSpaceSnapshot.claims_bound(
+    me: DepartedSpaceSnapshot,
+    window: spaceman.PhysicalWindowId
+) -> bool { me.claims_bound(window) }
+
+pub fn DepartedSpaceSnapshot.sync_pre_settled_extras(
+    mut me: DepartedSpaceSnapshot,
+    currently_bound: Set<spaceman.PhysicalWindowId>,
+    return_active: bool
+) { me.sync_pre_settled_extras(currently_bound, return_active) }
+
+pub fn note_pre_settled_extras(
+    mut pre_settled_extras: Set<spaceman.PhysicalWindowId>,
+    observed_here: Set<spaceman.PhysicalWindowId>,
+    claimed_saved: Set<spaceman.PhysicalWindowId>,
+    currently_bound: Set<spaceman.PhysicalWindowId>
+) { spaceman.app.note_pre_settled_extras(mut pre_settled_extras, observed_here, claimed_saved, currently_bound) }
+
+pub fn DepartedSpaces.clear(mut me: DepartedSpaces) { me.clear() }
+
+/// Whether `window` belongs to a saved Desktop Space layout waiting to return (#826).
+pub fn DepartedSpaces.contains_window(
+    me: DepartedSpaces,
+    window: spaceman.PhysicalWindowId
+) -> bool { me.contains_window(window) }
+
+pub fn DepartedSpaces.forget_workspace(
+    mut me: DepartedSpaces,
+    workspace: spaceman.WorkspaceId
+) { me.forget_workspace(workspace) }
+
+/// Drop active on-screen deferred Space-return snapshots on `workspace`,
+/// so explicit user layout edits are never overwritten when a slow app
+/// finishes recovering or a Space-change report lands. Off-screen snapshots
+/// clear their transient return state first, so edits on another desktop
+/// leave them intact.
+pub fn DepartedSpaces.forget_active_return(
+    mut me: DepartedSpaces,
+    workspace: spaceman.WorkspaceId
+) { me.forget_active_return(workspace) }
+
+pub fn DepartedSpaces.forget_window(
+    mut me: DepartedSpaces,
+    window: spaceman.PhysicalWindowId
+) { me.forget_window(window) }
+
+pub fn DepartedSpaces.note_displays_changed(
+    mut me: DepartedSpaces,
+    outputs: spaceman.macos.DisplayOutputs
+) { me.note_displays_changed(outputs) }
+
+pub fn DepartedSpaces.remove_intersecting(
+    mut me: DepartedSpaces,
+    keep_key: Option<view (spaceman.WorkspaceId, str)>,
+    windows: Set<spaceman.PhysicalWindowId>
+) { me.remove_intersecting(keep_key, windows) }
+
+pub fn eligible_for_workspace(
+    workspaces: spaceman.Workspaces,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId
+) -> bool { spaceman.app.eligible_for_workspace(workspaces, window, workspace) }
+
+pub fn scope_to_windows(
+    observation: spaceman.NativeObservation,
+    keep: Set<spaceman.PhysicalWindowId>
+) -> spaceman.NativeObservation { spaceman.app.scope_to_windows(observation, keep) }
+
+pub fn complete_windows(
+    observation: spaceman.NativeObservation
+) -> Set<spaceman.PhysicalWindowId> { spaceman.app.complete_windows(observation) }
+
+/// Whether `workspace` on `display_id` (or its currently resolved display
+/// when `None`) has an active deferred Space return within `PRE_REPORT_HOLD`.
+pub fn WorkspaceRuntime.has_active_space_return(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    display_id: Option<view str>
+) -> bool needs { WorkspaceBackend } { me.has_active_space_return(workspace, display_id) }
+
+pub fn WorkspaceRuntime.clear_non_matching_return_state(
+    mut me: WorkspaceRuntime,
+    key: (spaceman.WorkspaceId, str),
+    screen: spaceman.Rect,
+    onscreen_frames: Option<view Map<u32, spaceman.Rect>>,
+    currently_bound: Set<spaceman.PhysicalWindowId>,
+    now: u64
+) { me.clear_non_matching_return_state(key, screen, onscreen_frames, currently_bound, now) }
+
+pub fn WorkspaceRuntime.prune_departed_spaces(
+    mut me: WorkspaceRuntime,
+    server_frames: Option<view Map<u32, spaceman.Rect>>
+) { me.prune_departed_spaces(server_frames) }
+
+/// Restore a saved Space layout on `(resolved.workspace, resolved.display_id)`
+/// when a settled Space return keeps every saved window on that desktop,
+/// placing any newly arrived windows afterward (#878); discard any saved
+/// layout that lost a window.
+pub fn WorkspaceRuntime.try_restore_departed_space(
+    mut me: WorkspaceRuntime,
+    resolved: ResolvedWorkspace,
+    move context: SpaceReturnContext
+) -> Result<Option<SpaceRestore>, str> needs { spaceman.Log, WorkspaceBackend } { me.try_restore_departed_space(resolved, move context) }

@@ -1,0 +1,187 @@
+/// macOS Space slides (Mission Control desktops, native fullscreen). While one
+/// runs, windows from the outgoing and incoming Spaces are on screen together
+/// and Accessibility writes to the incoming Space's windows can fail, so
+/// background cycles wait for the slide to settle instead of laying out a mix
+/// of both Spaces (#334, #745) or rolling back a focus follow and re-homing the
+/// window it revealed (#329), and a parked window macOS puts back on screen
+/// when an app leaves its fullscreen Space is parked again, not re-homed (#489),
+/// as is one an app with a native fullscreen window focused moves on screen (#795).
+namespace spaceman.app
+
+/// How long after a Space slide settles the windows it brought on screen are
+/// taken as the display's whole desktop (#431).
+pub const SLIDE_ARRIVAL_WINDOW: u64 = spaceman.seconds(2)
+
+/// How recently `NSWorkspaceDidUnhideApplicationNotification` must have fired
+/// to explain an off-screen app returning on the current Space (`⌘H` unhide).
+pub const APP_UNHIDE_GRACE: u64 = spaceman.seconds(1)
+
+/// Window-server continuity across settled cycles: detects activation-started
+/// cross-Space slides before macOS posts `NSWorkspaceActiveSpaceDidChangeNotification`
+/// (#745) and tracks pre-existing `.optionAll` window IDs for native-tab proof (#615).
+@derive(Default)
+pub struct SpaceTransitionState {
+    pub settled_at: Option<u64> = .None
+    pub settled_frontmost: Option<spaceman.AppInstanceId> = .None
+    pub settled_focused: Option<spaceman.PhysicalWindowId> = .None
+    pub settled_onscreen: Set<u32> = Set.new()
+    pub settled_offscreen: Set<u32> = Set.new()
+    /// Last `(frontmost, focused)` pair evaluated for an activation hold since
+    /// the last settled cycle, so an expired probe never re-arms on the same
+    /// activation when macOS stays on the current Space.
+    pub probed: Option<(Option<spaceman.AppInstanceId>, Option<spaceman.PhysicalWindowId>)> = .None
+    /// Start of a pre-notification cross-Space activation hold and its app.
+    pub activation_hold: Option<(u64, spaceman.AppInstanceId)> = .None
+    /// Whether the latest Mission Control / Exposé / Show Desktop check saw an
+    /// active overlay on screen, and when the worker last observed it open.
+    pub mission_control_active: bool = false
+    pub mission_control_seen_at: Option<u64> = .None
+    /// Until when Mission Control / Exposé / Show Desktop (or its exit zoom)
+    /// holds background cycles and gestures.
+    pub mission_control_until: Option<u64> = .None
+    /// Ordinary WindowServer IDs (`.optionAll`) alive at the end of the last
+    /// settled cycle, inactive native tabs included (#615).
+    pub known_server_windows: Option<Set<u32>> = .None
+    /// In-memory layouts released by a macOS Space departure, keyed by
+    /// `(workspace, display_id)` (#826).
+    pub departed_layouts: DepartedSpaces = DepartedSpaces {}
+    /// When the running background cycle started. A slow Accessibility
+    /// snapshot must not push that cycle's arrival decisions past
+    /// [`SLIDE_ARRIVAL_WINDOW`] (#860).
+    pub cycle_started_at: Option<u64> = .None
+}
+
+pub fn SpaceTransitionState.activation_until(
+    me: SpaceTransitionState,
+    now: u64
+) -> Option<u64> { me.activation_until(now) }
+
+pub fn SpaceTransitionState.mission_control_until(
+    me: SpaceTransitionState,
+    now: u64
+) -> Option<u64> { me.mission_control_until(now) }
+
+/// When a reported macOS Space change or trackpad swipe settles, while one
+/// is known. A trackpad swipe between desktops brings the arriving desktop's
+/// windows on screen while the fingers move, before macOS reports the change
+/// and even when the swipe is reversed, so three or four fingers on the
+/// trackpad hold layout too, until a settle after they lift (#513). macOS
+/// reports the change about a second after they lift, so that settle is
+/// longer than the one after a reported change (#572).
+pub fn WorkspaceRuntime.space_transition_settled_at(
+    mut me: WorkspaceRuntime
+) -> Option<u64> needs { WorkspaceBackend } { me.space_transition_settled_at() }
+
+pub fn WorkspaceRuntime.space_transition_until(
+    mut me: WorkspaceRuntime
+) -> Option<u64> needs { WorkspaceBackend } { me.space_transition_until() }
+
+/// Updates the Mission Control / App Exposé / Show Desktop hold from the
+/// live overlay surface and any main-thread sighting, holding while the
+/// overview is up and for [`MISSION_CONTROL_SETTLE`] after it closes.
+pub fn WorkspaceRuntime.probe_mission_control(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { WorkspaceBackend } { me.probe_mission_control(outputs) }
+
+pub fn WorkspaceRuntime.mission_control_until(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<u64> needs { WorkspaceBackend } { me.mission_control_until(outputs) }
+
+pub fn WorkspaceRuntime.active_space_hold(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<u64> needs { WorkspaceBackend } { me.active_space_hold(outputs) }
+
+/// Probes whether an application activation has begun a cross-Space desktop
+/// slide that macOS has not yet reported via `NSWorkspace` (#745). Normal
+/// same-Space switches (`⌘Tab`, clicking a visible window, focus-following a
+/// parked workspace, opening a brand-new window, or unhiding with `⌘H`) never
+/// arm a hold.
+pub fn WorkspaceRuntime.probe_activation_space_transition(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { WorkspaceBackend } { me.probe_activation_space_transition(outputs) }
+
+/// Records the settled desktop's frontmost app, focus, on-screen/off-screen
+/// WindowServer partitions (#745), and known `.optionAll` window IDs (#615).
+pub fn WorkspaceRuntime.record_settled_window_server(
+    mut me: WorkspaceRuntime,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focused: Option<spaceman.PhysicalWindowId>,
+    server_frames: Option<view Map<u32, spaceman.Rect>>,
+    onscreen_frames: Option<view Map<u32, spaceman.Rect>>,
+    observation: spaceman.NativeObservation
+) needs { WorkspaceBackend } { me.record_settled_window_server(frontmost, focused, server_frames, onscreen_frames, observation) }
+
+/// Whether `window` has positive WindowServer or native-tab-group evidence
+/// of continuing an existing tab group rather than being a freshly opened
+/// standalone window (#615).
+///
+/// An inactive native tab already has a `CGWindowID` in `.optionAll` before
+/// it is selected or survives a sibling-tab close; a brand-new tab added
+/// with `⌘T` makes its key window multi-tabbed (`moveTabToNewWindow:`
+/// enabled). Synthetic test backends that do not supply full `.optionAll`
+/// tracking remain permissive.
+pub fn WorkspaceRuntime.has_positive_tab_evidence(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>
+) -> bool needs { WorkspaceBackend } { me.has_positive_tab_evidence(window, focused) }
+
+/// Whether the last settled cycle saw `window_id` known to the window
+/// server but off screen, on another desktop or hidden.
+pub fn WorkspaceRuntime.settled_offscreen(
+    me: WorkspaceRuntime,
+    window_id: u32
+) -> bool { me.settled_offscreen(window_id) }
+
+/// Runs one background cycle, judging its Space-arrival decisions at the
+/// time it started rather than after its Accessibility snapshot (#860).
+pub fn WorkspaceRuntime.cycle(
+    mut me: WorkspaceRuntime,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.cycle(move outputs, cancelled) }
+
+/// Whether a macOS Space slide settled moments ago. The first cycles after
+/// it see the desktop it brought on screen; a window it ordered out is on
+/// the desktop it left, not a flaky snapshot (#431). Inside a cycle this is
+/// judged at the cycle's start, so one that began within the arrival window
+/// keeps treating its observation as the arrival however long the
+/// Accessibility snapshot took (#860).
+pub fn WorkspaceRuntime.space_slide_just_settled(
+    mut me: WorkspaceRuntime
+) -> bool needs { WorkspaceBackend } { me.space_slide_just_settled() }
+
+/// Whether a parked window of the frontmost app that is back on screen was
+/// put there by macOS or the app rather than summoned by the user. Leaving an
+/// app's native fullscreen Space moves its other windows back to their last
+/// on-screen frames (#489); the window the user lands on is the focused one.
+/// An app whose focused window is in native fullscreen (often on another
+/// display, with no Space slide at all) moves its other windows on screen
+/// when it is activated; the user is in the fullscreen window, not
+/// summoning those (#795). While a window is still entering fullscreen this
+/// holds only once macOS already reports it as fullscreen.
+pub fn WorkspaceRuntime.returned_by_space_slide(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) -> bool needs { WorkspaceBackend } { me.returned_by_space_slide(window) }
+
+/// The status of a background cycle held back by a Space slide. Nothing
+/// was observed or written; the app loop retiles once the slide settles.
+pub fn WorkspaceRuntime.defer_for_space_transition(
+    me: WorkspaceRuntime,
+    until: u64,
+    outputs: spaceman.macos.DisplayOutputs
+) -> CycleStatus needs { spaceman.Log, WorkspaceBackend } { me.defer_for_space_transition(until, outputs) }
+
+/// A focus follow that failed while macOS was sliding between Spaces
+/// (Cmd+Tab out of a native fullscreen app) failed because of the slide,
+/// not the workspace. Lift the focus suppression its rollback set so the
+/// next cycle follows again, instead of leaving the revealed window for
+/// heal to re-home onto the workspace on screen. Returns whether it did.
+pub fn WorkspaceRuntime.retry_follow_after_space_change(
+    mut me: WorkspaceRuntime
+) -> bool needs { spaceman.Log, WorkspaceBackend } { me.retry_follow_after_space_change() }

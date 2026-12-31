@@ -1,0 +1,335 @@
+namespace spaceman.app
+
+pub struct HostCallbacks {
+    pub open_settings: fn() -> Result<(), str>
+    pub open_target: fn(move spaceman.deep_link.OpenTarget) -> Result<(), str>
+    pub open_setup: fn() -> Result<(), str>
+    pub open_arrange: fn() -> Result<(), str>
+    pub save_hud: fn(bool) -> Result<(), str>
+    /// Signals the main run loop's fast-path `CFRunLoopSource` when a global hotkey fires.
+    pub wake_main_loop: fn() -> ()
+}
+
+pub const TICK_INTERVAL: u64 = spaceman.millis(25)
+
+/// Prefix on `UiAgentSnapshot::last_error` when installing a staged update fails.
+pub const UPDATE_FAILED_PREFIX: str = "Update failed: "
+
+/// Prefix on `UiAgentSnapshot::last_error` when an update was swapped in but relaunching failed.
+pub const UPDATE_REOPEN_PREFIX: str = "Update installed: "
+
+/// The menu and `ctl status` text for a cycle that left `failed` window operations failed.
+pub fn window_operations_failed_status(failed: u64) -> str { spaceman.app.window_operations_failed_status(failed) }
+
+/// Whether a `UiAgentSnapshot::last_error` is a cycle's transient window-operation failure
+/// (see [`window_operations_failed_status`]) rather than a lasting agent error.
+pub fn is_window_operations_failed_error(error: str) -> bool { spaceman.app.is_window_operations_failed_error(error) }
+
+/// Retile without an event this often while the user is active...
+pub const FALLBACK_REFRESH_INTERVAL: u64 = spaceman.seconds(1)
+
+/// ...and this often once nothing has happened for `RECENT_ACTIVITY`. Each
+/// retile sends Accessibility queries to every app, so idle ones stay rare.
+pub const IDLE_FALLBACK_REFRESH_INTERVAL: u64 = spaceman.seconds(5)
+
+pub const RECENT_ACTIVITY: u64 = spaceman.seconds(5)
+
+/// `NSWorkspace` reports activations as they happen; this re-check only
+/// covers a missed notification (lock screen, notification centre hiccups).
+pub const FRONTMOST_FALLBACK_INTERVAL: u64 = spaceman.seconds(2)
+
+pub const APPLICATION_REFRESH_INTERVAL: u64 = spaceman.seconds(1)
+
+pub const ACCESSIBILITY_POLL_INTERVAL: u64 = spaceman.millis(120)
+
+pub const RESTORE_RETRY_INTERVAL: u64 = spaceman.seconds(1)
+
+pub const APPLICATION_ACTIVATION_SETTLE: u64 = spaceman.millis(50)
+
+/// How long after macOS changes the active Space background cycles hold
+/// layout: the desktop and fullscreen slides finish well within it.
+pub const SPACE_TRANSITION_SETTLE: u64 = spaceman.millis(700)
+
+/// How long after three or four fingers last touch the trackpad background
+/// cycles hold layout. macOS reports the Space change a swipe makes about a
+/// second after the fingers lift, and the arriving desktop's windows are on
+/// screen the whole time, so this outlasts that delay (#572).
+pub const SPACE_GESTURE_SETTLE: u64 = spaceman.millis(1500)
+
+/// Recheck cadence while Mission Control, App Exposé, or Show Desktop stays open.
+pub const MISSION_CONTROL_RECHECK: u64 = spaceman.millis(250)
+
+/// How long after Mission Control, App Exposé, or Show Desktop leaves the
+/// screen background cycles hold layout while WindowServer finishes zooming
+/// thumbnails and edge-pushed windows back to their real frames.
+pub const MISSION_CONTROL_SETTLE: u64 = spaceman.millis(350)
+
+// AX creation and app activation can both precede the first on-screen frame.
+pub const WINDOW_OPENING_SETTLE: u64 = spaceman.millis(500)
+
+pub const WINDOW_OPENING_RECHECK: u64 = spaceman.millis(40)
+
+/// A cancelled cycle may have been a focus follow (Cmd+Tab, Dock, a
+/// notification) interrupted by the activation it answers. Accessibility can
+/// still report the old focus on the cycle right after, and no further event
+/// arrives once it catches up, so retile at the opening cadence for this long.
+pub const CANCELLED_CYCLE_RETRY: u64 = spaceman.millis(500)
+
+pub fn opening_recheck(
+    now: u64,
+    until: Option<u64>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    missing: Option<spaceman.AppInstanceId>
+) -> Option<u64> { spaceman.app.opening_recheck(now, until, frontmost, missing) }
+
+/// The next retile while a cancelled cycle's retry window is open.
+pub fn cancelled_cycle_recheck(
+    now: u64,
+    until: Option<u64>
+) -> Option<u64> { spaceman.app.cancelled_cycle_recheck(now, until) }
+
+/// How long since the last refresh a retile without an event waits.
+pub fn fallback_refresh_interval(
+    since_activity: u64
+) -> u64 { spaceman.app.fallback_refresh_interval(since_activity) }
+
+pub fn refresh_due(
+    window_created: bool,
+    event_dirty: bool,
+    fallback_due: bool,
+    activation_ready: bool
+) -> bool { spaceman.app.refresh_due(window_created, event_dirty, fallback_due, activation_ready) }
+
+@derive(Copy)
+pub enum ManagementScope {
+    Both
+    Main
+    Secondary
+}
+
+pub fn ManagementScope.initial_workspaces(
+    me: ManagementScope
+) -> Vec<spaceman.WorkspaceId> { me.initial_workspaces() }
+
+pub fn ManagementScope.automatic_status(me: ManagementScope) -> str { me.automatic_status() }
+
+pub fn ManagementScope.from_environment() -> Result<ManagementScope, str> needs { std.sys.Env } { spaceman.app.ManagementScope.from_environment() }
+
+pub fn ManagementScope.parse(value: str) -> Result<ManagementScope, str> { spaceman.app.ManagementScope.parse(value) }
+
+pub fn ManagementScope.manages_selector(
+    me: ManagementScope,
+    display: spaceman.DisplaySelector
+) -> bool { me.manages_selector(display) }
+
+@derive(Eq, Show)
+pub enum Action {
+    Worker(WorkerAction)
+    /// Actions originating from the Settings window, HUD, overlays, or shared menu/CLI actions.
+    Ui(UiAction)
+    /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).
+    SwipeScrub(spaceman.swipe.ScrubEvent, (i32, i32))
+    /// Carbon delivered the hotkey with this ID.
+    Hotkey(u32)
+    /// What the passive key tap heard: an Option chord, Option going down (heard even under
+    /// Secure Event Input), or macOS turning the tap off.
+    Key(spaceman.macos.KeyEvent)
+    /// Carbon delivered `⌘Tab` (`backward`: `⌘⇧Tab`) for the `⌘Tab` switcher Lab.
+    CommandTab { backward: bool }
+    /// What the `⌘Tab` switcher's scoped key tap heard while the switcher showed.
+    SwitcherTap(spaceman.macos.SwitcherTapEvent)
+    /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
+    ResumeAutomatic
+    OpenTarget(spaceman.deep_link.OpenTarget)
+    OpenSetup
+    ToggleHud
+    Terminate
+    Restart
+}
+
+@derive(Eq, Show)
+pub enum WorkerAction {
+    Retile
+    SwitchWorkspace(spaceman.WorkspaceId)
+    /// The Desk Switcher's commit: show `workspace` and focus exactly `target` on it in one
+    /// worker turn, so no other window of it takes focus on the way; no target focuses the
+    /// workspace's entry window as a switch does.
+    SwitchTarget {
+        workspace: spaceman.WorkspaceId
+        target: Option<spaceman.window_mru.SwitchWindowTarget>
+        /// `ctl switch-target`: with per-display workspaces a number names the focused
+        /// display's workspace (as `ctl switch`'s does), or the display whose workspace of that
+        /// number holds `target`. The Desk Switcher names its exact workspace.
+        from_control: bool
+    }
+    /// The `⌘Tab` switcher's `M`: move `target` from `workspace` to `to` and focus it there.
+    SwitcherBring {
+        workspace: spaceman.WorkspaceId,
+        target: spaceman.window_mru.SwitchWindowTarget,
+        to: spaceman.WorkspaceId
+    }
+    /// The open `⌘Tab` switcher's drop or `F`: put `target` from `workspace` on `to`,
+    /// floating (`Some(true)`), tiled (`Some(false)`) or as it is, without switching.
+    SwitcherPlace(UiSwitcherDrop)
+    /// Pointer-initiated workspace selection from the status menu or Workspace HUD:
+    /// switches and focuses without triggering mouse-follows-focus warping.
+    SelectWorkspace(spaceman.WorkspaceId)
+    WorkspaceBackAndForth
+    MoveWorkspaceToDisplay(spaceman.DisplayTarget)
+    /// A trackpad swipe and its finger count, stepping through the occupied
+    /// workspaces of the display under the pointer.
+    Swipe(spaceman.swipe.Swipe, spaceman.swipe.Fingers, (i32, i32))
+    /// The Workspace Steps Lab's `switch next|prev`: the swipe's step, on the focused display.
+    StepWorkspace(spaceman.WorkspaceStep)
+    MoveFocused(spaceman.WorkspaceId)
+    MoveFocusedFollow(spaceman.WorkspaceId)
+    /// The Workspace Steps Lab's `move next|prev [--follow]`: the focused window one step
+    /// along every enabled workspace of its display.
+    MoveFocusedStep { step: spaceman.WorkspaceStep, follow: bool }
+    MoveApp(str, spaceman.WorkspaceId)
+    /// Send the focused window's active tab to a workspace through the app's
+    /// own "Move Tab to New Window"; a single-tab window moves whole.
+    MoveTab { target: spaceman.WorkspaceId, follow: bool }
+    CycleFocus
+    /// Option-Shift-backtick: the same ring as `CycleFocus`, walked backward.
+    CycleFocusPrevious
+    /// `focus recent`: the most recently focused window on the focused workspace.
+    FocusRecent
+    Focus(spaceman.Direction)
+    Reorder(spaceman.Direction)
+    ToggleLayout
+    Resize(spaceman.ResizeDirection)
+    /// Resize the focused window to this width (`Horizontal`) or height (`Vertical`) in points.
+    ResizeTo(spaceman.Axis, i32)
+    /// Equalize the focused tile's immediate split.
+    Balance
+    /// My Spaceman: change the focused Scroll column's width (`column-width`).
+    ColumnWidth(spaceman.column_width.ColumnWidthChange)
+    /// My Spaceman: a `column` command of a Scroll workspace.
+    Column(spaceman.column_command.ColumnCommand)
+    ToggleFullscreenLayout
+    /// Float the focused window above the workspace's tiles, or tile it again.
+    ToggleFloat
+    /// Pin the focused window (floating it first) on every workspace, or unpin it.
+    TogglePin
+    /// Kit noticed something wrong: mark the journal and snapshot it. The
+    /// main thread fills in what the screen held as it accepts the mark.
+    MarkWrong(Option<WrongMoment>)
+    /// Move the open windows onto the workspaces the setup tour's plan gives them.
+    Arrange(spaceman.onboarding_plan.Arrangement)
+    /// The Scratchpad Lab: summon or hide, or send a window to or from it.
+    Scratchpad(spaceman.scratchpad.ScratchpadCommand)
+    /// The Focus follows mouse Lab: the pointer rested at `point` on the window-server
+    /// window `window_id`; a visible tile there takes focus. Never moves the pointer.
+    FocusHovered { window_id: u32, point: (i32, i32) }
+    /// The Window overlay Lab: read what it shows, or act on one of its windows.
+    WindowOverlay(WindowOverlayCommand)
+}
+
+pub fn WorkerAction.queued_acknowledgement(me: WorkerAction) -> str { me.queued_acknowledgement() }
+
+pub enum WorkerCommand {
+    Action(WorkerAction, spaceman.macos.DisplayOutputs)
+    Gesture(FinalGesture, bool, spaceman.macos.DisplayOutputs)
+    /// Restore every parked window, onto these displays when they are known.
+    RestoreAll(Option<spaceman.macos.DisplayOutputs>)
+    /// Restore every parked window, then put back the frames the last arrangement changed.
+    UndoArrangement(Option<spaceman.macos.DisplayOutputs>)
+    /// Read the open windows, title-free, for the setup tour's plan.
+    Inventory(spaceman.macos.DisplayOutputs)
+    /// On-demand `spaceman ctl debug` snapshot.
+    Debug(Option<spaceman.macos.DisplayOutputs>)
+    Stop
+}
+
+/// Worker commands slower than this are logged; long Accessibility stalls
+/// otherwise look like Spaceman silently doing nothing.
+pub const SLOW_WORKER_COMMAND: u64 = spaceman.seconds(2)
+
+pub fn WorkerCommand.label(me: WorkerCommand) -> str { me.label() }
+
+pub fn WorkerCommand.interruptible(me: WorkerCommand) -> bool { me.interruptible() }
+
+@derive(Eq, Show)
+pub enum FinalGesture {
+    Drop {
+        window: spaceman.PhysicalWindowId
+        point: (i32, i32)
+        bounds: Option<PointerBounds>
+        /// When the main thread saw the button go down, so a Fullscreen
+        /// Layout exit the worker ran mid-press still owns the drag (#619).
+        pressed_at: Option<u64>
+    }
+    Resize(spaceman.PhysicalWindowId, spaceman.Rect)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExitIntent {
+    Quit
+    Restart
+    Update
+    Terminate
+}
+
+pub fn ExitIntent.mode_label(me: ExitIntent) -> str { me.mode_label() }
+
+/// Failure returned by a worker cycle or command: either a routine cancellation
+/// triggered by pause or superseding input, or a genuine operational failure.
+@derive(Eq)
+pub enum WorkerError {
+    Cancelled
+    Message(str)
+}
+
+impl Show for WorkerError {
+    fn show(me: WorkerError, mut f: str) {}
+}
+
+pub fn WorkerError.from_str(move message: str) -> WorkerError { spaceman.app.WorkerError.from_str(move message) }
+
+pub enum WorkerResult {
+    Status {
+        result: Result<CycleStatus, WorkerError>
+        /// The Desk Switcher's view after the command, present only while
+        /// `[labs] command_tab` or `[labs] swipe_scrub` is enabled (and omitted
+        /// during drag previews).
+        switcher: Option<UiSwitcherSnapshot>
+        /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
+        focus_cues: UiFocusCues
+    }
+    Restored { failed: u64 }
+    Inventory(spaceman.onboarding_plan.Inventory)
+    Debug(Option<RuntimeDebug>)
+}
+
+/// Startup state initialized before the Rune event loop starts: single-agent
+/// lock, control socket, signal handler, and the window-management worker.
+pub struct PreparedAgent {
+    pub actions: std.sync.Channel<spaceman.app.Action>
+    pub actions_sender: std.sync.Sink<spaceman.app.Action>
+    pub commands: std.sync.Sink<spaceman.app.WorkerCommand>
+    pub results: std.sync.Channel<spaceman.app.WorkerResult>
+    pub cancelled: std.sync.Atomic<bool>
+    pub scope: ManagementScope
+    pub hotkey_workspaces: Vec<spaceman.WorkspaceId>
+    pub settings: RuntimeSettingsSnapshot
+    pub controls: std.sync.Channel<spaceman.control.Request>
+    pub control_server: spaceman.control.Server
+    pub bridge: UiBridge
+}
+
+pub fn prepare() -> Result<(PreparedAgent, UiBridge), str> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.prepare() }
+
+/// Installs main-thread AppKit hooks (termination gate, status item, updater,
+/// AX event monitor) once the host's `NSApplication` delegate is active.
+/// `setup_tour_open` holds automatic tiling until the first-run setup tour
+/// finishes, so a new install is never retiled behind the setup window.
+pub fn PreparedAgent.start_main_thread(
+    move me: PreparedAgent,
+    move callbacks: HostCallbacks,
+    setup_tour_open: bool
+) -> Result<MainThreadAgent, str> needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.start_main_thread(move callbacks, setup_tour_open) }
+
+pub fn allow_immediate_termination() { spaceman.app.allow_immediate_termination() }
+
+pub fn finish_appkit_termination() { spaceman.app.finish_appkit_termination() }

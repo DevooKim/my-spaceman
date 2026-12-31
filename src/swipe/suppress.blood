@@ -1,0 +1,191 @@
+/// Pure, fail-open scroll-wheel suppression for active workspace swipes and their
+/// bounded post-lift momentum tail (#832).
+///
+/// Ordinary two-finger scrolling, discrete mouse scroll wheels, vertical trackpad
+/// gestures, non-configured finger counts, and pointer drags pass through untouched
+/// in `O(1)` without allocations or blocking calls.
+namespace spaceman.swipe
+
+/// Minimum horizontal travel (as a fraction of trackpad width, `1%`) with horizontal
+/// dominance before an unfired candidate touch locks in scroll suppression, ignoring
+/// stationary resting contacts and palm jitter.
+pub const SCROLL_LOCK_DISTANCE: f64 = 0.01
+
+/// Maximum time after a recognized workspace swipe ends during which residual
+/// inertial momentum (`MomentumPhase != None`) may be suppressed before failing open.
+pub const MOMENTUM_DEADLINE_SECONDS: f64 = 0.6
+
+/// Short post-lift tail / cross-stream timestamp skew tolerance (`50 ms`).
+pub const POST_LIFT_TAIL_SECONDS: f64 = 0.05
+
+/// Maximum duration (`150 ms`) that reduced/changed contacts after a fired swipe can
+/// count as release peel-off before disarming so continuous two-finger scrolling runs.
+pub const PEEL_MAX_SECONDS: f64 = 0.15
+
+/// Direct finger-on-trackpad phase of a continuous `ScrollWheel` event
+/// (`CGEventField::ScrollWheelEventScrollPhase` / `CGScrollPhase`).
+@derive(Copy, Eq, Show)
+pub enum ScrollPhase {
+    /// No direct-touch phase (`0`, e.g. inertial momentum or discrete wheels).
+    None
+    /// Contacts resting before scroll direction commits (`kCGScrollPhaseMayBegin = 128`).
+    MayBegin
+    /// Direct trackpad scroll started (`kCGScrollPhaseBegan = 1`).
+    Began
+    /// Direct trackpad scroll continuing (`kCGScrollPhaseChanged = 2`).
+    Changed
+    /// Direct trackpad scroll ended as contacts lifted (`kCGScrollPhaseEnded = 4`).
+    Ended
+    /// Direct trackpad scroll cancelled by macOS (`kCGScrollPhaseCancelled = 8`).
+    Cancelled
+    /// Any other raw `CGScrollPhase` value.
+    Other(u32)
+}
+
+impl Default for ScrollPhase { fn default() -> ScrollPhase { .None } }
+
+/// Maps a raw `CGScrollPhase` integer field value to [`ScrollPhase`].
+pub fn ScrollPhase.from_raw(raw: u32) -> ScrollPhase { spaceman.swipe.ScrollPhase.from_raw(raw) }
+
+/// Post-lift inertial coasting phase of a continuous `ScrollWheel` event
+/// (`CGEventField::ScrollWheelEventMomentumPhase` / `CGMomentumScrollPhase`).
+@derive(Copy, Eq, Show)
+pub enum MomentumPhase {
+    /// Not a momentum event (`kCGMomentumScrollPhaseNone = 0`).
+    None
+    /// First inertial frame after contacts lifted (`kCGMomentumScrollPhaseBegin = 1`).
+    Begin
+    /// Ongoing inertial coasting (`kCGMomentumScrollPhaseContinue = 2`).
+    Continue
+    /// Final inertial frame (`kCGMomentumScrollPhaseEnd = 3`).
+    End
+    /// Any other raw `CGMomentumScrollPhase` value.
+    Other(u32)
+}
+
+impl Default for MomentumPhase { fn default() -> MomentumPhase { .None } }
+
+/// Maps a raw `CGMomentumScrollPhase` integer field value to [`MomentumPhase`].
+pub fn MomentumPhase.from_raw(raw: u32) -> MomentumPhase { spaceman.swipe.MomentumPhase.from_raw(raw) }
+
+/// Pure summary of one `CGEventType::ScrollWheel` event.
+@derive(Copy, Eq, Show, Default)
+pub struct ScrollEvent {
+    /// `true` for continuous pixel-scrolling devices (trackpads); `false` for
+    /// discrete notched mouse wheels, which always pass through untouched.
+    pub is_continuous: bool = false
+    /// Direct-touch scroll phase.
+    pub phase: ScrollPhase = ScrollPhase.None
+    /// Post-lift inertial scroll phase.
+    pub momentum: MomentumPhase = MomentumPhase.None
+    /// Horizontal pixel delta.
+    pub delta_x: f64 = 0.0
+    /// Vertical pixel delta.
+    pub delta_y: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum TouchState {
+    Idle
+    Active {
+        start_x: f64,
+        start_y: f64,
+        last_at: f64,
+        horizontal: bool,
+        vertical: bool,
+        fired: bool,
+        peeling_since: Option<f64>,
+        saw_scroll_began: bool
+    }
+    /// Disqualified gesture (e.g. 4->3 drop or 5+ contacts before firing): disarmed
+    /// until every finger lifts so remaining fingers never masquerade as a fresh swipe.
+    Spent { last_at: f64 }
+}
+
+impl Default for TouchState { fn default() -> TouchState { .Idle } }
+
+/// Pure, `O(1)`, fail-open gate deciding whether a `ScrollWheel` event belongs to
+/// a recognized workspace swipe or its immediate inertial momentum tail.
+@derive(Copy, Show)
+pub struct ScrollSuppressor {
+    pub fingers: Fingers
+    pub touch: TouchState
+    /// `true` while an interactive HUD scrub holds fingers active (extending the
+    /// motionless touch timeout to `SCRUB_HOLD_STALE_SECONDS`).
+    pub scrub_hold: bool
+    /// `(lifted_at, deadline)` window suppressing inertial momentum and immediate
+    /// post-lift tail after a recognized workspace swipe lifts.
+    pub momentum_window: Option<(f64, f64)>
+    /// `true` when an early non-horizontal `ScrollPhase::Began` passed through to
+    /// the app during an active touch, so a closing zero-delta `Ended`/`Cancelled`
+    /// is allowed through once without leaking inertial momentum.
+    pub unclosed_scroll_began: bool
+}
+
+pub fn ScrollSuppressor.initial() -> ScrollSuppressor { spaceman.swipe.ScrollSuppressor.initial() }
+
+/// Creates a suppressor watching swipes with `fingers` contacts.
+pub fn ScrollSuppressor.new(fingers: Fingers) -> ScrollSuppressor { spaceman.swipe.ScrollSuppressor.new(fingers) }
+
+/// Configured workspace-swipe finger count (`Three` or `Four`).
+pub fn ScrollSuppressor.fingers(me: ScrollSuppressor) -> Fingers { me.fingers() }
+
+/// Updates the configured workspace-swipe finger count; resets any active gate
+/// if the count changed.
+pub fn ScrollSuppressor.set_fingers(mut me: ScrollSuppressor, fingers: Fingers) { me.set_fingers(fingers) }
+
+/// Marks whether an interactive HUD scrub is actively holding fingers on the trackpad.
+pub fn ScrollSuppressor.set_scrub_hold(mut me: ScrollSuppressor, scrub_hold: bool) { me.set_scrub_hold(scrub_hold) }
+
+pub fn ScrollSuppressor.active_stale_seconds(me: ScrollSuppressor) -> f64 { me.active_stale_seconds() }
+
+/// Ultra-fast `O(1)` check: `false` during all idle, two-finger, or disqualified
+/// states so `ScrollWheel` callbacks can return before reading any event fields.
+pub fn ScrollSuppressor.is_armed(me: ScrollSuppressor) -> bool { me.is_armed() }
+
+/// Immediately fails open, clearing both active touch and momentum suppression.
+pub fn ScrollSuppressor.reset(mut me: ScrollSuppressor) { me.reset() }
+
+/// Immediately fails open when a pointer button is pressed or dragged.
+pub fn ScrollSuppressor.pointer_pressed(mut me: ScrollSuppressor) { me.pointer_pressed() }
+
+/// Inspects the raw `TouchReport` before `TouchFilter`'s partial-report hold:
+/// two or more fresh contacts (by `Began` phase or all-new touch identities) at a
+/// non-configured finger count disarm immediately.
+pub fn ScrollSuppressor.note_raw_report(
+    mut me: ScrollSuppressor,
+    move report: TouchReport,
+    all_new: bool
+) { me.note_raw_report(move report, all_new) }
+
+/// Keeps the active touch timestamp fresh when `TouchFilter` skips a partial report,
+/// tolerating minor cross-stream timestamp skew up to `POST_LIFT_TAIL_SECONDS`.
+pub fn ScrollSuppressor.hold(mut me: ScrollSuppressor, at: f64) { me.hold(at) }
+
+pub fn ScrollSuppressor.expire_stale(mut me: ScrollSuppressor, at: f64) { me.expire_stale(at) }
+
+/// Arms the bounded peel-off grace or post-lift momentum tail when an interactive
+/// scrub finishes on finger release or peel-off (including after a motionless pause
+/// longer than `STALE_SECONDS` or at `target_offset == 0`).
+pub fn ScrollSuppressor.note_scrub_committed(
+    mut me: ScrollSuppressor,
+    at: f64,
+    touches: [(f64, f64)]
+) { me.note_scrub_committed(at, touches) }
+
+/// Feeds one accepted touch frame at `at` (seconds), with `swipe_fired` true
+/// when `SwipeTracker` fired a workspace step for `self.fingers` on this frame.
+pub fn ScrollSuppressor.on_frame(
+    mut me: ScrollSuppressor,
+    at: f64,
+    touches: [(f64, f64)],
+    swipe_fired: bool
+) { me.on_frame(at, touches, swipe_fired) }
+
+/// Returns `true` iff `event` at `at` (seconds) belongs to an active workspace
+/// swipe or its bounded post-lift momentum tail and should be dropped.
+pub fn ScrollSuppressor.should_suppress_scroll(
+    mut me: ScrollSuppressor,
+    at: f64,
+    event: ScrollEvent
+) -> bool { me.should_suppress_scroll(at, event) }

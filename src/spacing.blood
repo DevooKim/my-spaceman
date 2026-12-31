@@ -1,0 +1,297 @@
+/// Space around and between tiles: `[settings.gaps]`, `settings.single_window_max_width` and
+/// `settings.single_window_max_height`.
+///
+/// The *usable* rect is the output less its outer padding. The layout tree partitions the
+/// *canvas*, the usable rect grown by half the inner gap on every side, and its weights, resize
+/// and fitting math stay in that space untouched. Every tile is then inset by that same half gap
+/// on every side: neighbors sit exactly `inner` apart, the outermost tiles meet the usable rect
+/// exactly, and equal weights still give equal windows, however deeply the splits nest.
+namespace spaceman.spacing
+
+/// Largest `gaps.inner`, in points.
+pub const INNER_MAX: i32 = 48
+
+/// Largest outer padding on one screen edge, in points.
+pub const EDGE_MAX: i32 = 128
+
+/// The padding of every screen edge `config.toml` leaves out. Only the file has it: [`Spacing`]
+/// holds the four edges it resolves to.
+pub const OUTER: str = "gaps.outer"
+
+/// Outer padding gives way before the usable rect gets narrower or shorter than this.
+pub const MIN_USABLE: (i32, i32) = (320, 240)
+
+/// Largest `single_window_max_width` and `single_window_max_height`, in points.
+pub const MAX_WIDTH_LIMIT: i32 = 16_384
+
+/// Smallest `single_window_max_width` and `single_window_max_height` other than `0` (off).
+pub const MIN_SINGLE: i32 = 320
+
+// PORT: serde default
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Spacing {
+    /// Between tiled windows.
+    pub inner: i32 = 0
+    /// Outer padding on each screen edge.
+    pub top: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+    pub right: i32 = 0
+    /// A lone tile (one tiled window, or Fullscreen Layout) is centered at this width when the
+    /// usable rect is wider; `0` is off.
+    pub single_window_max_width: i32 = 0
+    /// A lone tile is centered at this height when the usable rect is taller; `0` is off.
+    pub single_window_max_height: i32 = 0
+}
+
+/// One spacing setting, as `config.toml`, `spaceman config` and Settings name it.
+@derive(Copy, Eq, Show)
+pub enum SpacingKey {
+    Inner
+    Top
+    Bottom
+    Left
+    Right
+    SingleWindowMaxWidth
+    SingleWindowMaxHeight
+}
+
+pub const SpacingKey.ALL: [SpacingKey; 7] = [
+    .Inner,
+    .Top,
+    .Bottom,
+    .Left,
+    .Right,
+    .SingleWindowMaxWidth,
+    .SingleWindowMaxHeight
+]
+
+pub const SpacingKey.EDGES: [SpacingKey; 4] = [.Top, .Bottom, .Left, .Right]
+
+/// The key under `[settings]`: `gaps.inner`, `gaps.top`, ... or `single_window_max_width` /
+/// `single_window_max_height`.
+pub fn SpacingKey.path(me: SpacingKey) -> str {
+    match me {
+        .Inner => "gaps.inner"
+        .Top => "gaps.top"
+        .Bottom => "gaps.bottom"
+        .Left => "gaps.left"
+        .Right => "gaps.right"
+        .SingleWindowMaxWidth => "single_window_max_width"
+        .SingleWindowMaxHeight => "single_window_max_height"
+    }
+}
+
+/// The key inside `[settings.gaps]`, or `None` for the lone-window caps.
+pub fn SpacingKey.gap_name(me: SpacingKey) -> Option<str> {
+    match me {
+        .Inner => .Some("inner")
+        .Top => .Some("top")
+        .Bottom => .Some("bottom")
+        .Left => .Some("left")
+        .Right => .Some("right")
+        .SingleWindowMaxWidth | .SingleWindowMaxHeight => .None
+    }
+}
+
+pub fn SpacingKey.is_edge(me: SpacingKey) -> bool { me is .Top | .Bottom | .Left | .Right }
+
+/// The value while `config.toml` leaves the key out: [`OUTER`], if set, at a screen edge.
+pub fn SpacingKey.fallback(me: SpacingKey, outer: Option<i32>) -> i32 {
+    match outer {
+        .Some(outer) if me.is_edge() => outer
+        _ => 0
+    }
+}
+
+/// Whether `value` needs its key in `config.toml`. Zero is the default and does without,
+/// except at an edge while [`OUTER`] is set, which would pad that edge again.
+pub fn SpacingKey.is_written(me: SpacingKey, value: i32, outer: Option<i32>) -> bool {
+    value != 0
+        || (outer.is_some()
+            && me.is_edge())
+}
+
+pub fn SpacingKey.parse(raw: str) -> Option<SpacingKey> {
+    let raw = spaceman.strip_prefix(raw, "settings.") ?? raw
+    spaceman.find(SpacingKey.ALL, { item => item.path() == raw })
+}
+
+pub fn SpacingKey.get(me: SpacingKey, spacing: Spacing) -> i32 {
+    match me {
+        .Inner => spacing.inner
+        .Top => spacing.top
+        .Bottom => spacing.bottom
+        .Left => spacing.left
+        .Right => spacing.right
+        .SingleWindowMaxWidth => spacing.single_window_max_width
+        .SingleWindowMaxHeight => spacing.single_window_max_height
+    }
+}
+
+pub fn SpacingKey.set(me: SpacingKey, mut spacing: Spacing, value: i32) {
+    match me {
+        .Inner => spacing.inner = value
+        .Top => spacing.top = value
+        .Bottom => spacing.bottom = value
+        .Left => spacing.left = value
+        .Right => spacing.right = value
+        .SingleWindowMaxWidth => spacing.single_window_max_width = value
+        .SingleWindowMaxHeight => spacing.single_window_max_height = value
+    }
+}
+
+/// `value` as this setting accepts it, or why it doesn't.
+pub fn SpacingKey.check(me: SpacingKey, value: i64) -> Result<i32, str> {
+    let key = me.path()
+    let max = match me {
+        .Inner => INNER_MAX
+        .Top | .Bottom | .Left | .Right => EDGE_MAX
+        .SingleWindowMaxWidth | .SingleWindowMaxHeight => {
+            if value == 0 || value >= MIN_SINGLE.to_i64() && value <= MAX_WIDTH_LIMIT.to_i64() {
+                return .Ok(value.to_i32())
+            }
+            return .Err("settings.$key must be 0 (off) or between $MIN_SINGLE and $MAX_WIDTH_LIMIT px, got $value")
+        }
+    }
+    check_points(key, value, max)
+}
+
+/// `value` as [`OUTER`] accepts it, or why it doesn't.
+pub fn check_outer(value: i64) -> Result<i32, str> { check_points(OUTER, value, EDGE_MAX) }
+
+/// The span `start..start + length` narrowed to `max` and centered in it; `max <= 0` (off) or
+/// `max >= length` keeps it whole.
+pub fn cap_span(start: i32, length: i32, max: i32) -> (i32, i32) {
+    if max <= 0 || max >= length { (start, length) } else { (start + (length - max) / 2, max) }
+}
+
+pub fn check_points(key: str, value: i64, max: i32) -> Result<i32, str> {
+    if value >= 0 && value <= max.to_i64() { .Ok(value.to_i32()) } else {
+        .Err("settings.$key must be between 0 and $max px, got $value")
+    }
+}
+
+pub const Spacing.NONE: Spacing = Spacing {
+    inner: 0,
+    top: 0,
+    bottom: 0,
+    left: 0,
+    right: 0,
+    single_window_max_width: 0,
+    single_window_max_height: 0
+}
+
+pub fn Spacing.is_none(me: Spacing) -> bool {
+    me.inner == 0
+        && me.top == 0
+        && me.bottom == 0
+        && me.left == 0
+        && me.right == 0
+        && me.single_window_max_width == 0
+        && me.single_window_max_height == 0
+}
+
+/// Every screen edge at `padding`.
+pub fn Spacing.with_edges(me: Spacing, padding: i32) -> Spacing {
+    Spacing { top: padding, bottom: padding, left: padding, right: padding, ..me }
+}
+
+/// The four screen edges' padding when they match.
+pub fn Spacing.uniform_edges(me: Spacing) -> Option<i32> {
+    if me.top == me.bottom && me.top == me.left && me.top == me.right { .Some(me.top) } else { .None }
+}
+
+/// `output` less the outer padding. Padding gives way, each side in proportion, before the
+/// rect drops below [`MIN_USABLE`]; an output already smaller keeps its whole size.
+pub fn Spacing.usable(me: Spacing, output: spaceman.Rect) -> spaceman.Rect {
+    let (x, width) = inset_span(output.x, output.width, me.left, me.right, MIN_USABLE.0)
+    let (y, height) = inset_span(output.y, output.height, me.top, me.bottom, MIN_USABLE.1)
+    spaceman.Rect { x, y, width, height }
+}
+
+/// What the layout tree partitions: `usable` grown by half the inner gap on every side.
+pub fn Spacing.canvas(me: Spacing, usable: spaceman.Rect) -> spaceman.Rect {
+    let (lead, trail) = me.halves()
+    spaceman.Rect {
+        x: usable.x - lead,
+        y: usable.y - lead,
+        width: usable.width + lead + trail,
+        height: usable.height + lead + trail
+    }
+}
+
+/// A lone tile's frame in `usable`: centered at `single_window_max_width` when narrower, and
+/// at `single_window_max_height` when shorter, each axis on its own.
+pub fn Spacing.single(me: Spacing, usable: spaceman.Rect) -> spaceman.Rect {
+    let (x, width) = cap_span(usable.x, usable.width, me.single_window_max_width)
+    let (y, height) = cap_span(usable.y, usable.height, me.single_window_max_height)
+    spaceman.Rect { x, y, width, height }
+}
+
+/// The window frame for `cell`, one tile of the layout's partition of the canvas.
+pub fn Spacing.tile(me: Spacing, cell: spaceman.Rect) -> spaceman.Rect {
+    let (lead, trail) = me.halves()
+    spaceman.Rect {
+        x: cell.x + lead,
+        y: cell.y + lead,
+        width: std.num.max((cell.width - lead - trail), 1),
+        height: std.num.max((cell.height - lead - trail), 1)
+    }
+}
+
+/// [`Spacing::tile`] undone: a window's frame back in the canvas, so a window dragged to a
+/// new size reads as the boundary the user moved.
+pub fn Spacing.untile(me: Spacing, frame: spaceman.Rect) -> spaceman.Rect {
+    let (lead, trail) = me.halves()
+    spaceman.Rect {
+        x: frame.x - lead,
+        y: frame.y - lead,
+        width: frame.width + lead + trail,
+        height: frame.height + lead + trail
+    }
+}
+
+/// Window frames for a layout's cells: a lone tile is [`Spacing::single`] in `usable`,
+/// every other tile [`Spacing::tile`] of its cell.
+pub fn Spacing.place<T>(
+    me: Spacing,
+    usable: spaceman.Rect,
+    move cells: Vec<(T, spaceman.Rect)>
+) -> Vec<(T, spaceman.Rect)> {
+    let lone = cells.len() == 1
+    {
+        let out: Vec<(T, spaceman.Rect)> = []
+        for item in move cells {
+            let mapped1 = {
+                let frame = if lone { me.single(usable) } else { me.tile(item.1) }
+                (item.0, frame)
+            }
+            out.push(mapped1)
+        }
+        out
+    }
+}
+
+/// The inner gap split in two, the leading (left and top) half taking an odd point, so two
+/// neighbors always add up to exactly `inner`.
+pub fn Spacing.halves(me: Spacing) -> (i32, i32) {
+    let inner = if me.inner > 0 { me.inner } else { 0 }
+    (inner - inner / 2, inner / 2)
+}
+
+/// One axis of [`Spacing::usable`].
+pub fn inset_span(start: i32, length: i32, lead: i32, trail: i32, minimum: i32) -> (i32, i32) {
+    let (lead, trail) = (std.num.max(lead, 0), std.num.max(trail, 0))
+    let room = std.num.max((length - minimum), 0)
+    let total = lead + trail
+    if total == 0 || room == 0 { return (start, length) }
+    let (lead, trail) = if total <= room {
+        (lead, trail)
+    } else {
+        let lead = (lead.to_i64() * room.to_i64() / total.to_i64()).to_i32()
+        (lead, room - lead)
+    }
+    (start + lead, length - lead - trail)
+}

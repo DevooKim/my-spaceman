@@ -1,0 +1,236 @@
+/// Pure input state: previews may be skipped, but completed gestures and key
+/// commands retain their arrival order until dispatched or explicitly cleared.
+namespace spaceman.app
+
+/// How long after the last pointer movement a held gesture keeps sampling
+/// WindowServer frames while unclassified or resizing, so apps that commit
+/// `CGWindowBounds` asynchronously 1–3 ticks behind the cursor still classify
+/// drags and settle sibling resize previews.
+pub const FRAME_SETTLE_WINDOW: u64 = spaceman.millis(200)
+
+pub const MAX_PENDING_INPUTS: u64 = 64
+
+/// Axis-aligned bounding box of every pointer sample seen during a drag.
+/// A rectangle contains every sampled point iff it contains this box, so a
+/// display edge band has been left at least once iff `!entirely_inside(band)`.
+@derive(Copy, Eq, Show)
+pub struct PointerBounds {
+    pub min_x: i32
+    pub max_x: i32
+    pub min_y: i32
+    pub max_y: i32
+}
+
+pub fn PointerBounds.point(arg0: (i32, i32)) -> PointerBounds { spaceman.app.PointerBounds.point(arg0) }
+
+pub fn PointerBounds.extend(mut me: PointerBounds, arg0: (i32, i32)) { me.extend(arg0) }
+
+pub fn PointerBounds.merge(mut me: PointerBounds, other: PointerBounds) { me.merge(other) }
+
+pub fn PointerBounds.entirely_inside(me: PointerBounds, rect: spaceman.Rect) -> bool { me.entirely_inside(rect) }
+
+pub fn is_window_drag(
+    start: spaceman.Rect,
+    current: spaceman.Rect
+) -> bool { spaceman.app.is_window_drag(start, current) }
+
+pub fn is_window_resize(
+    start: spaceman.Rect,
+    current: spaceman.Rect
+) -> bool { spaceman.app.is_window_resize(start, current) }
+
+/// The pointer carried the window: on one axis both of its edges moved the way
+/// the pointer went, even if the app changed its size as it landed (#429). A
+/// border drag leaves the opposite edge where it was, and a window Spaceman
+/// moved (parking) did not follow the pointer.
+pub fn carried(
+    start: spaceman.Rect,
+    current: spaceman.Rect,
+    travel: (i32, i32)
+) -> bool { spaceman.app.carried(start, current, travel) }
+
+/// Whether a three-finger workspace swipe must be ignored because a pointer
+/// button is down or a window drag/resize gesture is in progress (such as
+/// macOS Accessibility "Three Finger Drag").
+pub fn should_ignore_swipe(
+    mouse_down: bool,
+    mouse_was_down: bool,
+    gesture_active: bool
+) -> bool { spaceman.app.should_ignore_swipe(mouse_down, mouse_was_down, gesture_active) }
+
+/// Whether a worker action from the main thread enters the input queue. A swipe
+/// enters only with the configured finger count (`Config::swipe_fingers`; the
+/// other count is macOS's gesture and must not wake the worker) and while
+/// [`should_ignore_swipe`] lets it. `pointer` reads `(mouse_down,
+/// mouse_was_down, gesture_active)` and only runs for such a swipe. Every other
+/// action enters.
+pub fn admits_action(
+    action: WorkerAction,
+    swipe_fingers: spaceman.swipe.Fingers,
+    pointer: () -> (bool, bool, bool)
+) -> bool { spaceman.app.admits_action(action, swipe_fingers, pointer) }
+
+/// Until when `input` waits after macOS reported a Space change at `changed`
+/// or three or four fingers last touched the trackpad at `gesture`, if it does
+/// at `now`. Background cycles hold layout for `SPACE_TRANSITION_SETTLE` after
+/// the report and `SPACE_GESTURE_SETTLE` after the touch (a swipe shows the
+/// arriving desktop about a second before macOS reports it, #777), so the
+/// arriving desktop's windows are not bound yet and the desktop just left still holds tiles; a
+/// command on the focused window or its workspace run then would hand focus to
+/// a window on the old desktop, sending macOS back there, or find the focused
+/// window unmanaged and do nothing (#770). Such commands wait for the hold to
+/// end, and run after one retile. Switches, swipes and the other commands do
+/// not wait.
+pub fn is_focused_command(input: QueuedInput) -> bool { spaceman.app.is_focused_command(input) }
+
+pub fn held_by_space_change(
+    input: QueuedInput,
+    changed: Option<u64>,
+    gesture: Option<u64>,
+    activation_until: Option<u64>,
+    now: u64
+) -> Option<u64> { spaceman.app.held_by_space_change(input, changed, gesture, activation_until, now) }
+
+/// The workspace `input` switches to, if it is a plain workspace switch.
+pub fn switch_target(input: QueuedInput) -> Option<spaceman.WorkspaceId> { spaceman.app.switch_target(input) }
+
+@derive(Eq, Show)
+pub enum QueuedInput {
+    Action(WorkerAction)
+    Gesture(FinalGesture)
+}
+
+@derive(Default)
+pub struct InputQueue {
+    pub raw: Vec<QueuedInput> = []
+}
+
+pub fn InputQueue.push(mut me: InputQueue, move input: QueuedInput) -> Result<(), str> { me.push(move input) }
+
+pub fn InputQueue.pop(mut me: InputQueue) -> Option<QueuedInput> { me.pop() }
+
+pub fn InputQueue.front(me: InputQueue) -> Option<view QueuedInput> { me.front() }
+
+pub fn InputQueue.is_empty(me: InputQueue) -> bool { me.is_empty() }
+
+pub fn InputQueue.has_gesture(me: InputQueue) -> bool { me.has_gesture() }
+
+pub fn InputQueue.has_window_overlay_snapshot(me: InputQueue) -> bool { me.has_window_overlay_snapshot() }
+
+pub fn InputQueue.clear(mut me: InputQueue) { me.clear() }
+
+/// Drop every queued switch to `target` after a switch there failed:
+/// replaying each one would stall on the same unanswering app again, so
+/// a few presses during one stall became a long freeze (#899). Switches
+/// elsewhere and every other input keep their order. Returns how many
+/// were dropped.
+pub fn InputQueue.drop_switches_to(
+    mut me: InputQueue,
+    target: spaceman.WorkspaceId
+) -> u64 { me.drop_switches_to(target) }
+
+pub fn InputQueue.has_select_workspace(
+    me: InputQueue,
+    target: spaceman.WorkspaceId
+) -> bool { me.has_select_workspace(target) }
+
+@derive(Default)
+pub struct GestureTracker {
+    pub active: Option<Gesture> = .None
+}
+
+/// One pointer gesture. macOS lets the pointer grab a window's edge from just
+/// outside the window, so mouse-down can't tell which window an edge drag is
+/// about: every window whose resize border reaches the pointer is a candidate.
+/// The first one to move or change size becomes the gesture's window.
+pub struct Gesture {
+    pub candidates: Vec<Candidate>
+    /// Once set, the other candidates are ignored: previews resize them to
+    /// follow this window, and that must not take the gesture over.
+    pub chosen: Option<u64>
+    pub last_preview: Option<FinalGesture>
+    pub bounds: Option<PointerBounds>
+    pub start_point: Option<(i32, i32)>
+    pub last_point: Option<(i32, i32)>
+    pub last_moved_at: Option<u64>
+    pub last_sampled_point: Option<(i32, i32)>
+    pub pressed_at: Option<u64>
+}
+
+@derive(Copy)
+pub struct Candidate {
+    pub window: spaceman.PhysicalWindowId
+    pub start: spaceman.Rect
+    pub dragged: bool
+    pub resized: bool
+}
+
+/// `candidates` are front to back, each with its frame at mouse-down, with
+/// optional pointer location and press timestamp.
+pub fn GestureTracker.begin_pressed(
+    mut me: GestureTracker,
+    move candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>,
+    start_point: Option<(i32, i32)>,
+    pressed_at: Option<u64>
+) { me.begin_pressed(move candidates, start_point, pressed_at) }
+
+pub fn GestureTracker.observe_point_at(
+    mut me: GestureTracker,
+    point: (i32, i32),
+    now: u64
+) { me.observe_point_at(point, now) }
+
+pub fn GestureTracker.is_active(me: GestureTracker) -> bool { me.is_active() }
+
+/// Whether a held-button preview tick should pay for a full
+/// `CGWindowListCopyWindowInfo` snapshot. Skips stationary holds and
+/// sub-threshold micro-jitter before any drag or resize starts, and skips
+/// unchanged points once classified as a `Drop`, while continuing to sample
+/// for [`FRAME_SETTLE_WINDOW`] after movement while unclassified or resizing
+/// so async app frame commits never get dropped.
+pub fn GestureTracker.should_sample_frames(
+    me: GestureTracker,
+    point: Option<(i32, i32)>,
+    now: u64
+) -> bool { me.should_sample_frames(point, now) }
+
+/// Marks `point` as sampled after `window_server_frames()` actually succeeded.
+pub fn GestureTracker.note_frames_sampled(
+    mut me: GestureTracker,
+    point: Option<(i32, i32)>
+) { me.note_frames_sampled(point) }
+
+/// Whether the pointer has actually started moving or resizing a window (as opposed to an
+/// ordinary click, text selection, or slider drag inside a window).
+pub fn GestureTracker.is_dragging(me: GestureTracker) -> bool { me.is_dragging() }
+
+pub fn GestureTracker.has_drop_preview(me: GestureTracker) -> bool { me.has_drop_preview() }
+
+pub fn GestureTracker.clear(mut me: GestureTracker) { me.clear() }
+
+pub fn GestureTracker.preview(
+    mut me: GestureTracker,
+    frame_of: (spaceman.PhysicalWindowId) -> Option<spaceman.Rect>,
+    point: Option<(i32, i32)>
+) -> Option<FinalGesture> { me.preview(frame_of, point) }
+
+pub fn GestureTracker.finish(
+    mut me: GestureTracker,
+    frame_of: (spaceman.PhysicalWindowId) -> Option<spaceman.Rect>,
+    point: Option<(i32, i32)>
+) -> Option<FinalGesture> { me.finish(frame_of, point) }
+
+pub fn Gesture.classify(
+    mut me: Gesture,
+    frame_of: (spaceman.PhysicalWindowId) -> Option<spaceman.Rect>,
+    point: Option<(i32, i32)>
+) -> Option<FinalGesture> { me.classify(frame_of, point) }
+
+pub fn Candidate.classify(
+    mut me: Candidate,
+    frame: spaceman.Rect,
+    point: Option<(i32, i32)>,
+    bounds: Option<PointerBounds>,
+    travel: Option<(i32, i32)>,
+    pressed_at: Option<u64>
+) -> Option<FinalGesture> { me.classify(frame, point, bounds, travel, pressed_at) }

@@ -1,0 +1,350 @@
+/// Focus intent as one automaton. Accessibility reports focus asynchronously:
+/// after Spaceman asks for a window it can keep reporting the window focus
+/// left (or nothing) for a few cycles, and a hidden window can keep focus
+/// after its workspace is switched away. Every reader asks the tracker what
+/// focus *effectively* is, so commands, focus follow, history and diagnostics
+/// never disagree about which window a lagging report stands for.
+namespace spaceman.app
+
+/// How long Accessibility may keep reporting the previously focused window
+/// after a focus command. App activation is asynchronous, so a second ⌥L
+/// pressed in that window would otherwise step from the stale window and land
+/// on the same target again.
+pub const FOCUS_SETTLE: u64 = spaceman.millis(250)
+
+/// How long after Spaceman focuses a window its app may still hand focus to
+/// another of its windows on a different workspace without any user input.
+/// Activation can lag well past [FOCUS_SETTLE] (#737).
+pub const SIBLING_HANDOFF: u64 = spaceman.millis(1500)
+
+/// How long after a failed focus follow a macOS Space change may still explain it.
+pub const FAILED_FOLLOW_RETRY_WINDOW: u64 = spaceman.seconds(3)
+
+/// Focus Spaceman just requested, until Accessibility reports it.
+@derive(Show)
+pub struct FocusRequest {
+    pub target: spaceman.PhysicalWindowId
+    /// Reports Accessibility may still give while the target takes focus: the
+    /// window focus left and earlier targets in a run of quick presses.
+    pub stale: Vec<Option<spaceman.PhysicalWindowId>>
+    pub issued_at: u64
+}
+
+/// The last window Spaceman focused, kept after its request settles: an app
+/// that activates late can still hand focus to a sibling (#737).
+@derive(Show)
+pub struct Handoff {
+    pub target: spaceman.PhysicalWindowId
+    pub issued_at: u64
+    /// Siblings already refocused away from, once each.
+    pub reclaimed: Vec<spaceman.PhysicalWindowId>
+}
+
+/// Focus left behind by a workspace switch, a move or a rollback. Focus follow
+/// ignores it until Accessibility reports a different focus, so a hidden window
+/// that keeps (or has not yet lost) focus cannot pull its workspace back.
+@derive(Copy, Eq, Show, Default)
+pub struct DepartureGuard {
+    pub window: Option<spaceman.PhysicalWindowId> = .None
+    /// The frontmost application then, for when Accessibility reports no
+    /// focused window for it (or one that is not frontmost).
+    pub app: Option<spaceman.AppInstanceId> = .None
+    /// Keeps rescuing a guarded off-screen modal whose rescue failed transiently even across an
+    /// in-flight focus request or past the 3 s Space-slide window.
+    pub modal_rescue_pending: bool = false
+    /// Window and workspace that departed on a `focused = None` cycle when a fallback
+    /// focus replaced `shown_focus`, so a delayed handoff to that app's parked sibling
+    /// is still guarded until this departure guard clears (#906).
+    pub departed: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = .None
+}
+
+@derive(Show)
+pub enum FocusPhase {
+    /// Accessibility and Spaceman agree; an outside activation is followed.
+    Synced
+    /// Spaceman asked for the request's target; reports it explains stand for it.
+    InFlight { request: FocusRequest, departure: Option<DepartureGuard> }
+    /// Focus left behind; only a fresh, different report ends the guard.
+    GuardedDeparture {
+        guard: DepartureGuard
+        /// When a focus follow that failed (not cancelled) began (for the 3 s Space-slide retry).
+        failed_follow_at: Option<u64>
+    }
+}
+
+impl Default for FocusPhase { fn default() -> FocusPhase { .Synced } }
+
+/// The workspace focused now and the one before it, across displays:
+/// Option+Tab bounces between them wherever they live.
+@derive(Copy, Show, Default)
+pub struct WorkspaceHistory {
+    pub current: Option<spaceman.WorkspaceId> = .None
+    pub previous: Option<spaceman.WorkspaceId> = .None
+}
+
+@derive(Default)
+pub struct FocusTracker {
+    pub phase: FocusPhase = FocusPhase.Synced
+    pub history: WorkspaceHistory = WorkspaceHistory {}
+    /// An empty workspace chosen on another display while a window there kept focus.
+    pub empty_choice: Option<EmptyChoice> = .None
+    /// The last focus Spaceman requested, for a late sibling handoff.
+    pub handoff: Option<Handoff> = .None
+    /// Restored Fullscreen Layout workspaces whose front tile is raised again
+    /// on their first cycle after a restart.
+    pub fullscreen_restore: Set<spaceman.WorkspaceId> = Set.new()
+    /// Where mouse follows focus last put the pointer. Focus follows mouse never
+    /// counts the pointer resting there as a hover, so the two cannot feed each other.
+    pub last_warp: Option<(i32, i32)> = .None
+    /// Managed windows by accepted focus, across workspaces: the Desk Switcher's order.
+    pub mru: spaceman.window_mru.WindowMru = spaceman.window_mru.WindowMru {}
+    /// The last accepted focus and the shown workspace it sat on, managed or
+    /// not: a floating or ignored window never leads the history above, and a
+    /// closed float leaves it at once, yet closing either can hand focus to a
+    /// parked sibling (#906).
+    pub shown_focus: Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = .None
+    /// Whether `shown_focus` is currently live (false while retained across a
+    /// `focused = None` cycle for the set-aside sibling-focus guard).
+    pub shown_focus_live: bool = false
+    /// Of `shown_focus` and a guarded departure, those an observation has
+    /// listed as windows. A transient popup (an `AXUnknown` menu such as
+    /// Chrome's profile menu) is never listed, so its closing is the user
+    /// choosing something in it, not macOS handing focus on (#970).
+    pub listed_focus: Vec<spaceman.PhysicalWindowId> = []
+    /// When focus (or an explicit workspace choice / consumed desktop click) was last
+    /// established, so passive empty-desktop click detection only reacts to newer clicks.
+    pub last_focus_at: Option<u64> = .None
+}
+
+pub fn FocusRequest.live(me: FocusRequest, now: u64) -> bool { me.live(now) }
+
+/// A report that stands for the target while it settles: nothing at all
+/// (Accessibility could not say, #398) or a window this request left behind.
+pub fn FocusRequest.explains(
+    me: FocusRequest,
+    reported: Option<spaceman.PhysicalWindowId>
+) -> bool { me.explains(reported) }
+
+pub fn FocusTracker.with_fullscreen_restore(
+    move workspaces: Set<spaceman.WorkspaceId>
+) -> FocusTracker { spaceman.app.FocusTracker.with_fullscreen_restore(move workspaces) }
+
+/// Mouse follows focus just moved the pointer to `point`.
+pub fn FocusTracker.note_warp(mut me: FocusTracker, point: (i32, i32)) { me.note_warp(point) }
+
+/// The pointer is at `point` now. Once it has left the last warp point, a
+/// later return there is the user's own movement, not a warp (#522).
+pub fn FocusTracker.note_pointer(mut me: FocusTracker, point: Option<(i32, i32)>) { me.note_pointer(point) }
+
+/// Whether the pointer resting at `point` is where Spaceman last warped it,
+/// and if so forgets that warp. The main thread reports a rest only once
+/// and only after the pointer moved, so the first hover at the warp point is
+/// the warp's own and any later one there is the user coming back (#522).
+pub fn FocusTracker.take_warp(mut me: FocusTracker, point: (i32, i32)) -> bool { me.take_warp(point) }
+
+/// The request still settling at now.
+pub fn FocusTracker.in_flight(me: FocusTracker, now: u64) -> Option<view FocusRequest> { me.in_flight(now) }
+
+/// The window focus effectively is: the in-flight target while
+/// Accessibility gives a report the request explains, else the report.
+pub fn FocusTracker.effective(
+    me: FocusTracker,
+    now: u64,
+    reported: Option<spaceman.PhysicalWindowId>
+) -> Option<spaceman.PhysicalWindowId> { me.effective(now, reported) }
+
+/// Whether the report is one the in-flight request explains, so it says
+/// nothing about where the user put focus.
+pub fn FocusTracker.explains(
+    me: FocusTracker,
+    now: u64,
+    reported: Option<spaceman.PhysicalWindowId>
+) -> bool { me.explains(now, reported) }
+
+/// [Self::effective], then settles the request: it ends once
+/// Accessibility reports its target, a focus it does not explain, or it
+/// times out. A departure guard it carried stays.
+pub fn FocusTracker.resolve(
+    mut me: FocusTracker,
+    now: u64,
+    reported: Option<spaceman.PhysicalWindowId>
+) -> Option<spaceman.PhysicalWindowId> { me.resolve(now, reported) }
+
+/// Records that Spaceman focused the target, superseding any request still
+/// settling: its target and stale reports become stale for this one, along
+/// with what Accessibility may keep reporting (left).
+pub fn FocusTracker.request(
+    mut me: FocusTracker,
+    now: u64,
+    target: spaceman.PhysicalWindowId,
+    move left: Vec<Option<spaceman.PhysicalWindowId>>
+) { me.request(now, target, move left) }
+
+/// The in-flight target when `reported` is another window of the target's
+/// app: activating an app can make its own last key window focused instead
+/// of the one Spaceman raised (#534).
+pub fn FocusTracker.sibling_target(
+    me: FocusTracker,
+    now: u64,
+    reported: spaceman.PhysicalWindowId
+) -> Option<spaceman.PhysicalWindowId> { me.sibling_target(now, reported) }
+
+/// With no request in flight, the last target Spaceman focused and when,
+/// while `reported` is another window of its app that has not taken focus
+/// from it yet and the handoff window is open (#737).
+pub fn FocusTracker.late_sibling_target(
+    me: FocusTracker,
+    now: u64,
+    reported: spaceman.PhysicalWindowId
+) -> Option<(spaceman.PhysicalWindowId, u64)> { me.late_sibling_target(now, reported) }
+
+/// Lets `reported` stand for the in-flight target until the request
+/// settles at its original deadline. Returns whether it is newly added.
+pub fn FocusTracker.explain_as_target(
+    mut me: FocusTracker,
+    reported: spaceman.PhysicalWindowId
+) -> bool { me.explain_as_target(reported) }
+
+/// Spaceman focused the handoff's target again after `reported` took
+/// focus from it late: `reported` stands for the target for one more
+/// settle, keeping any departure guard. The handoff window does not move,
+/// and `reported` is not refocused away from again.
+pub fn FocusTracker.reclaim_late(
+    mut me: FocusTracker,
+    now: u64,
+    reported: spaceman.PhysicalWindowId
+) { me.reclaim_late(now, reported) }
+
+/// Forgets the request, keeping any departure guard it carried.
+pub fn FocusTracker.end_request(mut me: FocusTracker) { me.end_request() }
+
+pub fn FocusTracker.guard(me: FocusTracker) -> Option<DepartureGuard> { me.guard() }
+
+/// The window a departure guard holds back, if any.
+pub fn FocusTracker.guarded_window(me: FocusTracker) -> Option<spaceman.PhysicalWindowId> { me.guarded_window() }
+
+/// Guards the focus left behind, keeping any request in flight.
+pub fn FocusTracker.guard_departure(mut me: FocusTracker, guard: DepartureGuard) { me.guard_departure(guard) }
+
+/// Attaches the departed `(window, workspace)` to the active departure guard.
+pub fn FocusTracker.set_guard_departed(
+    mut me: FocusTracker,
+    departed: (spaceman.PhysicalWindowId, spaceman.WorkspaceId)
+) { me.set_guard_departed(departed) }
+
+/// Drops the departure guard: Accessibility reported a new focus.
+pub fn FocusTracker.clear_guard(mut me: FocusTracker) { me.clear_guard() }
+
+/// Removes matching windows from an in-flight focus request's `stale` list (used when a
+/// departing app returns onto screen within `FOCUS_SETTLE` so its child modal can rescue).
+pub fn FocusTracker.prune_stale_matching(
+    mut me: FocusTracker,
+    drop_window: (spaceman.PhysicalWindowId) -> bool
+) { me.prune_stale_matching(drop_window) }
+
+/// Whether this report is still the focus left behind (or one a request in
+/// flight explains), so focus follow must not chase it. When the focused
+/// window is missing or lags the frontmost app, the app is the evidence;
+/// with neither reported nothing has changed.
+pub fn FocusTracker.holds_back(
+    me: FocusTracker,
+    now: u64,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focused_is_frontmost: bool
+) -> bool { me.holds_back(now, focused, frontmost, focused_is_frontmost) }
+
+/// A focus follow failed; a Space slide may still explain it.
+pub fn FocusTracker.follow_failed(mut me: FocusTracker, started: u64) { me.follow_failed(started) }
+
+/// Marks the guarded window as needing continued off-screen modal rescue retries independently
+/// of the 3 s Space-slide `failed_follow_at` timer.
+pub fn FocusTracker.mark_modal_rescue_pending(mut me: FocusTracker) { me.mark_modal_rescue_pending() }
+
+pub fn FocusTracker.clear_modal_rescue_pending(mut me: FocusTracker) { me.clear_modal_rescue_pending() }
+
+pub fn FocusTracker.modal_rescue_pending(me: FocusTracker) -> bool { me.modal_rescue_pending() }
+
+pub fn FocusTracker.allows_modal_rescue_retry(me: FocusTracker) -> bool { me.allows_modal_rescue_retry() }
+
+/// Whether `window` is currently held back as a departing focus (either in `DepartureGuard`
+/// or as a stale report of an in-flight focus request) and not awaiting modal rescue retry.
+pub fn FocusTracker.guards_departing_window(
+    me: FocusTracker,
+    now: u64,
+    window: spaceman.PhysicalWindowId
+) -> bool { me.guards_departing_window(now, window) }
+
+pub fn FocusTracker.failed_follow_at(me: FocusTracker) -> Option<u64> { me.failed_follow_at() }
+
+pub fn FocusTracker.forget_failed_follow(mut me: FocusTracker) { me.forget_failed_follow() }
+
+pub fn FocusTracker.history(me: FocusTracker) -> WorkspaceHistory { me.history() }
+
+pub fn FocusTracker.last_focus_at(me: FocusTracker) -> Option<u64> { me.last_focus_at() }
+
+pub fn FocusTracker.note_focus_at(mut me: FocusTracker, now: u64) { me.note_focus_at(now) }
+
+pub fn FocusTracker.mru(me: FocusTracker) -> view spaceman.window_mru.WindowMru { me.mru() }
+
+pub fn FocusTracker.mru_mut(mut me: FocusTracker) -> spaceman.window_mru.WindowMru { me.mru_mut() }
+
+/// The last accepted focus on a shown workspace, and that workspace.
+pub fn FocusTracker.shown_focus(
+    me: FocusTracker
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> { me.shown_focus() }
+
+/// The accepted focus on a shown workspace while it is still live (not
+/// retained across a `focused = None` cycle for the sibling-focus guard).
+pub fn FocusTracker.live_shown_focus(
+    me: FocusTracker
+) -> Option<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> { me.live_shown_focus() }
+
+pub fn FocusTracker.note_shown_focus(
+    mut me: FocusTracker,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId
+) { me.note_shown_focus(window, workspace) }
+
+/// Records which of the shown focus and a guarded departure `listed`
+/// reports as observed windows, forgetting any that is neither any more.
+pub fn FocusTracker.note_listed_focus(
+    mut me: FocusTracker,
+    listed: (spaceman.PhysicalWindowId) -> bool
+) { me.note_listed_focus(listed) }
+
+/// Whether an observation listed `window` while it was the shown focus or
+/// a guarded departure.
+pub fn FocusTracker.was_listed(me: FocusTracker, window: spaceman.PhysicalWindowId) -> bool { me.was_listed(window) }
+
+pub fn FocusTracker.clear_live_shown_focus(mut me: FocusTracker) { me.clear_live_shown_focus() }
+
+pub fn FocusTracker.forget_shown_focus(mut me: FocusTracker) { me.forget_shown_focus() }
+
+/// Remembers that the workspace took focus. The first record after a launch
+/// seeds the previous workspace from seed, so Option+Tab works at once.
+pub fn FocusTracker.record_workspace(
+    mut me: FocusTracker,
+    workspace: spaceman.WorkspaceId,
+    seed: () -> Option<spaceman.WorkspaceId>
+) { me.record_workspace(workspace, seed) }
+
+pub fn FocusTracker.restores_fullscreen(
+    me: FocusTracker,
+    workspace: spaceman.WorkspaceId
+) -> bool { me.restores_fullscreen(workspace) }
+
+pub fn FocusTracker.in_flight_stale(
+    me: FocusTracker
+) -> Vec<Option<spaceman.PhysicalWindowId>> { me.in_flight_stale() }
+
+pub fn FocusTracker.settle_fullscreen(
+    mut me: FocusTracker,
+    workspace: spaceman.WorkspaceId
+) { me.settle_fullscreen(workspace) }
+
+pub fn FocusTracker.rehome_workspace(
+    mut me: FocusTracker,
+    source: spaceman.WorkspaceId,
+    target: spaceman.WorkspaceId
+) { me.rehome_workspace(source, target) }

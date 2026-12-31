@@ -1,0 +1,221 @@
+/// #894: Rescue unmanaged off-screen modal dialogs (e.g. IntelliJ's layer-3 `JDialog` "Confirm
+/// Exit" or AppKit's layer-8 `NSAlert` / `runModalForWindow:`) spawned centered over a parked
+/// parent window during macOS Shut Down, app quit, workspace switch, or Scratchpad summon.
+namespace spaceman.app
+
+/// How `rescue_offscreen_app_windows_inner` respects departure guards and `parked_app_dialogs`.
+pub enum DepartureFilter {
+    /// Skip both `DepartureGuard` windows and any `parked_app_dialogs` entry.
+    Strict
+    /// Rollback blocking-modal rescue: bypass `DepartureGuard`, and skip `parked_app_dialogs`
+    /// entries whose parent is not in `eligible_parents` (unless matching `explicit_modal`).
+    BlockingRollback {
+        eligible_parents: view Set<spaceman.PhysicalWindowId>,
+        explicit_modal: Option<spaceman.PhysicalWindowId>
+    }
+    /// Unconditional rescue (pause/quit `restore_all`).
+    None
+}
+
+/// How long after a parked window restores its app remains eligible for off-screen modal
+/// dialog rescue (covering brief post-restore modal creation and multi-pass `restore_all`).
+pub const WorkspaceRuntime.RECENT_RESTORE_WINDOW: u64 = spaceman.seconds(5)
+
+pub fn WorkspaceRuntime.note_restored_app(
+    mut me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    display: spaceman.Rect
+) needs { WorkspaceBackend } { me.note_restored_app(app, display) }
+
+pub fn WorkspaceRuntime.prune_recently_restored_apps(
+    mut me: WorkspaceRuntime
+) needs { WorkspaceBackend } { me.prune_recently_restored_apps() }
+
+/// Whether `app` has any live workspace-owned or Scratchpad-owned window (excluding unowned
+/// orphans recovering from `parked-windows.json` prior to workspace adoption).
+pub fn WorkspaceRuntime.has_any_live_managed_window(
+    mut me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>
+) -> bool needs { WorkspaceBackend } { me.has_any_live_managed_window(app, mut server_frames) }
+
+pub fn WorkspaceRuntime.is_visible_unhidden_window_cached(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    server_snapshot: Option<view Map<u32, spaceman.Rect>>,
+    mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>
+) -> bool needs { WorkspaceBackend } { me.is_visible_unhidden_window_cached(window, server_snapshot, mut server_frames) }
+
+/// Whether `window` is currently visible, live, and unhidden: unparked or actively `Restoring`
+/// (and not cross-Space `inaccessible_since`), not minimized/hidden (`confirms_set_aside`), and
+/// still live in WindowServer (falling back to AX only when the window-server snapshot is
+/// unavailable).
+pub fn WorkspaceRuntime.is_visible_unhidden_window(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) -> bool needs { WorkspaceBackend } { me.is_visible_unhidden_window(window) }
+
+/// Resolves the cycle's off-screen unmanaged modal (if any) and target focus workspace.
+pub fn WorkspaceRuntime.resolve_cycle_focus_target(
+    mut me: WorkspaceRuntime,
+    suppressed: bool,
+    focused: Option<spaceman.PhysicalWindowId>,
+    frontmost: Option<spaceman.AppInstanceId>,
+    focused_is_frontmost: bool,
+    visible: [ResolvedWorkspace],
+    server_snapshot: Option<view Map<u32, spaceman.Rect>>,
+    mut already_rescued: Set<u32>,
+    mut failed: u64,
+    outputs: spaceman.macos.DisplayOutputs
+) -> (Option<(spaceman.PhysicalWindowId, spaceman.Rect)>, Option<spaceman.WorkspaceId>) needs { WorkspaceBackend } { me.resolve_cycle_focus_target(suppressed, focused, frontmost, focused_is_frontmost, visible, server_snapshot, mut already_rescued, mut failed, outputs) }
+
+/// Actual display frame of a pinned float (accounting for cross-display drags, #561), using
+/// `server_snapshot` or the shared `CachedServerFrames` (falling back to AX `frame()` only
+/// when the WindowServer snapshot itself is unavailable), and then recovery / home display.
+pub fn WorkspaceRuntime.pinned_window_display_cached(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    home_ws: spaceman.WorkspaceId,
+    server_snapshot: Option<view Map<u32, spaceman.Rect>>,
+    mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>,
+    outputs: spaceman.macos.DisplayOutputs
+) -> spaceman.Rect needs { WorkspaceBackend } { me.pinned_window_display_cached(window, home_ws, server_snapshot, mut server_frames, outputs) }
+
+/// Resolves the target workspace for a focused off-screen modal dialog.
+/// 1. If `modal` is attributed to a genuinely hidden parked parent in `parked_app_dialogs`,
+///    prefers that parent's enabled, managed workspace so focusing a parked window's child
+///    dialog returns to its own workspace instead of yanking it onto a visible sibling's.
+/// 2. Otherwise, if `modal.app` already restored onto a currently-visible workspace in
+///    `recently_restored_apps` (including `Restoring` Scratchpad summons and pinned floats on
+///    that display), stays on that visible workspace instead of ping-ponging.
+/// 3. Falls back to `nearest_parked_workspace_for_modal`.
+pub fn WorkspaceRuntime.workspace_for_offscreen_modal(
+    mut me: WorkspaceRuntime,
+    modal: spaceman.PhysicalWindowId,
+    modal_frame: spaceman.Rect,
+    visible: [ResolvedWorkspace],
+    server_snapshot: Option<view Map<u32, spaceman.Rect>>,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<spaceman.WorkspaceId> needs { WorkspaceBackend } { me.workspace_for_offscreen_modal(modal, modal_frame, visible, server_snapshot, outputs) }
+
+/// Maps a cached display `Rect` onto a currently connected display in `outputs`, preventing
+/// a disconnected or resized display from stranding a rescued modal off-screen.
+pub fn WorkspaceRuntime.connected_display_for(
+    display: spaceman.Rect,
+    outputs: spaceman.macos.DisplayOutputs
+) -> spaceman.Rect { spaceman.app.WorkspaceRuntime.connected_display_for(display, outputs) }
+
+/// Clamps every `recently_restored_apps` entry onto a connected display and prunes entries
+/// whose live managed windows now reside exclusively on hidden workspaces (while preserving
+/// unowned apps just recovered from `parked-windows.json` or apps whose last managed window
+/// closed before reconciliation retired it).
+pub fn WorkspaceRuntime.reconcile_recently_restored_for_outputs(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { WorkspaceBackend } { me.reconcile_recently_restored_for_outputs(outputs) }
+
+/// Removes `app` from `recently_restored_apps` once none of its live managed windows remain
+/// unparked (and non-minimized) on a visible workspace (or pinned / shown in the Scratchpad
+/// on a visible workspace). If `app` still has a visible unparked window on another display,
+/// retargets its stored display so subsequent modal rescues land on that display.
+pub fn WorkspaceRuntime.clear_recently_restored_if_hidden(
+    mut me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { WorkspaceBackend } { me.clear_recently_restored_if_hidden(app, outputs) }
+
+pub fn WorkspaceRuntime.clear_recently_restored_if_hidden_cached(
+    mut me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    outputs: spaceman.macos.DisplayOutputs,
+    mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>
+) needs { WorkspaceBackend } { me.clear_recently_restored_if_hidden_cached(app, outputs, mut server_frames) }
+
+/// Whether `frame` is a genuine off-screen unmanaged window (not tiny chrome, not in a menu
+/// bar or Dock strip, not partially visible on screen, and not already at `center_on`).
+pub fn WorkspaceRuntime.is_offscreen_modal_geometry(
+    frame: spaceman.Rect,
+    screens: [spaceman.Rect],
+    display: spaceman.Rect
+) -> bool { spaceman.app.WorkspaceRuntime.is_offscreen_modal_geometry(frame, screens, display) }
+
+/// Detects and validates a frontmost focused unmanaged window sitting completely off every
+/// connected screen for an app with a parked or recently-restored window.
+///
+/// Runs `stale_window_ignored` and `is_rescuable_offscreen_window` up front so minimized,
+/// hidden, `ignore`-ruled, non-movable, or non-dialog floating overlays never bypass
+/// focus-follow guards or trigger a workspace switch.
+pub fn WorkspaceRuntime.detect_offscreen_focused_modal(
+    mut me: WorkspaceRuntime,
+    focused: Option<spaceman.PhysicalWindowId>,
+    focused_is_frontmost: bool,
+    mut already_rescued: Set<u32>,
+    mut failed: u64,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<(spaceman.PhysicalWindowId, spaceman.Rect)> needs { WorkspaceBackend } { me.detect_offscreen_focused_modal(focused, focused_is_frontmost, mut already_rescued, mut failed, outputs) }
+
+/// Chooses the enabled, managed workspace of the live parked window of `app` nearest
+/// `modal_frame`, falling back to single-workspace live-app lookup when the parent is no
+/// longer parked. Closed parked windows absent from `server_snapshot` are never eligible
+/// (#516), and equal distances tie-break deterministically.
+pub fn WorkspaceRuntime.nearest_parked_workspace_for_modal(
+    me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    modal_frame: spaceman.Rect,
+    server_snapshot: Option<view Map<u32, spaceman.Rect>>
+) -> Option<spaceman.WorkspaceId> { me.nearest_parked_workspace_for_modal(app, modal_frame, server_snapshot) }
+
+/// Settles pending `fullscreen_restore` entries on `focus_workspace` and any visible
+/// workspace sharing `target_display` so Monocle focus restoration does not steal focus from
+/// or raise a parent tile over a just-rescued focused modal.
+pub fn WorkspaceRuntime.settle_fullscreen_for_rescued_modal(
+    mut me: WorkspaceRuntime,
+    focus_workspace: Option<spaceman.WorkspaceId>,
+    target_display: spaceman.Rect,
+    visible: [ResolvedWorkspace]
+) { me.settle_fullscreen_for_rescued_modal(focus_workspace, target_display, visible) }
+
+/// Rescues a single already-validated off-screen focused modal onto `target_display`, adding
+/// its window ID to `already_rescued` and settling visible Monocle `fullscreen_restore` on
+/// confirmed rescue so the parent tile does not steal focus back in the same cycle.
+pub fn WorkspaceRuntime.rescue_focused_modal(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    target_display: spaceman.Rect,
+    focus_workspace: Option<spaceman.WorkspaceId>,
+    visible: [ResolvedWorkspace],
+    outputs: spaceman.macos.DisplayOutputs,
+    mut already_rescued: Set<u32>
+) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.rescue_focused_modal(window, frame, target_display, focus_workspace, visible, outputs, mut already_rescued) }
+
+/// Rescues unmanaged off-screen modal dialogs (layers 0, 3, and 8 — covering normal dialogs,
+/// JetBrains `JDialog` floating modals, and AppKit `NSModalPanelWindowLevel` sheets/alerts)
+/// belonging to `apps` onto each app's display.
+///
+/// Returns the number of rescues that transiently failed (`Unavailable`, `Deferred`, or an
+/// unresolved title rule) so `restore_all` and `run_cycle` retry instead of giving up while a
+/// modal remains stranded off-screen.
+pub fn WorkspaceRuntime.rescue_offscreen_app_windows(
+    mut me: WorkspaceRuntime,
+    apps: Map<spaceman.AppInstanceId, spaceman.Rect>,
+    outputs: spaceman.macos.DisplayOutputs,
+    mut already_rescued: Set<u32>
+) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.rescue_offscreen_app_windows(apps, outputs, mut already_rescued) }
+
+pub fn WorkspaceRuntime.rescue_offscreen_app_windows_unconditional(
+    mut me: WorkspaceRuntime,
+    apps: Map<spaceman.AppInstanceId, spaceman.Rect>,
+    outputs: spaceman.macos.DisplayOutputs,
+    mut already_rescued: Set<u32>
+) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.rescue_offscreen_app_windows_unconditional(apps, outputs, mut already_rescued) }
+
+pub fn WorkspaceRuntime.rescue_offscreen_app_windows_inner(
+    mut me: WorkspaceRuntime,
+    apps: Map<spaceman.AppInstanceId, spaceman.Rect>,
+    outputs: spaceman.macos.DisplayOutputs,
+    mut already_rescued: Set<u32>,
+    move confirmed: Option<Set<u32>>,
+    move failed_ids: Option<Set<u32>>,
+    move filter: DepartureFilter
+) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.rescue_offscreen_app_windows_inner(apps, outputs, mut already_rescued, move confirmed, move failed_ids, move filter) }

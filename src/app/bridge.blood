@@ -1,0 +1,431 @@
+namespace spaceman.app
+
+/// Normalized preview coordinate space for HUD split rectangles.
+pub const HUD_PREVIEW_RECT: spaceman.Rect = spaceman.Rect { x: 0, y: 0, width: 1500, height: 1100 }
+
+/// [`HUD_PREVIEW_RECT`] turned on its side, for a portrait display's previews.
+pub const HUD_PORTRAIT_PREVIEW_RECT: spaceman.Rect = spaceman.Rect {
+    x: 0,
+    y: 0,
+    width: HUD_PREVIEW_RECT.height,
+    height: HUD_PREVIEW_RECT.width
+}
+
+/// The preview space for a display: [`HUD_PORTRAIT_PREVIEW_RECT`] when `portrait`.
+pub fn hud_preview_rect(portrait: bool) -> spaceman.Rect { spaceman.app.hud_preview_rect(portrait) }
+
+/// Actions the in-process Rune window or HUD overlay can send to the agent loop.
+@derive(Eq, Show)
+pub enum UiAction {
+    ToggleAutomatic
+    /// The first-run setup tour finished: automatic tiling may start.
+    FinishSetup
+    /// The first-run setup tour ended without starting: windows stay where they are, paused.
+    SkipSetup
+    /// The setup tour asks which windows are open, to suggest an arrangement.
+    PlanSetup
+    /// Start tiling with the open windows arranged as the setup tour's plan says.
+    Arrange(spaceman.onboarding_plan.Arrangement)
+    /// Pause tiling and put every window back where it was before the arrangement.
+    UndoArrangement
+    /// Restore every window, then quit.
+    Quit
+    OpenSettings
+    OpenAccessibility
+    CheckForUpdates
+    /// Restore every window, then install the staged update and relaunch.
+    InstallUpdate
+    /// Switch to the update channel's release on offer.
+    ConfirmUpdateSwitch
+    /// Open the release's download, for a copy that can't update itself.
+    DownloadUpdate
+    ToggleLaunchAtLogin
+    SetLaunchAtLogin(bool)
+    SetHud(bool)
+    SetSwipeMode(Option<spaceman.swipe.Fingers>)
+    SetSwipeThreshold(spaceman.swipe.SwipeThreshold)
+    SetPauseOnBuiltinDisplay(bool)
+    SetFocusLab(spaceman.config.LabFeature, bool)
+    SwitchWorkspace(spaceman.WorkspaceId)
+    Retile
+    MarkWrong
+    /// A Window overlay card's button.
+    WindowOverlay(WindowOverlayCommand)
+    /// Pointer hovered a target inside the Desk Switcher overlay.
+    SwitcherHover(UiSwitcherSelection)
+    /// Pointer clicked a target inside the Desk Switcher overlay.
+    SwitcherCommit(UiSwitcherSelection)
+    SwitcherCancel
+    /// Pointer dropped a window on a workspace or its float shelf inside the Desk Switcher.
+    SwitcherDrop(UiSwitcherDrop)
+}
+
+pub fn Action.from_ui_action(move action: UiAction) -> Action { spaceman.app.Action.from_ui_action(move action) }
+
+@derive(Copy, Eq, Show)
+pub enum UiHudKind {
+    Workspace
+    Moved
+    Layout { axis: spaceman.Axis }
+    Fullscreen { enabled: bool }
+}
+
+@derive(Eq, Show)
+pub enum UiHudLayout {
+    Split(Vec<spaceman.Rect>)
+    Fullscreen
+}
+
+/// The most displays one HUD event describes.
+pub const HUD_MAX_DISPLAYS: u64 = 8
+
+/// The most tiles one HUD workspace carries.
+pub const HUD_MAX_TILES: u64 = 16
+
+/// The most floating apps one HUD workspace carries.
+pub const HUD_MAX_FLOATING: u64 = 8
+
+/// Transient, title-free status toast shown in the non-activating HUD overlay, even when
+/// the Workspace HUD is turned off.
+@derive(Eq, Show)
+pub struct UiHudToast {
+    pub message: str
+    pub paused: bool
+}
+
+pub fn UiHudToast.paused(move message: str) -> UiHudToast { spaceman.app.UiHudToast.paused(move message) }
+
+pub fn UiHudToast.resumed(move message: str) -> UiHudToast { spaceman.app.UiHudToast.resumed(move message) }
+
+/// Title-free Workspace HUD event emitted on explicit user actions and when a
+/// tiled window joins a visible Fullscreen Layout workspace: every display's
+/// row of workspaces, with their layouts and the bundle IDs of the apps in them.
+@derive(Eq, Show)
+pub struct UiHudEvent {
+    /// The workspace the action was on: switched to, moved to, or relaid.
+    pub workspace: spaceman.WorkspaceId
+    pub kind: UiHudKind
+    pub displays: Vec<UiHudDisplay>
+}
+
+/// One display's row: its visible workspace and every other one holding windows, in order.
+@derive(Eq, Show)
+pub struct UiHudDisplay {
+    /// The display's ID, as `DisplayOutput::id` gives it.
+    pub id: str
+    pub visible: Option<spaceman.WorkspaceId>
+    /// The workspace a switch on this display just left, so the HUD can start from it.
+    pub from: Option<spaceman.WorkspaceId>
+    pub workspaces: Vec<UiHudWorkspace>
+    /// Every workspace in listing order (`settings.workspace_order`, then 1-10 and A-Z), so the
+    /// HUD can place a workspace this row leaves out; empty means that default order.
+    pub order: Vec<spaceman.WorkspaceId>
+    /// A portrait display: its previews are in [`HUD_PORTRAIT_PREVIEW_RECT`] space and
+    /// the Layouts style draws them tall.
+    pub portrait: bool
+}
+
+@derive(Eq, Show)
+pub struct UiHudWorkspace {
+    pub workspace: spaceman.WorkspaceId
+    /// Fullscreen Layout: tiles are stacked instead of tiled side by side.
+    pub fullscreen: bool
+    /// In Fullscreen Layout, the slot key (`UiHudTile::key`) of the window in front.
+    /// `None` outside Fullscreen Layout or when the workspace has no tiles.
+    pub front_tile: Option<u64>
+    /// Tiles in stable layout order (never reordered for focus).
+    pub tiles: Vec<UiHudTile>
+    /// Bundle IDs of the floating windows the workspace owns, once each.
+    pub floating: Vec<str>
+}
+
+/// The tile in front of a Fullscreen Layout stack, falling back to the first tile
+/// if `front_tile` is unset or absent.
+pub fn UiHudWorkspace.front(me: UiHudWorkspace) -> Option<view UiHudTile> { me.front() }
+
+@derive(Eq, Show)
+pub struct UiHudTile {
+    /// The tile's slot, stable while the window keeps its place.
+    pub key: u64
+    /// In [`HUD_PREVIEW_RECT`] space, or [`HUD_PORTRAIT_PREVIEW_RECT`] on a portrait row.
+    pub rect: spaceman.Rect
+    pub bundle: Option<str>
+}
+
+/// The display whose row holds `workspace`.
+pub fn UiHudEvent.display_of(
+    me: UiHudEvent,
+    workspace: spaceman.WorkspaceId
+) -> Option<view UiHudDisplay> { me.display_of(workspace) }
+
+@derive(Eq, Show)
+pub enum UiLaunchAtLogin {
+    Off
+    On
+    NeedsApproval
+    Failed(str)
+}
+
+impl Default for UiLaunchAtLogin { fn default() -> UiLaunchAtLogin { .Off } }
+
+pub fn UiLaunchAtLogin.from_result(
+    move result: Result<spaceman.login_item.Status, str>
+) -> UiLaunchAtLogin { spaceman.app.UiLaunchAtLogin.from_result(move result) }
+
+pub fn UiLaunchAtLogin.as_settings_value(me: UiLaunchAtLogin) -> str { me.as_settings_value() }
+
+/// What the in-app updater is doing (`crate::updater`).
+@derive(Eq, Show)
+pub enum UiUpdateStatus {
+    /// Updates are off for this copy: turned off, or not in a `Spaceman.app`.
+    Unavailable
+    /// A build from source, which its checkout updates.
+    SourceBuild
+    Idle
+    Checking
+    UpToDate
+    Downloading
+    /// A verified update waits for Install & restart.
+    Ready { version: str }
+    /// The update channel setting names another channel, whose release waits
+    /// for the user to switch to it.
+    Switch { channel: str, version: str }
+    /// A release this copy can't install itself (a read-only or translocated
+    /// location); the user downloads it.
+    Download { version: str }
+    /// Windows are restored and the update is swapped in; Spaceman relaunches.
+    Installing
+    /// The update is swapped in, but relaunching failed; the user must quit and reopen Spaceman.
+    NeedsReopen { version: str }
+    Failed
+}
+
+impl Default for UiUpdateStatus { fn default() -> UiUpdateStatus { .Unavailable } }
+
+pub fn UiUpdateStatus.as_str(me: UiUpdateStatus) -> str { me.as_str() }
+
+/// The version a ready update installs.
+pub fn UiUpdateStatus.ready_version(me: UiUpdateStatus) -> Option<view str> { me.ready_version() }
+
+/// Whether a manual check may start now.
+pub fn UiUpdateStatus.can_check(me: UiUpdateStatus) -> bool { me.can_check() }
+
+/// Active Secure Event Input hold, published once it outlasts a routine blip (or swallows an
+/// Option press) and cleared as soon as Secure Input ends.
+@derive(Eq, Show)
+pub enum UiSecureInput {
+    /// macOS attributed Secure Input to a specific app (such as `"1Password"`).
+    App(str)
+    /// macOS named an unreliable session fallback (`"loginwindow"` or `"Finder"`).
+    Reported(str)
+    /// Secure Input is active without a reported process name.
+    Unknown
+}
+
+@derive(Eq, Show, Default)
+pub struct UiAgentSnapshot {
+    pub accessibility: bool = false
+    pub automatic: bool = false
+    pub hud: bool = false
+    pub launch_at_login: UiLaunchAtLogin = UiLaunchAtLogin.Off
+    pub update: UiUpdateStatus = UiUpdateStatus.Unavailable
+    pub active_workspaces: Vec<spaceman.WorkspaceId> = []
+    pub last_error: Option<str> = .None
+    /// Live Secure Input hold while another process holds it; `None` when off.
+    pub secure_input: Option<UiSecureInput> = .None
+    /// The previous `[shortcuts]` table while it is still registered because the saved one was
+    /// rejected; `None` otherwise, including once tiling stops and no shortcut is registered.
+    pub running_shortcuts: Option<spaceman.shortcuts.Shortcuts> = .None
+    /// The named workspaces this session registers shortcuts for, fixed when it started; `None`
+    /// when unknown. A workspace enabled by a later config edit gets its shortcuts on next start.
+    pub shortcut_workspaces: Option<Vec<spaceman.WorkspaceId>> = .None
+    /// Monotonic count of `UiAction::UndoArrangement` actions processed by `MainThreadAgent`.
+    /// Lets the setup tour drop strictly pre-Undo `automatic: true` snapshots without losing
+    /// acknowledgements to `UiBridge` snapshot deduplication or coalescing.
+    pub undo_ack: u64 = 0
+}
+
+pub fn UiAgentSnapshot.to_settings_json(me: UiAgentSnapshot) -> spaceman.Foreign { me.to_settings_json() }
+
+/// Interactive finger-tracked HUD scrub update (`[labs] swipe_scrub`, #831).
+@derive(Eq, Show)
+pub enum UiHudScrub {
+    /// Fingers are gliding horizontally across `row`'s workspaces at continuous `position`
+    /// (in workspace index units, softly rubber-banded past ends); `selected` is the
+    /// workspace that will commit on release.
+    Active { row: UiHudDisplay, position: f32, selected: spaceman.WorkspaceId }
+    /// Fingers lifted and committed `target`: snap the marker onto `target` while the
+    /// worker performs the single switch.
+    Commit { display_id: str, target: spaceman.WorkspaceId }
+    /// Fingers returned to the starting workspace or the gesture cancelled: snap back to
+    /// the active workspace and resume auto-dismiss.
+    Cancel { display_id: str }
+}
+
+/// The Window overlay Lab's chord was held long enough (with what it shows), or let go.
+@derive(Eq, Show)
+pub enum UiWindowOverlayNews {
+    Show(UiWindowOverlay)
+    Hide
+}
+
+/// Title-free drop-slot outline shown in the non-activating drag overlay while
+/// previewing a tile drag, in global screen coordinates paired with its display.
+@derive(Eq, Show)
+pub struct UiDragOutline {
+    pub display_id: str
+    pub screen: spaceman.Rect
+    pub frame: spaceman.Rect
+}
+
+/// One title-free Ghost Slot reserved in a visible display's layout while an app launch is in flight.
+@derive(Eq, Show)
+pub struct UiGhostSlot {
+    pub key: u64
+    pub bundle_id: str
+    pub frame: spaceman.Rect
+    pub single: bool
+}
+
+/// Active title-free Ghost Slots on one visible display, paired with the display's global bounds.
+@derive(Eq, Show, Default)
+pub struct UiGhostDisplay {
+    pub display_id: str = ""
+    pub screen: spaceman.Rect = spaceman.Rect {}
+    pub workspace: Option<spaceman.WorkspaceId> = .None
+    pub slots: Vec<UiGhostSlot> = []
+}
+
+/// Active-window highlight ring geometry for `[labs] focus_border` (#886).
+/// Contains only display ID and screen/window bounds (never window titles).
+@derive(Eq, Show)
+pub struct UiFocusBorder {
+    pub display_id: str
+    pub screen: spaceman.Rect
+    pub frame: spaceman.Rect
+}
+
+/// Live visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays` (#886).
+@derive(Eq, Show, Default)
+pub struct UiFocusCues {
+    /// Highlight ring around the focused window, when `focus_border` is enabled.
+    pub border: Option<UiFocusBorder> = .None
+    /// Display IDs of inactive displays to dim, when `dim_inactive_displays` is enabled.
+    pub dimmed_displays: Vec<str> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct UiNews {
+    pub snapshot: Option<UiAgentSnapshot> = .None
+    pub hud: Option<UiHudEvent> = .None
+    pub hud_scrub: Option<UiHudScrub> = .None
+    pub toast: Option<UiHudToast> = .None
+    pub window_overlay: Option<UiWindowOverlayNews> = .None
+    /// Drag drop-zone outline update: `Some(Some(outline))` shows or moves it,
+    /// `Some(None)` hides it, and `None` means unchanged since the last poll.
+    pub drag_outline: Option<Option<UiDragOutline>> = .None
+    /// Ghost Slot launch reservations update; `None` means unchanged since the last poll.
+    pub ghost_displays: Option<Vec<UiGhostDisplay>> = .None
+    /// Focus border / inactive-display dim update; `None` means unchanged since the last poll.
+    pub focus_cues: Option<UiFocusCues> = .None
+    /// The `⌘Tab` switcher opened, moved or closed.
+    pub switcher: Option<UiSwitcherState> = .None
+    /// The open windows the setup tour asked for, title-free.
+    pub inventory: Option<spaceman.onboarding_plan.Inventory> = .None
+    /// Windows whose original size Undo couldn't restore.
+    pub undo_kept: Option<u64> = .None
+    pub config_changed: bool = false
+}
+
+@derive(Default)
+pub struct SharedState {
+    pub last: Option<UiAgentSnapshot> = .None
+    pub pending_snapshot: Option<UiAgentSnapshot> = .None
+    pub pending_hud: Option<UiHudEvent> = .None
+    pub pending_hud_scrub: Option<UiHudScrub> = .None
+    pub pending_toast: Option<UiHudToast> = .None
+    pub pending_window_overlay: Option<UiWindowOverlayNews> = .None
+    pub pending_drag_outline: Option<Option<UiDragOutline>> = .None
+    pub pending_ghost_displays: Option<Vec<UiGhostDisplay>> = .None
+    pub pending_focus_cues: Option<UiFocusCues> = .None
+    pub pending_switcher: Option<UiSwitcherState> = .None
+    pub pending_inventory: Option<spaceman.onboarding_plan.Inventory> = .None
+    pub pending_undo_kept: Option<u64> = .None
+    /// The Desk Switcher's latest view; read on demand, so publishing it wakes nothing.
+    pub switcher: Option<UiSwitcherSnapshot> = .None
+    pub config_changed: bool = false
+    pub waker: Option<fn() -> ()> = .None
+}
+
+/// Thread-safe bridge between the main-thread agent pump and the Rune window.
+pub struct UiBridge {
+    pub actions: std.sync.Sink<spaceman.app.Action>
+    pub shared: SharedState
+}
+
+pub fn UiBridge.new(
+    move actions: std.sync.Sink<spaceman.app.Action>
+) -> UiBridge { spaceman.app.UiBridge.new(move actions) }
+
+pub fn UiBridge.set_waker(me: UiBridge, waker: () -> ()) { me.set_waker(waker) }
+
+pub fn UiBridge.take_news(me: UiBridge) -> UiNews { me.take_news() }
+
+/// The Desk Switcher's view as of the worker's last command, without asking the worker.
+pub fn UiBridge.switcher(me: UiBridge) -> Option<UiSwitcherSnapshot> { me.switcher() }
+
+/// The `⌘Tab` switcher's state changed: wakes the UI to draw it.
+pub fn UiBridge.publish_switcher_state(
+    me: UiBridge,
+    move state: UiSwitcherState
+) { me.publish_switcher_state(move state) }
+
+/// Publishes `snapshot` when a consumer Lab (`command_tab` or `swipe_scrub`)
+/// is enabled, returning `true` if a snapshot was published. Clears any
+/// cached snapshot when neither Lab is enabled so an in-flight worker result
+/// can never repopulate stale state after both Labs turn off.
+pub fn UiBridge.sync_switcher_result(
+    me: UiBridge,
+    needed: bool,
+    move snapshot: Option<UiSwitcherSnapshot>
+) -> bool { me.sync_switcher_result(needed, move snapshot) }
+
+pub fn UiBridge.clear_switcher(me: UiBridge) { me.clear_switcher() }
+
+pub fn UiBridge.send(me: UiBridge, move action: UiAction) { me.send(move action) }
+
+pub fn UiBridge.publish_hud(me: UiBridge, move event: UiHudEvent) { me.publish_hud(move event) }
+
+pub fn UiBridge.publish_hud_scrub(me: UiBridge, move scrub: UiHudScrub) { me.publish_hud_scrub(move scrub) }
+
+pub fn UiBridge.publish_toast(me: UiBridge, move toast: UiHudToast) { me.publish_toast(move toast) }
+
+pub fn UiBridge.publish_window_overlay(
+    me: UiBridge,
+    move news: UiWindowOverlayNews
+) { me.publish_window_overlay(move news) }
+
+pub fn UiBridge.publish_drag_outline(
+    me: UiBridge,
+    move outline: Option<UiDragOutline>
+) { me.publish_drag_outline(move outline) }
+
+pub fn UiBridge.publish_ghost_displays(
+    me: UiBridge,
+    move displays: Vec<UiGhostDisplay>
+) { me.publish_ghost_displays(move displays) }
+
+pub fn UiBridge.publish_focus_cues(me: UiBridge, move cues: UiFocusCues) { me.publish_focus_cues(move cues) }
+
+pub fn UiBridge.publish_inventory(
+    me: UiBridge,
+    move inventory: spaceman.onboarding_plan.Inventory
+) { me.publish_inventory(move inventory) }
+
+pub fn UiBridge.publish_undo_kept(me: UiBridge, kept: u64) { me.publish_undo_kept(kept) }
+
+pub fn UiBridge.publish(
+    me: UiBridge,
+    move snapshot: UiAgentSnapshot,
+    config_changed: bool
+) { me.publish(move snapshot, config_changed) }

@@ -1,0 +1,98 @@
+namespace spaceman.app
+
+/// How long a Launch at Login reading stays fresh. Each reading is an XPC round
+/// trip to `smd`; Spaceman's own toggle reports its result directly, so the
+/// probe only has to notice changes made in System Settings.
+pub const LOGIN_STATUS_TTL: u64 = spaceman.seconds(30)
+
+/// Main-thread settings read from `config.toml` at startup and whenever the
+/// background probe notices a modified file. Passed as one struct from
+/// `PreparedAgent` → `AppLoopInit` → `Probe` → `MainThreadAgent`.
+@derive(Eq, Show)
+pub struct RuntimeSettingsSnapshot {
+    pub hud: bool
+    pub shortcuts: spaceman.shortcuts.Shortcuts
+    pub trackpad_swipe: bool
+    pub swipe_fingers: spaceman.swipe.Fingers
+    pub swipe_threshold: spaceman.swipe.SwipeThreshold
+    pub trackpad_swipe_suppress_scroll: bool
+    pub menu_bar_icon: spaceman.config.MenuBarIcon
+    pub labs: spaceman.config.LabsConfig
+    pub pause_on_builtin_display: bool
+}
+
+pub fn RuntimeSettingsSnapshot.from_config(
+    config: spaceman.config.Config
+) -> RuntimeSettingsSnapshot { spaceman.app.RuntimeSettingsSnapshot.from_config(config) }
+
+pub fn RuntimeSettingsSnapshot.load() -> Option<RuntimeSettingsSnapshot> needs { std.sys.Env, std.sys.Fs } { spaceman.app.RuntimeSettingsSnapshot.load() }
+
+/// Settings the agent polls but only the user changes. Reading them means an XPC
+/// round trip to `smd` and file-system calls, each of which can stall for a
+/// second or more while the disk or launchd is busy, so a background thread
+/// reads them and the main thread only ever receives the results.
+@derive(Eq, Show)
+pub struct Probe {
+    /// A fresh Launch at Login reading, present only when it changed or was
+    /// asked for. A cached value never overwrites what the toggle reported.
+    pub launch_at_login: Option<Result<spaceman.login_item.Status, str>>
+    /// True when `launch_at_login` came from an explicit Toggle/Set request
+    /// rather than a background poll, so approval/failure messages reach the
+    /// menu status line.
+    pub login_change_requested: bool
+    pub config_stamp: Option<u64>
+    /// The settings read for `config_stamp`, when that config loaded.
+    pub config: Option<RuntimeSettingsSnapshot>
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoginRequest {
+    Refresh
+    Toggle
+    Set(bool)
+}
+
+/// The probe thread's results, and a way to ask it for Launch at Login reads or
+/// mutations off the main thread.
+pub struct Prober {
+    pub results: std.sync.Channel<spaceman.app.Probe>
+    pub requests: std.sync.Sink<spaceman.app.LoginRequest>
+}
+
+/// Re-reads Launch at Login now instead of waiting out `LOGIN_STATUS_TTL`.
+pub fn Prober.refresh_login(me: Prober) { me.refresh_login() }
+
+/// Toggles Launch at Login on the probe thread so `smd` XPC never stalls
+/// the main event loop. Returns `false` only if the probe thread stopped.
+pub fn Prober.toggle_login(me: Prober) -> bool { me.toggle_login() }
+
+/// Sets Launch at Login to `enabled` on the probe thread. Returns `false`
+/// only if the probe thread stopped.
+pub fn Prober.set_login(me: Prober, enabled: bool) -> bool { me.set_login(enabled) }
+
+/// What the probe thread last read.
+@derive(Default)
+pub struct ProbeState {
+    pub config: Option<(Option<u64>, Option<RuntimeSettingsSnapshot>)> = .None
+    pub login: Option<(u64, Result<spaceman.login_item.Status, str>)> = .None
+}
+
+/// The probe to send, if anything changed. `forced` re-reads and reports
+/// the login status even when it is fresh and unchanged; `mutation_result`
+/// carries the outcome of an explicit Toggle/Set request executed on the
+/// probe thread.
+pub fn ProbeState.next(
+    mut me: ProbeState,
+    now: u64,
+    forced: bool,
+    move mutation_result: Option<Result<spaceman.login_item.Status, str>>,
+    config_stamp: Option<u64>,
+    load_config: () -> Option<RuntimeSettingsSnapshot>,
+    login_status: () -> Result<spaceman.login_item.Status, str>
+) -> Option<Probe> { me.next(now, forced, move mutation_result, config_stamp, load_config, login_status) }
+
+/// Sends a [`Probe`] whenever one changes, checking every `interval`. The thread
+/// ends when the [`Prober`] is dropped.
+pub fn spawn(
+    interval: u64
+) -> Prober needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } { spaceman.app.spawn(interval) }

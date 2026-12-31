@@ -1,0 +1,108 @@
+/// The Desk Switcher's commit: show a workspace and focus one exact window on it, in one
+/// worker turn. The target becomes the workspace's remembered focus before anything moves, so
+/// the switch's own entry focus lands on it (incoming windows revealed, outgoing parked, then
+/// the target focused) and no other window of the workspace takes focus on the way. The
+/// switch guards the focus it leaves, so a lagging Accessibility report cannot pull a focus
+/// follow back to the workspace it came from. A failed switch puts the workspace's remembered
+/// focus back as it found it.
+namespace spaceman.app
+
+/// Without a target this is a menu or HUD selection: a switch that keeps the focus a
+/// window of the workspace already has instead of cycling its tiles.
+pub fn WorkspaceRuntime.switch_target(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    target: Option<spaceman.window_mru.SwitchWindowTarget>,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>,
+    origin: CommandOrigin
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(target) = target else {
+        let prior = me.active_always_on_choice()
+        let status = me.switch_with(workspace, outputs.clone(), cancelled, .KeepFocus, origin)?
+        let had_choice = me.focus.empty_choice().is_some()
+        me.note_workspace_choice(workspace, outputs, prior)
+        if me.focus.empty_choice().is_some() != had_choice {
+            let visible = me.visible_workspaces(outputs)
+            status.menu = me.workspace_menu(visible, outputs)
+        }
+        return .Ok(status)
+    }
+    match me.ensure_managed_workspace(workspace) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(WorkerError.from_str(error)),
+    }
+    let window = match me.switch_target_window(workspace, target) {
+        .Some(found) => found,
+        .None => return .Err(WorkerError.from_str("Workspace $workspace has no $target")),
+    }
+    let intent = me.workspaces.focus_intent(workspace)
+    me.workspaces.remember_focus(workspace, window)
+    let result = if me.is_visible(workspace, outputs) {
+        me.focus_shown_target(workspace, window, outputs, origin)
+    } else {
+        match me.switch_with(workspace, outputs.clone(), cancelled, .KeepFocus, origin) {
+            .Ok(status) => {
+                if me.settle_target_focus(workspace, window, outputs)? {
+                    let visible = me.visible_workspaces(outputs)
+                    status.menu = me.workspace_menu(visible, outputs)
+                }
+                Result.Ok(status)
+            },
+            .Err(error) => .Err(error),
+        }
+    }
+    if result.is_err() {
+        me.workspaces.restore_focus_intent(workspace, intent)
+        let _ = me.persist_workspace_state_if_changed()
+    }
+    result
+}
+
+/// A workspace already on screen (here or on another display) only moves focus.
+pub fn WorkspaceRuntime.focus_shown_target(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs,
+    origin: CommandOrigin
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let reported = WorkspaceBackend.focused_window()
+    let departing = me.effective_focus(reported)
+    me.remember_departing_visible_focus(departing, workspace, workspace, outputs)
+    let frontmost = WorkspaceBackend.frontmost_application()
+    let candidates = [window]
+    let outcome = me.focus_workspace_entry(workspace, candidates, reported, frontmost, false, outputs)
+    if outcome is .Failed {
+        return .Err(WorkerError.from_str("Workspace $workspace could not focus the window asked for"))
+    }
+    let output = output_for(me.workspaces, workspace, outputs)
+    me.follow_pointer_for_workspace(origin, workspace, output, outcome, outputs)
+    me.record_focused_workspace(workspace)
+    match me.persist_workspace_state_if_changed() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(WorkerError.from_str(error)),
+    }
+    let status = me.status(0, outputs)
+    status.hud = .Some(me.hud_for(workspace, .Workspace, .None, outputs))
+    .Ok(status)
+}
+
+/// The switch kept a window of the workspace that already had focus (one left focused
+/// while hidden): the target takes focus from it.
+pub fn WorkspaceRuntime.settle_target_focus(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Result<bool, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let reported = WorkspaceBackend.focused_window()
+    if me.effective_focus(reported) == .Some(window) { return .Ok(false) }
+    if me.request_focus(window, [reported]) {
+        if me.stays_on_screen(window) { let _ = me.note_requested_shown_focus(window, workspace, outputs) }
+        .Ok(true)
+    } else {
+        spaceman.Log.line("switch target: could not focus $window")
+        .Err(WorkerError.from_str("Workspace $workspace could not focus the window asked for"))
+    }
+}

@@ -1,0 +1,236 @@
+/// The Desk Switcher's worker side: the cross-workspace window history
+/// ([`crate::window_mru`]) kept on accepted focus, and the title-free
+/// [`UiSwitcherSnapshot`] rebuilt after every worker command, so `⌘Tab` can draw and commit
+/// without a round trip to the worker. Bundle IDs, slot keys, window numbers and preview
+/// rects only: never a title, a document path or a native handle.
+namespace spaceman.app
+
+/// Everything the Desk Switcher draws, as of the worker's last command.
+@derive(Eq, Show, Default)
+pub struct UiSwitcherSnapshot {
+    /// The most recently focused managed window, while it still has focus: `None` while an
+    /// unmanaged window (Settings, Spotlight, a dialog) or nothing holds it, so a quick `⌘Tab`
+    /// goes back to that window instead of past it.
+    pub active: Option<UiSwitcherWindow> = .None
+    /// The workspace on the focused display (the focused window's, else the one switched to
+    /// last), where the switcher starts when no managed window has focus.
+    pub focused_visible_workspace: Option<spaceman.WorkspaceId> = .None
+    /// Managed windows across every workspace, most recently focused first.
+    pub recent: Vec<UiSwitcherWindow> = []
+    /// The workspaces' windows never focused yet, display by display in the cards' order: the
+    /// switcher can go to them too.
+    pub unvisited: Vec<UiSwitcherWindow> = []
+    /// Each display's row of workspaces, as the Workspace HUD lists them.
+    pub displays: Vec<UiSwitcherDisplay> = []
+}
+
+/// Where a quick `⌘Tab` goes: the most recent window other than the active one.
+pub fn UiSwitcherSnapshot.previous_target(
+    me: UiSwitcherSnapshot
+) -> Option<view UiSwitcherWindow> { me.previous_target() }
+
+/// Gives the float `window_id` a chip on `workspace`'s cards when the chip limit left it
+/// off, in place of the least recent other one, so the switcher never selects a float it
+/// does not draw.
+pub fn UiSwitcherSnapshot.keep_float(
+    mut me: UiSwitcherSnapshot,
+    workspace: spaceman.WorkspaceId,
+    window_id: u32,
+    move bundle: Option<str>
+) { me.keep_float(workspace, window_id, move bundle) }
+
+/// What the `⌘Tab` switcher shows now, published as it opens, moves and closes, for the switcher
+/// panel to draw.
+@derive(Eq, Show, Default)
+pub struct UiSwitcherState {
+    pub open: bool = false
+    /// Where letting go of `⌘` goes.
+    pub selected: Option<UiSwitcherSelection> = .None
+    /// The grave key's filter is on: only the current workspace's windows.
+    pub current_only: bool = false
+    /// The keyboard moved into the desk tray (`←/→`, `↓`, a digit or a drop), so it shows at
+    /// full strength.
+    pub in_desks: bool = false
+    /// The app row: each app once, in the session's order, with its windows most recent first.
+    pub apps: Vec<UiSwitcherApp> = []
+    /// The snapshot the session chooses from.
+    pub snapshot: UiSwitcherSnapshot = UiSwitcherSnapshot {}
+}
+
+/// A window dropped in the open switcher: onto `to`'s desk (`float: Some(false)`, tiled there)
+/// or its float shelf (`Some(true)`).
+@derive(Copy, Eq, Show)
+pub struct UiSwitcherDrop {
+    pub workspace: spaceman.WorkspaceId
+    pub target: spaceman.window_mru.SwitchWindowTarget
+    pub to: spaceman.WorkspaceId
+    pub float: Option<bool>
+}
+
+/// One app in the switcher's row. Never a title.
+@derive(Eq, Show)
+pub struct UiSwitcherApp {
+    pub bundle: Option<str>
+    /// Its windows, most recent first.
+    pub windows: Vec<UiSwitcherSelection>
+}
+
+/// A workspace and, unless it has none, the window on it.
+@derive(Copy, Eq, Show)
+pub struct UiSwitcherSelection {
+    pub workspace: spaceman.WorkspaceId
+    pub target: Option<spaceman.window_mru.SwitchWindowTarget>
+}
+
+/// One window the switcher can commit to with `switch-target`.
+@derive(Eq, Show)
+pub struct UiSwitcherWindow {
+    pub workspace: spaceman.WorkspaceId
+    pub target: spaceman.window_mru.SwitchWindowTarget
+    pub bundle: Option<str>
+    /// Its window number, which a move or float keeps.
+    pub window: u32
+}
+
+@derive(Eq, Show)
+pub struct UiSwitcherDisplay {
+    /// The display's ID, as `DisplayOutput::id` gives it.
+    pub id: str
+    pub visible: Option<spaceman.WorkspaceId>
+    pub portrait: bool
+    /// Listing order (`settings.workspace_order`, then 1-10 and A-Z) for the Workspace HUD.
+    pub order: Vec<spaceman.WorkspaceId>
+    pub workspaces: Vec<UiSwitcherWorkspace>
+}
+
+/// Converts this display's cached switcher row into a [`UiHudDisplay`] for zero-worker
+/// interactive HUD scrubbing.
+pub fn UiSwitcherDisplay.to_hud_display(me: UiSwitcherDisplay) -> UiHudDisplay { me.to_hud_display() }
+
+@derive(Eq, Show)
+pub struct UiSwitcherWorkspace {
+    pub workspace: spaceman.WorkspaceId
+    pub fullscreen: bool
+    /// In Fullscreen Layout, the slot key of the window currently in front.
+    pub front_tile: Option<u64>
+    /// The Workspace HUD's tiles, in its order and preview space.
+    pub tiles: Vec<UiSwitcherTile>
+    /// The workspace's floats, one chip each.
+    pub floating: Vec<UiSwitcherFloat>
+    /// The best rank of any window here: how recently the workspace was used.
+    pub rank: Option<u64>
+}
+
+/// Unvisited tiles in preference order: in Fullscreen Layout, the front tile first
+/// (when unvisited), followed by the remaining unvisited tiles in layout order.
+pub fn UiSwitcherWorkspace.unvisited_tiles(me: UiSwitcherWorkspace) -> Vec<UiSwitcherTile> { me.unvisited_tiles() }
+
+@derive(Eq, Show)
+pub struct UiSwitcherTile {
+    pub tile: UiHudTile
+    /// The window number of the slot's window, when it has one.
+    pub window: Option<u32>
+    /// Its place in [`UiSwitcherSnapshot::recent`], 0 being the most recent.
+    pub rank: Option<u64>
+    pub active: bool
+}
+
+@derive(Eq, Show)
+pub struct UiSwitcherFloat {
+    pub window_id: u32
+    pub bundle: Option<str>
+    pub rank: Option<u64>
+    pub active: bool
+}
+
+/// `window` took focus the runtime accepts (a report nothing holds back, or a focus
+/// Spaceman gave it): it leads the history. Unmanaged windows and hidden Scratchpad
+/// windows are not in it.
+pub fn WorkspaceRuntime.note_mru_focus(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) { me.note_mru_focus(window) }
+
+/// What `window` is now: a tile's slot or a float, or nothing.
+pub fn WorkspaceRuntime.mru_entry_for(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) -> Option<spaceman.window_mru.MruEntry> { me.mru_entry_for(window) }
+
+/// Brings the history up to the model: a slot keeps its place across a native-tab
+/// replacement, a window that moved or floated keeps its place under its new identity,
+/// and closed, retired and hidden Scratchpad windows leave.
+pub fn WorkspaceRuntime.reconcile_mru(mut me: WorkspaceRuntime) { me.reconcile_mru() }
+
+pub fn WorkspaceRuntime.resolve_mru_entry(
+    me: WorkspaceRuntime,
+    entry: spaceman.window_mru.MruEntry
+) -> Option<spaceman.window_mru.MruEntry> { me.resolve_mru_entry(entry) }
+
+/// The window `target` names on `workspace`, if it is there.
+pub fn WorkspaceRuntime.switch_target_window(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    target: spaceman.window_mru.SwitchWindowTarget
+) -> Option<spaceman.PhysicalWindowId> { me.switch_target_window(workspace, target) }
+
+/// The `⌘Tab` switcher's `M`: moves the window `target` names on `workspace` to `to`,
+/// then shows `to` with it focused.
+pub fn WorkspaceRuntime.switcher_bring(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    target: spaceman.window_mru.SwitchWindowTarget,
+    to: spaceman.WorkspaceId,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>,
+    origin: CommandOrigin
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.switcher_bring(workspace, target, to, move outputs, cancelled, origin) }
+
+/// A drop in the open `⌘Tab` switcher, or its `F`: puts the window `target` names on
+/// `workspace` onto `to`, floating (`Some(true)`), tiled (`Some(false)`) or as it is,
+/// without switching. Floating and tiling happen where the window is on screen: before
+/// the move when its own workspace shows, after it otherwise, and not at all (nothing
+/// moves) when neither shows.
+pub fn WorkspaceRuntime.switcher_place(
+    mut me: WorkspaceRuntime,
+    place: UiSwitcherDrop,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } { me.switcher_place(place, move outputs, cancelled) }
+
+/// What a worker command publishes: its result, plus the Desk Switcher snapshot
+/// (only when `[labs] command_tab` or `[labs] swipe_scrub` is enabled and not
+/// mid-drag-preview) and live focus cues (only when a focus Lab is enabled).
+/// When neither needs focus, avoids any extra Accessibility IPC.
+pub fn WorkspaceRuntime.published_status(
+    mut me: WorkspaceRuntime,
+    move result: Result<CycleStatus, WorkerError>,
+    outputs: spaceman.macos.DisplayOutputs,
+    include_switcher: bool
+) -> WorkerResult needs { WorkspaceBackend, std.sys.Process } { me.published_status(move result, outputs, include_switcher) }
+
+/// The Desk Switcher's snapshot: the history and every display's workspace cards.
+/// `focused` is the effective focus: the front of the history is active only while it has
+/// focus, not while an unmanaged window does.
+pub fn WorkspaceRuntime.switcher_snapshot(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    focused: Option<spaceman.PhysicalWindowId>
+) -> UiSwitcherSnapshot needs { WorkspaceBackend } { me.switcher_snapshot(outputs, focused) }
+
+pub fn WorkspaceRuntime.switcher_window(
+    me: WorkspaceRuntime,
+    entry: spaceman.window_mru.MruEntry
+) -> UiSwitcherWindow { me.switcher_window(entry) }
+
+/// Every window the cards show that the history has no place for yet.
+pub fn WorkspaceRuntime.unvisited_windows(
+    me: WorkspaceRuntime,
+    displays: [UiSwitcherDisplay]
+) -> Vec<UiSwitcherWindow> { me.unvisited_windows(displays) }
+
+pub fn WorkspaceRuntime.switcher_workspace(
+    me: WorkspaceRuntime,
+    move layout: UiHudWorkspace,
+    active: Option<spaceman.window_mru.WindowIdentity>
+) -> UiSwitcherWorkspace { me.switcher_workspace(move layout, active) }

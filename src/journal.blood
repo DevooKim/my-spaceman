@@ -1,0 +1,247 @@
+/// Arrangement journal: a bounded, title-free JSONL record of what Spaceman
+/// believed about every window compared with what the window server showed.
+///
+/// The agent writes a full [`Arrangement`] snapshot at startup and
+/// periodically, a [`JournalEvent::Diff`] whenever the arrangement changes,
+/// and begin/end events for debounced [`Anomaly`] disagreements between the
+/// model and the screen. `spaceman doctor` summarizes the result.
+namespace spaceman.journal
+
+pub const JOURNAL_FILE: str = "journal.jsonl"
+
+pub const ROTATED_JOURNAL_FILE: str = "journal.jsonl.1"
+
+/// The live journal rotates past this size; one rotated generation is kept.
+pub const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024
+
+/// A disagreement must persist this long before it is journaled. Workspace
+/// switches and window creation briefly produce every anomaly kind.
+pub const ANOMALY_SETTLE: u64 = spaceman.seconds(3)
+
+/// Frame changes within this tolerance are not journaled as diffs.
+pub const FRAME_DIFF_TOLERANCE: i32 = 4
+
+@derive(Eq, Show)
+pub struct JournalLine {
+    /// Unix milliseconds.
+    pub t: u64
+    pub event: JournalEvent
+}
+
+@derive(Eq, Show)
+pub enum JournalEvent {
+    Start { version: str, pid: u32, restored_state: bool, slots: u64, parked: u64, remembered_apps: u64 }
+    Snapshot { arrangement: Arrangement }
+    Diff {
+        active: Option<Vec<spaceman.WorkspaceId>>,
+        displays: Option<Vec<spaceman.Rect>>,
+        changes: Vec<WindowChange>
+    }
+    Anomaly { state: AnomalyState, anomaly: Anomaly, duration_ms: Option<u64> }
+    /// A relaunched application's window claimed a remembered placement.
+    Recall { bundle_id: str, window: u32, workspace: spaceman.WorkspaceId, floating: bool }
+    /// A relaunch's recall window closed with placements left unclaimed.
+    RecallExpired { bundle_id: str, unclaimed: u64 }
+    /// An application's remembered placements were updated.
+    Remembered { bundle_id: str, windows: u64 }
+    Restore { reason: str, requested: u64, failed: u64 }
+    /// The user moved a window to another workspace by hand within
+    /// [`CORRECTION_WINDOW`] of Spaceman placing it: the placement was wrong.
+    WrongPlacement {
+        bundle_id: str,
+        window: u32,
+        source: PlacementSource,
+        placed: spaceman.WorkspaceId,
+        moved_to: spaceman.WorkspaceId,
+        after_ms: u64
+    }
+    /// The user ran `spaceman ctl wrong` (or Save snapshot) when something looked wrong; a full
+    /// snapshot follows.
+    MarkedWrong
+    /// Secure Event Input paused every shortcut without ⌘ or ⌃: it was held for
+    /// [`SECURE_INPUT_LONG`] (`begin`, then `end` with how long), or it swallowed a ⌥ press
+    /// (`blocked`, once per episode). Names the process macOS reports holding it, never a window.
+    SecureInput { state: SecureInputState, pid: Option<i32>, app: Option<str>, duration_ms: Option<u64> }
+    /// macOS turned Spaceman's keyboard tap off, and Spaceman turned it back on.
+    EventTapDisabled { reason: TapDisabledReason }
+    Stop
+}
+
+/// How long Secure Input must be held before it is journaled as an episode.
+pub const SECURE_INPUT_LONG: u64 = spaceman.millis(1_500)
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SecureInputState {
+    Begin
+    End
+    /// A ⌥ press reached the focused app instead of a shortcut.
+    Blocked
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TapDisabledReason {
+    /// Spaceman's main thread held an event for too long (about a second).
+    Timeout
+    UserInput
+}
+
+pub fn TapDisabledReason.label(me: TapDisabledReason) -> str { me.label() }
+
+/// A hand move this soon after Spaceman placed a window corrects that placement.
+pub const CORRECTION_WINDOW: u64 = spaceman.seconds(120)
+
+/// Why Spaceman put a newly seen window on its workspace.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PlacementSource {
+    /// No rule or memory applied: the workspace showing where it opened.
+    Active
+    /// A remembered placement from an earlier instance of its app.
+    Recall
+    /// A configured route rule.
+    Rule
+}
+
+pub fn PlacementSource.label(me: PlacementSource) -> str { me.label() }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AnomalyState {
+    Begin
+    End
+}
+
+@derive(Eq, Show, Default)
+pub struct Arrangement {
+    pub displays: Vec<spaceman.Rect> = []
+    pub active: Vec<spaceman.WorkspaceId> = []
+    /// Sorted by window-server ID.
+    pub windows: Vec<ArrangedWindow> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WindowRole {
+    Tiled
+    Floating
+    /// Observed, managed by configuration, but owned by no workspace.
+    Unowned
+    /// Excluded by an `ignore` rule.
+    Ignored
+}
+
+@derive(Eq, Show)
+pub struct ArrangedWindow {
+    pub window: u32
+    pub pid: i32
+    pub bundle_id: str
+    /// Window-server frame; absent when the window server does not list it.
+    pub frame: Option<spaceman.Rect>
+    pub owner: Option<spaceman.WorkspaceId>
+    pub role: WindowRole
+    pub parked: bool
+}
+
+pub fn ArrangedWindow.differs(me: ArrangedWindow, other: ArrangedWindow) -> bool { me.differs(other) }
+
+@derive(Eq, Show)
+pub struct WindowChange {
+    pub window: u32
+    pub before: Option<ArrangedWindow>
+    pub after: Option<ArrangedWindow>
+}
+
+/// The diff from `before` to `after`, or `None` when nothing material changed.
+pub fn diff(before: Arrangement, after: Arrangement) -> Option<JournalEvent> { spaceman.journal.diff(before, after) }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AnomalyKind {
+    /// Owned by a hidden workspace, not parked, yet on a display.
+    Leaked
+    /// Owned by a visible workspace and not parked, yet off every display.
+    Stranded
+    /// Recorded as parked, yet on a display.
+    ParkedVisible
+    /// Managed by configuration and on a display, but owned by no workspace.
+    Unadopted
+    /// Tiled on a visible workspace but away from its layout target.
+    Misplaced
+    /// An app-constrained tile overlaps a sibling on its visible workspace.
+    ConstrainedOverlap
+    /// Owned, but the window server no longer lists it.
+    Missing
+    /// Left visible across switches because it repeatedly rejects parking.
+    ParkingExempt
+}
+
+pub fn AnomalyKind.label(me: AnomalyKind) -> str { me.label() }
+
+/// The label shown in Settings: `parked_visible` → `Parked but visible`.
+pub fn AnomalyKind.display_label(me: AnomalyKind) -> str { me.display_label() }
+
+pub fn AnomalyKind.meaning(me: AnomalyKind) -> str { me.meaning() }
+
+@derive(Eq, Show, std.Json)
+pub struct Anomaly {
+    pub kind: AnomalyKind
+    pub window: u32
+    pub bundle_id: str
+    @std.Json(default: true, omit_empty: true)
+    pub workspace: Option<spaceman.WorkspaceId>
+    @std.Json(default: true, omit_empty: true)
+    pub frame: Option<spaceman.Rect>
+    @std.Json(default: true, omit_empty: true)
+    pub expected: Option<spaceman.Rect>
+}
+
+/// Debounces anomalies: one is journaled only after persisting for
+/// [`ANOMALY_SETTLE`], and its end is journaled with the total duration.
+@derive(Default)
+pub struct AnomalyTracker {
+    pub pending: Map<(AnomalyKind, u32), u64> = Map.new()
+    pub active: std.BTreeMap<(AnomalyKind, u32), (Anomaly, u64)> = std.BTreeMap.new()
+}
+
+/// Drops unsettled pending anomalies so a brief transient before display sleep
+/// or screen lock cannot bridge the lock period and fire immediately on unlock.
+pub fn AnomalyTracker.clear_pending(mut me: AnomalyTracker) { me.clear_pending() }
+
+pub fn AnomalyTracker.update(
+    mut me: AnomalyTracker,
+    now: u64,
+    move current: Vec<Anomaly>
+) -> Vec<JournalEvent> { me.update(now, move current) }
+
+pub fn duration_ms(duration: u64) -> u64 { spaceman.journal.duration_ms(duration) }
+
+pub fn unix_millis() -> u64 needs { std.sys.Clock } { spaceman.journal.unix_millis() }
+
+/// Append one line to the journal at `path`, rotating it to `rotated` first
+/// when it has outgrown [`MAX_JOURNAL_BYTES`]. Files are owner-only.
+///
+/// The worker and the main thread both append; one at a time, so a rotation never renames a
+/// file another append just created.
+pub fn append(
+    path: str,
+    rotated: str,
+    line: JournalLine
+) -> Result<(), str> needs { std.sys.Fs } { spaceman.journal.append(path, rotated, line) }
+
+pub fn default_paths() -> Option<(str, str)> needs { std.sys.Env } { spaceman.journal.default_paths() }
+
+/// Read the rotated generation followed by the live journal, skipping lines
+/// that do not parse (a crash may truncate the final line).
+pub fn read(
+    paths: [str]
+) -> Result<(Vec<JournalLine>, u64), str> needs { std.sys.Fs } { spaceman.journal.read(paths) }
+
+/// Reads complete `\n`-terminated journal lines from `path` starting at byte
+/// `offset`, returning parsed lines, skipped malformed lines, and the updated
+/// byte offset (leaving any trailing incomplete line for the next read).
+pub fn read_from(
+    path: str,
+    offset: u64
+) -> Result<(Vec<JournalLine>, u64, u64), str> needs { std.sys.Fs } { spaceman.journal.read_from(path, offset) }

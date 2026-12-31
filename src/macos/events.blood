@@ -1,0 +1,209 @@
+namespace spaceman.macos
+
+pub const FALLBACK_POLL_SECONDS: f64 = 0.1
+
+/// How often the AX thread re-reads the running applications with no launch or
+/// terminate notification. It catches processes that own windows without
+/// posting `NSWorkspaceDidLaunchApplicationNotification` (trampoline launches).
+pub const SAFETY_SWEEP_INTERVAL: u64 = spaceman.seconds(15)
+
+/// First wait before retrying an application whose observer could not be
+/// created (not yet ready after launch, or a process that never answers AX).
+/// Each failure doubles it, up to `REGISTRATION_RETRY_MAX`.
+pub const REGISTRATION_RETRY_MIN: u64 = spaceman.millis(500)
+
+pub const REGISTRATION_RETRY_MAX: u64 = spaceman.seconds(60)
+
+/// Title changes (terminal spinners, page loads) refresh at most this often.
+/// Titles only matter to `title` rules, which tolerate this much delay.
+pub const TITLE_REFRESH_INTERVAL: u64 = spaceman.millis(500)
+
+pub struct WindowEventMonitor {
+    pub invalidation: EventInvalidation
+    pub waker: Waker
+    pub stopped: std.sync.Atomic<bool>
+    pub thread: Option<spaceman.Foreign>
+    /// `NSWorkspace` notification tokens, removed on drop.
+    pub workspace_observers: Vec<spaceman.Foreign>
+    /// When a refresh last covered title changes, to coalesce them.
+    pub last_title_refresh: Option<u64>
+}
+
+pub struct EventInvalidation {
+    pub dirty: std.sync.Atomic<bool>
+    pub window_created: std.sync.Atomic<bool>
+    /// A window's title changed; folded into `dirty` at most every
+    /// `TITLE_REFRESH_INTERVAL`.
+    pub title_changed: std.sync.Atomic<bool>
+    /// `NSWorkspace` reported a different active application.
+    pub frontmost_changed: std.sync.Atomic<bool>
+    /// The AX thread should re-read the running applications now.
+    pub sweep_requested: std.sync.Atomic<bool>
+}
+
+/// Marks window state dirty so the next tick observes at once.
+pub fn EventInvalidation.invalidate(me: EventInvalidation) { me.invalidate() }
+
+/// An application was hidden or unhidden: its windows left or rejoined the
+/// screen, so the next tick observes at once.
+pub fn EventInvalidation.app_visibility_changed(me: EventInvalidation) { me.app_visibility_changed() }
+
+pub fn EventInvalidation.take_dirty(
+    me: EventInvalidation,
+    last_title_refresh: Option<u64>,
+    now: u64
+) -> bool { me.take_dirty(last_title_refresh, now) }
+
+/// The write end of the AX thread's wake pipe, shared with the `NSWorkspace`
+/// notification blocks. Closing it wakes the thread with EOF so it stops.
+pub struct Waker {
+    pub writer: Option<spaceman.Foreign>
+}
+
+pub fn Waker.wake(me: Waker) { me.wake() }
+
+pub fn Waker.close(me: Waker) { me.close() }
+
+pub fn WindowEventMonitor.new() -> WindowEventMonitor needs { std.sys.Clock, std.sys.Process } { spaceman.macos.WindowEventMonitor.new() }
+
+/// Whether windows changed since the last call. Title-only changes count
+/// at most once per `TITLE_REFRESH_INTERVAL`; the rest stay pending.
+pub fn WindowEventMonitor.take_dirty(me: WindowEventMonitor) -> bool needs { std.sys.Clock } { me.take_dirty() }
+
+pub fn WindowEventMonitor.take_window_created(me: WindowEventMonitor) -> bool { me.take_window_created() }
+
+/// Whether `NSWorkspace` activated another application since the last call.
+pub fn WindowEventMonitor.take_frontmost_changed(me: WindowEventMonitor) -> bool { me.take_frontmost_changed() }
+
+pub fn WindowEventMonitor.invalidate(me: WindowEventMonitor) { me.invalidate() }
+
+/// Asks the AX thread to re-read the running applications. Launches and
+/// terminations already do this, so callers rarely need to.
+pub fn WindowEventMonitor.refresh_applications(me: WindowEventMonitor) { me.refresh_applications() }
+
+pub fn WindowEventMonitor.initial() -> WindowEventMonitor needs { std.sys.Clock, std.sys.Process } { spaceman.macos.WindowEventMonitor.initial() }
+
+pub fn WindowEventMonitor.drop(mut me: WindowEventMonitor) { me.drop() }
+
+pub fn title_refresh_due(last: Option<u64>, now: u64) -> bool { spaceman.macos.title_refresh_due(last, now) }
+
+/// Subscribes to application activation, hiding, launch, termination, Space
+/// changes, and display wake. `NSWorkspace` posts these on the main thread;
+/// each block only sets a flag and, for launch and termination, wakes the AX
+/// thread to re-read the running applications.
+pub fn observe_workspace(
+    invalidation: EventInvalidation,
+    waker: Waker
+) -> Vec<spaceman.Foreign> needs { std.sys.Clock } { spaceman.macos.observe_workspace(invalidation, waker) }
+
+pub fn run_event_loop(
+    move reader: Option<spaceman.Foreign>,
+    invalidation: EventInvalidation,
+    stopped: std.sync.Atomic<bool>
+) needs { std.sys.Clock, std.sys.Process } { spaceman.macos.run_event_loop(move reader, invalidation, stopped) }
+
+/// When to try an application's observer again after it failed.
+@derive(Copy, Eq, Show)
+pub struct Retry {
+    pub at: u64
+    pub delay: u64
+}
+
+pub fn Retry.after(previous: Option<Retry>, now: u64) -> Retry { spaceman.macos.Retry.after(previous, now) }
+
+/// Per-application observers on the AX thread. An application whose observer
+/// fails is retried with doubling backoff rather than on every sweep, and is
+/// forgotten once it exits.
+pub struct Subscriptions {
+    pub known: Set<spaceman.AppInstanceId>
+    pub active: Map<spaceman.AppInstanceId, spaceman.Foreign>
+    pub retries: Map<spaceman.AppInstanceId, Retry>
+}
+
+pub fn Subscriptions.initial() -> Subscriptions { spaceman.todo() }
+
+impl Default for Subscriptions { fn default() -> Subscriptions { Subscriptions.initial() } }
+
+/// Matches observers to `applications`. Returns whether the set changed.
+pub fn Subscriptions.sync(
+    mut me: Subscriptions,
+    move applications: Vec<spaceman.AppInstanceId>,
+    register: (spaceman.AppInstanceId) -> Option<spaceman.Foreign>,
+    release: (move spaceman.Foreign) -> (),
+    stopped: std.sync.Atomic<bool>
+) -> bool needs { std.sys.Clock } { spaceman.todo() }
+
+/// Tries again every failed application whose backoff has passed.
+pub fn Subscriptions.retry_due(
+    mut me: Subscriptions,
+    now: u64,
+    register: (spaceman.AppInstanceId) -> Option<spaceman.Foreign>,
+    stopped: std.sync.Atomic<bool>
+) { spaceman.unwritten() }
+
+pub fn Subscriptions.attempt(
+    mut me: Subscriptions,
+    app: spaceman.AppInstanceId,
+    now: u64,
+    register: (spaceman.AppInstanceId) -> Option<spaceman.Foreign>
+) { spaceman.unwritten() }
+
+pub fn Subscriptions.next_retry(me: Subscriptions) -> Option<u64> { spaceman.todo() }
+
+pub fn Subscriptions.release_all(move me: Subscriptions, release: (move spaceman.Foreign) -> ()) { spaceman.unwritten() }
+
+pub struct EventWake {
+    pub reader: spaceman.Foreign
+    pub descriptor: spaceman.Foreign
+    pub source: spaceman.Foreign
+}
+
+pub fn EventWake.new(
+    move reader: spaceman.Foreign,
+    run_loop: spaceman.Foreign
+) -> Option<EventWake> { spaceman.macos.EventWake.new(move reader, run_loop) }
+
+pub fn EventWake.drain_and_arm(mut me: EventWake) -> bool { me.drain_and_arm() }
+
+pub fn wake_pipe_callback(
+    move _descriptor: u64,
+    move _callback_types: spaceman.Foreign,
+    move _info: u64
+) { spaceman.macos.wake_pipe_callback(move _descriptor, move _callback_types, move _info) }
+
+pub fn nonblocking_pipe() -> Option<(spaceman.Foreign, spaceman.Foreign)> { spaceman.macos.nonblocking_pipe() }
+
+pub fn set_nonblocking(move fd: spaceman.Foreign) -> bool { spaceman.macos.set_nonblocking(move fd) }
+
+pub struct EventRegistration {
+    pub _observer: spaceman.Foreign
+    pub _application: spaceman.Foreign
+    pub source: spaceman.Foreign
+}
+
+pub fn EventRegistration.new(
+    pid: i32,
+    invalidation: EventInvalidation,
+    run_loop: spaceman.Foreign
+) -> Option<EventRegistration> { spaceman.macos.EventRegistration.new(pid, invalidation, run_loop) }
+
+pub fn window_event_callback(
+    move observer: spaceman.Foreign,
+    move element: spaceman.Foreign,
+    move notification: spaceman.Foreign,
+    move refcon: u64
+) { spaceman.macos.window_event_callback(move observer, move element, move notification, move refcon) }
+
+pub fn subscribe_window_notifications(
+    observer: spaceman.Foreign,
+    application: spaceman.Foreign,
+    move refcon: u64
+) { spaceman.macos.subscribe_window_notifications(observer, application, move refcon) }
+
+pub fn subscribe_one_window(
+    observer: spaceman.Foreign,
+    window: spaceman.Foreign,
+    move refcon: u64
+) { spaceman.macos.subscribe_one_window(observer, window, move refcon) }
+
+pub fn running_application_instances() -> Vec<spaceman.AppInstanceId> needs { std.sys.Process } { spaceman.macos.running_application_instances() }

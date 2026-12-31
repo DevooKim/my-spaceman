@@ -1,0 +1,148 @@
+/// My Spaceman: sliding a Scroll workspace's strip whenever its windows change place on the
+/// display (MY-135, MY-139), so the columns travel to their new places instead of jumping
+/// there: a focus command, a width change, a column move, consume or expel, a centering, a
+/// restack, and a cycle's scroll after a click, `Command+Tab`, or a window opening or closing.
+///
+/// The slide moves windows by position only, between the strip's places before the change
+/// ([`StripShot`]) and after it ([`crate::runtime::Engine::strip_placements`]). Sizes are written
+/// around it ([`WorkspaceRuntime::slide_since`]), and the frames the layout owns are written once
+/// the slide ends. A window in transit keeps at least a sliver on its own display and never
+/// crosses onto a neighboring one ([`ScrollingDisplayBounds`]), nor over a pinned column
+/// (MY-147). `scroll_animation = false` writes every change at once.
+namespace spaceman.app
+
+/// How long a slide takes.
+pub const SLIDE: u64 = spaceman.millis(180)
+
+/// How long a slide takes when something waits for it: the next one, as while a key repeats, or
+/// the keyboard ([`WorkspaceBackend::focus_under`]).
+pub const SLIDE_BRIEF: u64 = spaceman.millis(90)
+
+/// A slide starting this soon after the last one ended counts as repeated.
+pub const REPEAT_WINDOW: u64 = spaceman.millis(150)
+
+/// The time between two positions of a slide.
+pub const FRAME: u64 = spaceman.millis(8)
+
+/// What stays on the display of a window sliding past a free edge.
+pub const PEEK: i32 = 1
+
+/// One tile's travel along the strip.
+@derive(Copy, Eq, Show)
+pub struct Travel {
+    pub window: spaceman.PhysicalWindowId
+    pub from: spaceman.Rect
+    pub to: spaceman.Rect
+    /// The frame it had on the display before the slide, for a tile that was in view.
+    pub waits_at: Option<spaceman.Rect>
+    /// Whether it is in the pinned column, which the strip's bounds do not hold.
+    pub pinned: bool
+}
+
+/// A change of a strip's places, ready to play.
+@derive(Show)
+pub struct Slide {
+    /// Where the strip's windows may be on the way.
+    pub bounds: spaceman.motion.ScrollingDisplayBounds
+    pub travels: Vec<Travel>
+}
+
+/// What of `display` a strip slides in, given the pinned column beside it before and after.
+/// While the same one stays pinned that is what it leaves. As one is pinned or unpinned it
+/// changes places with the others, so they slide across the whole display.
+pub fn strip_bounds(
+    display: spaceman.motion.ScrollingDisplayBounds,
+    before: Option<view spaceman.runtime.PinnedColumn>,
+    after: Option<view spaceman.runtime.PinnedColumn>
+) -> spaceman.motion.ScrollingDisplayBounds { spaceman.app.strip_bounds(display, before, after) }
+
+/// Whether `window` comes into view already in its place, as a column does from the side of
+/// a pinned one or of a neighboring display: only the windows sliding off it show the
+/// change, so it is raised after them (MY-149).
+pub fn Slide.uncovers(me: Slide, window: spaceman.PhysicalWindowId) -> bool { me.uncovers(window) }
+
+/// Each window's position `progress` (0 to 1) of the way through.
+pub fn Slide.positions(
+    me: Slide,
+    progress: f64
+) -> Vec<(spaceman.PhysicalWindowId, (i32, i32))> { me.positions(progress) }
+
+/// A Scroll strip as it stood before a change, to slide from once the change is made.
+pub struct StripShot {
+    pub workspace: spaceman.WorkspaceId
+    pub output: spaceman.Rect
+    /// Each tile's place on the strip.
+    pub strip: Vec<spaceman.Placement>
+    /// The tiles whose columns showed.
+    pub shown: Set<spaceman.SlotId>
+    /// Each tile's frame on the display.
+    pub frames: Vec<spaceman.Placement>
+    pub pinned: Option<spaceman.runtime.PinnedColumn>
+}
+
+/// `workspace`'s strip on `output` as it stands. None unless it is a Scroll strip that
+/// slides (`scroll_animation`).
+pub fn WorkspaceRuntime.strip_shot(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    output: spaceman.Rect
+) -> Option<StripShot> { me.strip_shot(workspace, output) }
+
+/// [`Self::strip_shot`] of `workspace` on the display showing it.
+pub fn WorkspaceRuntime.strip_shot_on(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<StripShot> { me.strip_shot_on(workspace, outputs) }
+
+/// Scroll `target`'s strip to it and return the slide that shows the scroll, or None when
+/// focusing `target` scrolls nothing. Columns coming into view are sized and put at their
+/// starting places here, before `target` is raised.
+pub fn WorkspaceRuntime.prepare_slide(
+    mut me: WorkspaceRuntime,
+    target: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<Slide> needs { WorkspaceBackend } { me.prepare_slide(target, outputs) }
+
+/// After a command changed the strip `shot` was taken of, slide its windows to their new
+/// places. The caller then writes the layout's frames.
+pub fn WorkspaceRuntime.slide_strip(
+    mut me: WorkspaceRuntime,
+    move shot: Option<StripShot>,
+    cancelled: std.sync.Atomic<bool>
+) needs { WorkspaceBackend } { me.slide_strip(move shot, cancelled) }
+
+/// After a cycle changed the strip `shot` was taken of, slide the windows `observed` where
+/// `shot` had them to their new places. Returns the windows that moved.
+pub fn WorkspaceRuntime.slide_strip_seen(
+    mut me: WorkspaceRuntime,
+    shot: StripShot,
+    observed: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
+    cancelled: std.sync.Atomic<bool>
+) -> Set<spaceman.PhysicalWindowId> needs { WorkspaceBackend } { me.slide_strip_seen(shot, observed, cancelled) }
+
+/// The slide from `shot` to the strip as it stands now, or None when no window changes
+/// place. With `observed` (the frames a cycle just read), a tile in view that is not where
+/// `shot` had it does not slide.
+///
+/// Before the slide, a column coming into view takes its size and its starting place at
+/// the display's edge while still covered, and a window that grows takes its larger size
+/// where it stands, so it covers both where it was and where it goes and the slide bares no
+/// desktop. A window that shrinks keeps its size until the layout's frames are written
+/// after the slide.
+pub fn WorkspaceRuntime.slide_since(
+    mut me: WorkspaceRuntime,
+    shot: StripShot,
+    observed: Option<view Map<spaceman.PhysicalWindowId, spaceman.Rect>>
+) -> Option<Slide> needs { WorkspaceBackend } { me.slide_since(shot, observed) }
+
+/// Play `slide` on the worker's clock, stopping where it is once `cancelled` is raised (a
+/// pause or quit never waits for it). The windows end at the strip's new places; the
+/// caller then writes the layout's frames, which also sends the columns that left view
+/// behind the focused tile.
+pub fn WorkspaceRuntime.play_slide(
+    mut me: WorkspaceRuntime,
+    slide: Slide,
+    brief: bool,
+    cancelled: std.sync.Atomic<bool>
+) needs { WorkspaceBackend } { me.play_slide(slide, brief, cancelled) }

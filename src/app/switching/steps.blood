@@ -1,0 +1,68 @@
+/// Workspace steps: `switch next|prev` shows the next or previous workspace of the
+/// focused display, taking the same stops as a swipe; `move next|prev [--follow]` sends the
+/// focused window one step along every enabled workspace of its display. Both stop at the ends.
+namespace spaceman.app
+
+/// Shows the visible workspace's neighbor among the focused display's visible and occupied
+/// workspaces, in `settings.workspace_order`. Nothing happens past either end.
+pub fn WorkspaceRuntime.step_workspace(
+    mut me: WorkspaceRuntime,
+    step: spaceman.WorkspaceStep,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    // The display the focused window (including a dragged pin) is seen on, or with no
+    // visible window focused, the workspace switched to last.
+    let shown = (match me.focused_visible_workspace(visible, outputs) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(WorkerError.from_str(error)),
+    }).0
+    let listed = me.listed_workspaces(shown.display_id, .Some(shown.workspace), outputs)
+    match step.target(listed, shown.workspace) {
+        .Some(target) => me.switch_with(target, outputs, cancelled, .KeepFocus, .Explicit)
+        .None => .Ok(me.status(0, outputs))
+    }
+}
+
+/// Moves the focused window to the next or previous enabled workspace of the display its
+/// workspace is on, empty ones included, as `move WORKSPACE [--follow]` would. Nothing
+/// moves past either end.
+pub fn WorkspaceRuntime.move_focused_step(
+    mut me: WorkspaceRuntime,
+    step: spaceman.WorkspaceStep,
+    follow: bool,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let visible = me.visible_workspaces(outputs)
+    let (focused, window) = match me.focused_visible_workspace(visible, outputs) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(WorkerError.from_str(error)),
+    }
+    let window = match window {
+        .Some(found) => found,
+        .None => return .Err(WorkerError.from_str("Focused window is unavailable")),
+    }
+    let current = me.workspaces.workspace_of_any(window) ?? focused.workspace
+    let display_id = outputs.resolve(me.workspaces.assignment(current)).id.clone()
+    let ordered = me.display_workspaces(display_id, outputs)
+    let .Some(target) = step.target(ordered, current) else { return .Ok(me.status(0, outputs)) }
+    if follow { me.move_focused_follow(target, outputs, cancelled) } else {
+        me.move_focused(target, outputs, cancelled)
+    }
+}
+
+/// Every enabled, managed workspace shown on `display_id`, in `settings.workspace_order`.
+pub fn WorkspaceRuntime.display_workspaces(
+    me: WorkspaceRuntime,
+    display_id: str,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Vec<spaceman.WorkspaceId> {
+    [workspace for workspace in me.ordered_workspaces_for_display(display_id, outputs) if ({
+        let selector = me.workspaces.assignment(workspace)
+        me.workspaces.is_enabled(workspace)
+            && me.scope.manages_selector(selector)
+            && outputs.resolve(selector).id == display_id
+    })]
+}

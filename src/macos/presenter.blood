@@ -1,0 +1,303 @@
+/// Interactive frame presenter: moves windows every display frame during a gesture or animation
+/// without ever waiting on a slow app.
+///
+/// Each app is served by a lane, a thread that owns that app's Accessibility handles. A lane keeps
+/// one slot per window holding the newest target position: if an app is still busy with frame N
+/// when N+1 and N+2 arrive, N+1 is overwritten in place, so nothing queues up and a slow app never
+/// holds back another app's windows. Writes are position-only through cached handles, with no
+/// window-list walk and no read-back while the motion runs.
+///
+/// `AXEnhancedUserInterface` makes some apps (Chromium, Electron) animate or delay every frame
+/// write. A lane turns it off once when its app joins a motion, keeps it off for the whole motion,
+/// and turns it back on 250 ms after the app's last frame, when the presenter is told to restore
+/// now (pause, quit), when it is dropped, or when the lane unwinds. Apps that don't support the
+/// attribute are remembered and never asked again.
+///
+/// Native handles never leave their lane: callers name windows by [`PhysicalWindowId`] and
+/// positions by plain points, and each lane resolves its app's windows itself.
+namespace spaceman.macos
+
+/// How long an app keeps enhanced UI off after its last frame, so taps in quick succession share
+/// one hold instead of toggling the attribute between them.
+pub const IDLE_RESTORE: u64 = spaceman.millis(250)
+
+/// The most lanes (threads) a presenter runs; past this, apps share the least busy lane.
+pub const MAX_LANES: u64 = 16
+
+/// What turning an app's enhanced UI off did.
+@derive(Copy, Eq, Show)
+pub enum EnhancedUi {
+    /// It was on and is now off; restore it when the motion ends.
+    Suspended
+    /// It was already off (or couldn't be read this time); nothing to restore.
+    AlreadyOff
+    /// The app doesn't have the attribute; never ask it again.
+    Unsupported
+}
+
+@derive(Copy, Eq, Show)
+pub enum WriteOutcome {
+    Written
+    Gone
+    Failed
+}
+
+/// One app's side of the presenter. A lane creates it with [`PresenterBackend::open`] and uses and
+/// drops it on that lane's thread only, so it may own native handles.
+pub trait AppSink {
+    fn suspend_enhanced_ui(mut me: Self) -> EnhancedUi
+    fn restore_enhanced_ui(mut me: Self)
+    fn set_position(mut me: Self, window: spaceman.PhysicalWindowId, position: (i32, i32)) -> WriteOutcome
+}
+
+/// Running totals, for diagnostics and tests.
+@derive(Copy, Eq, Show, Default)
+pub struct PresenterStats {
+    /// Frames passed to [`InteractivePresenter::submit_positions`].
+    pub submitted: u64 = 0
+    /// Frames replaced by a newer one before their lane wrote them.
+    pub coalesced: u64 = 0
+    pub written: u64 = 0
+    pub gone: u64 = 0
+    pub failed: u64 = 0
+    /// Frames discarded because no lane thread could be started.
+    pub dropped: u64 = 0
+}
+
+pub struct Counters {
+    pub submitted: std.sync.Atomic<u64>
+    pub coalesced: std.sync.Atomic<u64>
+    pub written: std.sync.Atomic<u64>
+    pub gone: std.sync.Atomic<u64>
+    pub failed: std.sync.Atomic<u64>
+    pub dropped: std.sync.Atomic<u64>
+}
+
+pub fn bump(counter: std.sync.Atomic<u64>, by: u64) { spaceman.macos.bump(counter, by) }
+
+pub struct Shared {
+    pub unsupported: Set<spaceman.AppInstanceId>
+    pub idle_restore: u64
+    pub counters: Counters
+}
+
+pub struct Mailbox {
+    pub state: LaneState = LaneState {}
+    /// Wakes the lane: new frames, a new hold, a release or shutdown.
+    pub wake: spaceman.Foreign
+    /// Signalled when the lane finishes a batch or exits.
+    pub idle: spaceman.Foreign
+}
+
+@derive(Default)
+pub struct LaneState {
+    /// The newest unwritten position per window.
+    pub frames: Map<spaceman.PhysicalWindowId, (i32, i32)> = Map.new()
+    pub apps: Map<spaceman.AppInstanceId, Hold> = Map.new()
+    pub busy: bool = false
+    /// Set once the lane has taken work, so a lane started for an update can't exit before the
+    /// update lands.
+    pub served: bool = false
+    pub shutdown: bool = false
+    pub exited: bool = false
+}
+
+pub fn LaneState.quiescent(me: LaneState, now: u64) -> bool { me.quiescent(now) }
+
+/// Whether an app's enhanced UI should stay off: held for a session, or until `release_at`.
+@derive(Copy, Show, Default)
+pub struct Hold {
+    pub held: bool = false
+    pub release_at: Option<u64> = .None
+}
+
+pub fn Hold.release_due(me: Hold, now: u64) -> bool { me.release_due(now) }
+
+pub struct Lane {
+    pub mailbox: Mailbox
+    pub thread: Option<spaceman.Foreign>
+}
+
+/// Writes interactive window positions through per-app lanes. See the module docs.
+pub struct InteractivePresenter {
+    pub shared: Shared
+    pub lanes: Map<u64, Lane>
+    pub routes: Map<spaceman.AppInstanceId, u64>
+    pub next_lane: u64
+    pub max_lanes: u64
+    pub session: Set<spaceman.AppInstanceId>
+}
+
+pub fn InteractivePresenter.new() -> InteractivePresenter { spaceman.macos.InteractivePresenter.new() }
+
+pub fn InteractivePresenter.initial() -> InteractivePresenter { spaceman.macos.InteractivePresenter.initial() }
+
+pub fn InteractivePresenter.with_backend(
+    idle_restore: u64,
+    max_lanes: u64
+) -> InteractivePresenter { spaceman.todo() }
+
+/// Starts (or widens) a motion over `windows`: each of their apps turns enhanced UI off now
+/// and keeps it off until [`Self::end_session`].
+pub fn InteractivePresenter.begin_session(
+    mut me: InteractivePresenter,
+    windows: [spaceman.PhysicalWindowId]
+) needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.unwritten() }
+
+/// Sets each window's next position and wakes its app's lane. A position its lane hasn't
+/// written yet is replaced. Windows outside the session are still moved, and their app's
+/// enhanced UI comes back on once their frames stop.
+pub fn InteractivePresenter.submit_positions(
+    mut me: InteractivePresenter,
+    positions: [(spaceman.PhysicalWindowId, (i32, i32))]
+) needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.unwritten() }
+
+/// Ends the motion. Frames already submitted are still written; each app's enhanced UI
+/// comes back on once it has had no frames for the idle-restore delay.
+pub fn InteractivePresenter.end_session(
+    mut me: InteractivePresenter
+) needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.unwritten() }
+
+/// Ends any motion, writes what's pending and restores every app's enhanced UI without the
+/// idle delay, waiting up to `timeout`. For pause, quit and handing windows back to the
+/// layout engine. Returns whether every lane finished in time.
+pub fn InteractivePresenter.restore_now(
+    mut me: InteractivePresenter,
+    timeout: u64
+) -> bool needs { std.sys.Clock } { spaceman.todo() }
+
+/// Waits up to `timeout` until every submitted frame is written and every due restore is
+/// done. Returns whether that happened in time.
+pub fn InteractivePresenter.wait_idle(
+    me: InteractivePresenter,
+    timeout: u64
+) -> bool needs { std.sys.Clock } { spaceman.todo() }
+
+pub fn InteractivePresenter.stats(me: InteractivePresenter) -> PresenterStats { spaceman.todo() }
+
+/// Lanes still running. Lanes exit once their apps are restored and idle.
+pub fn InteractivePresenter.active_lanes(mut me: InteractivePresenter) -> u64 { spaceman.todo() }
+
+/// Applies `update` to `app`'s lane under its lock and wakes it, starting a lane when
+/// `spawn` allows. Returns whether a lane took the update.
+pub fn InteractivePresenter.post(
+    mut me: InteractivePresenter,
+    app: spaceman.AppInstanceId,
+    spawn: bool,
+    update: (mut LaneState) -> ()
+) -> bool needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.todo() }
+
+pub fn InteractivePresenter.route(
+    mut me: InteractivePresenter,
+    app: spaceman.AppInstanceId,
+    spawn: bool
+) -> Option<u64> needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.todo() }
+
+pub fn InteractivePresenter.least_busy_lane(me: InteractivePresenter) -> Option<u64> { spaceman.todo() }
+
+pub fn InteractivePresenter.spawn_lane(
+    mut me: InteractivePresenter
+) -> Option<u64> needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.todo() }
+
+pub fn InteractivePresenter.retire(mut me: InteractivePresenter, id: u64) { spaceman.unwritten() }
+
+/// Stops every lane; each restores the enhanced UI it turned off before exiting.
+pub fn InteractivePresenter.drop(mut me: InteractivePresenter) { spaceman.unwritten() }
+
+pub fn lock<T>(mutex: T) -> T { spaceman.todo() }
+
+/// An open sink plus what this lane did to its app's enhanced UI. Dropping it restores enhanced
+/// UI if this lane turned it off, so release, shutdown and unwinding all put it back.
+pub struct SinkSlot {
+    pub suspended: Option<EnhancedUi>
+}
+
+pub fn SinkSlot.drop(mut me: SinkSlot) { spaceman.unwritten() }
+
+/// Marks the lane exited however its thread ends.
+pub struct ExitGuard {
+    pub raw: view Mailbox
+}
+
+pub fn ExitGuard.drop(mut me: ExitGuard) { me.drop() }
+
+@derive(Default)
+pub struct Batch {
+    pub suspend: Vec<spaceman.AppInstanceId> = []
+    pub frames: Vec<(spaceman.PhysicalWindowId, (i32, i32))> = []
+    pub release: Vec<spaceman.AppInstanceId> = []
+}
+
+pub fn run_lane(
+    shared: Shared,
+    mailbox: Mailbox
+) needs { spaceman.app.WorkspaceBackend, std.sys.Clock } { spaceman.unwritten() }
+
+pub fn open_slot(
+    shared: Shared,
+    mut slots: Map<spaceman.AppInstanceId, SinkSlot>,
+    app: spaceman.AppInstanceId
+) -> SinkSlot needs { spaceman.app.WorkspaceBackend } { spaceman.todo() }
+
+/// Waits for and takes the lane's next work, or returns `None` when the lane should exit:
+/// on shutdown, or once it has served its apps and holds none.
+pub fn next_batch(
+    shared: Shared,
+    mailbox: Mailbox,
+    slots: Map<spaceman.AppInstanceId, SinkSlot>
+) -> Option<Batch> needs { std.sys.Clock } { spaceman.todo() }
+
+pub const ENHANCED_UI: str = "AXEnhancedUserInterface"
+
+/// The Accessibility backend: position-only `AXPosition` writes through handles the lane
+/// resolves once per hold.
+@derive(Copy, Show, Default)
+pub struct AxBackend {}
+
+pub fn AxBackend.open(me: AxBackend, app: spaceman.AppInstanceId) -> AxAppSink { me.open(app) }
+
+/// Per-hold window handle cache that enumerates `AXWindows` at most once per unseen window ID
+/// and remembers closed/missing IDs for the rest of the hold so a closed window never triggers
+/// repeated 120 Hz Accessibility IPC walks while a newly opened window still resolves once.
+pub struct WindowHandleCache {
+    pub handles: Map<u32, spaceman.Foreign>
+    pub missing: Set<u32>
+}
+
+pub fn WindowHandleCache.initial() -> WindowHandleCache { spaceman.todo() }
+
+impl Default for WindowHandleCache { fn default() -> WindowHandleCache { WindowHandleCache.initial() } }
+
+pub fn WindowHandleCache.clear(mut me: WindowHandleCache) { spaceman.unwritten() }
+
+pub fn WindowHandleCache.get_or_enumerate(
+    mut me: WindowHandleCache,
+    window_id: u32,
+    enumerate: () -> Vec<(u32, spaceman.Foreign)>
+) -> Option<view spaceman.Foreign> { me.get_or_enumerate(window_id, enumerate) }
+
+pub fn WindowHandleCache.mark_gone(mut me: WindowHandleCache, window_id: u32) { spaceman.unwritten() }
+
+/// One app's Accessibility handles, owned by its lane.
+pub struct AxAppSink {
+    pub app: spaceman.AppInstanceId
+    pub application: spaceman.Foreign
+    pub windows: WindowHandleCache
+}
+
+pub fn AxAppSink.incarnation_live(mut me: AxAppSink) -> bool { me.incarnation_live() }
+
+pub fn AxAppSink.window(
+    mut me: AxAppSink,
+    id: spaceman.PhysicalWindowId
+) -> Option<view spaceman.Foreign> needs { std.sys.Fs } { me.window(id) }
+
+pub fn AxAppSink.suspend_enhanced_ui(mut me: AxAppSink) -> EnhancedUi { me.suspend_enhanced_ui() }
+
+pub fn AxAppSink.restore_enhanced_ui(mut me: AxAppSink) { me.restore_enhanced_ui() }
+
+pub fn AxAppSink.set_position(
+    mut me: AxAppSink,
+    window: spaceman.PhysicalWindowId,
+    arg1: (i32, i32)
+) -> WriteOutcome needs { std.sys.Fs } { me.set_position(window, arg1) }

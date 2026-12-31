@@ -1,0 +1,206 @@
+/// Display changes. Parked positions are chosen against the connected displays;
+/// when a display is added or removed they may land on screen, and recovery
+/// frames recorded on a removed display would restore off every screen.
+namespace spaceman.app
+
+/// The displays the runtime last saw. Which hidden windows still need a re-park
+/// since they changed is the park table's to say.
+@derive(Default)
+pub struct DisplayWatch {
+    pub known: Option<spaceman.macos.DisplayOutputs> = .None
+    /// The displays before the last change, which pending windows were parked against.
+    pub previous: Option<spaceman.macos.DisplayOutputs> = .None
+    /// The frames of the displays the last change took away. A window left off every
+    /// remaining display but still on one of these was stranded by the unplug, not
+    /// hidden there by its app, so it still needs a recovery frame and a park write
+    /// (#589).
+    pub lost: Vec<spaceman.Rect> = []
+}
+
+/// The displays the runtime last saw.
+pub fn DisplayWatch.known_outputs(
+    me: DisplayWatch
+) -> Option<view spaceman.macos.DisplayOutputs> { me.known_outputs() }
+
+/// The displays the last change took away. A window still on one of them, and on
+/// no remaining display, was stranded by that change.
+pub fn DisplayWatch.lost_displays(me: DisplayWatch) -> [spaceman.Rect] { me.lost_displays() }
+
+/// How `workspace`'s tiles fill `output`: its frame with the configured gaps, padding,
+/// width cap and layout, with `workspace`'s `[[workspace_settings]]` over them (My Spaceman).
+pub fn WorkspaceRuntime.layout_settings(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    output: spaceman.Rect
+) -> spaceman.Settings { me.layout_settings(workspace, output) }
+
+/// My Spaceman: the Scroll layout's settings on `output`, with which of its edges another
+/// display shares, where a column partly in view would show on that display.
+pub fn WorkspaceRuntime.scroll_settings(
+    me: WorkspaceRuntime,
+    layout: spaceman.config.LayoutMode,
+    output: spaceman.Rect
+) -> spaceman.config.ScrollSettings { me.scroll_settings(layout, output) }
+
+/// The last known display canvas for `workspace`, or an empty rect before
+/// any display outputs have been observed.
+pub fn WorkspaceRuntime.known_workspace_canvas(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId
+) -> spaceman.Rect { me.known_workspace_canvas(workspace) }
+
+/// Move a tiled window to `target` using the last known source canvas and `target_output`.
+pub fn WorkspaceRuntime.move_tiled_to(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.WorkspaceId,
+    target_output: spaceman.Rect
+) -> Option<spaceman.WorkspaceId> { me.move_tiled_to(window, target, target_output) }
+
+/// Record the current displays. When they differ from the last ones, every
+/// parked window is due a re-park against them.
+pub fn WorkspaceRuntime.note_outputs(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, WorkspaceBackend } { me.note_outputs(outputs) }
+
+/// A display change can move a visible workspace to another display (its
+/// own display reconnected, or unplugged). Its tiles follow the layout;
+/// its floats still on the display it left go with it, keeping their size
+/// and place on the display, as when the workspace is moved by hand (#405).
+pub fn WorkspaceRuntime.carry_floats_with_workspaces(
+    mut me: WorkspaceRuntime,
+    before: spaceman.macos.DisplayOutputs,
+    after: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, WorkspaceBackend } { me.carry_floats_with_workspaces(before, after) }
+
+/// A config reload can assign a workspace to another display. Tiles are
+/// laid out on the new display when it shows; its floats on the display it
+/// left move with it, same size and place on the display. A parked float
+/// restores to its recovery frame, so that frame moves (#543). A float
+/// still on screen, its workspace shown when the assignment changed, would
+/// otherwise be parked from where it stands and come back on the old
+/// display (#665): it parks now with a recovery frame on the new display,
+/// or moves there if the workspace shows there already.
+/// `homes_before` holds each workspace's display, in `WorkspaceId::all`
+/// order, before the reload.
+pub fn WorkspaceRuntime.carry_floats_to_new_homes(
+    mut me: WorkspaceRuntime,
+    homes_before: [spaceman.Rect],
+    outputs: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, WorkspaceBackend } { me.carry_floats_to_new_homes(homes_before, outputs) }
+
+/// Note the displays, then re-park each hidden window still due one. Runs
+/// before focus follow and heal, which would otherwise take a window the
+/// new display uncovered for one the user brought back. A write that fails
+/// (the app is briefly inaccessible) stays due and is retried next time.
+pub fn WorkspaceRuntime.follow_displays(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, WorkspaceBackend } { me.follow_displays(outputs) }
+
+/// Whether `window` is parked for `displays` now.
+pub fn WorkspaceRuntime.repark_for_displays(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    output: spaceman.Rect,
+    displays: [spaceman.Rect],
+    screens: [spaceman.Rect],
+    previous: Option<view (Vec<spaceman.Rect>, Vec<spaceman.Rect>)>,
+    server_frames: Option<view Map<u32, spaceman.Rect>>
+) -> bool needs { spaceman.Log, WorkspaceBackend } { me.repark_for_displays(window, output, displays, screens, previous, server_frames) }
+
+/// Recover visible, non-parked owned windows whose on-screen window-server
+/// center sits outside every connected display (for example, macOS leaving
+/// a visible window with a bottom-right sliver after disconnecting a larger
+/// external display). Runs before `snapshot` so the window is observed back
+/// on its display instead of omitted and retired.
+pub fn WorkspaceRuntime.recover_stranded_visible(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    visible: [ResolvedWorkspace],
+    server_frames: Map<u32, spaceman.Rect>,
+    cancelled: std.sync.Atomic<bool>,
+    mut failed: u64
+) needs { spaceman.Log, WorkspaceBackend } { me.recover_stranded_visible(outputs, visible, server_frames, cancelled, mut failed) }
+
+/// The stranded off-display frame of `window`, if it is a live visible
+/// window whose center sits outside every connected display.
+///
+/// A window in `onscreen_frames` is already proven on screen (such as a
+/// bottom-right sliver). One omitted from `onscreen_frames` because 0 px
+/// overlap any connected display after an unplug is recovered only when
+/// `server_frames` places it off every display (`!shows_on`), Accessibility
+/// still reaches it, and it is neither minimized nor hidden — leaving
+/// ordered-out windows on other Spaces or minimized alone.
+pub fn WorkspaceRuntime.stranded_visible_frame(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    displays: [spaceman.Rect],
+    onscreen_frames: Map<u32, spaceman.Rect>,
+    server_frames: Map<u32, spaceman.Rect>
+) -> Option<spaceman.Rect> needs { WorkspaceBackend } { me.stranded_visible_frame(window, displays, onscreen_frames, server_frames) }
+
+/// Whether an off-display window-server `frame` of a visible window is a
+/// passing animation rather than a stranded window: while macOS restores a
+/// minimized window or animates Show Desktop / Exposé, WindowServer briefly
+/// reports a scaled or edge-pushed frame while Accessibility still reports
+/// the window's own frame. A window is stranded only when Accessibility
+/// agrees on its size and also places it off every display (#710).
+pub fn WorkspaceRuntime.window_frame_is_transient(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    displays: [spaceman.Rect]
+) -> bool needs { WorkspaceBackend } { me.window_frame_is_transient(window, frame, displays) }
+
+/// Where a recovery frame is restored: itself while it shows on a connected
+/// display, otherwise moved onto the main display (its own is gone).
+pub fn WorkspaceRuntime.restore_target(
+    me: WorkspaceRuntime,
+    frame: spaceman.Rect
+) -> spaceman.Rect { me.restore_target(frame) }
+
+/// Whether `record`'s recorded display is no longer connected. A record
+/// loaded from disk (`original_display == None`, e.g. after an app or
+/// updater restart) counts as gone when no connected display contains its
+/// center.
+pub fn WorkspaceRuntime.original_display_gone(
+    record: ParkRecord,
+    outputs: spaceman.macos.DisplayOutputs
+) -> bool { spaceman.app.WorkspaceRuntime.original_display_gone(record, outputs) }
+
+pub fn WorkspaceRuntime.recovery_target_with(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: Option<view spaceman.macos.DisplayOutputs>,
+    fallback: (spaceman.macos.DisplayOutputs) -> spaceman.Rect
+) -> Option<spaceman.Rect> { me.recovery_target_with(window, outputs, fallback) }
+
+/// Where a parked window is restored. When the display its recovery frame
+/// was recorded on is unplugged it goes to the main display, even if
+/// another display now covers the old position (#406).
+pub fn WorkspaceRuntime.recovery_target(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) -> Option<spaceman.Rect> { me.recovery_target(window) }
+
+/// Pure recovery target for a parked window entering a live workspace.
+///
+/// When a parked float's recorded display is unplugged (or absent after
+/// restart and off every connected display), or when an oversized float's
+/// center lies outside every connected display, clamps onto its owning
+/// workspace's current display (`output_for`) without mutating `self.parked`
+/// or breaking #628 batching. Pause/quit (`restore_all`), unowned, and
+/// scratchpad recovery keep [`Self::recovery_target`] (#406).
+pub fn WorkspaceRuntime.incoming_recovery_target(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Option<spaceman.Rect> { me.incoming_recovery_target(window, outputs) }
+
+/// The connected display a recovery frame is recorded on.
+pub fn WorkspaceRuntime.recovery_display(
+    me: WorkspaceRuntime,
+    frame: spaceman.Rect
+) -> Option<str> { me.recovery_display(frame) }

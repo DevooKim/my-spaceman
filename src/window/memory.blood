@@ -1,0 +1,255 @@
+/// Durable, local-only memory of where each application's windows lived.
+///
+/// Physical window identity (process, launch time, window number) does not
+/// survive an application relaunch or a reboot, so it cannot carry workspace
+/// ownership across one. This memory keys on the bundle identifier instead and
+/// records, per application, each managed window's workspace, tiling kind, last
+/// on-screen frame, tiled layout neighbors and split weights, and optional local
+/// `AXDocument` path and window title (stored strictly in mode-`0600`
+/// `window-memory.json`, never in logs, `spaceman doctor`, debug output, HUD
+/// output, fixtures, snapshots, or control responses).
+///
+/// A relaunched application's new windows claim those placements in order:
+/// 1. Exact `AXDocument` match
+/// 2. Exact normalized title match (case-insensitive trimmed equality)
+/// 3. Fuzzy title similarity match (unread counters stripped, shared tokens or
+///    project/site segments)
+/// 4. Exact frame match (within [`FRAME_MATCH_TOLERANCE`])
+/// 5. Size-only match (within [`FRAME_MATCH_TOLERANCE`])
+/// 6. Window creation order
+///
+/// Normally only a relaunch (an update or restart) recalls these placements;
+/// an app the user opens mid-session opens where they are. Once the user moves
+/// one of an app's windows back by hand right after Spaceman opened it on the
+/// active workspace, that app is marked returning and every new instance of it
+/// recalls its placements, however long it was closed.
+///
+/// The memory is advisory. It never proves a window exists, never moves a
+/// window on its own, and an invalid file is ignored rather than blocking
+/// recovery.
+namespace spaceman.window_memory
+
+/// Applications remembered at once; the least recently changed is evicted.
+pub const MAX_APPS: u64 = 128
+
+/// Windows remembered per application.
+pub const MAX_WINDOWS_PER_APP: u64 = 32
+
+/// Maximum UTF-8 byte length stored for an application bundle identifier.
+pub const MAX_BUNDLE_ID_LEN: u64 = 255
+
+/// Maximum length (in Unicode scalar values) stored for a window's `AXDocument`.
+pub const MAX_DOCUMENT_LEN: u64 = 1024
+
+/// Maximum length (in Unicode scalar values) stored for a window's title.
+pub const MAX_TITLE_LEN: u64 = 512
+
+/// Applications restore saved frames with small adjustments (title bars,
+/// display rounding), so a remembered frame matches within this tolerance.
+pub const FRAME_MATCH_TOLERANCE: i32 = 8
+
+/// Maximum nested split depth stored in a [`RememberedTile`].
+pub const MAX_SPLIT_DEPTH: u64 = 16
+
+/// Maximum sibling branches stored on one side of a [`RememberedSplit`].
+pub const MAX_SPLIT_SIBLINGS: u64 = 32
+
+/// Maximum bundle identifiers stored in one [`RememberedBranch`].
+pub const MAX_BRANCH_BUNDLES: u64 = 32
+
+/// Full split scale in basis points (`10_000` = 100.00%).
+pub const SHARE_BPS_TOTAL: u16 = 10_000
+
+/// One sibling child branch in a [`RememberedSplit`].
+@derive(Eq, Show, std.Json)
+pub struct RememberedBranch {
+    pub share_bps: u16
+    pub bundles: Vec<str>
+}
+
+/// One ancestor split along the root-to-leaf path of a [`RememberedTile`].
+@derive(Eq, Show)
+pub struct RememberedSplit {
+    pub axis: spaceman.Axis
+    pub share_bps: u16
+    pub before: Vec<RememberedBranch>
+    pub after: Vec<RememberedBranch>
+    /// Whether the split's axis was chosen automatically (Dwindle), so a
+    /// recalled split keeps re-orienting when its area expands. Older records
+    /// omit it and restore as manually set splits.
+    pub auto_axis: bool
+}
+
+/// Where a tiled window sat relative to its neighbors in its workspace's layout tree.
+@derive(Eq, Show)
+pub struct RememberedTile {
+    pub splits: Vec<RememberedSplit>
+    /// My Spaceman: its Scroll column's own width, in strip units (MY-146).
+    pub column_width: Option<u32>
+    /// My Spaceman: the side its Scroll column was pinned to (MY-147).
+    pub column_pin: Option<spaceman.column_command.Side>
+}
+
+pub fn RememberedTile.validate(me: RememberedTile, bundle_id: str) -> Result<(), str> { me.validate(bundle_id) }
+
+@derive(Eq)
+pub struct RememberedWindow {
+    pub workspace: spaceman.WorkspaceId
+    pub frame: spaceman.Rect
+    pub floating: bool
+    pub tile: Option<RememberedTile>
+    pub document: Option<str>
+    pub title: Option<str>
+}
+
+/// Whether two remembered placements occupy the same workspace, frame,
+/// floating state, and layout tile placement, ignoring document and title
+/// enrichment.
+pub fn RememberedWindow.same_placement(
+    me: RememberedWindow,
+    other: RememberedWindow
+) -> bool { me.same_placement(other) }
+
+/// Whether two remembered placements represent the same settled state for
+/// dirty-checking: placement, document, and counter-stripped normalized
+/// title all agree.
+pub fn RememberedWindow.same_identity(
+    me: RememberedWindow,
+    other: RememberedWindow
+) -> bool { me.same_identity(other) }
+
+/// Borrowed equivalent of [`Self::same_identity`] so steady-state cycles
+/// can verify unchanged windows before allocating owned `String` fields.
+pub fn RememberedWindow.matches_borrowed(
+    me: RememberedWindow,
+    workspace: spaceman.WorkspaceId,
+    frame: spaceman.Rect,
+    floating: bool,
+    tile: Option<view RememberedTile>,
+    document: Option<view str>,
+    title: Option<view str>
+) -> bool { me.matches_borrowed(workspace, frame, floating, tile, document, title) }
+
+pub fn RememberedWindow.normalize(mut me: RememberedWindow) { me.normalize() }
+
+/// Trim and bound an observed `AXDocument` value to [`MAX_DOCUMENT_LEN`] chars,
+/// returning `None` when empty.
+pub fn normalize_document(raw: str) -> Option<str> { spaceman.window_memory.normalize_document(raw) }
+
+/// Trim and bound an observed window title to [`MAX_TITLE_LEN`] chars, returning
+/// `None` when empty.
+pub fn normalize_title(raw: str) -> Option<str> { spaceman.window_memory.normalize_title(raw) }
+
+pub fn normalize_bounded(
+    raw: str,
+    max_chars: u64
+) -> Option<str> { spaceman.window_memory.normalize_bounded(raw, max_chars) }
+
+pub fn normalized_exact_title(
+    raw: Option<view str>
+) -> Option<str> { spaceman.window_memory.normalized_exact_title(raw) }
+
+/// Whether two slices of remembered windows share the same placements
+/// (workspace, frame, floating state, and tile placement), ignoring document
+/// and title churn.
+pub fn same_placement_list(
+    left: [RememberedWindow],
+    right: [RememberedWindow]
+) -> bool { spaceman.window_memory.same_placement_list(left, right) }
+
+/// Whether two slices of remembered windows are unchanged under
+/// [`RememberedWindow::same_identity`].
+pub fn same_window_list(
+    left: [RememberedWindow],
+    right: [RememberedWindow]
+) -> bool { spaceman.window_memory.same_window_list(left, right) }
+
+@derive(Eq, Default)
+pub struct RememberedApp {
+    /// Unix seconds when these placements last changed; drives eviction.
+    pub updated_at: u64 = 0
+    /// Ordered by window creation (window-server ID) when recorded.
+    pub windows: Vec<RememberedWindow> = []
+}
+
+@derive(Default)
+pub struct WindowMemory {
+    pub apps: std.BTreeMap<str, RememberedApp> = std.BTreeMap.new()
+    /// Bundles whose new instances always recall their placements.
+    pub returning: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+pub fn WindowMemory.validate(me: WindowMemory) -> Result<(), str> { me.validate() }
+
+/// Whether every new instance of `bundle_id` recalls its placements.
+pub fn WindowMemory.returns(me: WindowMemory, bundle_id: str) -> bool { me.returns(bundle_id) }
+
+/// Mark `bundle_id` as returning. Returns whether the memory changed.
+pub fn WindowMemory.mark_returning(mut me: WindowMemory, bundle_id: str) -> bool { me.mark_returning(bundle_id) }
+
+pub fn WindowMemory.get(me: WindowMemory, bundle_id: str) -> Option<view RememberedApp> { me.get(bundle_id) }
+
+pub fn WindowMemory.len(me: WindowMemory) -> u64 { me.len() }
+
+pub fn WindowMemory.is_empty(me: WindowMemory) -> bool { me.is_empty() }
+
+/// Replace an application's remembered placements. Returns whether the
+/// memory changed. Empty placements are ignored: an application with no
+/// managed windows keeps its previous memory for its next launch.
+pub fn WindowMemory.record(
+    mut me: WindowMemory,
+    bundle_id: str,
+    move windows: Vec<RememberedWindow>,
+    now_secs: u64
+) -> bool { me.record(bundle_id, move windows, now_secs) }
+
+/// An observed window competing to claim a remembered placement.
+@derive(Eq)
+pub struct WindowCandidate<K> {
+    pub id: K
+    pub frame: spaceman.Rect
+    pub document: Option<view str>
+    pub title: Option<view str>
+}
+
+/// Assign remembered placements to newly observed windows.
+///
+/// `windows` carry keys ordered by creation alongside each window's frame and
+/// optional `AXDocument` and title. Each remembered placement is claimed at most
+/// once, tier by tier:
+/// 1. Exact `AXDocument` match
+/// 2. Exact normalized title match (case-insensitive trimmed equality)
+/// 3. Fuzzy title similarity match (highest-scoring pair first)
+/// 4. Exact frame match within [`FRAME_MATCH_TOLERANCE`]
+/// 5. Size-only match within [`FRAME_MATCH_TOLERANCE`]
+/// 6. Creation order fallback
+///
+/// Returns `(window, index into remembered)` pairs sorted by `id`; windows
+/// beyond the remembered count receive nothing.
+pub fn assign<K: Ord + std.Clone>(
+    remembered: [RememberedWindow],
+    windows: [WindowCandidate<K>]
+) -> Vec<(K, u64)> { spaceman.window_memory.assign(remembered, windows) }
+
+/// Like [`assign`], restricting each candidate to remembered placements that
+/// `allows` accepts (for example, keeping a `route` rule's chosen workspace
+/// while claiming a remembered placement on that same workspace).
+pub fn assign_with<K: Ord + std.Clone>(
+    remembered: [RememberedWindow],
+    windows: [WindowCandidate<K>],
+    allows: (WindowCandidate<K>, RememberedWindow) -> bool
+) -> Vec<(K, u64)> { spaceman.window_memory.assign_with(remembered, windows, allows) }
+
+pub fn claim_best_pairs<K: std.Clone>(
+    move pending: Vec<WindowCandidate<K>>,
+    remembered: [RememberedWindow],
+    mut claimed: [bool],
+    mut assignments: Vec<(K, u64)>,
+    allows: (WindowCandidate<K>, RememberedWindow) -> bool,
+    score_pair: (u64, WindowCandidate<K>, u64, RememberedWindow) -> Option<u32>
+) -> Vec<WindowCandidate<K>> { spaceman.window_memory.claim_best_pairs(move pending, remembered, mut claimed, mut assignments, allows, score_pair) }
+
+pub fn frame_distance(
+    left: spaceman.Rect,
+    right: spaceman.Rect
+) -> u64 { spaceman.window_memory.frame_distance(left, right) }
