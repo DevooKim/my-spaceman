@@ -1,0 +1,729 @@
+namespace spaceman.app
+
+@derive(Eq, Show)
+pub enum BackendCall {
+    Persist
+    SetPosition(spaceman.PhysicalWindowId, spaceman.Rect)
+    Apply(spaceman.PhysicalWindowId, spaceman.Rect)
+    Raise(spaceman.PhysicalWindowId)
+    Focus(spaceman.PhysicalWindowId)
+    WarpPointer((i32, i32))
+    DetachTab(spaceman.PhysicalWindowId)
+    LaunchApplication(str)
+}
+
+/// What pressing "Move Tab to New Window" does in the fake app.
+@derive(Copy, Show)
+pub enum FakeTabDetach {
+    /// Chromium: the tab opens in a new window at this frame, which takes focus.
+    NewWindow(spaceman.PhysicalWindowId, spaceman.Rect)
+    /// AppKit tab group: the tab's own window moves to `moved_to` and keeps
+    /// focus; the group's next tab, `next`, shows in its old place.
+    TabGroup { next: spaceman.PhysicalWindowId, moved_to: spaceman.Rect }
+    /// Pressed, but no window has appeared yet.
+    Silent
+    Failed
+}
+
+/// Which position writes macOS clamps back.
+@derive(Copy, Show)
+pub enum Refusal {
+    Everything
+    LeftOfScreen
+    OffMainDisplay
+    XOtherThan(i32)
+    WidthOf(i32)
+}
+
+fn Refusal.refuses(me: Refusal, target: spaceman.Rect) -> bool {
+    match me {
+        .Everything => true
+        .LeftOfScreen => target.x < 0
+        .OffMainDisplay => !outputs().main().frame.contains_center(target)
+        .XOtherThan(x) => target.x != x
+        .WidthOf(width) => target.width == width
+    }
+}
+
+@derive(Default)
+pub struct FakeBackend {
+    pub apps_confirming_no_windows: Set<spaceman.AppInstanceId> = Set.new()
+    pub close_probes: Vec<spaceman.AppInstanceId> = []
+    /// Windows whose app is hidden or which are minimized.
+    pub set_aside: Set<spaceman.PhysicalWindowId> = Set.new()
+    /// Windows in macOS native fullscreen, on their own Space.
+    pub native_fullscreen: Set<spaceman.PhysicalWindowId> = Set.new()
+    /// Windows asked about native fullscreen, in order.
+    pub native_fullscreen_probes: Vec<spaceman.PhysicalWindowId> = []
+    pub frames: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    pub server_frames: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    /// Windows the window server still lists but has ordered out (closed
+    /// windows an app keeps alive, minimized windows, other Spaces).
+    pub ordered_out: Set<u32> = Set.new()
+    /// Simulates apps whose real window movement lags position writes.
+    pub frozen_server_frames: bool = false
+    pub focused: Option<spaceman.PhysicalWindowId> = .None
+    pub frontmost: Option<spaceman.AppInstanceId> = .None
+    /// The frontmost app's focus is Finder's desktop (a desktop item selected).
+    pub focus_on_desktop: bool = false
+    pub observation: Option<spaceman.NativeObservation> = .None
+    pub persisted: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    pub calls: Vec<BackendCall> = []
+    pub pauses: Vec<u64> = []
+    /// My Spaceman: every position a slide gave a window, in order.
+    pub slides: Vec<(spaceman.PhysicalWindowId, (i32, i32))> = []
+    /// My Spaceman: the focused window, on top of the others, as each slide began.
+    pub slide_tops: Vec<Option<spaceman.PhysicalWindowId>> = []
+    pub strip_frames: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    // My Spaceman: where the strips put windows past a free edge.
+    /// Windows whose position writes went through the parking path.
+    pub parked_writes: Vec<spaceman.PhysicalWindowId> = []
+    /// Off-screen windows classified as ignored chrome (e.g. Emacs posframe or non-dialog layer-3 overlay).
+    pub ignored_offscreen: Set<spaceman.PhysicalWindowId> = Set.new()
+    /// Simulated CGWindowLayer for windows in tests (default 0; 3 for JetBrains JDialog, 8 for AppKit modal).
+    pub window_layers: Map<u32, i64> = Map.new()
+    pub fail_persist: bool = false
+    pub frame_outcome: Option<spaceman.macos.WindowAccessError> = .None
+    pub managed_outcome: Option<spaceman.macos.ApplyOutcome> = .None
+    /// Fails position writes with this outcome (an app briefly inaccessible).
+    pub position_outcome: Option<spaceman.macos.ApplyOutcome> = .None
+    /// Apps not answering Accessibility (a hung main thread). Like the real adapter, their
+    /// windows' reads time out, and a write is sent only on a cached handle: it reports
+    /// unavailable but lands, in order, once the app answers (`answer_again`).
+    pub unanswering: Set<spaceman.AppInstanceId> = Set.new()
+    /// Cached Accessibility handles, consulted only for unanswering apps.
+    pub handles: Set<spaceman.PhysicalWindowId> = Set.new()
+    /// Writes sent to unanswering apps that have not landed yet, oldest first.
+    pub queued_writes: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    /// Position writes macOS clamps back, leaving the window where it was.
+    pub refuses_position: Option<Refusal> = .None
+    /// Windows that refuse every parking write (an app rejecting off-screen
+    /// coordinates).
+    pub refuses_parking: Set<spaceman.PhysicalWindowId> = Set.new()
+    pub coupled_position: Map<spaceman.PhysicalWindowId, (spaceman.PhysicalWindowId, spaceman.Rect)> = Map.new()
+    /// Widths windows refuse to shrink below, clamped synchronously like AppKit.
+    pub minimum_widths: Map<spaceman.PhysicalWindowId, i32> = Map.new()
+    /// Skips managed writes to windows already within the write tolerance of
+    /// their target, as the Accessibility adapter does.
+    pub honors_tolerance: bool = false
+    /// Display frames. A write that moves a window from one of them to
+    /// another has its height fit to the bottom of the display it left, as
+    /// macOS does before the app sees its new screen (#428).
+    pub departed_display_clamp: Vec<spaceman.Rect> = []
+    pub focus_outcome: Option<bool> = .None
+    /// The next position write cancels the running call: an activation
+    /// cancelling the worker in the middle of a switch.
+    pub cancel_on_position: bool = false
+    /// The next snapshot cancels the running call: input cancelling a cycle still reading apps.
+    pub cancel_on_snapshot: bool = false
+    pub server_snapshot_unavailable: bool = false
+    pub server_frames_calls: u64 = 0
+    pub rescuable_probes: u64 = 0
+    pub running_apps: Option<Set<spaceman.AppInstanceId>> = .None
+    pub snapshot_count: u64 = 0
+    pub observed_apply_count: u64 = 0
+    pub workspace_state: Option<spaceman.workspace.WorkspaceState> = .None
+    pub window_memory: Option<spaceman.window_memory.WindowMemory> = .None
+    /// Window-server stacking, front-most first.
+    pub stacking: Option<Vec<u32>> = .None
+    pub journal: Vec<spaceman.journal.JournalEvent> = []
+    pub fail_persist_config: bool = false
+    pub persisted_monitors: Vec<(spaceman.WorkspaceId, spaceman.DisplaySelector)> = []
+    pub pointer: Option<(i32, i32)> = .None
+    /// The window in front at the pointer when a test sets one (a float over
+    /// a tile); otherwise the lowest-numbered window whose frame holds the point.
+    pub window_in_front: Option<Option<u32>> = .None
+    pub mouse_down: bool = false
+    /// The right or middle mouse button is held.
+    pub other_button_down: bool = false
+    /// When macOS last changed the active Space.
+    pub space_changed_at: Option<u64> = .None
+    /// When macOS last unhid an application.
+    pub unhidden_at: Option<u64> = .None
+    /// Whether `window_server_frames` simulates full `.optionAll` window-ID tracking (#615).
+    pub tracks_all_window_ids: bool = false
+    /// Windows whose key window currently holds 2+ native tabs (`moveTabToNewWindow:` enabled).
+    pub multi_tab_windows: Set<spaceman.PhysicalWindowId> = Set.new()
+    /// Every display is asleep (closed lid, background wake).
+    pub displays_asleep: bool = false
+    /// The lock screen is frontmost.
+    pub screen_locked: bool = false
+    /// When three or four fingers last touched the trackpad.
+    pub space_gesture_at: Option<u64> = .None
+    /// Whether Mission Control, App Exposé, or Show Desktop is currently on screen.
+    pub mission_control_active: bool = false
+    /// When Mission Control, App Exposé, or Show Desktop was last seen on screen.
+    pub mission_control_at: Option<u64> = .None
+    /// How long ago the user last typed or clicked; `None` (unknown) reads as
+    /// possible input, so a late sibling handoff is followed.
+    pub recent_input: Option<spaceman.macos.RecentInput> = .None
+    /// The next position write starts a Space slide (Cmd+Tab out of a
+    /// native fullscreen app while a focus follow runs).
+    pub space_change_on_position: bool = false
+    /// "Move Tab to New Window"; `None` when the window has one tab.
+    pub tab_detach: Option<FakeTabDetach> = .None
+    pub launch_outcome: Option<bool> = .None
+    /// Virtual time: it moves only when a test advances it.
+    pub clock: FakeClock = FakeClock.initial()
+    /// How long each Accessibility snapshot takes on the fake clock (#860).
+    pub snapshot_delay: u64 = 0
+    /// Bundle ID, title and whether Accessibility resolved it, by window ID, for windows
+    /// no observation lists.
+    pub rule_probes: Map<u32, (str, Option<str>, bool)> = Map.new()
+    /// Window IDs whose bundle and title were read, in order.
+    pub rule_probe_calls: Vec<u32> = []
+}
+
+@derive(Copy)
+pub struct FakeClock {
+    pub raw: u64
+}
+
+fn FakeClock.initial() -> FakeClock { FakeClock { raw: 1_000_000_000_000 } }
+
+/// Let `by` pass on the worker's clock.
+fn FakeBackend.advance(mut me: FakeBackend, by: u64) { me.clock.raw += by }
+
+/// The frame macOS leaves a window written to `target` on another display:
+/// its height stops at the bottom of the display it left (#428).
+fn FakeBackend.fit_to_departed_display(
+    me: FakeBackend,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect
+) -> Option<spaceman.Rect> {
+    let before = me.frames.get_cloned(window)?
+    let from = spaceman.find(me.departed_display_clamp, { item => item.contains_center(before) })?
+    let height = from.y + from.height - target.y
+    if !from.contains_center(target) && height > 0 && height < target.height {
+        .Some(spaceman.Rect { height, ..target })
+    } else { .None }
+}
+
+/// An operation on `window` of an unanswering app failed: like the real adapter, its
+/// app cannot list its windows either, and the cached handle survives that only as
+/// `macos::keeps_failed_handle` says.
+fn FakeBackend.unanswered(mut me: FakeBackend, window: spaceman.PhysicalWindowId) {
+    if !spaceman.macos.keeps_failed_handle(.Unanswered) { let _ = me.handles.remove(window) }
+}
+
+/// Puts `window`'s top-left corner at (`x`, `y`) when `frames` holds it, and tells whether it does.
+fn move_corner(mut frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>, window: spaceman.PhysicalWindowId, x: i32, y: i32) -> bool {
+    let .Some(at) = frames.index_of_opt(window) else { return false }
+    let slots = frames.values_view_mut()
+    slots[at].x = x
+    slots[at].y = y
+    true
+}
+
+/// `app` answers again: the writes it was sent land in order.
+fn FakeBackend.answer_again(mut me: FakeBackend, app: spaceman.AppInstanceId) {
+    let _ = me.unanswering.remove(app)
+    for item in std.mem.take(mut me.queued_writes) {
+        if item.0.app == app { let _ = move_corner(mut me.frames, item.0, item.1.x, item.1.y) } else { me.queued_writes.push(item) }
+    }
+}
+
+/// A window the app opens: on screen at `frame` and in its next snapshot.
+fn FakeBackend.open_window(mut me: FakeBackend, window: spaceman.PhysicalWindowId, frame: spaceman.Rect) {
+    me.frames.insert(window, frame)
+    let .Some(observation) = std.mem.take(mut me.observation) else { return }
+    let entries = std.mem.take(mut observation.applications)
+    for entry in move entries {
+        let kept: spaceman.AppObservation = match move entry {
+            .Complete { app, focused, windows } => {
+                if app.id == window.app {
+                    windows.push(spaceman.ObservedWindow { id: window, frame, resizable: true, title: .None, document: .None })
+                }
+                .Complete { app, focused, windows }
+            }
+            other => other
+        }
+        observation.applications.push(move kept)
+    }
+    me.observation = .Some(observation)
+}
+
+fn FakeBackend.now(me: FakeBackend) -> u64 { me.clock.raw }
+
+fn FakeBackend.pause(mut me: FakeBackend, duration: u64) {
+    me.pauses.push(duration)
+    me.advance(duration)
+}
+
+fn FakeBackend.slide_begin(mut me: FakeBackend, _windows: [spaceman.PhysicalWindowId]) {
+    me.slide_tops.push(me.focused)
+}
+
+fn FakeBackend.slide(mut me: FakeBackend, positions: [(spaceman.PhysicalWindowId, (i32, i32))]) {
+    spaceman.extend_from(mut me.slides, positions)
+    for item in positions {
+        let _ = move_corner(mut me.frames, item.0, item.1.0, item.1.1)
+    }
+}
+
+fn FakeBackend.strip_frames(mut me: FakeBackend, frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>) {
+    me.strip_frames = frames.clone()
+}
+
+fn FakeBackend.confirms_no_windows(mut me: FakeBackend, app: spaceman.AppInstanceId) -> bool {
+    me.close_probes.push(app)
+    me.apps_confirming_no_windows.contains(app)
+}
+
+fn FakeBackend.confirms_set_aside(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> bool {
+    me.set_aside.contains(window)
+}
+
+fn FakeBackend.confirms_native_fullscreen(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> bool {
+    me.native_fullscreen_probes.push(window)
+    me.native_fullscreen.contains(window)
+}
+
+fn FakeBackend.modal_window_candidates(me: FakeBackend) -> Option<Vec<spaceman.macos.ModalWindowCandidate>> {
+    let out: Vec<spaceman.macos.ModalWindowCandidate> = []
+    for window in me.frames.keys_view() {
+        if me.modal_window_frame(window) is .Some((frame, layer)) {
+            out.push(spaceman.macos.ModalWindowCandidate { window, frame, layer })
+        }
+    }
+    .Some(out)
+}
+
+fn FakeBackend.modal_window_frame(me: FakeBackend, w: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)> {
+    let layer = me.window_layers.get_cloned(w.window_id) ?? 0
+    if !(layer is 0 | 3 | 8) { return .None }
+    .Some((me.frames.get_cloned(w)?, layer))
+}
+
+fn FakeBackend.is_rescuable_offscreen_window(
+    mut me: FakeBackend,
+    window: spaceman.PhysicalWindowId
+) -> Result<bool, spaceman.macos.WindowAccessError> {
+    me.rescuable_probes += 1
+    if me.unanswering.contains(window.app) { return .Err(.Unavailable) }
+    .Ok(!me.set_aside.contains(window)
+        && !me.native_fullscreen.contains(window)
+        && !me.ordered_out.contains(window.window_id)
+        && !me.ignored_offscreen.contains(window)
+        && me.frames.contains(window))
+}
+
+fn FakeBackend.snapshot(
+    mut me: FakeBackend,
+    cycle: u64,
+    outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<spaceman.NativeObservation, str> {
+    me.snapshot_count += 1
+    me.advance(me.snapshot_delay)
+    if std.mem.take(mut me.cancel_on_snapshot) { cancelled.store(true, std.sync.Ordering.Release) }
+    let .Some(observation) = me.observation.clone() else { return .Err("missing fake observation") }
+    observation.cycle = cycle
+    let screens = outputs.screen_union()
+    let entries = std.mem.take(mut observation.applications)
+    for entry in move entries {
+        let kept: spaceman.AppObservation = match move entry {
+            .Complete { app, focused, windows } => {
+                for window in mut windows { window.frame = me.frames.get_cloned(window.id) ?? window.frame }
+                windows.retain({ window =>
+                    me.frames.contains(window.id)
+                        && (screens.contains_center(window.frame) || spaceman.macos.placed_by_strip(me.strip_frames, window.id, window.frame))
+                })
+                if focused is .Some(id) && !windows.any({ item => item.id == id }) { focused = .None }
+                .Complete { app, focused, windows }
+            }
+            other => other
+        }
+        observation.applications.push(move kept)
+    }
+    .Ok(observation)
+}
+
+fn FakeBackend.is_process_running(mut me: FakeBackend, app: spaceman.AppInstanceId) -> bool {
+    if me.running_apps is .Some(running) { running.contains(app) } else { true }
+}
+
+fn FakeBackend.apply_observed(
+    mut me: FakeBackend,
+    placements: [spaceman.Placement],
+    settings: spaceman.Settings,
+    cancelled: std.sync.Atomic<bool>
+) -> Vec<spaceman.macos.ApplyResult> {
+    me.observed_apply_count += 1
+    me.apply_managed(placements, settings, cancelled)
+}
+
+fn FakeBackend.frame(
+    mut me: FakeBackend,
+    window: spaceman.PhysicalWindowId
+) -> Result<spaceman.Rect, spaceman.macos.WindowAccessError> {
+    if me.frame_outcome is .Some(outcome) { return .Err(outcome) }
+    if me.unanswering.contains(window.app) {
+        me.unanswered(window)
+        return .Err(.Unavailable)
+    }
+    match me.frames.get_cloned(window) { .Some(found) => .Ok(found), .None => .Err(.Gone) }
+}
+
+fn FakeBackend.window_server_frame(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+    if me.server_frames.get_cloned(window) is .Some(found) { .Some(found) } else { me.frames.get_cloned(window) }
+}
+
+fn FakeBackend.window_server_frames(mut me: FakeBackend) -> Option<Map<u32, spaceman.Rect>> {
+    me.server_frames_calls += 1
+    if me.server_snapshot_unavailable { return .None }
+    let frames: Map<u32, spaceman.Rect> = Map.new()
+    me.frames.for_each({ window, frame => frames.insert(window.window_id, frame) })
+    me.server_frames.for_each({ window, frame => frames.insert(window.window_id, frame) })
+    .Some(frames)
+}
+
+fn FakeBackend.onscreen_window_frames(mut me: FakeBackend) -> Option<Map<u32, spaceman.Rect>> {
+    let frames = me.window_server_frames()?
+    frames.retain({ window_id, _ => !me.ordered_out.contains(window_id) })
+    .Some(frames)
+}
+
+fn FakeBackend.onscreen_window_order(mut me: FakeBackend) -> Option<Vec<u32>> { me.stacking.clone() }
+
+fn FakeBackend.window_owners(mut me: FakeBackend, window_ids: Set<u32>) -> Map<u32, spaceman.AppInstanceId> {
+    let out: Map<u32, spaceman.AppInstanceId> = Map.new()
+    for window in me.frames.keys_view() {
+        if window_ids.contains(window.window_id) { out.insert(window.window_id, window.app) }
+    }
+    out
+}
+
+fn FakeBackend.set_restore_frame(
+    mut me: FakeBackend,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    cancelled: std.sync.Atomic<bool>
+) -> spaceman.macos.ApplyOutcome {
+    let outcome = me.set_position(window, target, cancelled)
+    if outcome == .Applied {
+        resize(mut me.frames, window, target)
+        if !me.frozen_server_frames { resize(mut me.server_frames, window, target) }
+    }
+    outcome
+}
+
+fn resize(mut frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>, window: spaceman.PhysicalWindowId, target: spaceman.Rect) {
+    let .Some(at) = frames.index_of_opt(window) else { return }
+    let slots = frames.values_view_mut()
+    slots[at].width = target.width
+    slots[at].height = target.height
+}
+
+fn FakeBackend.window_rule_probe(
+    mut me: FakeBackend,
+    window: spaceman.PhysicalWindowId
+) -> Option<spaceman.macos.WindowRuleProbe> {
+    me.rule_probe_calls.push(window.window_id)
+    let (bundle_id, title, resolved) = me.rule_probes.get_cloned(window.window_id)?
+    .Some(spaceman.macos.WindowRuleProbe { bundle_id, title, resolved })
+}
+
+fn FakeBackend.set_parked_position(
+    mut me: FakeBackend,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    cancelled: std.sync.Atomic<bool>
+) -> spaceman.macos.ApplyOutcome {
+    me.parked_writes.push(window)
+    if me.refuses_parking.contains(window) { return .Unavailable }
+    me.set_position(window, target, cancelled)
+}
+
+fn FakeBackend.set_position(
+    mut me: FakeBackend,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    cancelled: std.sync.Atomic<bool>
+) -> spaceman.macos.ApplyOutcome {
+    me.calls.push(.SetPosition(window, target))
+    if me.unanswering.contains(window.app) {
+        if me.handles.contains(window) { me.queued_writes.push((window, target)) }
+        me.unanswered(window)
+        return .Unavailable
+    }
+    if std.mem.take(mut me.space_change_on_position) { me.space_changed_at = .Some(me.clock.raw) }
+    if std.mem.take(mut me.cancel_on_position) { cancelled.store(true, std.sync.Ordering.Release) }
+    if me.position_outcome is .Some(outcome) { return outcome }
+    if me.refuses_position is .Some(refuses) && refuses.refuses(target) { return .Unavailable }
+    if !move_corner(mut me.frames, window, target.x, target.y) { return .Gone }
+    if !me.frozen_server_frames { let _ = move_corner(mut me.server_frames, window, target.x, target.y) }
+    if me.coupled_position.remove(window) is .Some((child, child_frame)) { me.frames.insert(child, child_frame) }
+    .Applied
+}
+
+fn FakeBackend.focused_window(mut me: FakeBackend) -> Option<spaceman.PhysicalWindowId> { me.focused }
+
+fn FakeBackend.frontmost_application(mut me: FakeBackend) -> Option<spaceman.AppInstanceId> { me.frontmost }
+
+fn FakeBackend.frontmost_focus_is_desktop(mut me: FakeBackend) -> bool { me.focus_on_desktop }
+
+fn FakeBackend.recent_input(mut me: FakeBackend) -> Option<spaceman.macos.RecentInput> { me.recent_input }
+
+fn FakeBackend.active_space_changed_at(mut me: FakeBackend) -> Option<u64> { me.space_changed_at }
+
+fn FakeBackend.application_unhidden_at(mut me: FakeBackend) -> Option<u64> { me.unhidden_at }
+
+fn FakeBackend.tracks_all_window_ids(me: FakeBackend) -> bool { me.tracks_all_window_ids }
+
+fn FakeBackend.displays_asleep(me: FakeBackend) -> bool { me.displays_asleep }
+
+fn FakeBackend.screen_locked(me: FakeBackend) -> bool { me.screen_locked }
+
+fn FakeBackend.space_gesture_at(mut me: FakeBackend) -> Option<u64> { me.space_gesture_at }
+
+fn FakeBackend.mission_control_active(mut me: FakeBackend, _outputs: spaceman.macos.DisplayOutputs) -> bool {
+    if me.mission_control_active { me.mission_control_at = .Some(me.now()) }
+    me.mission_control_active
+}
+
+fn FakeBackend.mission_control_at(mut me: FakeBackend) -> Option<u64> { me.mission_control_at }
+
+fn FakeBackend.raise_window(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> bool {
+    me.calls.push(.Raise(window))
+    true
+}
+
+fn FakeBackend.focus_window(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> bool {
+    me.calls.push(.Focus(window))
+    if me.focus_outcome == .Some(false) { return false }
+    me.focused = .Some(window)
+    me.frontmost = .Some(window.app)
+    true
+}
+
+fn FakeBackend.window_has_multiple_tabs(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> bool {
+    me.multi_tab_windows.contains(window)
+}
+
+fn FakeBackend.detach_tab(mut me: FakeBackend, window: spaceman.PhysicalWindowId) -> spaceman.macos.TabDetachResult {
+    me.calls.push(.DetachTab(window))
+    // Like the app's own menu command, the press acts on the key window:
+    // pressed from any other window, it detaches nothing (#597).
+    let pressed_on_key = me.focused == .Some(window)
+    match std.mem.take(mut me.tab_detach) {
+        .None => return .SingleTabOrUnsupported
+        .Some(_) if !pressed_on_key => ()
+        .Some(.NewWindow(new, frame)) => {
+            me.open_window(new, frame)
+            me.focused = .Some(new)
+        }
+        .Some(.TabGroup { next, moved_to }) => {
+            let .Some(old) = me.frames.get_cloned(window) else { return .Error("window is gone") }
+            me.frames.insert(window, moved_to)
+            me.open_window(next, old)
+        }
+        .Some(.Silent) => ()
+        .Some(.Failed) => return .Error("AXPress: Failure")
+    }
+    .Detached
+}
+
+fn FakeBackend.launch_application(mut me: FakeBackend, bundle_id: str) -> bool {
+    me.calls.push(.LaunchApplication(bundle_id.clone()))
+    me.launch_outcome ?? true
+}
+
+fn FakeBackend.pointer_location(mut me: FakeBackend) -> Option<(i32, i32)> { me.pointer }
+
+fn FakeBackend.hover_window_at(
+    mut me: FakeBackend,
+    point: (i32, i32),
+    _outputs: spaceman.macos.DisplayOutputs
+) -> Option<u32> {
+    if me.window_in_front is .Some(front) { return front }
+    spaceman.min_of(me.frames.keys_view(), { window =>
+        if spaceman.at(me.frames, window).contains(point.0, point.1) { .Some(window.window_id) } else { .None }
+    })
+}
+
+fn FakeBackend.mouse_down(mut me: FakeBackend) -> bool { me.mouse_down }
+
+fn FakeBackend.any_mouse_button_down(mut me: FakeBackend) -> bool { me.mouse_down || me.other_button_down }
+
+fn FakeBackend.warp_pointer(mut me: FakeBackend, point: (i32, i32)) -> bool {
+    if me.mouse_down { return false }
+    me.calls.push(.WarpPointer(point))
+    me.pointer = .Some(point)
+    true
+}
+
+fn FakeBackend.apply_managed(
+    mut me: FakeBackend,
+    placements: [spaceman.Placement],
+    settings: spaceman.Settings,
+    cancelled: std.sync.Atomic<bool>
+) -> Vec<spaceman.macos.ApplyResult> {
+    let out: Vec<spaceman.macos.ApplyResult> = []
+    for placement in placements {
+        if cancelled.load(std.sync.Ordering.Acquire) { break }
+        let .Some(window) = placement.window else { continue }
+        let target = placement.frame
+        if me.honors_tolerance
+            && me.frames.get_cloned(window) is .Some(current)
+            && current.approximately_equals(target, settings.frame_tolerance) {
+            out.push(spaceman.macos.ApplyResult { actual: .Some(current), window, target, outcome: .Applied })
+            continue
+        }
+        me.calls.push(.Apply(window, target))
+        let outcome = me.managed_outcome ?? .Applied
+        if me.minimum_widths.get_cloned(window) is .Some(width) && me.managed_outcome.is_none() && target.width < width {
+            outcome = .Constrained
+            me.frames.insert(window, spaceman.Rect { width, ..target })
+        }
+        if outcome is .Applied && me.fit_to_departed_display(window, target) is .Some(clamped) {
+            outcome = .Constrained
+            me.frames.insert(window, clamped)
+        }
+        if outcome is .Applied {
+            me.frames.insert(window, target)
+            if !me.frozen_server_frames && me.server_frames.contains(window) { me.server_frames.insert(window, target) }
+        }
+        out.push(spaceman.macos.ApplyResult { actual: me.frames.get_cloned(window), window, target, outcome })
+    }
+    out
+}
+
+fn FakeBackend.apply_managed_during_drag(
+    mut me: FakeBackend,
+    placements: [spaceman.Placement],
+    settings: spaceman.Settings,
+    dragged: spaceman.PhysicalWindowId,
+    cancelled: std.sync.Atomic<bool>
+) -> Vec<spaceman.macos.ApplyResult> {
+    let placements = [placement for placement in placements if placement.window != .Some(dragged)]
+    me.apply_managed(placements, settings, cancelled)
+}
+
+fn FakeBackend.persist_parked(
+    mut me: FakeBackend,
+    parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>
+) -> Result<(), str> {
+    me.calls.push(.Persist)
+    if me.fail_persist { return .Err("injected persistence failure") }
+    me.persisted = parked.clone()
+    .Ok(())
+}
+
+fn FakeBackend.persist_workspace_state(
+    mut me: FakeBackend,
+    state: spaceman.workspace.WorkspaceState
+) -> Result<(), str> {
+    me.workspace_state = .Some(state.clone())
+    .Ok(())
+}
+
+fn FakeBackend.persist_window_memory(
+    mut me: FakeBackend,
+    memory: spaceman.window_memory.WindowMemory
+) -> Result<(), str> {
+    me.window_memory = .Some(memory.clone())
+    .Ok(())
+}
+
+fn FakeBackend.persist_workspace_monitor(
+    mut me: FakeBackend,
+    workspace: spaceman.WorkspaceId,
+    selector: spaceman.DisplaySelector
+) -> Result<(), str> {
+    if me.fail_persist_config { return .Err("injected config persistence failure") }
+    me.persisted_monitors.push((workspace, selector.clone()))
+    .Ok(())
+}
+
+fn FakeBackend.journal(mut me: FakeBackend, line: spaceman.journal.JournalLine) {
+    me.journal.push(line.event.clone())
+}
+
+fn window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: id }
+}
+
+fn frame(x: i32) -> spaceman.Rect { spaceman.Rect { x, y: 20, width: 400, height: 300 } }
+
+fn outputs() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "main-id",
+                name: "Main",
+                frame: spaceman.Rect { width: 1000, height: 800 },
+                is_main: true
+            },
+            spaceman.macos.DisplayOutput {
+                id: "secondary-id",
+                name: "Secondary",
+                frame: spaceman.Rect { x: 1000, width: 1000, height: 800 },
+                is_main: false
+            }
+        ]
+    ))
+}
+
+fn three_outputs() -> spaceman.macos.DisplayOutputs {
+    let displays = outputs().displays().to_vec()
+    displays.push(spaceman.macos.DisplayOutput {
+        id: "third-id",
+        name: "Projector",
+        frame: spaceman.Rect { x: 2000, width: 1000, height: 800 },
+        is_main: false
+    })
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(displays))
+}
+
+fn bind(mut runtime: TestRuntime, workspace: spaceman.WorkspaceId, window: spaceman.PhysicalWindowId) {
+    runtime.rt.workspaces.engines[workspace.index()].insert_slot(
+        spaceman.Slot.bound(spaceman.SlotId { raw: window.window_id.to_u64() }, window)
+    )
+}
+
+fn runtime(move backend: FakeBackend) -> TestRuntime { TestRuntime.with_backend(.Both, move backend, Map.new()) }
+
+fn runtime_with_parked(
+    move backend: FakeBackend,
+    move parked: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+) -> TestRuntime {
+    TestRuntime.with_backend(.Both, move backend, spaceman.map_of(move parked))
+}
+
+fn main_parked_frame(normal: spaceman.Rect) -> spaceman.Rect {
+    let outputs = outputs()
+    spaceman.geometry.parked_frame(outputs.main().frame, outputs.frames(), normal)
+}
+
+fn runtime_with_config(move backend: FakeBackend, move config: spaceman.config.Config) -> TestRuntime {
+    TestRuntime.with_backend_and_config(.Both, move backend, Map.new(), move config)
+}
+
+fn observation(window: spaceman.PhysicalWindowId, frame: spaceman.Rect) -> spaceman.NativeObservation {
+    observation_for("com.example.Test", window, frame)
+}
+
+fn observation_for(
+    bundle_id: str,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect
+) -> spaceman.NativeObservation { observation_for_windows(bundle_id, window, [(window, frame)]) }
+
+fn observation_for_windows(
+    bundle_id: str,
+    focused: spaceman.PhysicalWindowId,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: focused.app, bundle_id: bundle_id.clone() },
+                focused: .Some(focused),
+                windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+            }
+        ]
+    }
+}
