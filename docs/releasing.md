@@ -1,6 +1,6 @@
 # Releasing
 
-`scripts/build-app.sh` builds locked release binaries, assembles `target/Spaceman.app`, and applies
+`scripts/build-app.sh` builds release binaries with the pinned Blood compiler, assembles `target/Spaceman.app`, and applies
 hardened-runtime Developer ID signing (unless `SPACEMAN_RELEASE_UNSIGNED=1` is set for CI), but a
 local source build is not a release artifact until notarized, stapled, and verified.
 
@@ -12,7 +12,7 @@ Developer ID (team `5NZ4Q7NXJ4`) and notarized for Gatekeeper (builds through `0
 once for Accessibility under the new identity):
 
 ```text
-Release workflow (GitHub Actions)              installed Spaceman (src/updater.rs)
+Release workflow (GitHub Actions)              installed Spaceman (src/updater.blood)
 build -> sign + notarize -> verify -> publish -> manifest -> zip -> SHA-256 + Developer ID -> Install & restart
          (Apple keys from AWS)        anoma.ly/release/spaceman
 
@@ -30,13 +30,15 @@ changes require CODEOWNERS review; jobs holding secrets or OIDC tokens execute o
 | --- | --- |
 | `check` | Dry-run build, sign, notarize, verify, and temporary `v0.0.0-test-<run>` tag check. |
 | `dev` (pushes touching code, or dispatch) | `0.0.0-dev-<run>` on `https://anoma.ly/release/spaceman/desktop/dev.json`. |
-| `stable` (dispatch) | `Cargo.toml` version on `stable.json`, Homebrew tap (`anomalyco/tap/spaceman`), and `v<version>` tag (requires `changelog/<version>.md` and no existing tag). |
+| `stable` (dispatch) | `app/Info.plist` version on `stable.json`, Homebrew tap (`anomalyco/tap/spaceman`), and `v<version>` tag (requires `changelog/<version>.md` and no existing tag). |
 
 Workflow jobs:
 
-- **build-macos** (`macos-26`, no secrets): runs `SPACEMAN_RELEASE_UNSIGNED=1 scripts/build-app.sh`
-  with `SPACEMAN_RELEASE_CHANNEL` and `SPACEMAN_RELEASE_VERSION` (stamping `SPACEMAN_RELEASE_BUILD=1`
-  so the in-app updater activates; source builds leave it off) and uploads `SHA256SUMS`.
+- **build-macos** (`macos-26`, no secrets): installs Blood with `scripts/install-blood`, runs
+  `SPACEMAN_RELEASE_UNSIGNED=1 scripts/build-app.sh` with `SPACEMAN_RELEASE_CHANNEL` and
+  `SPACEMAN_RELEASE_VERSION`, and uploads `SHA256SUMS`. For that build only, the script stamps
+  `src/version.blood` with both and with `RELEASE_BUILD = true`, which turns the in-app updater on;
+  source builds leave it off.
 - **sign-macos** (`release` environment): assumes `role/github/spaceman-release` via OIDC, fetches
   `shared/APPLE_SIGNING_CERTIFICATE` and `shared/APPLE_NOTARY_KEY` from AWS Secrets Manager, signs
   every Mach-O inside-out, notarizes, staples, and emits `Spaceman-<version>-macos-arm64.zip` +
@@ -76,8 +78,8 @@ Builds `<= 0.3.2` read `SUFeedURL` on R2 (`spaceman-releases`), so keep `SU*` ke
 ./scripts/release-app.sh publish  # upload zip, sha256, latest alias, and appcast.xml to R2
 ```
 
-Before dispatching `stable`, bump `Cargo.toml`/`Cargo.lock` and `app/Info.plist`
-(`CFBundleShortVersionString` and `CFBundleVersion`), add `changelog/<version>.md` (`date`/`summary`
+Before dispatching `stable`, bump `app/Info.plist` (`CFBundleShortVersionString` and
+`CFBundleVersion`), run `scripts/stamp-version`, add `changelog/<version>.md` (`date`/`summary`
 frontmatter, then `## Major`, `## Improvements`, `## Fixes`), and update versioned website and agent metadata
 (`website/src/release.ts`, `website/public/llms.txt`, `website/public/llms-full.txt`, and
 `skills/spaceman-setup/SKILL.md`), then deploy `website/` by fast-forwarding `production` to `dev`

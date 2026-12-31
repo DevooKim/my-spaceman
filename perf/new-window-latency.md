@@ -9,7 +9,7 @@ efficiency.
 ## Benchmark
 
 ```sh
-cargo test --release benchmark_new_window_event_to_correct_frame -- --ignored --nocapture
+scripts/blood test 'spaceman.app.benchmark new window event to correct frame' --release --show-output
 ```
 
 Primary metric: `new_window_correct_frame_ms`, the median event-arrival-to-correct-frame latency
@@ -18,6 +18,8 @@ The deterministic harness exercises the production refresh predicate and real re
 path with a fake backend, including an initially misplaced new Ghostty window.
 
 ## Results
+
+Measured on the Rust implementation.
 
 | Experiment | Median ms | Spread ms | Decision |
 | --- | ---: | ---: | --- |

@@ -8,7 +8,7 @@ without sacrificing logical-window identity or recovery safety.
 ## Benchmark
 
 ```sh
-cargo test --release benchmark_dual_display_steady_state_256_windows -- --ignored --nocapture
+scripts/blood test 'spaceman.app.benchmark dual display steady state 256 windows' --release --show-output
 ```
 
 Primary metric: `steady_state_cycle_us`.
@@ -29,6 +29,8 @@ AeroSpace uses per-application AX threads and element caches, cancellable refres
 AX/NSWorkspace notifications rather than steady-state polling.
 
 ## Results
+
+Measured on the Rust implementation.
 
 | Experiment | Median µs/cycle | Snapshots/cycle | Decision |
 | --- | ---: | ---: | --- |

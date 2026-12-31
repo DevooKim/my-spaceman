@@ -50,11 +50,13 @@ or quit, restoring every parked window before swapping the app bundle.
 
 ### Build From Source
 
-Building from source requires Xcode command-line tools, Rust `1.100.0`, and your own `Developer ID
-Application` signing identity (downloaded releases are already signed and notarized, so artifact
-users never need a Developer ID identity):
+Building from source requires an Apple silicon Mac on macOS 15 or later, Xcode command-line tools,
+[Blood](https://github.com/anomalyco/blood) `0.0.28`, and your own `Developer ID Application` signing
+identity (downloaded releases are already signed and notarized, so artifact users never need a
+Developer ID identity):
 
 ```sh
+./scripts/install-blood   # the pinned compiler, into ~/.blood
 ./scripts/install-app.sh
 ```
 
@@ -72,7 +74,8 @@ a code-signing identity named `my-spaceman Dev` when the keychain has one.
 
 This repository builds **My Spaceman**, a personal fork: `/Applications/My Spaceman.app`, bundle ID
 `io.devookim.MySpaceman`, an orange icon with a `MY` badge, and its own version in `fork/VERSION`
-alongside upstream's (`spaceman --version` prints `my-spaceman 0.1.0 (spaceman 0.3.11)`). It shares
+alongside upstream's (`spaceman --version` prints `my-spaceman 0.1.0 (spaceman 0.3.11)`). It is
+written in Blood, where upstream is written in Rust, and needs macOS 14.4 or later. It shares
 upstream's state and config paths, and quits with an alert at launch while upstream Spaceman is
 running. See `fork/README.md`.
 
@@ -190,7 +193,7 @@ reopen `/Applications/Spaceman.app` so startup recovery restores them; see
 - [Known limitations](docs/limitations.md): current preview status, macOS Spaces interactions, and configuration scope
 - [Development](docs/development.md): dev loop, `scripts/check`, dry-run probes, and isolated live harnesses
 - [Releasing](docs/releasing.md): CI release workflow, signing and notarization, and legacy Sparkle feed
-- [Design system](docs/design-system.md): Rune Settings tokens, layout rails, and headless scene verification
+- [Design system](docs/design-system.md): Settings tokens, layout rails, and headless scene verification
 
 ## Contributing
 

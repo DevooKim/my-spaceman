@@ -6,19 +6,24 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
 
 - This repository is My Spaceman, a personal fork; see [fork/README.md](fork/README.md). Upstream does not take PRs.
   Work is tracked in Linear project `my-spaceman` (P-MY-12); name the issue (`MY-127`) in branch, PR title, and PR body.
-- Keep fork changes small and marked so `git merge upstream/dev` stays easy: identity in `src/fork.rs` and
-  `scripts/build-app.sh`, never in `app/Info.plist` or Cargo versions. Mark fork-only config keys, docs, and
-  comments with `My Spaceman`, and put new fork code in its own files (`src/config/float_size.rs`) where possible.
+- This fork is written in Blood; upstream is written in Rust. `git merge upstream/dev` no longer applies to code:
+  port upstream fixes by hand, with their tests, into the `.blood` file that sits where the `.rs` file does
+  ([fork/README.md](fork/README.md#updating-from-upstream)).
+- Keep fork changes small and marked, so a port can tell them from upstream's: identity in `src/fork.blood` and
+  `scripts/build-app.sh`, never in `app/Info.plist`. Mark fork-only config keys, docs, and comments with
+  `My Spaceman`, and put new fork code in its own files (`src/config/float_size.blood`) where possible.
 - Bump `fork/VERSION` and add a `fork/CHANGELOG.md` entry in every PR that changes behavior, plus a user-facing
-  Korean entry in `fork/RELEASE_NOTES.ko.md`, which Settings shows; upstream's version changes only through upstream merges.
+  Korean entry in `fork/RELEASE_NOTES.ko.md`, which Settings shows, then run `scripts/stamp-version` and
+  `scripts/stamp-release-notes`. Upstream's version (`app/Info.plist`) changes only when its changes are ported.
 - Build and install: `scripts/install-app.sh` builds, signs with the self-signed `my-spaceman Dev` identity in the
   login keychain, installs `/Applications/My Spaceman.app` (bundle ID `io.devookim.MySpaceman`), links
   `~/.local/bin/spaceman`, restores every window before swapping, and deletes the bundle it built; with `--bundle`,
   delete that one yourself, or Spotlight shows two apps. There is no Developer ID certificate or full
   Xcode here. The stable identity keeps Accessibility granted across builds; never sign the installed app ad hoc
   (`SPACEMAN_CODESIGN_IDENTITY=-`), which loses the grant. Check `spaceman ctl status` for `"mode":"automatic"`.
-- Use Rust 1.100.0 through rustup: prefix commands with `PATH=/opt/homebrew/opt/rustup/bin:$PATH`, since
-  `~/.cargo/bin/cargo` points straight at a stable toolchain and ignores `rust-toolchain.toml`.
+- Use Blood 0.0.28, which `workspace.blood` pins: `scripts/install-blood` installs it into `~/.blood`, and
+  `scripts/blood` runs it (`scripts/blood check`, `test`, `lint`, `build`). `blood guide` is the language reference;
+  `blood guide traps` first. The app needs macOS 14.4, the oldest Blood's runtime starts on.
 - My Spaceman shares upstream's state and config paths and quits at launch while upstream (`anomaly.spaceman`) runs.
   Never run both, and never delete `parked-windows.json` when switching between them.
 - Upstream-only workflow below (Developer ID releases, `changelog/`, the `dev` updater LaunchAgent, Homebrew) does
@@ -36,22 +41,29 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   see [docs/releasing.md](docs/releasing.md).
 - Bundle ID is `anomaly.spaceman` (`com.kitlangton.spaceman` through 0.3.0); state and config paths
   (`~/Library/Application Support/Spaceman`, `~/.config/spaceman`) are bundle-independent.
-- Code shape: keep Rust files under 800 non-test lines (1,500 hard cap, 1,000 for test files; `scripts/file-size.sh`)
-  and move prefix families (`x.rs` + 2+ `x_*.rs`, or 3+ `x_*.rs`) into `x/` (`scripts/folder-shape.sh`).
+- Code shape: keep Blood files under 800 lines (1,500 hard cap, 1,000 for test files; `scripts/file-size.sh`) and move
+  prefix families (`x.blood` + 2+ `x_*.blood`, or 3+ `x_*.blood`) into `x/` (`scripts/folder-shape.sh`). Tests go in
+  `x_tests.blood` beside `x.blood`, in the same namespace.
 
 ## Architecture
 
-- Two crates: `spaceman` (`src/`, library, reconciler, runtime, CLI, and `control.sock` client/server) and
-  `spaceman-agent` (`agent/`, single-process Rune host for Settings, Setup Tour, non-activating Workspace HUD, `⌘Tab`
-  Desk Switcher, Window Overlay, and `--playground` scenes).
-- Settings UI uses the token and ratchet system in `agent/src/controls/` and `agent/src/design_tokens.rs`; follow
-  [docs/design-system.md](docs/design-system.md) and render scenes with `scripts/snap-set.sh` before and after UI changes.
-- Main thread owns AppKit/Rune windows, the status item, `InputSupervisor` (`src/input_supervisor.rs`), and
+- Two packages: `spaceman` (`src/`, library, reconciler, runtime, CLI, and `control.sock` client/server; program
+  `spaceman`) and `spaceman.agent` (`agent/src/`, single-process host on Blood's `ui` for Settings, Setup Tour,
+  non-activating Workspace HUD, `⌘Tab` Desk Switcher, Window Overlay, and `--playground` scenes; program
+  `spaceman-agent`). Files share the namespace of their top folder (`src/app/runtime.blood` is in `spaceman.app`). The
+  root `package.blood` names `spaceman.main` as the program; `blood build` refuses it otherwise.
+- Effects are services: a function lists what it reaches in `needs { … }` (`std.sys.Clock`, `std.sys.Fs`,
+  `spaceman.Log`, `spaceman.app.WorkspaceBackend`), the two `main`s provide the real layers, and tests provide fakes.
+  Never reach the clock, files, or processes past them.
+- Settings UI uses the token and ratchet system in `agent/src/controls/` and `scripts/design-tokens.sh`; follow
+  [docs/design-system.md](docs/design-system.md) and render scenes with `scripts/snap-set.sh` before and after UI
+  changes.
+- Main thread owns AppKit and `ui` windows, the status item, `InputSupervisor` (`src/input_supervisor.blood`), and
   geometry-based pointer/gesture tracking. Never make synchronous AX calls on the main thread.
-- Worker thread owns `WorkspaceRuntime` (`src/app/runtime.rs`), reading time only through `WorkspaceBackend::now` so
+- Worker thread owns `WorkspaceRuntime` (`src/app/runtime.blood`), reading time only through `WorkspaceBackend.now` so
   fake-backend tests (`src/app/tests/`) step deterministically. Untiled windows have one `Residency`
-  (`src/workspace/residency.rs`: floating or Scratchpad) disjoint from layout-tree tiles.
-- Setup Tour's suggested arrangement (`src/onboarding_plan.rs`, `src/app/arrange.rs`) is a title-free one-shot
+  (`src/workspace/residency.blood`: floating or Scratchpad) disjoint from layout-tree tiles.
+- Setup Tour's suggested arrangement (`src/onboarding_plan.blood`, `src/app/arrange.blood`) is a title-free one-shot
   classifier with undo; it never writes a `route` rule.
 
 ## Product Invariants
@@ -72,8 +84,8 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   restoration is confirmed and removal is durably persisted (rolling back in memory on persistence failure).
 - Pause, quit, restart-for-install, hotkey failure, and worker failure favor restoration. Never recommend deleting
   `parked-windows.json` before restoration is confirmed.
-- Exit restoration is bounded (`src/app/app_loop/exit.rs`, `restart.rs`): quit and AppKit termination retry for 15 s
-  then exit keeping unrestored entries in `parked-windows.json` (at once if the worker is gone); `ctl restart` and
+- Exit restoration is bounded (`src/app/app_loop/exit.blood`, `restart.blood`): quit and AppKit termination retry for
+  15 s then exit keeping unrestored entries in `parked-windows.json` (at once if the worker is gone); `ctl restart` and
   `Install & restart` cancel after 45 s and keep running.
 - `workspace-state.json` validates before restoration; invalid config or workspace state may be ignored so parked
   recovery proceeds, while malformed `parked-windows.json` arrays salvage valid entries and quarantine corrupt ones to
@@ -89,29 +101,35 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   multi-window relaunch matching and must never enter logs, `spaceman doctor`, debug output, HUD/switcher/overlay UI,
   fixtures, snapshots, or control responses. My Spaceman's one exception: Settings › Rules' title filter sheet reads
   its app's open-window titles off the main thread when it opens and holds them in memory only while open
-  (`agent/src/map/fork_title_picker.rs`).
-- No telemetry or unreviewed network access. `src/updater.rs` is the sole network path (release builds only,
-  release-service manifest and `files/` only, User-Agent only).
+  (`agent/src/map/fork_title_picker.blood`).
+- No telemetry or unreviewed network access. `src/updater.blood` is the sole network path (release builds only,
+  release-service manifest and `files/` only, User-Agent only). It asks through `/usr/bin/curl` on Security.framework
+  and refuses a `curl` that would check certificates any other way (`src/updater/transport.blood`); Blood's own TLS
+  is unaudited, so never use it here.
 - Keep `control.sock` and `control.lock` at mode `0600` under Application Support with bounded requests and
   single-agent locking.
-- Treat `_AXUIElementGetWindow`, SkyLight single-window focus (`src/macos/apply/single_window.rs`), and SkyLight
-  symbolic hotkeys (`src/macos/symbolic_hotkeys.rs`) as narrow private-API risks; never claim Mac App Store support. Only `SymbolicHotKeyGuard` disables Dock `⌘Tab`, only after its pipe-EOF
+- Treat `_AXUIElementGetWindow`, SkyLight single-window focus (`src/macos/apply/single_window.blood`), and SkyLight
+  symbolic hotkeys (`src/macos/symbolic_hotkeys.blood`) as narrow private-API risks; never claim Mac App Store support.
+  Only `SymbolicHotKeyGuard` disables Dock `⌘Tab`, only after its pipe-EOF
   watchdog (`--symbolic-hotkey-watchdog`) is armed, and never in tests or on a desk Mac.
 
 ## Thread And FFI Invariants
 
 - AppKit/status UI stays on the main thread; `AXObserver` run-loop objects stay on the dedicated AX event thread.
-- Window-management work and its thread-local AX handle cache stay on the worker thread, except presenter lanes
-  (`src/macos/presenter.rs`) and scoped per-app apply lanes (`src/macos/apply/managed.rs`), each opening and dropping
+- Window-management work and its AX handle cache stay on the worker thread, except presenter lanes
+  (`src/macos/presenter.blood`) and scoped per-app apply lanes (`src/macos/apply/managed.blood`), each opening and dropping
   its own app handles locally.
 - Native handles (`AXUIElement`, `AXObserver`, Core Foundation run-loop values, Objective-C objects) never enter
   logical models, persisted state, or cross-thread messages; native callbacks only invalidate/request observation.
-- Keep unsafe FFI narrow, typed, dynamically checked where applicable, and behind safe Rust boundaries without relaxing
-  crate-wide unsafe policy.
+- Keep unsafe FFI narrow, typed, dynamically checked where applicable, and behind safe Blood functions. C symbols are
+  listed in the package's `ffi` block, Objective-C lives in thin shims (`src/native/`, `agent/src/native/`), and
+  `std.Unsafe` is provided only inside the function that needs it.
 
 ## Verification And Live-Test Safety
 
-- Run `scripts/check` (`--no-web` skips `website/`) before merging.
+- Run `scripts/check` (`--no-web` skips `website/`) before merging. While working, run `scripts/blood check` and the
+  tests of what you touched (`scripts/blood test src/layout_tree_tests.blood`). After changing a `main`, also build it:
+  `blood build` refuses things `blood check` accepts.
 - Prefer fixture replay, unit tests, and dry-run commands. Disable AeroSpace and every other window manager before
   launching any process that applies frames (`live-*.sh` capture and restore AeroSpace themselves).
 - Live harnesses (`scripts/live-ghostty-tabs.sh`, `scripts/live-workspaces.sh`, `scripts/gauntlet.sh` — see

@@ -3,6 +3,26 @@
 Read [AGENTS.md](../AGENTS.md) before changing implementation; it defines Spaceman's architecture
 and safety invariants.
 
+## Toolchain
+
+Spaceman is written in [Blood](https://github.com/anomalyco/blood). `workspace.blood` pins the
+compiler, and `scripts/install-blood` installs that version into `~/.blood` after checking its
+SHA-256. `scripts/blood` runs it from `PATH` or `~/.blood/bin`; it fails instead of asking when the
+pinned version is missing. `blood guide` documents the language and its tools.
+
+The workspace has two packages, `src/` and `agent/src/`. The root `package.blood` only names
+`spaceman.main` as the program, since `blood build` refuses a `main` in a package that another one
+depends on otherwise; `blood check` does not catch that. `package.lock` pins the dependencies: after
+changing `deps`, run `scripts/blood pkg lock`, and after changing the compiler version,
+`scripts/blood pkg update`.
+
+Two generated files are committed, and `scripts/check` fails when they are stale:
+
+| File | Written by | From |
+| --- | --- | --- |
+| `src/version.blood` | `scripts/stamp-version` | `fork/VERSION`, `app/Info.plist` |
+| `agent/src/fork_release_notes/text.blood` | `scripts/stamp-release-notes` | `fork/CHANGELOG.md`, `fork/RELEASE_NOTES.ko.md` |
+
 ## Dev Loop
 
 ```sh
@@ -18,30 +38,34 @@ SECS` waits for keyboard and mouse idle first; LaunchAgent `anomaly.spaceman.upd
 ## Verify
 
 ```sh
-scripts/check            # fmt, file-size, folder-shape, metadata, installer, clippy, tests, audit, CA roots, replay, config, website
+scripts/check            # file size, folder shape, design tokens, metadata, installer, check, lint, tests, CA roots, binaries, config, website
 scripts/check --no-web   # same checks without website/
 ```
+
+`blood lint` warnings fail the check; its advice does not and is not shown (`scripts/blood lint` prints
+it). `blood-lint.json` turns off `silent_catch`. Blood has no formatter or advisory database yet.
 
 Focused non-window unit suites and read-only / dry-run probes:
 
 ```sh
-cargo test --locked --lib app::tests::reliability
-cargo test --locked --lib app::input::tests
-cargo test --locked --lib layout_tree::tests
-cargo test --locked --lib geometry::tests
+scripts/blood test src/app/tests
+scripts/blood test src/app/input_tests.blood
+scripts/blood test src/layout_tree_tests.blood
+scripts/blood test src/geometry_tests.blood
+scripts/blood test -k 'column pin'
 
-cargo run --locked -- config-check config.example.toml
-cargo run --locked -- displays
-cargo run --locked -- snapshot
-cargo run --locked -- retile
-cargo run --locked -- watch 20
+scripts/blood run spaceman.main -- config-check config.example.toml
+scripts/blood run spaceman.main -- displays
+scripts/blood run spaceman.main -- snapshot
+scripts/blood run spaceman.main -- retile
+scripts/blood run spaceman.main -- watch 20
 ```
 
 Render headless Settings scenes before and after UI changes
 ([Design system › Verification](design-system.md#verification)):
 
 ```sh
-cargo run --locked -p spaceman-agent -- --list-scenes
+scripts/blood run spaceman.agent.main -- --list-scenes
 OUT=captures/after SIZES="860x580 920x660" THEMES="dark light" scripts/snap-set.sh general hud-customize
 ```
 
