@@ -10,7 +10,35 @@ pub fn WorkspaceRuntime.focus_recent(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.focus_recent(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (focused, workspace) = match me.focused_cycle_workspace(outputs, cancelled) {
+        .Ok(pair) => pair
+        .Err(.Cancelled) => return .Err(.Cancelled)
+        .Err(.Message(_)) => return .Ok(me.status(0, outputs))
+    }
+    let candidates = me.recent_candidates_on_workspace(focused, workspace, outputs)
+    if candidates.is_empty() { return .Ok(me.status(0, outputs)) }
+    let mru_before = me.focus.mru().to_owned()
+    let last_error: Option<str> = .None
+    for target in candidates {
+        // Record the window we are leaving even if the user clicked it right
+        // before the next observation cycle, so a second press bounces back.
+        me.note_mru_focus(focused)
+        match me.focus_tile(.Some(focused), target, outputs, .Explicit) {
+            .Ok(()) => return .Ok(me.status(0, outputs))
+            .Err(error) => {
+                // If the focus write itself succeeded and a follow-up step (such as
+                // fullscreen state persistence) failed, do not move focus a second time.
+                if me.focus.in_flight(WorkspaceBackend.now()) is .Some(request) && request.target == target {
+                    return .Err(WorkerError.from_str(move error))
+                }
+                me.focus.mru = mru_before.clone()
+                last_error = .Some(error)
+            }
+        }
+    }
+    .Err(WorkerError.from_str(last_error ?? "Target window could not be focused"))
+}
 
 /// Live windows shown on `workspace` other than `focused`, ordered most
 /// recently focused first. Includes pinned windows currently standing on
@@ -22,4 +50,46 @@ pub fn WorkspaceRuntime.recent_candidates_on_workspace(
     focused: spaceman.PhysicalWindowId,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.PhysicalWindowId> needs { WorkspaceBackend } { me.recent_candidates_on_workspace(focused, workspace, outputs) }
+) -> Vec<spaceman.PhysicalWindowId> needs { WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    let onscreen = WorkspaceBackend.onscreen_window_frames()
+    let home_windows = me.workspaces.windows(workspace)
+    let live: Vec<spaceman.PhysicalWindowId> = Vec.with_capacity(home_windows.len())
+    for window in home_windows {
+        if me.parked.contains_key(window) { continue }
+        if set_aside(window, onscreen) { continue }
+        if me.workspaces.is_pinned(window) && !me.stands_on(window, workspace, visible) { continue }
+        live.push(window)
+    }
+    // A pin shows on every workspace of its display without changing its
+    // home, so add unparked, non-set-aside pins standing on this workspace
+    // using the same window-server snapshot fetched above.
+    let recent = me.focus.mru().entries()
+    let foreign_pins = [entry.window for entry in recent
+        if !live.contains(entry.window)
+            && me.workspaces.is_pinned(entry.window)
+            && !me.parked.contains_key(entry.window)]
+    for window in foreign_pins {
+        if !set_aside(window, onscreen) && me.stands_on(window, workspace, visible) { live.push(window) }
+    }
+    [entry.window for entry in recent if entry.window != focused && live.contains(entry.window)]
+}
+
+/// Whether `window` is off screen because it is minimized or hidden. `onscreen` is what the
+/// window server shows, when it answered.
+priv fn set_aside(
+    window: spaceman.PhysicalWindowId,
+    onscreen: Option<Map<u32, spaceman.Rect>>
+) -> bool needs { WorkspaceBackend } {
+    onscreen is .Some(frames) && !frames.contains(window.window_id) && WorkspaceBackend.confirms_set_aside(window)
+}
+
+/// Whether the visible workspace under `window` is `workspace`.
+priv fn WorkspaceRuntime.stands_on(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    visible: [ResolvedWorkspace]
+) -> bool needs { WorkspaceBackend } {
+    me.visible_workspace_under(window, visible) is .Some(shown) && shown.workspace == workspace
+}

@@ -15,7 +15,40 @@ pub fn WorkspaceRuntime.focus_relative(
     direction: spaceman.Direction,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.focus_relative(direction, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    // While an empty workspace chosen on another display stands for focus,
+    // origin is None but Accessibility keeps reporting the window that kept
+    // focus; the request must treat that lagging report as stale too.
+    let left: Vec<Option<spaceman.PhysicalWindowId>> = if me.focus.empty_choice() is .Some(choice) {
+        choice.stale.clone()
+    } else { [] }
+    let origin = me.current_focus()
+    if origin is .Some(window) && me.workspaces.workspace_of(window).is_none() {
+        // A window reconciliation has not adopted yet may be a new tile.
+        // A failed refresh only means navigating from where focus is now.
+        if me.cycle(outputs.clone(), cancelled) is .Err(error) {
+            spaceman.Log.line("focus: refresh before navigating failed: $error")
+        }
+    }
+    match me.focus_destination(origin, direction, outputs) {
+        .Some(.Window(target)) => {
+            // Focus crossing into another workspace leaves this one on screen:
+            // remember its window (tile or float) so back-and-forth returns to it
+            // (#639).
+            if me.workspaces.workspace_of_any(target) is .Some(target_workspace) {
+                me.remember_departing_visible_focus(origin, target_workspace, target_workspace, outputs)
+            }
+            if origin is .Some(origin) && !left.contains(.Some(origin)) { left.push(.Some(origin)) }
+            me.focus_tile_from(move left, target, outputs, .Explicit).map_err(WorkerError.from_str)?
+            .Ok(me.status(0, outputs))
+        }
+        .Some(.EmptyDisplay(resolved)) => {
+            let primary_left = spaceman.find_map(left, { entry => entry })
+            me.focus_empty_display(origin, primary_left, resolved, outputs)
+        }
+        .None => .Ok(me.status(0, outputs))
+    }
+}
 
 /// The tile a directional focus command moves to from origin, the
 /// effective focus. None when the command would request no window focus.
@@ -24,34 +57,144 @@ pub fn WorkspaceRuntime.focus_target(
     origin: Option<spaceman.PhysicalWindowId>,
     direction: spaceman.Direction,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<spaceman.PhysicalWindowId> needs { WorkspaceBackend } { me.focus_target(origin, direction, outputs) }
+) -> Option<spaceman.PhysicalWindowId> needs { WorkspaceBackend } {
+    match me.focus_destination(origin, direction, outputs) {
+        .Some(.Window(window)) => .Some(window)
+        .Some(.EmptyDisplay(_)) | .None => .None
+    }
+}
 
 pub fn WorkspaceRuntime.focus_destination(
     mut me: WorkspaceRuntime,
     origin: Option<spaceman.PhysicalWindowId>,
     direction: spaceman.Direction,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<FocusDestination> needs { WorkspaceBackend } { me.focus_destination(origin, direction, outputs) }
+) -> Option<FocusDestination> needs { WorkspaceBackend } {
+    if origin is .Some(focused)
+        && me.workspaces.workspace_of(focused) is .Some(workspace)
+        && me.is_visible(workspace, outputs) {
+        if me.stacked_target(workspace, focused, direction) is .Some(stacked) { return .Some(.Window(stacked)) }
+        return me.spatial_destination(focused, direction, outputs)
+    }
+    // Focus is on a floating window, dialog or popup, or nowhere: the
+    // key brings it back onto the tiles or reaches an adjacent display.
+    me.rescue_destination(origin, direction, outputs)
+}
 
 pub fn WorkspaceRuntime.spatial_destination(
     mut me: WorkspaceRuntime,
     focused: spaceman.PhysicalWindowId,
     direction: spaceman.Direction,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<FocusDestination> needs { WorkspaceBackend } { me.spatial_destination(focused, direction, outputs) }
+) -> Option<FocusDestination> needs { WorkspaceBackend } {
+    let tiles = me.direction_tiles(outputs, focused)
+    let candidates = me.empty_display_targets(outputs, tiles)
+    candidates.append_move(move tiles)
+    let frames = WorkspaceBackend.window_server_frames() ?? Map.new()
+    let eligible = spaceman.navigation.bordering_accepted(
+        candidates,
+        focused,
+        direction,
+        { window => frames.get_cloned(window.window_id) }
+    )
+    let workspace = me.workspaces.workspace_of(focused)
+    let target = spaceman.navigation.target_by_recency(candidates, focused, direction, { window =>
+        if workspace is .Some(workspace) && eligible.contains(window) {
+            me.workspaces.engine(workspace).focus_recency(window)
+        } else { .None }
+    })?
+    me.resolve_navigation_tile(target, outputs)
+}
 
 pub fn WorkspaceRuntime.resolve_navigation_tile(
     mut me: WorkspaceRuntime,
     target: spaceman.NavigationTile,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<FocusDestination> needs { WorkspaceBackend } { me.resolve_navigation_tile(target, outputs) }
+) -> Option<FocusDestination> needs { WorkspaceBackend } {
+    if target.window.app.pid != -1 { return .Some(.Window(target.window)) }
+    let visible = me.visible_workspaces(outputs)
+    let resolved = spaceman.find_view(visible, { shown => shown.workspace == target.workspace })?
+    let candidates = me.shown_focus_candidates(resolved.workspace)
+    if me.workspaces.preferred_float_focus(resolved.workspace) is .Some(window) && candidates.contains(window) {
+        return .Some(.Window(window))
+    }
+    if candidates.len() > 0 { return .Some(.Window(candidates[0])) }
+    .Some(.EmptyDisplay(resolved.to_owned()))
+}
 
 pub fn WorkspaceRuntime.rescue_destination(
     mut me: WorkspaceRuntime,
     origin: Option<spaceman.PhysicalWindowId>,
     direction: spaceman.Direction,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<FocusDestination> needs { WorkspaceBackend } { me.rescue_destination(origin, direction, outputs) }
+) -> Option<FocusDestination> needs { WorkspaceBackend } {
+    let tiles = me.navigation_tiles(outputs)
+    let candidates = me.empty_display_targets(outputs, tiles)
+    candidates.append_copy(tiles)
+    // A parked or guarded window left behind after switching to an empty
+    // workspace sits off a display corner (possibly another display's), so
+    // never navigate from its off-screen frame (#355).
+    let origin_frame: Option<spaceman.Rect> = if origin is .Some(window) && me.on_screen(window, outputs) {
+        let served = WorkspaceBackend.window_server_frame(window)
+        if served.is_some() { served } else { WorkspaceBackend.frame(window).ok() }
+    } else { .None }
+    if origin_frame is .Some(frame) {
+        let from_display = outputs.display_at(rect_center(frame)).map({ move display => display.frame })
+        let directional = spaceman.navigation.directional_from_display(candidates, frame, from_display, .None, direction)
+        if directional is .Some(target) { return me.resolve_navigation_tile(target, outputs) }
+        let rescued = spaceman.navigation.rescue_from_display(tiles, frame, from_display, direction)?
+        return .Some(.Window(rescued.window))
+    }
+    // When focus sits on an empty workspace (or nowhere), navigate from the
+    // display the user is currently on in the requested direction (#355).
+    let current_workspace = me.focus.history().current.filter({ workspace => me.is_visible(workspace, outputs) })
+    let current_display: Option<spaceman.Rect> = if current_workspace is .Some(workspace) {
+        .Some(output_for(me.workspaces, workspace, outputs))
+    } else if WorkspaceBackend.pointer_location() is .Some(point) && outputs.display_at(point) is .Some(display) {
+        .Some(display.frame)
+    } else if origin is .Some(window) && me.workspaces.workspace_of_any(window) is .Some(workspace) {
+        .Some(output_for(me.workspaces, workspace, outputs))
+    } else { .None }
+    if current_display is .Some(display_frame) {
+        let visible = me.visible_workspaces(outputs)
+        let exclude = if current_workspace.is_some() { current_workspace } else {
+            spaceman.find_view(visible, { shown => shown.output == display_frame }).map({ move shown => shown.workspace })
+        }
+        let directional = spaceman.navigation.directional_from_display(
+            candidates,
+            display_frame,
+            .Some(display_frame),
+            exclude,
+            direction
+        )
+        if directional is .Some(target) { return me.resolve_navigation_tile(target, outputs) }
+        if me.focus.empty_choice() is .Some(choice) && choice.always_on { return .None }
+        let rescued = spaceman.navigation.rescue_from_display(tiles, display_frame, .Some(display_frame), direction)?
+        return .Some(.Window(rescued.window))
+    }
+    for shown in me.visible_workspaces(outputs) {
+        if me.workspaces.preferred_focus(shown.workspace) is .Some(window)
+            && tiles.any({ tile => tile.window == window }) { return .Some(.Window(window)) }
+        if spaceman.find_view(tiles, { tile => tile.workspace == shown.workspace }) is .Some(tile) {
+            return .Some(.Window(tile.window))
+        }
+    }
+    .None
+}
+
+/// Whether `window` is where the user sees it: not parked, guarded, or on a hidden workspace.
+priv fn WorkspaceRuntime.on_screen(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> bool {
+    !me.parked.contains_key(window)
+        && me.focus.guarded_window() != .Some(window)
+        && match me.workspaces.workspace_of_any(window) {
+            .Some(workspace) => me.is_visible(workspace, outputs)
+            .None => true
+        }
+}
 
 pub fn WorkspaceRuntime.focus_empty_display(
     mut me: WorkspaceRuntime,
@@ -59,7 +202,30 @@ pub fn WorkspaceRuntime.focus_empty_display(
     left: Option<spaceman.PhysicalWindowId>,
     resolved: ResolvedWorkspace,
     outputs: spaceman.macos.DisplayOutputs
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.focus_empty_display(origin, left, resolved, outputs) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let workspace = resolved.workspace
+    let in_flight = me.focus.in_flight_stale()
+    me.remember_departing_visible_focus(
+        if origin.is_some() { origin } else { left },
+        workspace,
+        workspace,
+        outputs
+    )
+    let reported = WorkspaceBackend.focused_window()
+    let frontmost = WorkspaceBackend.frontmost_application()
+    if origin is .Some(window)
+        && me.workspaces.workspace_of_any(window) is .Some(left)
+        && left != workspace
+        && me.is_visible(left, outputs) { me.record_focused_workspace(left) }
+    let _ = me.focus_workspace_entry(workspace, [], reported, frontmost, false, outputs)
+    me.record_focused_workspace(workspace)
+    me.note_directional_empty_choice(workspace, reported, origin, move in_flight)
+    me.follow_pointer_to(.Explicit, resolved.display_id, resolved.output, .None, outputs)
+    me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+    let status = me.status(0, outputs)
+    status.hud = .Some(me.hud_for(workspace, .Workspace, .None, outputs))
+    .Ok(status)
+}
 
 /// Fullscreen Layout tiles share one frame, so spatial navigation cannot
 /// tell them apart. Left/up and right/down instead step backward and
@@ -70,7 +236,15 @@ pub fn WorkspaceRuntime.stacked_target(
     workspace: spaceman.WorkspaceId,
     focused: spaceman.PhysicalWindowId,
     direction: spaceman.Direction
-) -> Option<spaceman.PhysicalWindowId> { me.stacked_target(workspace, focused, direction) }
+) -> Option<spaceman.PhysicalWindowId> {
+    if !me.workspaces.deck(workspace).is_monocle() { return .None }
+    let windows = me.workspaces.engine(workspace).bound_windows()
+    let index = windows.find_index({ item => item == focused })?
+    match direction {
+        .Left | .Up => if index == 0 { .None } else { .Some(windows[index - 1]) }
+        .Right | .Down => spaceman.nth(windows, index + 1)
+    }
+}
 
 /// Focuses target for a focus command issued from origin and lets the
 /// pointer follow it.
@@ -80,7 +254,9 @@ pub fn WorkspaceRuntime.focus_tile(
     target: spaceman.PhysicalWindowId,
     outputs: spaceman.macos.DisplayOutputs,
     command: CommandOrigin
-) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } { me.focus_tile(origin, target, outputs, command) }
+) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } {
+    me.focus_tile_from([origin], target, outputs, command)
+}
 
 pub fn WorkspaceRuntime.focus_tile_from(
     mut me: WorkspaceRuntime,
@@ -88,4 +264,34 @@ pub fn WorkspaceRuntime.focus_tile_from(
     target: spaceman.PhysicalWindowId,
     outputs: spaceman.macos.DisplayOutputs,
     command: CommandOrigin
-) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } { me.focus_tile_from(move left, target, outputs, command) }
+) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } {
+    // My Spaceman: a Scroll workspace scrolls with the command, not a cycle later.
+    let strip_before: Option<Vec<spaceman.Placement>> = if me.workspaces.workspace_of(target) is .Some(workspace) {
+        me.scroll_frames(workspace, outputs).map({ move strip => strip.1 })
+    } else { .None }
+    let slide = me.prepare_slide(target, outputs)
+    let uncovers = slide is .Some(slide) && slide.uncovers(target)
+    let never = std.sync.Atomic.new(false)
+    if slide is .Some(slide) && uncovers {
+        // The keyboard goes ahead; where it has to wait for the slide, that is a brief one.
+        let ahead = WorkspaceBackend.focus_under(target)
+        me.play_slide(slide, !ahead, never)
+    }
+    if !me.request_focus(target, move left) { return .Err("Target window could not be focused") }
+    if slide is .Some(slide) && !uncovers { me.play_slide(slide, false, never) }
+    // A slide leaves the columns that left view at the display's edge, so their frames are
+    // written even when the strip shows one column and every tile's frame stands.
+    me.scroll_after_focus(target, if slide.is_none() { strip_before } else { .None }, outputs)
+    if me.workspaces.workspace_of(target) is .Some(workspace) { me.remember_fullscreen_focus(workspace, target)? }
+    if me.workspaces.workspace_of_any(target) is .Some(home) {
+        let workspace = if me.stays_on_screen(target) {
+            me.note_requested_shown_focus(target, home, outputs)
+        } else { home }
+        me.record_focused_workspace(workspace)
+        let display = outputs.resolve(me.workspaces.assignment(workspace))
+        let output = display.frame
+        let frame = me.focus_window_frame(target, workspace, output)
+        me.follow_pointer_to(command, display.id, output, frame, outputs)
+    }
+    .Ok(())
+}

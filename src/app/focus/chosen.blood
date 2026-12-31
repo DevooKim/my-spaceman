@@ -17,22 +17,21 @@ pub struct EmptyChoice {
     pub chosen_at: u64
 }
 
-pub fn EmptyChoice.explains(
-    me: EmptyChoice,
-    reported: Option<spaceman.PhysicalWindowId>
-) -> bool { me.explains(reported) }
+pub fn EmptyChoice.explains(me: EmptyChoice, reported: Option<spaceman.PhysicalWindowId>) -> bool {
+    (reported.is_none() && me.always_on) || me.stale.contains(reported)
+}
 
-pub fn FocusTracker.empty_choice(me: FocusTracker) -> Option<view EmptyChoice> { me.empty_choice() }
+pub fn FocusTracker.empty_choice(me: FocusTracker) -> Option<view EmptyChoice> { spaceman.borrowed(me.empty_choice) }
 
-pub fn FocusTracker.set_empty_choice(
-    mut me: FocusTracker,
-    move choice: Option<EmptyChoice>
-) { me.set_empty_choice(move choice) }
+pub fn FocusTracker.set_empty_choice(mut me: FocusTracker, move choice: Option<EmptyChoice>) {
+    me.empty_choice = choice
+}
 
-pub fn FocusTracker.add_stale_empty_choice(
-    mut me: FocusTracker,
-    window: spaceman.PhysicalWindowId
-) { me.add_stale_empty_choice(window) }
+pub fn FocusTracker.add_stale_empty_choice(mut me: FocusTracker, window: spaceman.PhysicalWindowId) {
+    let .Some(choice) = me.empty_choice.take() else { return }
+    if !choice.stale.contains(.Some(window)) { choice.stale.push(.Some(window)) }
+    me.empty_choice = .Some(choice)
+}
 
 /// Records `workspace` as the focused empty display after `Focus(direction)` crossed
 /// onto it.
@@ -42,11 +41,19 @@ pub fn WorkspaceRuntime.note_directional_empty_choice(
     reported: Option<spaceman.PhysicalWindowId>,
     origin: Option<spaceman.PhysicalWindowId>,
     move in_flight: Vec<Option<spaceman.PhysicalWindowId>>
-) needs { WorkspaceBackend } { me.note_directional_empty_choice(workspace, reported, origin, move in_flight) }
+) needs { WorkspaceBackend } {
+    let stale: Vec<Option<spaceman.PhysicalWindowId>> = [reported]
+    if origin.is_some() && !stale.contains(origin) { stale.push(origin) }
+    for entry in in_flight {
+        if !stale.contains(entry) { stale.push(entry) }
+    }
+    let chosen_at = WorkspaceBackend.now()
+    me.focus.set_empty_choice(.Some(EmptyChoice { workspace, stale, always_on: true, chosen_at }))
+}
 
-pub fn WorkspaceRuntime.active_always_on_choice(
-    me: WorkspaceRuntime
-) -> Option<EmptyChoice> { me.active_always_on_choice() }
+pub fn WorkspaceRuntime.active_always_on_choice(me: WorkspaceRuntime) -> Option<EmptyChoice> {
+    if me.focus.empty_choice() is .Some(choice) && choice.always_on { .Some(choice.to_owned()) } else { .None }
+}
 
 /// After an explicit switch to `workspace` (a key, `ctl switch`, the menu or the HUD),
 /// remembers it as chosen when it shows empty while a window of another visible
@@ -56,7 +63,28 @@ pub fn WorkspaceRuntime.note_workspace_choice(
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs,
     move prior_always_on: Option<EmptyChoice>
-) needs { WorkspaceBackend } { me.note_workspace_choice(workspace, outputs, move prior_always_on) }
+) needs { WorkspaceBackend } {
+    let prev_always_on = if prior_always_on.is_some() { prior_always_on } else { me.active_always_on_choice() }
+    let always_on = prev_always_on.is_some() || me.config.per_display_workspaces()
+    let left = WorkspaceBackend.focused_window()
+    let kept_elsewhere = if left is .Some(window) { me.focus_kept_elsewhere(window, workspace, outputs) } else {
+        prev_always_on.is_some()
+    }
+    let chosen = me.focus.history().current == .Some(workspace)
+        && me.is_visible(workspace, outputs)
+        && me.workspaces.windows(workspace).is_empty()
+        && kept_elsewhere
+    let stale: Vec<Option<spaceman.PhysicalWindowId>> = [left]
+    if prev_always_on is .Some(prev) {
+        for entry in prev.stale {
+            if !stale.contains(entry) { stale.push(entry) }
+        }
+    }
+    let chosen_at = WorkspaceBackend.now()
+    me.focus.set_empty_choice(
+        if chosen { .Some(EmptyChoice { workspace, stale, always_on, chosen_at }) } else { .None }
+    )
+}
 
 /// Whether `window`, still focused, is seen on another visible workspace than
 /// `workspace` (whether managed, pinned, or unmanaged, #532).
@@ -65,21 +93,48 @@ pub fn WorkspaceRuntime.focus_kept_elsewhere(
     window: spaceman.PhysicalWindowId,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> bool needs { WorkspaceBackend } { me.focus_kept_elsewhere(window, workspace, outputs) }
+) -> bool needs { WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    me.shown_workspace_for(window, visible, outputs) is .Some(entry) && entry.workspace != workspace
+}
 
 /// Ends the choice once its workspace leaves the screen, or when the user clicks on
 /// another display (such as clicking back on the window that already kept macOS focus).
 pub fn WorkspaceRuntime.settle_empty_choice(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) needs { WorkspaceBackend } { me.settle_empty_choice(outputs) }
+) needs { WorkspaceBackend } {
+    let .Some(choice) = me.focus.empty_choice() else { return }
+    let workspace = choice.workspace
+    let chosen_at = choice.chosen_at
+    if !me.is_visible(workspace, outputs) {
+        me.focus.set_empty_choice(.None)
+        return
+    }
+    let .Some(point) = WorkspaceBackend.pointer_location() else { return }
+    if outputs.display_for_point(point).id == outputs.resolve(me.workspaces.assignment(workspace)).id { return }
+    let elapsed = spaceman.in_seconds(WorkspaceBackend.now().saturating_sub(chosen_at))
+    let clicked_since = WorkspaceBackend.mouse_down()
+        || (WorkspaceBackend.recent_input() is .Some(input) && input.mouse_down < elapsed)
+    if clicked_since {
+        me.focus.set_empty_choice(.None)
+        me.focus.clear_guard()
+    }
+}
 
 /// Whether the empty workspace chosen last still stands for focus given
 /// what Accessibility reports now, without settling anything.
 pub fn WorkspaceRuntime.empty_choice_stands(
     me: WorkspaceRuntime,
     reported: Option<spaceman.PhysicalWindowId>
-) -> bool { me.empty_choice_stands(reported) }
+) -> bool {
+    let .Some(choice) = me.focus.empty_choice() else { return false }
+    let workspace = choice.workspace
+    choice.explains(reported)
+        && me.focus.history().current == .Some(workspace)
+        && me.workspaces.windows(workspace).is_empty()
+        && me.workspaces.active_lanes().any({ lane => lane.1 == workspace })
+}
 
 /// [Self::empty_choice_stands], ending the choice when it no longer does:
 /// a different report, or the workspace gaining a window or leaving the
@@ -87,4 +142,8 @@ pub fn WorkspaceRuntime.empty_choice_stands(
 pub fn WorkspaceRuntime.holds_empty_choice(
     mut me: WorkspaceRuntime,
     reported: Option<spaceman.PhysicalWindowId>
-) -> bool { me.holds_empty_choice(reported) }
+) -> bool {
+    let holds = me.empty_choice_stands(reported)
+    if !holds { me.focus.set_empty_choice(.None) }
+    holds
+}
