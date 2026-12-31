@@ -1,21 +1,29 @@
 namespace spaceman.app
 
+/// Parked windows' recovery frames, as `parked-windows.json` holds them.
 pub struct ParkedWindows {
     pub raw: Map<spaceman.PhysicalWindowId, spaceman.Rect>
 }
 
-pub struct ParkedWindowsRef {
-    pub raw: view Map<spaceman.PhysicalWindowId, spaceman.Rect>
+impl std.Json for ParkedWindows {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { spaceman.put_pairs(x.raw, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> ParkedWindows fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ParkedWindows fails { std.json.Bad } {
+        let pairs: spaceman.Pairs<spaceman.PhysicalWindowId, spaceman.Rect> = std.Json.from_json_at(bytes, mut at, depth)?
+        ParkedWindows { raw: pairs.map }
+    }
+    fn absent() -> ParkedWindows fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "parked windows", found: .Str } }
 }
 
 /// Sorts `items` back to front by `order`, the on-screen window IDs front-most first
 /// ([`WorkspaceBackend::onscreen_window_order`]). Items `order` leaves out go to the very back;
 /// the sort is stable, so items of one rank keep their order.
-pub fn sort_back_to_front<T>(
-    mut items: [T],
-    order: [u32],
-    window_id: (T) -> u32
-) { spaceman.app.sort_back_to_front(mut items, order, window_id) }
+pub fn sort_back_to_front<T>(mut items: [T], order: [u32], window_id: (T) -> u32) {
+    // The front-most window has the highest rank, a window left out has none.
+    let rank: Map<u32, u64> = Map.new()
+    for at in 0..order.len() { rank.insert(order[at], order.len() - at) }
+    items.sort_by_key({ item => rank.get_cloned(window_id(item)) ?? 0 })
+}
 
 pub service WorkspaceBackend {
     /// The worker's clock. Parking's settle, retry and exemption windows read
@@ -182,318 +190,264 @@ pub service WorkspaceBackend {
     fn flush_state() {}
 }
 
-pub struct MacWorkspaceBackend {
-    pub writer: StateWriter
-    /// My Spaceman: moves a Scroll workspace's windows while its strip slides.
-    pub slider: spaceman.macos.InteractivePresenter
+/// Production: the macOS adapter in `spaceman.macos`. `slider` moves a Scroll workspace's windows
+/// while its strip slides; `journal_failed` keeps a journal that cannot be written to one log line.
+pub layer WorkspaceBackend.Mac(
+    writer: view StateWriter,
+    slider: view std.sync.Shared<std.sync.Mutex<spaceman.macos.InteractivePresenter>>,
+    journal_failed: view std.sync.Atomic<bool>
+): WorkspaceBackend needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn pause(duration: u64) { spaceman.sleep(duration) }
+    fn slide_begin(windows: [spaceman.PhysicalWindowId]) {
+        std.sync.Shared.with_mutex(slider) { mut slider => slider.begin_session(windows) }
+    }
+    fn slide(positions: [(spaceman.PhysicalWindowId, (i32, i32))]) {
+        std.sync.Shared.with_mutex(slider) { mut slider => slider.submit_positions(positions) }
+    }
+    fn slide_end() {
+        std.sync.Shared.with_mutex(slider) { mut slider =>
+            // The layout's frames follow; a position still in flight would land over them.
+            let _ = slider.wait_idle(spaceman.millis(250))
+            slider.end_session()
+        }
+    }
+    fn strip_frames(frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>) { spaceman.macos.set_strip_frames(frames.clone()) }
+    fn snapshot(cycle: u64, outputs: spaceman.macos.DisplayOutputs) -> Result<spaceman.NativeObservation, str> {
+        spaceman.macos.snapshot_in_outputs(cycle, outputs).map_err({ move error => "$error" })
+    }
+    fn snapshot_unless_cancelled(
+        cycle: u64,
+        outputs: spaceman.macos.DisplayOutputs,
+        cancelled: std.sync.Atomic<bool>
+    ) -> Result<Option<spaceman.NativeObservation>, str> {
+        // Checked before each app, so a cancelled cycle waits for one app's reads at most.
+        match move spaceman.macos.snapshot_in_outputs_while(cycle, outputs, { => !cancelled.load(std.sync.Ordering.Acquire) }) {
+            .Ok(observation) => .Ok(.Some(observation))
+            .Err(.Cancelled) => .Ok(.None)
+            .Err(error) => .Err("$error")
+        }
+    }
+    fn is_process_running(app: spaceman.AppInstanceId) -> bool { spaceman.macos.is_process_incarnation_running(app) }
+    fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool { spaceman.macos.confirms_no_windows(app) }
+    fn confirms_set_aside(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.confirms_set_aside(window) }
+    fn confirms_native_fullscreen(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.confirms_native_fullscreen(window) }
+    fn frame(window: spaceman.PhysicalWindowId) -> Result<spaceman.Rect, spaceman.macos.WindowAccessError> { spaceman.macos.frame(window) }
+    fn modal_window_candidates() -> Option<Vec<spaceman.macos.ModalWindowCandidate>> { spaceman.macos.modal_window_candidates() }
+    fn modal_window_frame(window: spaceman.PhysicalWindowId) -> Option<(spaceman.Rect, i64)> { spaceman.macos.modal_window_frame(window) }
+    fn is_rescuable_offscreen_window(window: spaceman.PhysicalWindowId) -> Result<bool, spaceman.macos.WindowAccessError> {
+        spaceman.macos.is_rescuable_offscreen_window(window)
+    }
+    fn window_server_frame(window: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> { spaceman.macos.window_server_frame(window) }
+    fn window_server_frames() -> Option<Map<u32, spaceman.Rect>> { spaceman.macos.window_server_frames() }
+    fn onscreen_window_frames() -> Option<Map<u32, spaceman.Rect>> { spaceman.macos.onscreen_window_frames() }
+    fn onscreen_window_order() -> Option<Vec<u32>> { spaceman.macos.onscreen_window_order() }
+    fn window_owners(window_ids: Set<u32>) -> Map<u32, spaceman.AppInstanceId> { spaceman.macos.window_owners(window_ids) }
+    fn window_rule_probe(window: spaceman.PhysicalWindowId) -> Option<spaceman.macos.WindowRuleProbe> {
+        spaceman.macos.window_rule_probe(window)
+    }
+    fn set_position(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> spaceman.macos.ApplyOutcome {
+        spaceman.macos.set_position_only(window, target)
+    }
+    fn set_restore_frame(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> spaceman.macos.ApplyOutcome {
+        spaceman.macos.set_restore_frame(window, target)
+    }
+    fn set_parked_position(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> spaceman.macos.ApplyOutcome {
+        spaceman.macos.set_parked_position(window, target)
+    }
+    fn focused_window() -> Option<spaceman.PhysicalWindowId> { spaceman.macos.focused_window() }
+    fn frontmost_application() -> Option<spaceman.AppInstanceId> { spaceman.macos.frontmost_application() }
+    fn frontmost_focus_is_desktop() -> bool { spaceman.macos.frontmost_focus_is_desktop() }
+    fn recent_input() -> Option<spaceman.macos.RecentInput> { .Some(spaceman.macos.recent_input()) }
+    fn active_space_changed_at() -> Option<u64> { spaceman.macos.last_active_space_change() }
+    fn application_unhidden_at() -> Option<u64> { spaceman.macos.last_application_unhide() }
+    fn tracks_all_window_ids() -> bool { true }
+    fn displays_asleep() -> bool { spaceman.macos.displays_asleep() }
+    fn screen_locked() -> bool { spaceman.macos.is_screen_locked() }
+    fn space_gesture_at() -> Option<u64> { spaceman.macos.last_space_gesture() }
+    fn mission_control_active(outputs: spaceman.macos.DisplayOutputs) -> bool { spaceman.macos.mission_control_active(outputs.screens()) }
+    fn mission_control_at() -> Option<u64> { spaceman.macos.last_mission_control() }
+    fn raise_window(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.raise_window(window) }
+    fn focus_window(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.focus_window(window) }
+    fn focus_under(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.focus_under(window) }
+    fn window_has_multiple_tabs(window: spaceman.PhysicalWindowId) -> bool { spaceman.macos.window_has_multiple_tabs(window) }
+    fn detach_tab(window: spaceman.PhysicalWindowId) -> spaceman.macos.TabDetachResult { spaceman.macos.detach_tab(window) }
+    fn launch_application(bundle_id: str) -> bool { spaceman.macos.launch_application(bundle_id) }
+    fn pointer_location() -> Option<(i32, i32)> { spaceman.macos.mouse_position() }
+    fn hover_window_at(point: (i32, i32), outputs: spaceman.macos.DisplayOutputs) -> Option<u32> {
+        spaceman.macos.hover_window_at(point, outputs.screens())
+    }
+    fn mouse_down() -> bool { spaceman.macos.mouse_down() }
+    fn any_mouse_button_down() -> bool { spaceman.macos.any_mouse_button_down() }
+    fn warp_pointer(point: (i32, i32)) -> bool { spaceman.macos.warp_pointer(point) }
+    fn apply_managed(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        cancelled: std.sync.Atomic<bool>
+    ) -> Vec<spaceman.macos.ApplyResult> {
+        // The app the user is looking at gets its frames first (#797).
+        let frontmost = spaceman.macos.frontmost_application()
+        spaceman.macos.apply_managed(placements, settings, .None, frontmost, { => !cancelled.load(std.sync.Ordering.Acquire) })
+    }
+    fn apply_managed_during_drag(
+        placements: [spaceman.Placement],
+        settings: spaceman.Settings,
+        dragged: spaceman.PhysicalWindowId,
+        cancelled: std.sync.Atomic<bool>
+    ) -> Vec<spaceman.macos.ApplyResult> {
+        spaceman.macos.apply_managed(placements, settings, .Some(dragged), .Some(dragged.app), { =>
+            !cancelled.load(std.sync.Ordering.Acquire)
+        })
+    }
+    fn persist_parked(parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>) -> Result<(), str> { spaceman.app.persist_parked(parked) }
+    fn persist_workspace_state(state: spaceman.workspace.WorkspaceState) -> Result<(), str> {
+        let .Some(path) = workspace_state_path() else { return .Err("HOME is unavailable") }
+        writer.write(path, std.bytes.of_str(spaceman.encode(state)), "workspace")
+        .Ok(())
+    }
+    fn persist_window_memory(memory: spaceman.window_memory.WindowMemory) -> Result<(), str> {
+        let .Some(path) = window_memory_path() else { return .Err("HOME is unavailable") }
+        writer.write_owner_only(path, std.bytes.of_str(spaceman.encode(memory)), "window memory")
+        .Ok(())
+    }
+    fn persist_workspace_monitor(workspace: spaceman.WorkspaceId, selector: spaceman.DisplaySelector) -> Result<(), str> {
+        let .Some(path) = spaceman.config.config_path() else { return .Err("HOME is unavailable") }
+        let _ = spaceman.config.save_workspace_monitor_at(path, workspace, selector)?
+        .Ok(())
+    }
+    fn journal(line: spaceman.journal.JournalLine) {
+        let written: Result<(), str> = match spaceman.journal.default_paths() {
+            .Some(paths) => spaceman.journal.append(paths.0, paths.1, line)
+            .None => .Err("HOME is unavailable")
+        }
+        // Log the first failure of a run, not every event.
+        if !journal_failed.swap(written.is_err(), std.sync.Ordering.Relaxed) && written is .Err(error) {
+            spaceman.Log.line("arrangement journal unavailable: $error")
+        }
+    }
+    fn flush_state() {
+        if !writer.flush(STATE_FLUSH_TIMEOUT) {
+            spaceman.Log.line("state writes still pending after ${spaceman.show_duration(STATE_FLUSH_TIMEOUT)}")
+        }
+    }
 }
-
-pub fn MacWorkspaceBackend.new() -> MacWorkspaceBackend needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.app.MacWorkspaceBackend.new() }
-
-pub fn MacWorkspaceBackend.write_later(
-    me: MacWorkspaceBackend,
-    move path: Option<str>,
-    value: spaceman.Foreign,
-    move state: str,
-    owner_only: bool
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.write_later(move path, value, move state, owner_only) }
-
-pub fn MacWorkspaceBackend.now(me: MacWorkspaceBackend) -> u64 needs { std.sys.Clock } { me.now() }
-
-pub fn MacWorkspaceBackend.slide_begin(
-    mut me: MacWorkspaceBackend,
-    windows: [spaceman.PhysicalWindowId]
-) needs { WorkspaceBackend, std.sys.Clock } { me.slide_begin(windows) }
-
-pub fn MacWorkspaceBackend.slide(
-    mut me: MacWorkspaceBackend,
-    positions: [(spaceman.PhysicalWindowId, (i32, i32))]
-) needs { WorkspaceBackend, std.sys.Clock } { me.slide(positions) }
-
-pub fn MacWorkspaceBackend.slide_end(
-    mut me: MacWorkspaceBackend
-) needs { WorkspaceBackend, std.sys.Clock } { me.slide_end() }
-
-pub fn MacWorkspaceBackend.strip_frames(
-    mut me: MacWorkspaceBackend,
-    frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>
-) { me.strip_frames(frames) }
-
-pub fn MacWorkspaceBackend.snapshot(
-    mut me: MacWorkspaceBackend,
-    cycle: u64,
-    outputs: spaceman.macos.DisplayOutputs
-) -> Result<spaceman.NativeObservation, str> needs { std.sys.Fs, std.sys.Process } { me.snapshot(cycle, outputs) }
-
-pub fn MacWorkspaceBackend.snapshot_unless_cancelled(
-    mut me: MacWorkspaceBackend,
-    cycle: u64,
-    outputs: spaceman.macos.DisplayOutputs,
-    cancelled: std.sync.Atomic<bool>
-) -> Result<Option<spaceman.NativeObservation>, str> needs { std.sys.Fs, std.sys.Process } { me.snapshot_unless_cancelled(cycle, outputs, cancelled) }
-
-pub fn MacWorkspaceBackend.confirms_no_windows(
-    mut me: MacWorkspaceBackend,
-    app: spaceman.AppInstanceId
-) -> bool { me.confirms_no_windows(app) }
-
-pub fn MacWorkspaceBackend.confirms_set_aside(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> bool { me.confirms_set_aside(window) }
-
-pub fn MacWorkspaceBackend.confirms_native_fullscreen(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> bool { me.confirms_native_fullscreen(window) }
-
-pub fn MacWorkspaceBackend.is_process_running(
-    mut me: MacWorkspaceBackend,
-    app: spaceman.AppInstanceId
-) -> bool { me.is_process_running(app) }
-
-pub fn MacWorkspaceBackend.frame(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> Result<spaceman.Rect, spaceman.macos.WindowAccessError> needs { std.sys.Clock, std.sys.Fs } { me.frame(window) }
-
-pub fn MacWorkspaceBackend.modal_window_candidates(
-    mut me: MacWorkspaceBackend
-) -> Option<Vec<spaceman.macos.ModalWindowCandidate>> { me.modal_window_candidates() }
-
-pub fn MacWorkspaceBackend.modal_window_frame(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> Option<(spaceman.Rect, i64)> { me.modal_window_frame(window) }
-
-pub fn MacWorkspaceBackend.is_rescuable_offscreen_window(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> Result<bool, spaceman.macos.WindowAccessError> needs { std.sys.Clock, std.sys.Fs } { me.is_rescuable_offscreen_window(window) }
-
-pub fn MacWorkspaceBackend.window_server_frame(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> Option<spaceman.Rect> { me.window_server_frame(window) }
-
-pub fn MacWorkspaceBackend.window_server_frames(
-    mut me: MacWorkspaceBackend
-) -> Option<Map<u32, spaceman.Rect>> { me.window_server_frames() }
-
-pub fn MacWorkspaceBackend.onscreen_window_frames(
-    mut me: MacWorkspaceBackend
-) -> Option<Map<u32, spaceman.Rect>> { me.onscreen_window_frames() }
-
-pub fn MacWorkspaceBackend.onscreen_window_order(
-    mut me: MacWorkspaceBackend
-) -> Option<Vec<u32>> { me.onscreen_window_order() }
-
-pub fn MacWorkspaceBackend.window_owners(
-    mut me: MacWorkspaceBackend,
-    window_ids: Set<u32>
-) -> Map<u32, spaceman.AppInstanceId> { me.window_owners(window_ids) }
-
-pub fn MacWorkspaceBackend.window_rule_probe(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> Option<spaceman.macos.WindowRuleProbe> needs { std.sys.Clock, std.sys.Fs } { me.window_rule_probe(window) }
-
-pub fn MacWorkspaceBackend.set_position(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId,
-    target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { std.sys.Clock, std.sys.Fs } { me.set_position(window, target) }
-
-pub fn MacWorkspaceBackend.set_restore_frame(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId,
-    target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { std.sys.Clock, std.sys.Fs } { me.set_restore_frame(window, target) }
-
-pub fn MacWorkspaceBackend.set_parked_position(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId,
-    target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { std.sys.Clock, std.sys.Fs } { me.set_parked_position(window, target) }
-
-pub fn MacWorkspaceBackend.focused_window(
-    mut me: MacWorkspaceBackend
-) -> Option<spaceman.PhysicalWindowId> needs { std.sys.Fs } { me.focused_window() }
-
-pub fn MacWorkspaceBackend.frontmost_application(
-    mut me: MacWorkspaceBackend
-) -> Option<spaceman.AppInstanceId> { me.frontmost_application() }
-
-pub fn MacWorkspaceBackend.frontmost_focus_is_desktop(
-    mut me: MacWorkspaceBackend
-) -> bool { me.frontmost_focus_is_desktop() }
-
-pub fn MacWorkspaceBackend.recent_input(
-    mut me: MacWorkspaceBackend
-) -> Option<spaceman.macos.RecentInput> { me.recent_input() }
-
-pub fn MacWorkspaceBackend.active_space_changed_at(
-    mut me: MacWorkspaceBackend
-) -> Option<u64> { me.active_space_changed_at() }
-
-pub fn MacWorkspaceBackend.application_unhidden_at(
-    mut me: MacWorkspaceBackend
-) -> Option<u64> { me.application_unhidden_at() }
-
-pub fn MacWorkspaceBackend.tracks_all_window_ids(me: MacWorkspaceBackend) -> bool { me.tracks_all_window_ids() }
-
-pub fn MacWorkspaceBackend.displays_asleep(me: MacWorkspaceBackend) -> bool { me.displays_asleep() }
-
-pub fn MacWorkspaceBackend.screen_locked(me: MacWorkspaceBackend) -> bool { me.screen_locked() }
-
-pub fn MacWorkspaceBackend.space_gesture_at(mut me: MacWorkspaceBackend) -> Option<u64> { me.space_gesture_at() }
-
-pub fn MacWorkspaceBackend.mission_control_active(
-    mut me: MacWorkspaceBackend,
-    outputs: spaceman.macos.DisplayOutputs
-) -> bool needs { std.sys.Clock } { me.mission_control_active(outputs) }
-
-pub fn MacWorkspaceBackend.mission_control_at(mut me: MacWorkspaceBackend) -> Option<u64> { me.mission_control_at() }
-
-pub fn MacWorkspaceBackend.raise_window(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> bool needs { std.sys.Clock, std.sys.Fs } { me.raise_window(window) }
-
-pub fn MacWorkspaceBackend.focus_window(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> bool needs { std.sys.Clock, std.sys.Fs } { me.focus_window(window) }
-
-pub fn MacWorkspaceBackend.focus_under(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> bool needs { std.sys.Clock, std.sys.Fs } { me.focus_under(window) }
-
-pub fn MacWorkspaceBackend.window_has_multiple_tabs(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> bool { me.window_has_multiple_tabs(window) }
-
-pub fn MacWorkspaceBackend.detach_tab(
-    mut me: MacWorkspaceBackend,
-    window: spaceman.PhysicalWindowId
-) -> spaceman.macos.TabDetachResult { me.detach_tab(window) }
-
-pub fn MacWorkspaceBackend.launch_application(
-    mut me: MacWorkspaceBackend,
-    bundle_id: str
-) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.launch_application(bundle_id) }
-
-pub fn MacWorkspaceBackend.pointer_location(
-    mut me: MacWorkspaceBackend
-) -> Option<(i32, i32)> { me.pointer_location() }
-
-pub fn MacWorkspaceBackend.hover_window_at(
-    mut me: MacWorkspaceBackend,
-    point: (i32, i32),
-    outputs: spaceman.macos.DisplayOutputs
-) -> Option<u32> needs { std.sys.Clock, std.sys.Process } { me.hover_window_at(point, outputs) }
-
-pub fn MacWorkspaceBackend.mouse_down(mut me: MacWorkspaceBackend) -> bool { me.mouse_down() }
-
-pub fn MacWorkspaceBackend.any_mouse_button_down(mut me: MacWorkspaceBackend) -> bool { me.any_mouse_button_down() }
-
-pub fn MacWorkspaceBackend.warp_pointer(
-    mut me: MacWorkspaceBackend,
-    point: (i32, i32)
-) -> bool { me.warp_pointer(point) }
-
-pub fn MacWorkspaceBackend.apply_managed(
-    mut me: MacWorkspaceBackend,
-    placements: [spaceman.Placement],
-    settings: spaceman.Settings,
-    cancelled: std.sync.Atomic<bool>
-) -> Vec<spaceman.macos.ApplyResult> needs { std.sys.Fs } { me.apply_managed(placements, settings, cancelled) }
-
-pub fn MacWorkspaceBackend.apply_managed_during_drag(
-    mut me: MacWorkspaceBackend,
-    placements: [spaceman.Placement],
-    settings: spaceman.Settings,
-    dragged: spaceman.PhysicalWindowId,
-    cancelled: std.sync.Atomic<bool>
-) -> Vec<spaceman.macos.ApplyResult> needs { std.sys.Fs } { me.apply_managed_during_drag(placements, settings, dragged, cancelled) }
-
-pub fn MacWorkspaceBackend.persist_parked(
-    mut me: MacWorkspaceBackend,
-    parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.persist_parked(parked) }
-
-pub fn MacWorkspaceBackend.persist_workspace_state(
-    mut me: MacWorkspaceBackend,
-    state: spaceman.workspace.WorkspaceState
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.persist_workspace_state(state) }
-
-pub fn MacWorkspaceBackend.persist_window_memory(
-    mut me: MacWorkspaceBackend,
-    memory: spaceman.window_memory.WindowMemory
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.persist_window_memory(memory) }
-
-pub fn MacWorkspaceBackend.persist_workspace_monitor(
-    mut me: MacWorkspaceBackend,
-    workspace: spaceman.WorkspaceId,
-    selector: spaceman.DisplaySelector
-) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { me.persist_workspace_monitor(workspace, selector) }
-
-pub fn MacWorkspaceBackend.journal(
-    mut me: MacWorkspaceBackend,
-    line: spaceman.journal.JournalLine
-) needs { spaceman.Log, std.sys.Env, std.sys.Fs } { me.journal(line) }
-
-pub fn MacWorkspaceBackend.flush_state(
-    mut me: MacWorkspaceBackend
-) needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.flush_state() }
 
 pub const STATE_FLUSH_TIMEOUT: u64 = spaceman.seconds(5)
 
 /// Generous upper bound on `window-memory.json` before parsing (128 apps × 32 windows).
 pub const MAX_WINDOW_MEMORY_BYTES: u64 = 4 * 1024 * 1024
 
-pub fn window_memory_path() -> Option<str> needs { std.sys.Env } { spaceman.app.window_memory_path() }
+pub fn window_memory_path() -> Option<str> needs { std.sys.Env } { spaceman.config.application_support_path("window-memory.json") }
 
 /// Window memory is advisory: unreadable or invalid memory is logged and
 /// replaced by an empty memory rather than blocking startup or recovery.
-pub fn load_window_memory() -> spaceman.window_memory.WindowMemory needs { spaceman.Log, std.sys.Env, std.sys.Fs } { spaceman.app.load_window_memory() }
+pub fn load_window_memory() -> spaceman.window_memory.WindowMemory needs { spaceman.Log, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = window_memory_path() else { return spaceman.window_memory.WindowMemory {} }
+    load_window_memory_from(path)
+}
 
-pub fn load_window_memory_from(
-    path: str
-) -> spaceman.window_memory.WindowMemory needs { spaceman.Log, std.sys.Fs } { spaceman.app.load_window_memory_from(path) }
+pub fn load_window_memory_from(path: str) -> spaceman.window_memory.WindowMemory needs { spaceman.Log, std.sys.Fs } {
+    match move read_window_memory(path) {
+        .Ok(memory) => memory
+        .Err(error) => {
+            spaceman.Log.line("ignoring $error")
+            spaceman.window_memory.WindowMemory {}
+        }
+    }
+}
+
+priv fn read_window_memory(path: str) -> Result<spaceman.window_memory.WindowMemory, str> needs { spaceman.Log, std.sys.Fs } {
+    let stored: Option<spaceman.window_memory.WindowMemory> =
+        load_bounded_owner_only_json(path, "window memory", MAX_WINDOW_MEMORY_BYTES)?
+    let memory = stored ?? spaceman.window_memory.WindowMemory {}
+    memory.validate().map_err({ move error => "window memory is invalid: $error" })?
+    .Ok(memory)
+}
 
 pub fn load_bounded_owner_only_json<T: std.Json>(
     path: str,
     state: str,
     max_bytes: u64
-) -> Result<Option<T>, str> needs { spaceman.Log, std.sys.Fs } { spaceman.todo() }
+) -> Result<Option<T>, str> needs { spaceman.Log, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { error =>
+        return if error.kind is .NotFound { .Ok(.None) } else { .Err("failed to read $state state: ${spaceman.files.reason(error)}") }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { error =>
+        return .Err("failed to inspect $state state: ${spaceman.files.reason(error)}")
+    }
+    if info.mode.to_u32() & 0o777 != 0o600 {
+        std.sys.set_file_mode(fd, 0o600) catch { error =>
+            spaceman.Log.line("could not tighten $state permissions to 0600: ${spaceman.files.reason(error)}")
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    if info.len <= max_bytes {
+        // One byte past the limit is enough to know a file that grew meanwhile is too big.
+        while bytes.len() <= max_bytes {
+            let read = std.sys.Fs.read_some(fd, mut bytes) catch { error =>
+                return .Err("failed to read $state state: ${spaceman.files.reason(error)}")
+            }
+            if read == 0 { break }
+        }
+    }
+    if info.len > max_bytes || bytes.len() > max_bytes { return .Err("$state state exceeds maximum size of $max_bytes bytes") }
+    parse_state(bytes.view_of(), state)
+}
 
-pub fn parked_path() -> Option<str> needs { std.sys.Env } { spaceman.app.parked_path() }
+pub fn parked_path() -> Option<str> needs { std.sys.Env } { spaceman.config.application_support_path("parked-windows.json") }
 
-pub fn workspace_state_path() -> Option<str> needs { std.sys.Env } { spaceman.app.workspace_state_path() }
+pub fn workspace_state_path() -> Option<str> needs { std.sys.Env } { spaceman.config.application_support_path("workspace-state.json") }
 
-pub fn load_parked() -> Result<Map<spaceman.PhysicalWindowId, spaceman.Rect>, str> needs { spaceman.Log, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.load_parked() }
+pub fn load_parked() -> Result<Map<spaceman.PhysicalWindowId, spaceman.Rect>, str> needs { spaceman.Log, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = parked_path() else { return .Err("HOME is unavailable") }
+    load_parked_file(path)
+}
 
 pub fn persist_parked(
     parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.persist_parked(parked) }
+) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = parked_path() else { return .Err("HOME is unavailable") }
+    let started = std.sys.Clock.now()
+    let written = persist_json(path, ParkedWindows { raw: parked.clone() }, "parked-window")
+    let elapsed = std.sys.Clock.now() - started
+    if elapsed >= spaceman.millis(500) { spaceman.Log.line("slow parked-window state write: ${elapsed / 1_000_000}ms") }
+    written
+}
 
-pub fn load_workspace_state() -> Result<Option<spaceman.workspace.WorkspaceState>, str> needs { std.sys.Env, std.sys.Fs } { spaceman.app.load_workspace_state() }
+pub fn load_workspace_state() -> Result<Option<spaceman.workspace.WorkspaceState>, str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = workspace_state_path() else { return .Err("HOME is unavailable") }
+    let stored: Option<spaceman.workspace.WorkspaceState> = load_json(path, "workspace")?
+    if stored is .Some(state) { state.validate().map_err({ move error => "workspace state is invalid: $error" })? }
+    .Ok(stored)
+}
 
-pub fn load_json<T: std.Json>(
-    path: str,
-    state: str
-) -> Result<Option<T>, str> needs { std.sys.Fs } { spaceman.todo() }
+pub fn load_json<T: std.Json>(path: str, state: str) -> Result<Option<T>, str> needs { std.sys.Fs } {
+    match spaceman.files.read(path) {
+        .Ok(bytes) => parse_state(bytes, state)
+        .Err(error) => if error.kind is .NotFound { .Ok(.None) } else {
+            .Err("failed to read $state state: ${spaceman.files.reason(error)}")
+        }
+    }
+}
+
+priv fn parse_state<T: std.Json>(bytes: [u8], state: str) -> Result<Option<T>, str> {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => return .Err("$state state is invalid: not UTF-8") }
+    let value: T = spaceman.decode<T>(text).map_err({ move error => "$state state is invalid: $error" })?
+    .Ok(.Some(value))
+}
 
 pub fn recover_startup_metadata(
     move config: Result<spaceman.config.Config, str>,
     move workspace_state: Result<Option<spaceman.workspace.WorkspaceState>, str>
-) -> (spaceman.config.Config, Option<spaceman.workspace.WorkspaceState>) needs { spaceman.Log } { spaceman.app.recover_startup_metadata(move config, move workspace_state) }
+) -> (spaceman.config.Config, Option<spaceman.workspace.WorkspaceState>) needs { spaceman.Log } {
+    if config is .Err(error) { spaceman.Log.line("ignoring invalid Spaceman config during recovery: $error") }
+    if workspace_state is .Err(error) { spaceman.Log.line("ignoring invalid Spaceman workspace state during recovery: $error") }
+    (config.ok() ?? spaceman.config.Config.initial(), workspace_state.ok() ?? .None)
+}
 
-pub fn persist_json(
-    path: str,
-    value: spaceman.Foreign,
-    state: str
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } { spaceman.app.persist_json(path, value, state) }
+pub fn persist_json<T: std.Json>(path: str, value: T, state: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    spaceman.state_file.write_atomic(path, std.bytes.of_str(spaceman.encode(value))).map_err({ move error =>
+        "failed to write $state state: ${spaceman.files.reason(error)}"
+    })
+}
