@@ -1,0 +1,494 @@
+namespace spaceman.cli
+
+/// Makes every edit to `path` in its own thread, all starting together.
+fn edit_together(path: str, edits: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    let gate = Shared.new(std.sync.Barrier.new(edits.len()))
+    let threads: Vec<std.sys.Thread<bool>> = Vec.new_linear()
+    for edit in edits {
+        let started = std.sys.Thread.spawn((gate.share(), path.clone(), edit.clone()), std.sys.Thread.Options {}, { move work =>
+            let (gate, path, edit) = move work
+            let _ = gate.with({ gate => gate.wait() })
+            gate.release()
+            make_edit(path, edit)
+        })
+        match move started {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(error) => { let _ = error; assert false }
+        }
+    }
+    threads.drain_with({ move thread => assert thread.join() })
+    gate.release()
+}
+
+/// The edit behind one command. Not the command itself: threads cannot have the environment it
+/// looks `config.toml` up in.
+fn make_edit(path: str, edit: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    ConfigDoc.edit_locked<()>(path) { mut doc =>
+        match edit {
+            "hud" => Key.Setting(.Hud).set("false", mut doc)?
+            "hud_style" => Key.Setting(.HudStyle).set("layouts", mut doc)?
+            "rule" => {
+                let options = parse_add_options(["--app", "com.example.App", "--workspace", "2"])?
+                doc.rules.push(options.rule.clone())
+            }
+            _ => doc.workspaces.push(WorkspaceDoc { workspace: spaceman.WorkspaceId.THREE, monitor: .Some("secondary"), launch: .None })
+        }
+        .Ok(((), true))
+    }.is_ok()
+}
+
+test "concurrent config set commands preserve both edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live } {
+        let temp = TempConfig.new("concurrent-set")
+        defer temp.remove()
+        for _ in 0..40 {
+            temp.write("version = 1\n")
+            edit_together(temp.path, ["hud", "hud_style"])
+            let parsed = temp.config()
+            assert !parsed.hud()
+            assert parsed.hud_style() == .Layouts
+        }
+        // Sequential control.
+        temp.write("version = 1\n")
+        assert temp.run(["config", "set", "hud", "false"]).exit_code == 0
+        assert temp.run(["config", "set", "hud_style", "layouts"]).exit_code == 0
+        let parsed = temp.config()
+        assert !parsed.hud()
+        assert parsed.hud_style() == .Layouts
+    }
+}
+
+test "concurrent mixed cli config mutations preserve every edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live } {
+        let temp = TempConfig.new("concurrent-mixed")
+        defer temp.remove()
+        for _ in 0..20 {
+            temp.write("version = 1\n")
+            edit_together(temp.path, ["hud", "rule", "workspace"])
+            let parsed = temp.config()
+            assert !parsed.hud()
+            assert parsed.patch("com.example.App", sample_window(.None)) == spaceman.config.DispositionPatch.from_window_disposition(.Route(spaceman.WorkspaceId.TWO))
+            let workspaces = spaceman.Workspaces.default()
+            parsed.configure_workspaces(mut workspaces)
+            assert workspaces.assignment(spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))) == .Secondary
+        }
+    }
+}
+
+test "config edits preserve symlink and update target" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("symlink-preserve")
+        defer temp.remove()
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(temp.dir))
+        let target = std.path.join(temp.dir, "dotfiles.toml")
+        spaceman.unwrap_ok(spaceman.files.write(target, "version = 1\n"))
+        spaceman.unwrap_ok(spaceman.files.symlink("dotfiles.toml", temp.path))
+        let check = temp.run(["config", "check"])
+        assert check.exit_code == 0
+        assert check.stdout == .Some("configuration is valid")
+        let set = temp.run(["config", "set", "hud", "false"])
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set hud = false")
+        assert spaceman.unwrap_ok(spaceman.files.lstat(temp.path)).kind is .Symlink
+        assert spaceman.unwrap_ok(spaceman.files.read_link(temp.path)) == "dotfiles.toml"
+        assert temp.run(["config", "get", "hud"]).stdout == .Some("false")
+        assert run_cli(["config", "get", "hud"], .Some(target.clone())).stdout == .Some("false")
+        // Rules and workspace edits also preserve the symlink and leave no sidecar lock files.
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--float"]).exit_code == 0
+        assert temp.run(["workspaces", "assign", "2", "secondary"]).exit_code == 0
+        assert spaceman.unwrap_ok(spaceman.files.lstat(temp.path)).kind is .Symlink
+        let target_parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            spaceman.unwrap_ok(spaceman.files.read_text(target))
+        ))
+        assert !target_parsed.hud()
+        assert target_parsed.patch("com.example.App", sample_window(.None)) == spaceman.config.DispositionPatch.from_window_disposition(.Floating)
+        assert spaceman.unwrap_ok(spaceman.files.list(temp.dir)).len() == 2
+    }
+}
+
+test "config set follows chained and dangling symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("symlink-chain")
+        defer temp.remove()
+        let nested = std.path.join(temp.dir, "repo")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(nested))
+        // Chained symlink: config.toml -> mid.toml -> repo/real.toml
+        let real = std.path.join(nested, "real.toml")
+        spaceman.unwrap_ok(spaceman.files.write(real, "version = 1\n"))
+        let mid = std.path.join(temp.dir, "mid.toml")
+        spaceman.unwrap_ok(spaceman.files.symlink("repo/real.toml", mid))
+        spaceman.unwrap_ok(spaceman.files.symlink("mid.toml", temp.path))
+        let set = temp.run(["config", "set", "hud", "false"])
+        assert set.exit_code == 0
+        assert spaceman.unwrap_ok(spaceman.files.lstat(temp.path)).kind is .Symlink
+        assert spaceman.unwrap_ok(spaceman.files.lstat(mid)).kind is .Symlink
+        assert !spaceman.unwrap_ok(spaceman.config.Config.parse(
+            spaceman.unwrap_ok(spaceman.files.read_text(real))
+        )).hud()
+        // Dangling symlink: dangling.toml -> repo/created.toml (does not exist yet)
+        let created = std.path.join(nested, "created.toml")
+        let dangling = std.path.join(temp.dir, "dangling.toml")
+        spaceman.unwrap_ok(spaceman.files.symlink("repo/created.toml", dangling))
+        let set_dangling = run_cli(["config", "set", "hud_style", "layouts"], .Some(dangling.clone()))
+        assert set_dangling.exit_code == 0
+        assert spaceman.unwrap_ok(spaceman.files.lstat(dangling)).kind is .Symlink
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(
+            spaceman.unwrap_ok(spaceman.files.read_text(created))
+        )).hud_style() == .Layouts
+    }
+}
+
+test "config show includes shortcuts and labs in toml and json" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("show-shortcuts-labs")
+        defer temp.remove()
+        temp.write(
+            "version = 1\n[settings]\nhud = false\n[shortcuts]\ndefaults = false\nmodifier = \"ctrl+alt\"\n[shortcuts.bindings]\n\"ctrl+alt+f\" = \"fullscreen\"\n[labs]\nscratchpad = true\n"
+        )
+        let check = temp.run(["config", "check"])
+        assert check.exit_code == 0
+        let show_toml = temp.run(["config", "show"])
+        assert show_toml.exit_code == 0
+        let rendered = show_toml.output()
+        // Shown TOML validates with both Config::parse and `spaceman config check <file>\`.
+        let shown_file = std.path.join(temp.dir, "shown.toml")
+        spaceman.unwrap_ok(spaceman.files.write(shown_file, rendered))
+        let recheck = temp.run(["config", "check", shown_file])
+        assert recheck.exit_code == 0
+        let parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(rendered))
+        assert !parsed.hud()
+        assert parsed.labs().scratchpad
+        assert !parsed.shortcuts().defaults
+        assert parsed.shortcuts().modifier == spaceman.shortcuts.Modifiers {
+            control: true,
+            option: true,
+            command: false,
+            shift: false
+        }
+        assert parsed.shortcuts().bindings.len() == 1
+        assert parsed.shortcuts().bindings[0].source == "ctrl+alt+f"
+        assert parsed.shortcuts().bindings[0].command == .Some(.Fullscreen)
+        assert parsed.shortcuts().bindings[0].chord.key == .Character('f')
+        let show_json_out = temp.run(["config", "show", "--json"])
+        assert show_json_out.exit_code == 0
+        let shown_json = parsed_json(show_json_out)
+        assert at(shown_json, "settings.hud") == "false"
+        assert at(shown_json, "labs.scratchpad") == "true"
+        assert at(shown_json, "shortcuts.defaults") == "false"
+        assert at(shown_json, "shortcuts.modifier") == "\"ctrl+alt\""
+        assert at(shown_json, "shortcuts.bindings.ctrl+alt+f") == "\"fullscreen\""
+        // Control: config without [shortcuts] or [labs] omits both optional tables and stays valid.
+        let plain = TempConfig.new("show-plain")
+        defer plain.remove()
+        plain.write("version = 1\n[settings]\nhud = false\n")
+        let plain_toml = plain.run(["config", "show"]).output()
+        assert !plain_toml.contains("[labs]")
+        assert !plain_toml.contains("[shortcuts")
+        let plain_parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(plain_toml))
+        assert !plain_parsed.hud()
+        assert !plain_parsed.labs().scratchpad
+        assert plain_parsed.shortcuts().defaults
+        let plain_json = plain.json(["config", "show", "--json"])
+        assert at(plain_json, "labs") == ""
+        assert at(plain_json, "shortcuts") == ""
+    }
+}
+
+test "a reader that went away is fine and any other write error is reported" {
+    provide { std.sys.Stdio.BrokenPipe } { assert Outcome.ok("hello").report() == 0 }
+    provide { std.sys.Stdio.Full } { assert Outcome.ok("hello").report() == 1 }
+}
+
+test "config commands keep and show the workspace order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("workspace-order")
+        defer temp.remove()
+        temp.write("version = 1\n[settings]\nworkspace_order = [1, \"Q\", \"W\"]\n")
+        let order: [spaceman.WorkspaceId; 3] = [
+            spaceman.WorkspaceId.ONE,
+            spaceman.unwrap_ok(spaceman.WorkspaceId.named('Q')),
+            spaceman.unwrap_ok(spaceman.WorkspaceId.named('W'))
+        ]
+        let set = temp.run(["config", "set", "hud", "false"])
+        assert set.exit_code == 0
+        assert temp.config().workspace_order() == order
+        let show = temp.run(["config", "show", "--json"])
+        assert show.exit_code == 0
+        let show = parsed_json(show)
+        assert at(show, "settings.workspace_order") == "[1,\"Q\",\"W\"]"
+    }
+}
+
+test "config gets sets and resets layout" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("layout")
+        defer temp.remove()
+        temp.write("# Mine.\nversion = 1\n[settings]\nhud_style = \"layouts\"\n")
+        assert temp.run(["config", "get", "layout"]).stdout == .Some("dwindle")
+        assert temp.run(["config", "get", "settings.layout"]).stdout == .Some("dwindle")
+        let set_columns = temp.run(["config", "set", "settings.layout", "columns"])
+        assert set_columns.exit_code == 0
+        assert set_columns.stdout == .Some("set layout = columns")
+        assert temp.config().layout() == .Columns
+        assert temp.read().contains("hud_style = \"layouts\"")
+        assert temp.run(["config", "get", "layout"]).stdout == .Some("columns")
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "settings.layout") == "\"columns\""
+        assert at(show, "settings.hud_style") == "\"layouts\""
+        let reset = temp.run(["config", "reset", "layout"])
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset layout = dwindle")
+        let source = temp.read()
+        assert !source.contains("layout =")
+        assert source.contains("hud_style = \"layouts\"")
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(source)).layout() == .Dwindle
+        temp.write("version = 1\n[settings]\nlayout = \"columns\"\n")
+        let reset_json = temp.json(["config", "reset", "settings.layout", "--json"])
+        assert at(reset_json, "key") == "\"layout\""
+        assert at(reset_json, "value") == "\"dwindle\""
+        assert !temp.read().contains("[settings]")
+        let bad = temp.run(["config", "set", "layout", "bsp"])
+        assert bad.exit_code != 0
+        assert bad.problem().contains("expected 'dwindle' or 'columns'")
+    }
+}
+
+test "rules add writes pin and title contains rules and lists them back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("rules-pin-title-contains")
+        defer temp.remove()
+        let pinned = temp.run(["rules", "add", "--app", "com.apple.Stickies", "--pin"])
+        assert pinned.exit_code == 0
+        assert pinned.stdout == .Some("added rule 1: bundle_id=com.apple.Stickies -> pin")
+        let routed = temp.run(
+            ["rules", "add", "--app", "com.apple.Safari", "--title-contains", "Work", "--workspace", "2"]
+        )
+        assert routed.exit_code == 0
+        assert routed.stdout == .Some("added rule 2: bundle_id=com.apple.Safari title_contains=\"Work\" -> workspace 2")
+        let config = temp.config()
+        assert config.patch("com.apple.Stickies", sample_window(.None)) == spaceman.config.DispositionPatch.from_window_disposition(.Pinned)
+        assert config.patch(
+            "com.apple.Safari",
+            sample_window(.Some("work — PR"))
+        ) == spaceman.config.DispositionPatch.from_window_disposition(.Route(spaceman.WorkspaceId.TWO))
+        let listed = temp.run(["rules", "list", "--json"])
+        let json = parsed_json(listed)
+        assert at(json, "rules.1.title_contains") == "\"Work\""
+        let both = temp.run(["rules", "add", "--app", "x", "--pin", "--float"])
+        assert both.exit_code != 0
+    }
+}
+
+test "config gets sets shows and resets trackpad swipe" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-trackpad-swipe")
+        defer temp.remove()
+        temp.write("version = 1\n")
+        assert temp.run(["config", "get", "trackpad_swipe"]).stdout == .Some("true")
+        let bad = temp.run(["config", "set", "trackpad_swipe", "off"])
+        assert bad.exit_code == 1
+        assert bad.problem().contains("expected 'true' or 'false'")
+        let set = temp.run(["config", "set", "trackpad_swipe", "false"])
+        assert set.exit_code == 0
+        assert !temp.config().trackpad_swipe()
+        let shown = temp.run(["config", "show", "--json"]).output()
+        let show = decoded(shown)
+        assert at(show, "settings.trackpad_swipe") == "false"
+        let reset = temp.run(["config", "reset", "trackpad_swipe"])
+        assert reset.exit_code == 0
+        assert !temp.read().contains("trackpad_swipe")
+    }
+}
+
+test "config gets sets shows and resets trackpad swipe fingers and migrates legacy lab" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-trackpad-swipe-fingers")
+        defer temp.remove()
+        temp.write("version = 1\n")
+        assert temp.run(["config", "get", "trackpad_swipe_fingers"]).stdout == .Some("3")
+        let bad_num = temp.run(["config", "set", "trackpad_swipe_fingers", "5"])
+        assert bad_num.exit_code == 1
+        assert bad_num.problem().contains("settings.trackpad_swipe_fingers must be 3 or 4, got 5")
+        let bad_str = temp.run(["config", "set", "trackpad_swipe_fingers", "four"])
+        assert bad_str.exit_code == 1
+        assert bad_str.problem().contains("expected 3 or 4")
+        let set = temp.run(["config", "set", "trackpad_swipe_fingers", "4"])
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set trackpad_swipe_fingers = 4")
+        assert temp.config().swipe_fingers() == .Four
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "settings.trackpad_swipe_fingers") == "4"
+        let reset = temp.run(["config", "reset", "trackpad_swipe_fingers"])
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset trackpad_swipe_fingers = 3")
+        assert !temp.read().contains("trackpad_swipe_fingers")
+        // Legacy [labs] four_finger_swipe = true is honored by get/show and cleared on set/reset.
+        temp.write("version = 1\n[labs]\nfour_finger_swipe = true\n")
+        assert temp.run(["config", "get", "trackpad_swipe_fingers"]).stdout == .Some("4")
+        let show_legacy = temp.json(["config", "show", "--json"])
+        assert at(show_legacy, "settings.trackpad_swipe_fingers") == "4"
+        assert at(show_legacy, "labs") == ""
+        // An unrelated config edit preserves legacy four_finger_swipe so the user keeps 4 fingers.
+        let unrelated = temp.run(["config", "set", "hud", "false"])
+        assert unrelated.exit_code == 0
+        assert temp.config().swipe_fingers() == .Four
+        // Setting trackpad_swipe_fingers = 3 clears legacy four_finger_swipe so 3 wins.
+        let set_three = temp.run(["config", "set", "trackpad_swipe_fingers", "3"])
+        assert set_three.exit_code == 0
+        assert !temp.read().contains("four_finger_swipe")
+        assert temp.config().swipe_fingers() == .Three
+        // Resetting trackpad_swipe_fingers clears legacy four_finger_swipe too.
+        temp.write("version = 1\n[labs]\nfour_finger_swipe = true\n")
+        let reset_legacy = temp.run(["config", "reset", "trackpad_swipe_fingers"])
+        assert reset_legacy.exit_code == 0
+        assert !temp.read().contains("four_finger_swipe")
+        assert temp.config().swipe_fingers() == .Three
+    }
+}
+
+test "config gets sets shows and resets trackpad swipe suppress scroll" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-trackpad-swipe-suppress-scroll")
+        defer temp.remove()
+        temp.write("version = 1\n")
+        assert temp.run(["config", "get", "trackpad_swipe_suppress_scroll"]).stdout == .Some("true")
+        assert temp.run(["config", "get", "settings.trackpad_swipe_suppress_scroll"]).stdout == .Some("true")
+        let bad = temp.run(["config", "set", "trackpad_swipe_suppress_scroll", "off"])
+        assert bad.exit_code == 1
+        assert bad.problem().contains("expected 'true' or 'false'")
+        let set = temp.run(["config", "set", "trackpad_swipe_suppress_scroll", "false"])
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set trackpad_swipe_suppress_scroll = false")
+        assert !temp.config().trackpad_swipe_suppress_scroll()
+        let shown = temp.run(["config", "show", "--json"]).output()
+        let show = decoded(shown)
+        assert at(show, "settings.trackpad_swipe_suppress_scroll") == "false"
+        let reset = temp.run(["config", "reset", "trackpad_swipe_suppress_scroll"])
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset trackpad_swipe_suppress_scroll = true")
+        assert !temp.read().contains("trackpad_swipe_suppress_scroll")
+    }
+}
+
+fn comment_count(source: str) -> u64 { source.lines().filter({ line => line.starts_with("#") }).len() }
+
+test "config edits keep every comment they do not remove" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let before = "# My Spaceman config.\nversion = 1\n\n[settings]\n# Columns on this Mac.\nlayout = \"columns\"\nhud_position = \"top\"\n\n[settings.gaps]\n# Leave room at every edge.\nouter = 8\n\n# Terminals\n[[rules]]\nbundle_id = \"com.apple.Terminal\"\naction = \"route\"\nworkspace = 2\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.apple.Safari\"\n# action = \"route\"\n# workspace = 1\n"
+        let temp = TempConfig.new("keep-comments")
+        defer temp.remove()
+        // Nothing to change leaves the file byte for byte.
+        let items: Vec<Vec<str>> = [["config", "reset", "hud_style"], ["config", "set", "layout", "columns"]]
+        for args in items {
+            temp.write(before)
+            let outcome = temp.run(args)
+            assert outcome.exit_code == 0
+            assert temp.read() == before
+        }
+        temp.write(before)
+        let reset = temp.run(["config", "reset", "hud_position"])
+        assert reset.exit_code == 0
+        assert temp.read() == before.replace("hud_position = \"top\"\n", "")
+        // The comment above `outer` goes with it and the table it empties; nothing else does.
+        temp.write(before)
+        let reset = temp.run(["config", "reset", "gaps.outer"])
+        assert reset.exit_code == 0
+        assert temp.read() == before.replace("[settings.gaps]\n# Leave room at every edge.\nouter = 8\n\n", "")
+        temp.write(before)
+        let set = temp.run(["config", "set", "layout", "dwindle"])
+        assert set.exit_code == 0
+        assert temp.read() == before.replace("layout = \"columns\"", "layout = \"dwindle\"")
+        let items: Vec<Vec<str>> = [
+            ["workspaces", "assign", "9", "main"],
+            ["rules", "add", "--app", "com.apple.Notes", "--float"],
+            ["rules", "remove", "1"]
+        ]
+        for args in items {
+            temp.write(before)
+            let outcome = temp.run(args)
+            assert outcome.exit_code == 0
+            let source = temp.read()
+            assert spaceman.config.Config.parse(source).is_ok()
+            assert source.contains("# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.apple.Safari\"")
+            assert comment_count(source) >= comment_count(before) - 1
+        }
+    }
+}
+
+test "removing one of two equal rules keeps the survivors own comments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let first = "# First copy\n[[rules]]\nbundle_id = \"test.example.documents\"\ntitle_contains = \"Planning\" # First inline\naction = \"route\"\nworkspace = 6\n\n"
+        let second = "# Second copy\n[[rules]]\nbundle_id = \"test.example.documents\"\ntitle_contains = \"Planning\" # Second inline\naction = \"route\"\nworkspace = 6\n\n"
+        let other = "# Notes\n[[rules]]\nbundle_id = \"com.apple.Notes\"\naction = \"float\"\n\n# End of file.\n"
+        let before = "version = 1\n\n$first$second$other"
+        let temp = TempConfig.new("equal-rules")
+        defer temp.remove()
+        let items: Vec<(str, str)> = [("1", first), ("2", second)]
+        for item in items {
+            temp.write(before)
+            let outcome = temp.run(["rules", "remove", item.0.clone()])
+            assert outcome.exit_code == 0
+            assert temp.read() == before.replace(item.1, "")
+        }
+    }
+}
+
+test "removing a key or entry keeps the comment a blank line sets off from it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let gaps = "version = 1\n\n[settings.gaps]\nouter = 12 # Keep outer\n# Detached gap notes\n\n# Attached left-edge note\nleft = 20 # Left edge\n\n# EOF note\n"
+        let left = "\n# Attached left-edge note\nleft = 20 # Left edge\n"
+        let workspaces = "version = 1\n\n# Office notes\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\n\n# Detached workspace notes\n\n# Attached workspace note\n[[workspaces]]\nworkspace = 6\nmonitor = \"secondary\" # Six\n\n# Seven\n[[workspaces]]\nworkspace = 7\nmonitor = \"main\"\n\n# EOF note\n"
+        let six = "\n# Attached workspace note\n[[workspaces]]\nworkspace = 6\nmonitor = \"secondary\" # Six\n"
+        let temp = TempConfig.new("set-off-comments")
+        defer temp.remove()
+        let items: Vec<(str, Vec<str>, str)> = [
+            (gaps, ["config", "reset", "gaps.left"], left),
+            (workspaces, ["workspaces", "clear", "6"], six)
+        ]
+        for item in items {
+            temp.write(item.0)
+            let after = item.0.replace(item.2, "")
+            for _ in 0..2 {
+                let outcome = temp.run(item.1)
+                assert outcome.exit_code == 0
+                assert temp.read() == after
+            }
+        }
+    }
+}
+
+test "config commands preserve shortcuts option click keep visible" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("option-click-keep-visible")
+        defer temp.remove()
+        temp.write("version = 1\n\n[shortcuts]\noption_click_keep_visible = false\n")
+        let show = temp.run(["config", "show", "--json"])
+        assert show.exit_code == 0
+        let parsed_json = parsed_json(show)
+        assert at(parsed_json, "shortcuts.option_click_keep_visible") == "false"
+        let set = temp.run(["config", "set", "hud", "false"])
+        assert set.exit_code == 0
+        let saved = temp.read()
+        assert saved.contains("option_click_keep_visible = false")
+        let parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(saved))
+        assert !parsed.hud()
+        assert !parsed.shortcuts().option_click_keep_visible
+    }
+}
+
+test "edit locked errors and preserves file when comment preserving merge fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("merge-error")
+        defer temp.remove()
+        let before = "# Keep this comment.\nversion = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"float\"\n"
+        temp.write(before)
+        let result = ConfigDoc.edit_locked_removing<()>(temp.path) { mut doc =>
+            doc.rules.clear()
+            // Out-of-bounds removal position forces comment-preserving merge to fail.
+            .Ok(((), .Some([99])))
+        }
+        let err = spaceman.unwrap_err(result)
+        assert err.contains("comments and formatting could not be preserved")
+        assert temp.read() == before
+    }
+}

@@ -1,0 +1,219 @@
+/// `spaceman workspaces`: which display each workspace sits on, and the apps it launches.
+namespace spaceman.cli
+
+@derive(std.Json)
+priv struct WorkspaceEntry {
+    workspace: spaceman.WorkspaceId
+    monitor: str
+    default_monitor: str
+    configured: bool
+    @std.Json(omit_empty: true)
+    launch: Option<spaceman.config.WorkspaceLaunch>
+}
+
+@derive(std.Json)
+priv struct WorkspacesListOutput { path: str, workspaces: Vec<WorkspaceEntry> }
+
+@derive(std.Json)
+priv struct WorkspaceAssignOutput { path: str, workspace: spaceman.WorkspaceId, monitor: str }
+
+@derive(std.Json)
+priv struct WorkspaceLaunchOutput {
+    path: str
+    workspace: spaceman.WorkspaceId
+    launch: Option<spaceman.config.WorkspaceLaunch>
+    @std.Json(omit_empty: true)
+    cleared: Option<bool>
+}
+
+@derive(std.Json)
+priv struct WorkspaceClearOutput { path: str, workspace: spaceman.WorkspaceId, cleared: bool, monitor: str }
+
+pub fn run_workspaces(
+    executable: str,
+    args: [str],
+    config_path: Option<str>
+) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if args.is_empty() { return Outcome.usage(workspaces_help(executable)) }
+    if asks_help(args) { return Outcome.ok(workspaces_help(executable)) }
+    let rest = args[1..]
+    Outcome.of(match args[0] {
+        "list" => workspaces_list(rest, config_path)
+        "assign" => workspaces_assign(rest, config_path)
+        "launch" => workspaces_launch(rest, config_path)
+        "clear" => workspaces_clear(rest, config_path)
+        other => return Outcome.usage("unknown workspaces subcommand: $other\n\n${workspaces_help(executable)}")
+    })
+}
+
+priv fn workspaces_list(args: [str], config_path: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let json = parse_json_only(args)?
+    let path = resolve_config_path(config_path)?
+    let (doc, _) = ConfigDoc.load_or_default(path)?
+    let workspaces = doc.active_workspaces()
+    if json {
+        return .Ok(to_json_pretty(WorkspacesListOutput {
+            path
+            workspaces: [WorkspaceEntry.of(doc, workspace) for workspace in workspaces]
+        }))
+    }
+    .Ok(std.text.join([describe(doc, workspace) for workspace in workspaces], "\n"))
+}
+
+priv fn WorkspaceEntry.of(doc: ConfigDoc, workspace: spaceman.WorkspaceId) -> WorkspaceEntry {
+    let written = doc.workspace(workspace)
+    let default_monitor = default_monitor_for(workspace)
+    WorkspaceEntry {
+        workspace
+        monitor: if written is .Some(entry) && entry.monitor is .Some(monitor) { monitor.clone() } else { default_monitor.clone() }
+        configured: written is .Some(entry) && (entry.monitor.is_some() || entry.launch.is_some())
+        launch: if written is .Some(entry) { entry.launch.clone() } else { .None }
+        default_monitor
+    }
+}
+
+/// The workspace's line in `workspaces list`.
+priv fn describe(doc: ConfigDoc, workspace: spaceman.WorkspaceId) -> str {
+    let entry = WorkspaceEntry.of(doc, workspace)
+    let is_assigned = doc.workspace(workspace) is .Some(written) && written.monitor.is_some()
+    let note = if is_assigned { "(configured; default: ${entry.default_monitor})" } else { "(default)" }
+    let launch = match entry.launch {
+        .Some(launch) if launch.raw.len() == 1 => "  launch=${launch.raw[0]}"
+        .Some(launch) => "  launch=[${std.text.join(launch.raw, ", ")}]"
+        .None => ""
+    }
+    "${padded("$workspace", 3)} ${padded(entry.monitor, 12)} $note$launch"
+}
+
+/// `text` with spaces after it up to `width` characters.
+priv fn padded(text: str, width: u64) -> str { "$text${" ".repeat(width.saturating_sub(std.text.char_count(text)))}" }
+
+priv fn workspaces_assign(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (json, positional) = split_json_flag(args)?
+    if positional.len() != 2 {
+        return .Err("usage: spaceman workspaces assign <ws> <main|secondary|display-name-or-uuid> [--json]")
+    }
+    let workspace = spaceman.WorkspaceId.parse(positional[0])?
+    let monitor = positional[1].clone()
+    if monitor.trim().is_empty() { return .Err("workspace $workspace monitor cannot be empty") }
+    let path = resolve_config_path(config_path)?
+    ConfigDoc.edit_locked<()>(path) { mut doc =>
+        if doc.position_of(workspace) is .Some(at) { doc.workspaces[at].monitor = .Some(monitor.clone()) } else {
+            doc.workspaces.push(WorkspaceDoc { workspace, monitor: .Some(monitor.clone()), launch: .None })
+        }
+        .Ok(((), true))
+    }?
+    if json { return .Ok(to_json_pretty(WorkspaceAssignOutput { path, workspace, monitor })) }
+    .Ok("assigned workspace $workspace -> $monitor")
+}
+
+priv fn ConfigDoc.position_of(me: ConfigDoc, workspace: spaceman.WorkspaceId) -> Option<u64> {
+    me.workspaces.find_index({ entry => entry.workspace == workspace })
+}
+
+priv fn workspaces_launch(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (clear, args) = split_clear_flag(args)
+    let (json, positional) = split_json_flag(args)?
+    if positional.is_empty() || clear != (positional.len() == 1) {
+        return .Err("usage: spaceman workspaces launch <ws> (<bundle-id>... | --clear) [--json]")
+    }
+    let workspace = spaceman.WorkspaceId.parse(positional[0])?
+    let launch: Option<spaceman.config.WorkspaceLaunch> = if clear { .None } else {
+        .Some(spaceman.config.WorkspaceLaunch.try_new(workspace, positional[1..].to_vec())?)
+    }
+    let path = resolve_config_path(config_path)?
+    let changed = ConfigDoc.edit_locked<bool>(path) { mut doc =>
+        let changed = if launch is .Some(launch) { doc.set_launch(workspace, launch) } else { doc.clear_launch(workspace) }
+        .Ok((changed, changed))
+    }?
+    if json {
+        let cleared: Option<bool> = if clear { .Some(changed) } else { .None }
+        return .Ok(to_json_pretty(WorkspaceLaunchOutput { path, workspace, launch, cleared }))
+    }
+    .Ok(match launch {
+        .Some(launch) => "set workspace $workspace launch -> ${std.text.join(launch.raw, ", ")}"
+        .None if changed => "cleared workspace $workspace launch"
+        .None => "workspace $workspace has no launch app configured"
+    })
+}
+
+/// Whether `--clear` is among the options of `args`, and the other arguments.
+priv fn split_clear_flag(args: [str]) -> (bool, Vec<str>) {
+    let rest: Vec<str> = []
+    let clear = false
+    for i in 0..args.len() {
+        if args[i] == "--" {
+            spaceman.extend_from(mut rest, args[i..])
+            break
+        }
+        if args[i] == "--clear" { clear = true } else { rest.push(args[i].clone()) }
+    }
+    (clear, rest)
+}
+
+/// Says whether that changed anything.
+priv fn ConfigDoc.set_launch(
+    mut me: ConfigDoc,
+    workspace: spaceman.WorkspaceId,
+    launch: spaceman.config.WorkspaceLaunch
+) -> bool {
+    let .Some(at) = me.position_of(workspace) else {
+        me.workspaces.push(WorkspaceDoc { workspace, monitor: .None, launch: .Some(launch.clone()) })
+        return true
+    }
+    if me.workspaces[at].launch is .Some(current) && current == launch { return false }
+    me.workspaces[at].launch = .Some(launch.clone())
+    true
+}
+
+/// Says whether there was one. An entry left with nothing goes, but a named workspace no rule
+/// mentions stays declared, on its default display.
+priv fn ConfigDoc.clear_launch(mut me: ConfigDoc, workspace: spaceman.WorkspaceId) -> bool {
+    let .Some(at) = me.position_of(workspace) else { return false }
+    if me.workspaces[at].launch.take().is_none() { return false }
+    if me.workspaces[at].monitor.is_some() { return true }
+    if workspace.letter().is_some() && !me.is_routed(workspace) {
+        me.workspaces[at].monitor = .Some(default_monitor_for(workspace))
+    } else { let _ = spaceman.remove_at(mut me.workspaces, at) }
+    true
+}
+
+priv fn workspaces_clear(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (json, positional) = split_json_flag(args)?
+    if positional.len() != 1 { return .Err("usage: spaceman workspaces clear <ws> [--json]") }
+    let workspace = spaceman.WorkspaceId.parse(positional[0])?
+    let monitor = default_monitor_for(workspace)
+    let path = resolve_config_path(config_path)?
+    let cleared = ConfigDoc.edit_locked<bool>(path) { mut doc =>
+        let cleared = doc.clear_monitor(workspace)
+        .Ok((cleared, cleared))
+    }?
+    if json { return .Ok(to_json_pretty(WorkspaceClearOutput { path, workspace, cleared, monitor })) }
+    .Ok(if cleared { "cleared workspace $workspace (default: $monitor)" } else {
+        "workspace $workspace already uses default ($monitor)"
+    })
+}
+
+/// Puts the workspace back on its default display; says whether that changed anything. A named
+/// workspace that only its own entry declares keeps it.
+priv fn ConfigDoc.clear_monitor(mut me: ConfigDoc, workspace: spaceman.WorkspaceId) -> bool {
+    let .Some(at) = me.position_of(workspace) else { return false }
+    if me.workspaces[at].launch.is_some() { return me.workspaces[at].monitor.take().is_some() }
+    if workspace.number().is_some() || me.is_routed(workspace) {
+        let _ = spaceman.remove_at(mut me.workspaces, at)
+        return true
+    }
+    let default_monitor: Option<str> = .Some(default_monitor_for(workspace))
+    if me.workspaces[at].monitor == default_monitor { return false }
+    me.workspaces[at].monitor = default_monitor
+    true
+}

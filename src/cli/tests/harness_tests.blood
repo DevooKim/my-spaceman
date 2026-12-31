@@ -1,0 +1,149 @@
+namespace spaceman.cli
+
+/// A `config.toml` that does not exist yet, in a folder of its own named after `label`.
+struct TempConfig { dir: str, path: str }
+
+fn TempConfig.new(label: str) -> TempConfig needs { std.sys.Env, std.sys.Process } {
+    let dir = std.path.join(std.sys.temp_dir(), "spaceman-cli-test-$label-${std.sys.Process.pid()}")
+    TempConfig { path: std.path.join(dir, "config.toml"), dir }
+}
+
+fn TempConfig.write(me: TempConfig, source: str) needs { std.sys.Fs } {
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(me.dir))
+    spaceman.unwrap_ok(spaceman.files.write(me.path, source))
+}
+
+fn TempConfig.read(me: TempConfig) -> str needs { std.sys.Fs } {
+    spaceman.unwrap_ok(spaceman.files.read_text(me.path))
+}
+
+fn TempConfig.config(me: TempConfig) -> spaceman.config.Config needs { std.sys.Fs } {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(me.read()))
+}
+
+fn TempConfig.run(me: TempConfig, args: [str]) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_cli(args, .Some(me.path.clone()))
+}
+
+/// What a command prints with `--json`.
+fn TempConfig.json(me: TempConfig, args: [str]) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    parsed_json(me.run(args))
+}
+
+fn TempConfig.remove(me: TempConfig) needs { std.sys.Fs } { let _ = spaceman.files.remove_tree(me.dir) }
+
+fn run_cli(
+    args: [str],
+    config_path: Option<str>
+) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    spaceman.unwrap(try_run("spaceman", args[0], args[1..], config_path))
+}
+
+fn Outcome.output(me: Outcome) -> str { me.stdout.clone() ?? "" }
+
+fn Outcome.problem(me: Outcome) -> str { me.stderr.clone() ?? "" }
+
+fn parsed_json(outcome: Outcome) -> std.json.Value { decoded(outcome.output()) }
+
+fn decoded(text: str) -> std.json.Value { spaceman.unwrap_ok(try std.json.Value.parse(text)) }
+
+/// The value at a dotted path of keys and positions; `.Null` when there is none.
+fn child(value: std.json.Value, path: str) -> std.json.Value {
+    let here = value.clone()
+    for step in path.split(".") {
+        let position = spaceman.parse_u64(step).ok()
+        let next: Option<std.json.Value> = if position is .Some(at) { (try here.at(at)).ok() } else { (try here.get(step)).ok() }
+        here = next ?? return .Null
+    }
+    here
+}
+
+/// [[child]] as JSON text; empty when there is none.
+fn at(value: std.json.Value, path: str) -> str {
+    let found = child(value, path)
+    if found.is_null() { "" } else { found.encode() }
+}
+
+/// The entry of `workspace`, given as JSON, in what `workspaces list --json` prints.
+fn entry_of(listed: std.json.Value, workspace: str) -> std.json.Value {
+    let entries = child(listed, "workspaces")
+    for i in 0..entries.len() {
+        let entry = child(entries, "$i")
+        if at(entry, "workspace") == workspace { return entry }
+    }
+    .Null
+}
+
+fn sample_window(title: Option<str>) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 42, launched_at: 1 }, window_id: 99 }
+        frame: spaceman.Rect {}
+        resizable: true
+        title: title.clone()
+        document: .None
+    }
+}
+
+test "help and version exit zero on stdout" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let items: Vec<Vec<str>> = [
+            ["--help"],
+            ["-h"],
+            ["help"],
+            ["help", "config"],
+            ["config", "--help"],
+            ["config", "-h"],
+            ["config", "set", "--help"],
+            ["rules", "--help"],
+            ["rules", "add", "--help"],
+            ["workspaces", "--help"],
+            ["workspaces", "assign", "--help"],
+            ["replay", "--help"],
+            ["doctor", "--help"],
+            ["config-check", "--help"]
+        ]
+        for args in items {
+            let outcome = run_cli(args, .None)
+            assert outcome.exit_code == 0
+            assert outcome.stdout is .Some(s) && !s.is_empty()
+            assert outcome.stderr.is_none()
+        }
+        let items: Vec<Vec<str>> = [
+            ["ctl", "--help"],
+            ["ctl", "-h"],
+            ["ctl", "help"],
+            ["help", "ctl"],
+            ["open", "--help"],
+            ["help", "open"],
+            ["snapshot", "--help"],
+            ["displays", "--help"]
+        ]
+        for args in items {
+            let outcome = run_cli(args, .None)
+            assert outcome.exit_code == 0
+            assert outcome.stdout is .Some(s) && !s.is_empty()
+            assert outcome.stderr.is_none()
+        }
+        let expected_version = "my-spaceman ${spaceman.fork.display_version()}"
+        let items: Vec<str> = ["--version", "-V"]
+        for flag in items {
+            let outcome = run_cli([flag.clone()], .None)
+            assert outcome.exit_code == 0
+            assert outcome.stdout == .Some(expected_version.clone())
+            assert outcome.stderr.is_none()
+        }
+        let unknown = run_cli(["help", "nonexistent"], .None)
+        assert unknown.exit_code == 2
+        assert unknown.problem().contains("unknown command")
+    }
+}
+
+test "ctl help describes restart as exit without relaunch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let outcome = run_cli(["ctl", "--help"], .None)
+        assert outcome.exit_code == 0
+        let stdout = outcome.output()
+        assert !stdout.contains("restart or quit")
+        assert stdout.contains("does not relaunch")
+    }
+}

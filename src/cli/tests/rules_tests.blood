@@ -1,0 +1,153 @@
+namespace spaceman.cli
+
+test "rules list add position and remove by index and bundle id" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("rules")
+        defer temp.remove()
+        assert temp.run(["rules", "list"]).stdout == .Some("No rules configured.")
+        // Add route rule (creates version = 1 file)
+        let r1 = temp.run(["rules", "add", "--app", "com.tinyspeck.slackmacgap", "--workspace", "2", "--json"])
+        assert r1.exit_code == 0
+        let r1_json = parsed_json(r1)
+        assert at(r1_json, "rule.index") == "1"
+        assert at(r1_json, "rule.bundle_id") == "\"com.tinyspeck.slackmacgap\""
+        assert at(r1_json, "rule.action") == "\"route\""
+        assert at(r1_json, "rule.workspace") == "2"
+        // Add named workspace route rule (lowercase normalizes to uppercase)
+        let r2 = temp.run(["rules", "add", "--app=ai.opencode.desktop", "--workspace=d"])
+        assert r2.exit_code == 0
+        assert r2.stdout == .Some("added rule 2: bundle_id=ai.opencode.desktop -> workspace D")
+        // Insert title-specific float rule at position 1 (first-match wins!)
+        let r3 = temp.run(
+            [
+                "rules",
+                "add",
+                "--app",
+                "com.tinyspeck.slackmacgap",
+                "--title",
+                "Preferences",
+                "--float",
+                "--position",
+                "1"
+            ]
+        )
+        assert r3.exit_code == 0
+        // Add ignore rule
+        let r4 = temp.run(["rules", "add", "--app", "com.granola.app", "--ignore"])
+        assert r4.exit_code == 0
+        // Validate with real Config::parse and check first-match semantics
+        let config = temp.config()
+        assert config.patch(
+            "com.tinyspeck.slackmacgap",
+            sample_window(.Some("Preferences"))
+        ) == spaceman.config.DispositionPatch.from_window_disposition(.Floating)
+        assert config.patch(
+            "com.tinyspeck.slackmacgap",
+            sample_window(.Some("General"))
+        ) == spaceman.config.DispositionPatch.from_window_disposition(.Route(spaceman.WorkspaceId.TWO))
+        assert config.patch("ai.opencode.desktop", sample_window(.None)) == spaceman.config.DispositionPatch.from_window_disposition(.Route(spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))))
+        assert config.patch("com.granola.app", sample_window(.None)) == spaceman.config.DispositionPatch.from_window_disposition(.Ignored)
+        // List as JSON
+        let listed = temp.json(["rules", "list", "--json"])
+        assert child(listed, "rules").len() == 4
+        assert at(listed, "rules.0.title") == "\"Preferences\""
+        assert at(listed, "rules.0.action") == "\"float\""
+        assert at(listed, "rules.2.workspace") == "\"D\""
+        // Remove by 1-based index (remove com.granola.app at index 4)
+        let rem_idx = temp.run(["rules", "remove", "4", "--json"])
+        assert rem_idx.exit_code == 0
+        let rem_idx_json = parsed_json(rem_idx)
+        assert child(rem_idx_json, "removed").len() == 1
+        assert at(rem_idx_json, "removed.0.bundle_id") == "\"com.granola.app\""
+        assert at(rem_idx_json, "remaining") == "3"
+        // Remove by --app bundle-id (removes both slack rules)
+        let rem_app = temp.run(["rules", "remove", "--app", "com.tinyspeck.slackmacgap", "--json"])
+        assert rem_app.exit_code == 0
+        let rem_app_json = parsed_json(rem_app)
+        assert child(rem_app_json, "removed").len() == 2
+        assert at(rem_app_json, "remaining") == "1"
+        // Remove last remaining rule by positional bundle-id
+        let rem_pos_app = temp.run(["rules", "remove", "ai.opencode.desktop"])
+        assert rem_pos_app.exit_code == 0
+        assert temp.run(["rules", "list"]).stdout == .Some("No rules configured.")
+        assert spaceman.config.Config.parse(temp.read()).is_ok()
+    }
+}
+
+test "rules add tile writes a tile rule" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("rules-tile")
+        defer temp.remove()
+        let added = temp.run(["rules", "add", "--app", "com.apple.systempreferences", "--tile"])
+        assert added.exit_code == 0
+        assert added.stdout == .Some("added rule 1: bundle_id=com.apple.systempreferences -> tile")
+        let config = temp.config()
+        assert config.patch(
+            "com.apple.systempreferences",
+            sample_window(.None)
+        ) == spaceman.config.DispositionPatch.from_window_disposition(.Tiled)
+        let items: Vec<Vec<str>> = [["--tile", "--float"], ["--ignore", "--tile"], ["--tile=yes"]]
+        for conflicting in items {
+            let args: Vec<str> = ["rules", "add", "--app", "com.example.App"]
+            spaceman.extend_from(mut args, conflicting)
+            assert temp.run(args).exit_code == 1
+        }
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--tile", "--workspace", "2"]).exit_code == 1
+    }
+}
+
+test "rules rejects invalid inputs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("rules-invalid")
+        defer temp.remove()
+        // Missing matcher
+        assert temp.run(["rules", "add", "--float"]).exit_code == 1
+        // Missing action
+        assert temp.run(["rules", "add", "--app", "com.example.App"]).exit_code == 1
+        // Conflicting actions
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--float", "--ignore"]).exit_code == 1
+        // Invalid workspace
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--workspace", "11"]).exit_code == 1
+        // Out of range position (0 or 2 when empty)
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--float", "--position", "0"]).exit_code == 1
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--float", "--position", "2"]).exit_code == 1
+        // Remove out-of-range / nonexistent
+        assert temp.run(["rules", "remove", "0"]).exit_code == 1
+        assert temp.run(["rules", "remove", "1"]).exit_code == 1
+        assert temp.run(["rules", "remove", "com.missing.App"]).exit_code == 1
+        assert !spaceman.files.exists(temp.path)
+    }
+}
+
+test "rules add accepts literal help flag as title" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let config = TempConfig.new("rules-add-help-title")
+        let added = config.run(
+            ["rules", "add", "--app", "com.example.Editor", "--title", "--help", "--float", "--json"]
+        )
+        assert added.exit_code == 0
+        let parsed = parsed_json(added)
+        assert at(parsed, "rule.title") == "\"--help\""
+        assert at(parsed, "rule.action") == "\"float\""
+        let listed = config.run(["rules", "list", "--json"])
+        assert listed.exit_code == 0
+        let list_json = parsed_json(listed)
+        assert at(list_json, "rules.0.title") == "\"--help\""
+        let help_only = config.run(["rules", "add", "--help"])
+        assert help_only.exit_code == 0
+        assert help_only.stdout is .Some(out) && out.contains("Manage ordered, first-match window rules")
+    }
+}
+
+test "rules remove matches bundle id ascii case insensitively" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let config = TempConfig.new("rules-remove-case-insensitive")
+        let added = config.run(["rules", "add", "--app", "com.apple.Safari", "--float"])
+        assert added.exit_code == 0
+        let removed = config.run(["rules", "remove", "COM.APPLE.SAFARI", "--json"])
+        assert removed.exit_code == 0
+        let parsed = parsed_json(removed)
+        assert at(parsed, "removed.0.bundle_id") == "\"com.apple.Safari\""
+        assert at(parsed, "remaining") == "0"
+    }
+}

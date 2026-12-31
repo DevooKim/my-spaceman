@@ -1,0 +1,514 @@
+/// `spaceman config`: reads, sets and resets the keys of `config.toml`.
+namespace spaceman.cli
+
+@derive(std.Json)
+priv struct PathOutput { path: str, exists: bool }
+
+@derive(std.Json)
+priv struct ShowOutput {
+    path: str
+    exists: bool
+    version: u32
+    settings: EffectiveSettings
+    @std.Json(omit_empty: true)
+    labs: Option<spaceman.config.LabsDoc>
+    rules: Vec<RuleView>
+    workspaces: Vec<WorkspaceDoc>
+    @std.Json(omit_empty: true)
+    shortcuts: Option<ShortcutsDoc>
+    @std.Json(omit_empty: true)
+    float_sizes: Vec<spaceman.config.RawFloatSize>
+    @std.Json(omit_empty: true)
+    workspace_settings: Vec<spaceman.config.RawWorkspaceSettings>
+}
+
+@derive(std.Json)
+priv struct SettingOutput {
+    @std.Json(omit_empty: true)
+    path: Option<str>
+    key: str
+    /// The value as JSON.
+    @std.Json(raw: true)
+    value: str
+}
+
+@derive(std.Json)
+priv struct CheckOutput { path: str, exists: bool, valid: bool }
+
+@derive(Copy, Eq, Show)
+pub enum SettingKey {
+    Hud
+    HudStyle
+    HudPosition
+    Layout
+    UpdateChannel
+    MouseFollowsFocus
+    TrackpadSwipe
+    TrackpadSwipeFingers
+    TrackpadSwipeThreshold
+    TrackpadSwipeSuppressScroll
+    MenuBarIcon
+    PauseOnBuiltinDisplay
+    PerDisplayWorkspaces
+    FloatNewWindows
+    FloatSizePercent
+    FloatMaxSize
+    FloatClampToTile
+    ScrollVisibleColumns
+    ScrollColumnWidth
+    Language
+    ScrollCenterFocusedColumn
+    ScrollAnimation
+    Outer
+    Spacing(spaceman.spacing.SpacingKey)
+}
+
+/// Every `[settings]` key but the spacing ones.
+priv const PLAIN_KEYS: [SettingKey; 23] = [
+    .Hud,
+    .HudStyle,
+    .HudPosition,
+    .Layout,
+    .UpdateChannel,
+    .MouseFollowsFocus,
+    .TrackpadSwipe,
+    .TrackpadSwipeFingers,
+    .TrackpadSwipeThreshold,
+    .TrackpadSwipeSuppressScroll,
+    .MenuBarIcon,
+    .PauseOnBuiltinDisplay,
+    .PerDisplayWorkspaces,
+    .FloatNewWindows,
+    .FloatSizePercent,
+    .FloatMaxSize,
+    .FloatClampToTile,
+    .ScrollVisibleColumns,
+    .ScrollColumnWidth,
+    .Language,
+    .ScrollCenterFocusedColumn,
+    .ScrollAnimation,
+    .Outer
+]
+
+pub fn SettingKey.parse(raw: str) -> Result<SettingKey, str> {
+    let name = spaceman.strip_prefix(raw, "settings.") ?? raw.clone()
+    if spaceman.find(PLAIN_KEYS, { key => key.as_str() == name }) is .Some(key) { return .Ok(key) }
+    if spaceman.spacing.SpacingKey.parse(name) is .Some(key) { return .Ok(.Spacing(key)) }
+    .Err("unknown setting ${spaceman.quoted(raw)}; valid keys: ${std.text.join([
+        "hud, hud_style, hud_position, layout, update_channel, mouse_follows_focus, trackpad_swipe, ",
+        "trackpad_swipe_fingers, trackpad_swipe_threshold, trackpad_swipe_suppress_scroll, menu_bar_icon, ",
+        "pause_on_builtin_display, per_display_workspaces, float_new_windows, float_size_percent, ",
+        "float_max_size, float_clamp_to_tile, scroll_visible_columns, scroll_column_width, language, ",
+        "scroll_center_focused_column, scroll_animation, gaps.inner, gaps.outer, gaps.top, gaps.bottom, ",
+        "gaps.left, gaps.right, single_window_max_width, single_window_max_height"
+    ], "")}")
+}
+
+pub fn SettingKey.as_str(me: SettingKey) -> str {
+    match me {
+        .Hud => "hud"
+        .HudStyle => "hud_style"
+        .HudPosition => "hud_position"
+        .Layout => "layout"
+        .UpdateChannel => "update_channel"
+        .MouseFollowsFocus => "mouse_follows_focus"
+        .TrackpadSwipe => "trackpad_swipe"
+        .TrackpadSwipeFingers => "trackpad_swipe_fingers"
+        .TrackpadSwipeThreshold => "trackpad_swipe_threshold"
+        .TrackpadSwipeSuppressScroll => "trackpad_swipe_suppress_scroll"
+        .MenuBarIcon => "menu_bar_icon"
+        .PauseOnBuiltinDisplay => "pause_on_builtin_display"
+        .PerDisplayWorkspaces => "per_display_workspaces"
+        .FloatNewWindows => "float_new_windows"
+        .FloatSizePercent => "float_size_percent"
+        .FloatMaxSize => "float_max_size"
+        .FloatClampToTile => "float_clamp_to_tile"
+        .ScrollVisibleColumns => "scroll_visible_columns"
+        .ScrollColumnWidth => "scroll_column_width"
+        .Language => "language"
+        .ScrollCenterFocusedColumn => "scroll_center_focused_column"
+        .ScrollAnimation => "scroll_animation"
+        .Outer => spaceman.spacing.OUTER
+        .Spacing(key) => key.path()
+    }
+}
+
+/// A setting's value as text and as JSON.
+pub struct Reading { pub text: str, pub json: str }
+
+priv fn Reading.of_switch(on: bool) -> Reading { Reading { text: "$on", json: "$on" } }
+priv fn Reading.of_word(text: str) -> Reading { Reading { text: text.clone(), json: spaceman.encode(text) } }
+priv fn Reading.of_number(value: i64) -> Reading { Reading { text: "$value", json: "$value" } }
+priv fn Reading.of_pair(values: Vec<i64>) -> Reading {
+    Reading { text: "${values[0]},${values[1]}", json: spaceman.encode(values) }
+}
+
+/// What the file asks for, every unset key at its default.
+pub fn SettingKey.read(me: SettingKey, doc: ConfigDoc) -> Reading {
+    let settings = doc.effective_settings()
+    let written = doc.settings.clone() ?? SettingsDoc {}
+    match me {
+        .Hud => .of_switch(settings.hud)
+        .HudStyle => .of_word(settings.hud_style)
+        .HudPosition => .of_word(settings.hud_position)
+        .Layout => .of_word(settings.layout)
+        .UpdateChannel => .of_word(settings.update_channel)
+        .MouseFollowsFocus => .of_word(settings.mouse_follows_focus)
+        .TrackpadSwipe => .of_switch(settings.trackpad_swipe)
+        .TrackpadSwipeFingers => .of_number(settings.trackpad_swipe_fingers.to_i64())
+        .TrackpadSwipeThreshold => .of_number(settings.trackpad_swipe_threshold.to_i64())
+        .TrackpadSwipeSuppressScroll => .of_switch(settings.trackpad_swipe_suppress_scroll)
+        .MenuBarIcon => .of_word(settings.menu_bar_icon)
+        .PauseOnBuiltinDisplay => .of_switch(settings.pause_on_builtin_display)
+        .PerDisplayWorkspaces => .of_switch(settings.per_display_workspaces)
+        .FloatNewWindows => .of_switch(settings.float_new_windows)
+        .FloatSizePercent => .of_pair(settings.float_size_percent)
+        .FloatMaxSize => .of_pair(settings.float_max_size)
+        .FloatClampToTile => .of_switch(settings.float_clamp_to_tile)
+        .ScrollVisibleColumns => match settings.scroll_visible_columns {
+            .Some(count) => .of_number(count)
+            .None => Reading { text: "off", json: "null" }
+        }
+        .ScrollColumnWidth => {
+            let json = spaceman.encode(settings.scroll_column_width)
+            Reading { text: spaceman.strip_suffix(json, ".0") ?? json.clone(), json }
+        }
+        .Language => .of_word(settings.language)
+        .ScrollCenterFocusedColumn => .of_word(settings.scroll_center_focused_column)
+        .ScrollAnimation => .of_switch(settings.scroll_animation)
+        .Outer => .of_number((written.outer() ?? 0).to_i64())
+        .Spacing(key) => .of_number(key.get(written.effective_spacing()).to_i64())
+    }
+}
+
+/// Removes the key from the file, back to its default; says whether the file set it.
+priv fn SettingKey.clear(me: SettingKey, mut settings: SettingsDoc) -> bool {
+    match me {
+        .Hud => settings.hud.take().is_some()
+        .HudStyle => settings.hud_style.take().is_some()
+        .HudPosition => settings.hud_position.take().is_some()
+        .Layout => settings.layout.take().is_some()
+        .UpdateChannel => settings.update_channel.take().is_some()
+        .MouseFollowsFocus => settings.mouse_follows_focus.take().is_some()
+        .TrackpadSwipe => settings.trackpad_swipe.take().is_some()
+        .TrackpadSwipeFingers => settings.trackpad_swipe_fingers.take().is_some()
+        .TrackpadSwipeThreshold => settings.trackpad_swipe_threshold.take().is_some()
+        .TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll.take().is_some()
+        .MenuBarIcon => settings.menu_bar_icon.take().is_some()
+        .PauseOnBuiltinDisplay => settings.pause_on_builtin_display.take().is_some()
+        .PerDisplayWorkspaces => settings.per_display_workspaces.take().is_some()
+        .FloatNewWindows => settings.float_new_windows.take().is_some()
+        .FloatSizePercent => settings.float_size_percent.take().is_some()
+        .FloatMaxSize => settings.float_max_size.take().is_some()
+        .FloatClampToTile => settings.float_clamp_to_tile.take().is_some()
+        .ScrollVisibleColumns => settings.scroll_visible_columns.take().is_some()
+        .ScrollColumnWidth => settings.scroll_column_width.take().is_some()
+        .Language => settings.language.take().is_some()
+        .ScrollCenterFocusedColumn => settings.scroll_center_focused_column.take().is_some()
+        .ScrollAnimation => settings.scroll_animation.take().is_some()
+        .Outer => {
+            let is_set = settings.gaps is .Some(gaps) && gaps.outer.is_some()
+            settings.put_outer(.None)
+            is_set
+        }
+        .Spacing(key) => {
+            let is_set = settings.spacing(key).is_some()
+            settings.put_spacing(key, .None)
+            is_set
+        }
+    }
+}
+
+/// Sets the key to what `raw` says, or says why it can't.
+priv fn SettingKey.set(me: SettingKey, raw: str, mut settings: SettingsDoc) -> Result<(), str> {
+    match me {
+        .Hud => settings.hud = .Some(me.switch(raw)?)
+        .HudStyle => settings.hud_style = .Some(me.taken(spaceman.config.HudStyle.parse(raw), "'icons' or 'layouts'", raw)?)
+        .HudPosition => settings.hud_position = .Some(me.taken(spaceman.config.HudPosition.parse(raw), "'bottom' or 'top'", raw)?)
+        .Layout => {
+            let expected = "'dwindle' or 'columns' (or My Spaceman's 'scroll')"
+            settings.layout = .Some(me.taken(spaceman.config.LayoutMode.parse(raw), expected, raw)?)
+        }
+        .UpdateChannel => {
+            settings.update_channel = .Some(me.taken(spaceman.config.UpdateChannel.parse(raw), "'stable' or 'dev'", raw)?)
+        }
+        .MouseFollowsFocus => {
+            let expected = "'off', 'display', or 'window'"
+            settings.mouse_follows_focus = .Some(me.taken(spaceman.config.MouseFollowsFocus.parse(raw), expected, raw)?)
+        }
+        .TrackpadSwipe => settings.trackpad_swipe = .Some(me.switch(raw)?)
+        .TrackpadSwipeFingers => {
+            let fingers = spaceman.swipe.Fingers.check(me.whole(raw, "3 or 4")?)?
+            settings.trackpad_swipe_fingers = .Some(fingers.count().to_i64())
+        }
+        .TrackpadSwipeThreshold => {
+            let (low, high) = (spaceman.swipe.SwipeThreshold.MIN.percent(), spaceman.swipe.SwipeThreshold.MAX.percent())
+            let threshold = spaceman.swipe.SwipeThreshold.check(me.whole(raw, "a whole number between $low and $high")?)?
+            settings.trackpad_swipe_threshold = .Some(threshold.percent().to_i64())
+        }
+        .TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll = .Some(me.switch(raw)?)
+        .MenuBarIcon => {
+            settings.menu_bar_icon = .Some(me.taken(spaceman.config.MenuBarIcon.parse(raw), "'full', 'compact', or 'off'", raw)?)
+        }
+        .PauseOnBuiltinDisplay => settings.pause_on_builtin_display = .Some(me.switch(raw)?)
+        .PerDisplayWorkspaces => settings.per_display_workspaces = .Some(me.switch(raw)?)
+        .FloatNewWindows => settings.float_new_windows = .Some(me.switch(raw)?)
+        .FloatSizePercent => {
+            settings.float_size_percent = .Some(me.pair(raw, spaceman.config.FLOAT_PERCENT_RANGE, "percent")?)
+        }
+        .FloatMaxSize => settings.float_max_size = .Some(me.pair(raw, spaceman.config.FLOAT_POINTS_RANGE, "points")?)
+        .FloatClampToTile => settings.float_clamp_to_tile = .Some(me.switch(raw)?)
+        .ScrollVisibleColumns if raw == "off" => settings.scroll_visible_columns = .None
+        .ScrollVisibleColumns => {
+            let count = me.whole(raw, "a whole number")?
+            let _ = spaceman.config.check_scroll_visible_columns(count)?
+            settings.scroll_visible_columns = .Some(count)
+        }
+        .ScrollColumnWidth => {
+            let width = me.taken(spaceman.parse_f64(raw).ok(), "a number", raw)?
+            let _ = spaceman.config.check_scroll_column_width(width)?
+            settings.scroll_column_width = .Some(width)
+        }
+        .Language => {
+            settings.language = .Some(me.taken(spaceman.config.SettingsLanguage.parse(raw), "'system', 'ko', or 'en'", raw)?)
+        }
+        .ScrollCenterFocusedColumn => {
+            let choice = spaceman.config.CenterFocusedColumn.parse(raw).ok()
+            settings.scroll_center_focused_column = .Some(me.taken(choice, "'never', 'always' or 'on_overflow'", raw)?)
+        }
+        .ScrollAnimation => settings.scroll_animation = .Some(me.switch(raw)?)
+        .Outer => settings.set_outer(me.whole(raw, "a whole number of points")?)?
+        .Spacing(key) => settings.set_spacing(key, me.whole(raw, "a whole number of points")?)?
+    }
+    .Ok(())
+}
+
+/// The value `raw` was read as, or what the key takes instead.
+priv fn SettingKey.taken<T: std.Copy>(me: SettingKey, value: Option<T>, expected: str, raw: str) -> Result<T, str> {
+    value.ok_or(refusal(me.as_str(), expected, raw))
+}
+
+priv fn SettingKey.whole(me: SettingKey, raw: str, expected: str) -> Result<i64, str> {
+    me.taken(spaceman.parse_i64(raw).ok(), expected, raw)
+}
+
+priv fn SettingKey.switch(me: SettingKey, raw: str) -> Result<bool, str> { parse_switch(me.as_str(), raw) }
+
+/// A `WIDTH,HEIGHT` pair (My Spaceman's float size settings), each within `range`.
+priv fn SettingKey.pair(me: SettingKey, raw: str, range: (i64, i64), unit: str) -> Result<Vec<i64>, str> {
+    if spaceman.split_once(raw, ",") is .Some((width, height)) {
+        if within(width, range) is .Some(width) && within(height, range) is .Some(height) { return .Ok([width, height]) }
+    }
+    .Err(refusal(me.as_str(), "WIDTH,HEIGHT in $unit between ${range.0} and ${range.1}", raw))
+}
+
+priv fn within(part: str, range: (i64, i64)) -> Option<i64> {
+    let value = spaceman.parse_i64(part.trim()).ok()?
+    if value >= range.0 && value <= range.1 { .Some(value) } else { .None }
+}
+
+/// `true` or `false`, the only values a boolean `[settings]` or `[labs]` switch takes.
+priv fn parse_switch(key: str, raw: str) -> Result<bool, str> {
+    match raw {
+        "true" => .Ok(true)
+        "false" => .Ok(false)
+        _ => .Err(refusal(key, "'true' or 'false'", raw))
+    }
+}
+
+priv fn refusal(key: str, expected: str, raw: str) -> str {
+    "invalid value for $key: expected $expected, got ${spaceman.quoted(raw)}"
+}
+
+/// A `config.toml` key the CLI can read and write: a `[settings]` key or a `[labs]` switch.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Setting(SettingKey)
+    Lab(spaceman.config.LabFeature)
+}
+
+pub fn Key.parse(raw: str) -> Result<Key, str> {
+    let .Some(lab) = spaceman.strip_prefix(raw, "labs.") else { return .Ok(.Setting(SettingKey.parse(raw)?)) }
+    if spaceman.config.LabFeature.parse(lab) is .Some(feature) { return .Ok(.Lab(feature)) }
+    let valid = std.text.join([Key.Lab(feature).as_str() for feature in spaceman.config.LabFeature.ALL], ", ")
+    .Err("unknown Lab ${spaceman.quoted(raw)}; valid Labs: $valid")
+}
+
+pub fn Key.as_str(me: Key) -> str {
+    match me {
+        .Setting(key) => key.as_str()
+        .Lab(feature) => "labs.${feature.key()}"
+    }
+}
+
+/// What the file asks for, every unset key at its default.
+pub fn Key.read(me: Key, doc: ConfigDoc) -> Reading {
+    match me {
+        .Setting(key) => key.read(doc)
+        .Lab(feature) => .of_switch(doc.labs is .Some(labs) && labs.enabled(feature))
+    }
+}
+
+/// Sets the key to what `raw` says, or says why it can't.
+fn Key.set(me: Key, raw: str, mut doc: ConfigDoc) -> Result<(), str> {
+    match me {
+        .Lab(feature) => doc.set_lab(feature, parse_switch(me.as_str(), raw)?)
+        .Setting(key) => {
+            let settings = doc.settings.clone() ?? SettingsDoc {}
+            key.set(raw, mut settings)?
+            doc.settings = .Some(settings)
+            if key == .TrackpadSwipeFingers { let _ = doc.clear_legacy_fingers() }
+        }
+    }
+    .Ok(())
+}
+
+/// Removes the key from the file; says whether the file set it.
+priv fn Key.clear(me: Key, mut doc: ConfigDoc) -> bool {
+    match me {
+        .Lab(feature) => {
+            if !(doc.labs is .Some(labs) && labs.is_set(feature)) { return false }
+            doc.set_lab(feature, false)
+            true
+        }
+        .Setting(key) => {
+            let settings = doc.settings.clone() ?? SettingsDoc {}
+            let was_set = key.clear(mut settings)
+            doc.settings = .Some(settings)
+            let was_legacy = key == .TrackpadSwipeFingers && doc.clear_legacy_fingers()
+            was_set || was_legacy
+        }
+    }
+}
+
+priv fn ConfigDoc.set_lab(mut me: ConfigDoc, feature: spaceman.config.LabFeature, on: bool) {
+    let labs = me.labs ?? spaceman.config.LabsDoc {}
+    labs.set(feature, on)
+    me.labs = .Some(labs)
+}
+
+/// Removes `[labs] four_finger_swipe`, which the finger count setting replaces.
+priv fn ConfigDoc.clear_legacy_fingers(mut me: ConfigDoc) -> bool {
+    let .Some(labs) = me.labs else { return false }
+    let kept = labs.clone()
+    let was_set = kept.four_finger_swipe.take().is_some()
+    me.labs = .Some(kept)
+    was_set
+}
+
+pub fn run_config(
+    executable: str,
+    args: [str],
+    config_path: Option<str>
+) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if args.is_empty() { return Outcome.usage(config_help(executable)) }
+    if asks_help(args) { return Outcome.ok(config_help(executable)) }
+    let rest = args[1..]
+    Outcome.of(match args[0] {
+        "path" => config_path_command(rest, config_path)
+        "show" => config_show(rest, config_path)
+        "get" => config_get(rest, config_path)
+        "set" => config_set(rest, config_path)
+        "reset" => config_reset(rest, config_path)
+        "check" => config_check(rest, config_path)
+        other => return Outcome.usage("unknown config subcommand: $other\n\n${config_help(executable)}")
+    })
+}
+
+/// The options of a command that takes no arguments: whether it asks for JSON.
+priv fn parse_json_only(args: [str]) -> Result<bool, str> {
+    let (json, positional) = split_json_flag(args)?
+    if positional.is_empty() { .Ok(json) } else { .Err("unexpected argument: ${positional[0]}") }
+}
+
+priv fn config_path_command(args: [str], config_path: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let json = parse_json_only(args)?
+    let path = resolve_config_path(config_path)?
+    if !json { return .Ok(path) }
+    let exists = spaceman.files.exists(path)
+    .Ok(to_json_pretty(PathOutput { path, exists }))
+}
+
+priv fn config_show(args: [str], config_path: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let json = parse_json_only(args)?
+    let path = resolve_config_path(config_path)?
+    let (doc, exists) = ConfigDoc.load_or_default(path)?
+    if !json { return .Ok(doc.render_effective_toml()?.trim_end()) }
+    .Ok(to_json_pretty(ShowOutput {
+        path
+        exists
+        version: doc.version
+        settings: doc.effective_settings()
+        labs: doc.active_labs()
+        rules: doc.rule_views()
+        workspaces: doc.workspaces.clone()
+        shortcuts: doc.shortcuts.clone()
+        float_sizes: doc.float_sizes.clone()
+        workspace_settings: doc.workspace_settings.clone()
+    }))
+}
+
+priv fn config_get(args: [str], config_path: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let (json, positional) = split_json_flag(args)?
+    if positional.len() != 1 { return .Err("usage: spaceman config get <key> [--json]") }
+    let key = Key.parse(positional[0])?
+    let (doc, _) = ConfigDoc.load_or_default(resolve_config_path(config_path)?)?
+    let Reading { text, json: value } = key.read(doc)
+    .Ok(if json { to_json_pretty(SettingOutput { path: .None, key: key.as_str(), value }) } else { text })
+}
+
+priv fn config_set(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (json, positional) = split_json_flag(args)?
+    if positional.len() != 2 { return .Err("usage: spaceman config set <key> <value> [--json]") }
+    let key = Key.parse(positional[0])?
+    let raw = positional[1]
+    // A value the key doesn't take is refused before the file is looked at.
+    let scratch = ConfigDoc {}
+    key.set(raw, mut scratch)?
+    let path = resolve_config_path(config_path)?
+    let reading = ConfigDoc.edit_locked<Reading>(path) { mut doc =>
+        key.set(raw, mut doc)?
+        .Ok((key.read(doc), true))
+    }?
+    .Ok(edited("set", key, reading, path, json))
+}
+
+priv fn config_reset(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (json, positional) = split_json_flag(args)?
+    if positional.len() != 1 { return .Err("usage: spaceman config reset <key> [--json]") }
+    let key = Key.parse(positional[0])?
+    let path = resolve_config_path(config_path)?
+    let reading = ConfigDoc.edit_locked<Reading>(path) { mut doc =>
+        let changed = key.clear(mut doc)
+        .Ok((key.read(doc), changed))
+    }?
+    .Ok(edited("reset", key, reading, path, json))
+}
+
+/// What a `verb` command says about the key it wrote.
+priv fn edited(verb: str, key: Key, move reading: Reading, path: str, json: bool) -> str {
+    if !json { return "$verb ${key.as_str()} = ${reading.text}" }
+    to_json_pretty(SettingOutput { path: .Some(path.clone()), key: key.as_str(), value: reading.json })
+}
+
+priv fn config_check(args: [str], config_path: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let (json, positional) = split_json_flag(args)?
+    if positional.len() > 1 { return .Err("usage: spaceman config check [path] [--json]") }
+    let explicit = positional.len() == 1
+    let path = if explicit { positional[0].clone() } else { resolve_config_path(config_path)? }
+    let exists = if explicit {
+        let _ = spaceman.config.load_path(path)?
+        true
+    } else {
+        let (_, exists) = ConfigDoc.load_or_default(path)?
+        exists
+    }
+    if json { return .Ok(to_json_pretty(CheckOutput { path, exists, valid: true })) }
+    .Ok(if exists { "configuration is valid" } else { "configuration is valid (using defaults; no file at $path)" })
+}

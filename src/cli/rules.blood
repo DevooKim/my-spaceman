@@ -1,0 +1,255 @@
+/// `spaceman rules`: the ordered, first-match window rules of `config.toml`.
+namespace spaceman.cli
+
+@derive(std.Json)
+priv struct RulesListOutput { path: str, rules: Vec<RuleView> }
+
+@derive(std.Json)
+priv struct RuleAddedOutput { path: str, rule: RuleView }
+
+@derive(std.Json)
+priv struct RuleRemovedOutput { path: str, removed: Vec<RuleView>, remaining: u64 }
+
+priv struct AddOptions {
+    rule: RuleDoc
+    position: Option<u64>
+    json: bool
+}
+
+priv enum RemoveTarget {
+    Index(u64)
+    App(str)
+}
+
+pub fn run_rules(
+    executable: str,
+    args: [str],
+    config_path: Option<str>
+) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if args.is_empty() { return Outcome.usage(rules_help(executable)) }
+    let rest = args[1..]
+    if if args[0] == "add" { add_requests_help(rest) } else { asks_help(args) } { return Outcome.ok(rules_help(executable)) }
+    Outcome.of(match args[0] {
+        "list" => rules_list(rest, config_path)
+        "add" => rules_add(rest, config_path)
+        "remove" => rules_remove(rest, config_path)
+        other => return Outcome.usage("unknown rules subcommand: $other\n\n${rules_help(executable)}")
+    })
+}
+
+fn rules_list(args: [str], config_path: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let json = parse_json_only(args)?
+    let path = resolve_config_path(config_path)?
+    let (doc, _) = ConfigDoc.load_or_default(path)?
+    if json { return .Ok(to_json_pretty(RulesListOutput { path, rules: doc.rule_views() })) }
+    if doc.rules.is_empty() { return .Ok("No rules configured.") }
+    .Ok(std.text.join(["${i + 1}. ${format_rule_summary(doc.rules[i])}" for i in 0..doc.rules.len()], "\n"))
+}
+
+/// Whether one of `rules add`'s arguments, and not the value of one, asks for help.
+priv fn add_requests_help(args: [str]) -> bool {
+    let is_value = false
+    for arg in args {
+        if !is_value && is_help_flag(arg) { return true }
+        is_value = !is_value && takes_value(arg)
+    }
+    false
+}
+
+priv fn takes_value(flag: str) -> bool {
+    match flag {
+        "--app" | "--bundle-id" | "--title" | "--title-contains" | "--workspace" | "--windows" | "--position" => true
+        _ => false
+    }
+}
+
+/// `--flag=value` apart; any other argument is all flag.
+priv fn split_flag(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") && spaceman.split_once(arg, "=") is .Some((flag, value)) { return (flag.clone(), .Some(value.clone())) }
+    (arg.clone(), .None)
+}
+
+/// The value of `flag`: the one written with it, else the next argument, which `at` steps onto.
+priv fn flag_value(args: [str], mut at: u64, flag: str, inline: Option<str>) -> Result<str, str> {
+    if inline is .Some(value) { return .Ok(value.clone()) }
+    at += 1
+    if at < args.len() { .Ok(args[at].clone()) } else { .Err("missing value for $flag") }
+}
+
+priv fn parse_add_options(args: [str]) -> Result<AddOptions, str> {
+    let rule = RuleDoc { bundle_id: .None, title: .None, title_contains: .None, action: "", workspace: .None, windows: .None }
+    let position: Option<u64> = .None
+    let json = false
+    let at: u64 = 0
+    while at < args.len() {
+        let (flag, inline) = split_flag(args[at])
+        let is_repeated = match flag {
+            "--app" | "--bundle-id" => rule.bundle_id.is_some()
+            "--title" => rule.title.is_some()
+            "--title-contains" => rule.title_contains.is_some()
+            "--windows" => rule.windows.is_some()
+            "--position" => position.is_some()
+            _ => false
+        }
+        if is_repeated { return .Err("$flag specified more than once") }
+        match flag {
+            "--float" | "--pin" | "--tile" | "--ignore" | "--json" => {
+                if inline.is_some() { return .Err("$flag does not take a value") }
+            }
+            _ => {}
+        }
+        match flag {
+            "--workspace" | "--float" | "--pin" | "--tile" | "--ignore" => {
+                if !rule.action.is_empty() {
+                    return .Err("specify only one of --workspace, --float, --pin, --tile, or --ignore")
+                }
+            }
+            _ => {}
+        }
+        match flag {
+            "--app" | "--bundle-id" => {
+                let value = flag_value(args, mut at, flag, inline)?
+                if spaceman.config.validate_bundle_id(value) is .Err(reason) { return .Err("$flag $reason") }
+                rule.bundle_id = .Some(value)
+            }
+            "--title" => rule.title = .Some(filled_value(args, mut at, flag, inline)?)
+            "--title-contains" => rule.title_contains = .Some(filled_value(args, mut at, flag, inline)?)
+            "--workspace" => {
+                rule.workspace = .Some(spaceman.WorkspaceId.parse(flag_value(args, mut at, flag, inline)?)?)
+                rule.action = "route"
+            }
+            "--float" | "--pin" | "--tile" | "--ignore" => rule.action = flag[2..].clone()
+            "--windows" => {
+                let value = flag_value(args, mut at, flag, inline)?
+                rule.windows = spaceman.config.RouteWindows.parse(value)
+                if rule.windows.is_none() {
+                    return .Err("--windows takes \"first\" or \"all\", got ${spaceman.quoted(value)}")
+                }
+            }
+            "--position" => {
+                let value = flag_value(args, mut at, flag, inline)?
+                position = positive(value)
+                if position.is_none() {
+                    return .Err("--position must be a positive 1-based integer, got ${spaceman.quoted(value)}")
+                }
+            }
+            "--json" => json = true
+            _ => return .Err("unknown argument for rules add: ${args[at]}")
+        }
+        at += 1
+    }
+    if rule.bundle_id.is_none() && rule.title.is_none() && rule.title_contains.is_none() {
+        return .Err("rules add requires --app <bundle-id> (or --title <title>)")
+    }
+    if rule.action.is_empty() {
+        return .Err("rules add requires one of --workspace <ws>, --float, --pin, --tile, or --ignore")
+    }
+    if rule.windows.is_some() && rule.workspace.is_none() {
+        return .Err("--windows applies only to a route rule; add --workspace <ws>")
+    }
+    .Ok(AddOptions { rule, position, json })
+}
+
+/// [[flag_value]] that must not be empty.
+priv fn filled_value(args: [str], mut at: u64, flag: str, inline: Option<str>) -> Result<str, str> {
+    let value = flag_value(args, mut at, flag, inline)?
+    if value.is_empty() { .Err("$flag cannot be empty") } else { .Ok(value) }
+}
+
+priv fn rules_add(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let AddOptions { rule, position, json } = parse_add_options(args)?
+    let path = resolve_config_path(config_path)?
+    let index = ConfigDoc.edit_locked<u64>(path) { mut doc =>
+        let last = doc.rules.len() + 1
+        let index = position ?? last
+        if index > last { return .Err("--position $index is out of range (valid: 1..=$last)") }
+        spaceman.insert_at(mut doc.rules, index - 1, rule.clone())
+        .Ok((index, true))
+    }?
+    if json { return .Ok(to_json_pretty(RuleAddedOutput { path, rule: RuleView.from_doc(index, rule) })) }
+    .Ok("added rule $index: ${format_rule_summary(rule)}")
+}
+
+priv fn parse_remove_args(args: [str]) -> Result<(RemoveTarget, bool), str> {
+    let json = false
+    let app: Option<str> = .None
+    let positional: Vec<str> = []
+    let is_literal = false
+    let at: u64 = 0
+    while at < args.len() {
+        let (flag, inline) = split_flag(args[at])
+        if is_literal || !flag.starts_with("-") { positional.push(args[at].clone()) } else {
+            match flag {
+                "--" if inline.is_none() => is_literal = true
+                "--json" => {
+                    if inline.is_some() { return .Err("--json does not take a value") }
+                    json = true
+                }
+                "--app" | "--bundle-id" => {
+                    if app.is_some() { return .Err("$flag specified more than once") }
+                    let value = flag_value(args, mut at, flag, inline)?
+                    if value.trim().is_empty() { return .Err("$flag cannot be empty") }
+                    app = .Some(value)
+                }
+                _ => return .Err("unknown option for rules remove: ${args[at]}")
+            }
+        }
+        at += 1
+    }
+    if app is .Some(bundle_id) {
+        if positional.is_empty() { return .Ok((.App(bundle_id.clone()), json)) }
+        return .Err("pass either --app <bundle-id> or a positional <index-or-bundle-id>, not both")
+    }
+    if positional.len() != 1 {
+        return .Err("usage: spaceman rules remove (<index-or-bundle-id> | --app <bundle-id>) [--json]")
+    }
+    let target = positional[0].clone()
+    if target.trim().is_empty() { return .Err("bundle ID cannot be empty") }
+    for i in 0..target.len() {
+        if !spaceman.is_ascii_digit(target.byte(i).to_u32()) { return .Ok((.App(target), json)) }
+    }
+    match positive(target) {
+        .Some(position) => .Ok((.Index(position), json))
+        .None => .Err("rule index must be a positive 1-based integer, got ${spaceman.quoted(target)}")
+    }
+}
+
+/// The positions, from 0, of the rules `target` names.
+priv fn find_rules(rules: [RuleDoc], target: RemoveTarget) -> Result<Vec<u64>, str> {
+    match target {
+        .Index(position) => {
+            if position > rules.len() {
+                return .Err("rule index $position is out of range (${rules.len()} rules configured)")
+            }
+            .Ok([position - 1])
+        }
+        .App(bundle_id) => {
+            let found = [i for i in 0..rules.len() if rules[i].bundle_id is .Some(id) && spaceman.config.same_bundle_id(id, bundle_id)]
+            if found.is_empty() { return .Err("no rules found for bundle_id ${spaceman.quoted(bundle_id)}") }
+            .Ok(found)
+        }
+    }
+}
+
+priv fn rules_remove(
+    args: [str],
+    config_path: Option<str>
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (target, json) = parse_remove_args(args)?
+    let path = resolve_config_path(config_path)?
+    let (positions, rules, remaining) = ConfigDoc.edit_locked_removing<(Vec<u64>, Vec<RuleDoc>, u64)>(path) { mut doc =>
+        let positions = find_rules(doc.rules, target)?
+        let rules = [doc.rules[i].clone() for i in positions]
+        doc.rules = [doc.rules[i].clone() for i in 0..doc.rules.len() if !positions.contains(i)]
+        .Ok(((positions.clone(), rules, doc.rules.len()), .Some(positions)))
+    }?
+    if json {
+        let removed = [RuleView.from_doc(positions[i] + 1, rules[i]) for i in 0..rules.len()]
+        return .Ok(to_json_pretty(RuleRemovedOutput { path, removed, remaining }))
+    }
+    if rules.len() == 1 { return .Ok("removed rule ${positions[0] + 1}: ${format_rule_summary(rules[0])}") }
+    .Ok("removed ${rules.len()} rules ($remaining remaining)")
+}

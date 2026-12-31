@@ -1,0 +1,181 @@
+/// `spaceman snapshot`, `retile`, `watch`, `watch-window` and `run`: the engine on live windows,
+/// in this process and without the agent.
+namespace spaceman.cli
+
+priv const WATCH_INTERVAL_NS: u64 = 250_000_000
+
+@derive(std.Json)
+priv struct SnapshotOutput {
+    observation: spaceman.NativeObservation
+    reconciliation: spaceman.Reconciliation
+    @std.Json(omit_empty: true)
+    apply_results: Option<Vec<spaceman.macos.ApplyResult>>
+}
+
+@derive(std.Json)
+priv struct WatchOutput { steps: Vec<SnapshotOutput> }
+
+@derive(std.Json)
+priv struct CycleLine { step: SnapshotOutput, type: str }
+
+@derive(std.Json)
+priv struct SnapshotErrorLine { cycle: u64, error: str, type: str }
+
+@derive(std.Json)
+priv struct StoppedLine { cycles: u64, revision: u64, type: str }
+
+/// The spacing and layout of `config.toml`, so the probes tile like the agent; the defaults when
+/// it can't be read.
+priv fn configured() -> (spaceman.spacing.Spacing, spaceman.config.LayoutMode) needs { std.sys.Env, std.sys.Fs } {
+    match spaceman.config.Config.load() {
+        .Ok(config) => (config.spacing(), config.layout())
+        .Err(_) => (spaceman.spacing.Spacing.default(), spaceman.config.LayoutMode.default())
+    }
+}
+
+fn snapshot_problem(error: spaceman.macos.SnapshotError) -> str { error.text(spaceman.permission_guide.list_name()) }
+
+priv fn run_retile(
+    should_apply: bool
+) -> Result<str, str> needs { spaceman.Log, spaceman.macos.Native, std.sys.Env, std.sys.Fs } {
+    let (observation, settings) = spaceman.macos.snapshot(1).map_err({ move error => snapshot_problem(error) })?
+    let (spacing, layout) = configured()
+    settings.spacing = spacing
+    settings.layout = layout
+    if should_apply && observation.applications.any({ app => app is .Unavailable { .. } }) {
+        return .Err("refusing to apply an incomplete window observation")
+    }
+    let engine = spaceman.Engine {}
+    let ticket = engine.begin_cycle()
+    let accepted = engine.accept(ticket, observation, settings)
+    let reconciliation = accepted.map_err({ move error => "reconciliation rejected stale cycle: $error" })?
+    reconciliation.placements = engine.placements(settings)
+    let apply_results: Option<Vec<spaceman.macos.ApplyResult>> = if should_apply {
+        .Some(spaceman.macos.apply(reconciliation.placements, settings))
+    } else { .None }
+    .Ok(to_json_pretty(SnapshotOutput { observation, reconciliation, apply_results }))
+}
+
+/// Follows every window, or only `window_id` and what replaces it.
+priv fn run_watch(
+    cycles: u64,
+    should_apply: bool,
+    window_id: Option<u32>
+) -> Result<str, str> needs { spaceman.Log, spaceman.macos.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let engine = spaceman.Engine {}
+    let known_apps: Map<spaceman.AppInstanceId, str> = Map.new()
+    let scope: Option<spaceman.live.WindowScope> = .None
+    let steps: Vec<SnapshotOutput> = []
+    for cycle in 1..=cycles {
+        engine.invalidate()
+        let ticket = engine.begin_cycle()
+        let snapshot = if scope is .Some(scope) {
+            spaceman.macos.snapshot_in_output(ticket.cycle, scope.output)
+        } else if window_id is .Some(id) {
+            spaceman.macos.snapshot_for_window(ticket.cycle, id)
+        } else { spaceman.macos.snapshot(ticket.cycle) }
+        let (observation, settings) = snapshot.map_err({ move error => snapshot_problem(error) })?
+        let (spacing, layout) = configured()
+        settings.spacing = spacing
+        settings.layout = layout
+        if window_id is .Some(id) {
+            let active = match scope.take() {
+                .Some(scope) => scope
+                .None => spaceman.live.WindowScope.discover(observation, id, settings.output)?
+            }
+            active.filter(mut observation)
+            settings.output = active.frame
+            scope = .Some(active)
+        } else { spaceman.live.add_absent_applications(mut observation, mut known_apps) }
+        let reconciliation = engine.accept(ticket, observation, settings).map_err({ move error => "stale synchronous cycle: $error" })?
+        let placements = spaceman.live.applicable_placements(observation, reconciliation, settings)
+        let apply_results: Option<Vec<spaceman.macos.ApplyResult>> = if should_apply {
+            .Some(spaceman.macos.apply(placements, settings))
+        } else { .None }
+        steps.push(SnapshotOutput { observation, reconciliation, apply_results })
+        if cycle < cycles { std.sys.Clock.sleep(std.time.nanos(WATCH_INTERVAL_NS)) }
+    }
+    .Ok(to_json_pretty(WatchOutput { steps }))
+}
+
+/// Tiles over and over, a JSON line each time, until a signal asks to stop.
+priv fn run_persistent(should_apply: bool) -> Result<str, str> needs {
+    spaceman.Log,
+    spaceman.macos.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Signals,
+    std.sys.Stdio
+} {
+    match move try std.sys.Signals.open([.Int, .Term, .Hup]) {
+        .Ok(signals) => {
+            let result = tile_until_signal(signals, should_apply)
+            let _ = try signals.close()
+            result
+        }
+        .Err(error) => .Err("failed to install signal handler: ${spaceman.files.reason(error)}")
+    }
+}
+
+priv fn tile_until_signal(signals: std.sys.SignalWatcher, should_apply: bool) -> Result<str, str> needs {
+    spaceman.Log,
+    spaceman.macos.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Signals,
+    std.sys.Stdio
+} {
+    let engine = spaceman.Engine {}
+    let known_apps: Map<spaceman.AppInstanceId, str> = Map.new()
+    let (spacing, layout) = configured()
+    let cycles: u64 = 0
+    let stopped = false
+    while !stopped {
+        engine.invalidate()
+        let ticket = engine.begin_cycle()
+        let (observation, settings) = match move spaceman.macos.snapshot(ticket.cycle) {
+            .Ok(snapshot) => snapshot
+            .Err(error) => {
+                if error is .AccessibilityPermissionRequired {
+                    return .Err("${spaceman.permission_guide.list_name()} permission is required for the persistent runtime")
+                }
+                let line = SnapshotErrorLine { cycle: ticket.cycle, error: snapshot_problem(error), type: "snapshot_error" }
+                std.sys.Stdio.eprintln(std.json.encode(line))
+                stopped = signalled(signals, WATCH_INTERVAL_NS)
+                continue
+            }
+        }
+        if signalled(signals, 0) {
+            engine.invalidate()
+            break
+        }
+        spaceman.live.add_absent_applications(mut observation, mut known_apps)
+        settings.spacing = spacing
+        settings.layout = layout
+        let reconciliation = engine.accept(ticket, observation, settings).map_err({ move error => "stale synchronous cycle: $error" })?
+        let placements = spaceman.live.applicable_placements(observation, reconciliation, settings)
+        let apply_results: Option<Vec<spaceman.macos.ApplyResult>> = .None
+        if should_apply {
+            apply_results = .Some(spaceman.macos.apply_while(placements, settings, {
+                => {
+                    stopped = stopped || signalled(signals, 0)
+                    !stopped
+                }
+            }))
+        }
+        let line = std.json.encode(CycleLine { step: SnapshotOutput { observation, reconciliation, apply_results }, type: "cycle" })
+        if (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n"))) is .Err(error) {
+            return .Err("failed to write runtime step: ${spaceman.files.reason(error)}")
+        }
+        cycles += 1
+        stopped = stopped || signalled(signals, WATCH_INTERVAL_NS)
+    }
+    .Ok(std.json.encode(StoppedLine { cycles, revision: engine.revision(), type: "stopped" }))
+}
+
+/// Waits up to `timeout_ns` for a signal to stop; says whether one came.
+priv fn signalled(signals: std.sys.SignalWatcher, timeout_ns: u64) -> bool needs { std.sys.Signals } {
+    (try std.sys.Signals.wait(signals, .Some(timeout_ns))) is .Ok(.Some(_))
+}

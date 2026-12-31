@@ -1,0 +1,381 @@
+namespace spaceman.cli
+
+test "config path show get set and check round trip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config")
+        defer temp.remove()
+        let path_out = temp.run(["config", "path"])
+        assert path_out.exit_code == 0
+        assert path_out.stdout == .Some(temp.path.clone())
+        let path_json = temp.json(["config", "path", "--json"])
+        assert at(path_json, "exists") == "false"
+        // Defaults when config file does not exist yet
+        assert temp.run(["config", "get", "hud"]).stdout == .Some("true")
+        assert temp.run(["config", "get", "hud_style"]).stdout == .Some("icons")
+        assert temp.run(["config", "get", "settings.hud_style"]).stdout == .Some("icons")
+        let check_default = temp.run(["config", "check", "--json"])
+        assert check_default.exit_code == 0
+        let check_json = parsed_json(check_default)
+        assert at(check_json, "valid") == "true"
+        assert at(check_json, "exists") == "false"
+        // Mutate hud and hud_style atomically
+        let set_hud = temp.run(["config", "set", "hud", "false", "--json"])
+        assert set_hud.exit_code == 0
+        let set_hud_json = parsed_json(set_hud)
+        assert at(set_hud_json, "key") == "\"hud\""
+        assert at(set_hud_json, "value") == "false"
+        let set_style = temp.run(["config", "set", "hud_style", "layouts"])
+        assert set_style.exit_code == 0
+        assert set_style.stdout == .Some("set hud_style = layouts")
+        // Verify strict Config::parse accepts what we wrote
+        let parsed = temp.config()
+        assert !parsed.hud()
+        assert parsed.hud_style() == .Layouts
+        // Verify get & show reflect changes
+        let get_hud_json = temp.json(["config", "get", "hud", "--json"])
+        assert at(get_hud_json, "value") == "false"
+        let show_toml = temp.run(["config", "show"])
+        assert show_toml.exit_code == 0
+        let show_parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(show_toml.output()))
+        assert !show_parsed.hud()
+        assert show_parsed.hud_style() == .Layouts
+        let show_json = temp.json(["config", "show", "--json"])
+        assert at(show_json, "version") == "1"
+        assert at(show_json, "exists") == "true"
+        assert at(show_json, "settings.hud") == "false"
+        assert at(show_json, "settings.hud_style") == "\"layouts\""
+        let check_explicit = temp.run(["config", "check", temp.path.clone()])
+        assert check_explicit.exit_code == 0
+        assert check_explicit.stdout == .Some("configuration is valid")
+    }
+}
+
+test "config gets sets and shows mouse follows focus" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-mff")
+        defer temp.remove()
+        assert temp.run(["config", "get", "mouse_follows_focus"]).stdout == .Some("off")
+        assert temp.run(["config", "get", "settings.mouse_follows_focus"]).stdout == .Some("off")
+        let set_display = temp.run(["config", "set", "mouse_follows_focus", "display"])
+        assert set_display.exit_code == 0
+        assert set_display.stdout == .Some("set mouse_follows_focus = display")
+        assert temp.config().mouse_follows_focus() == .Display
+        assert temp.run(["config", "get", "mouse_follows_focus"]).stdout == .Some("display")
+        let set_window = temp.run(["config", "set", "settings.mouse_follows_focus", "window", "--json"])
+        assert set_window.exit_code == 0
+        let set_json = parsed_json(set_window)
+        assert at(set_json, "key") == "\"mouse_follows_focus\""
+        assert at(set_json, "value") == "\"window\""
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "settings.mouse_follows_focus") == "\"window\""
+        let bad = temp.run(["config", "set", "mouse_follows_focus", "monitor"])
+        assert bad.exit_code == 1
+        assert bad.problem().contains("expected 'off', 'display', or 'window'")
+    }
+}
+
+test "config gets sets and resets hud position" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-hud-position")
+        defer temp.remove()
+        temp.write("# Mine.\nversion = 1\n[settings]\nhud_style = \"layouts\"\n")
+        assert temp.run(["config", "get", "hud_position"]).stdout == .Some("bottom")
+        assert temp.run(["config", "get", "settings.hud_position"]).stdout == .Some("bottom")
+        let set_top = temp.run(["config", "set", "settings.hud_position", "top"])
+        assert set_top.exit_code == 0
+        assert set_top.stdout == .Some("set hud_position = top")
+        assert temp.config().hud_position() == .Top
+        assert temp.read().contains("hud_style = \"layouts\"")
+        assert temp.run(["config", "get", "hud_position"]).stdout == .Some("top")
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "settings.hud_position") == "\"top\""
+        assert at(show, "settings.hud_style") == "\"layouts\""
+        let reset = temp.run(["config", "reset", "hud_position"])
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset hud_position = bottom")
+        let source = temp.read()
+        assert !source.contains("hud_position")
+        assert source.contains("hud_style = \"layouts\"")
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(source)).hud_position() == .Bottom
+        // Resetting the only key also removes the table it emptied.
+        temp.write("version = 1\n[settings]\nhud_position = \"top\"\n")
+        let reset_json = temp.json(["config", "reset", "settings.hud_position", "--json"])
+        assert at(reset_json, "key") == "\"hud_position\""
+        assert at(reset_json, "value") == "\"bottom\""
+        assert !temp.read().contains("[settings]")
+        let bad = temp.run(["config", "set", "hud_position", "center"])
+        assert bad.exit_code == 1
+        assert bad.problem().contains("expected 'bottom' or 'top'")
+    }
+}
+
+test "config gets sets and shows spacing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-spacing")
+        defer temp.remove()
+        temp.write("# Mine.\nversion = 1\n[settings]\nhud = false\n")
+        assert temp.run(["config", "get", "gaps.inner"]).stdout == .Some("0")
+        let items: Vec<(str, str)> = [
+            ("gaps.inner", "8"),
+            ("settings.gaps.top", "32"),
+            ("gaps.right", "12"),
+            ("single_window_max_width", "1600"),
+            ("single_window_max_height", "1050")
+        ]
+        for item in items {
+            let set = temp.run(["config", "set", item.0.clone(), item.1.clone()])
+            assert set.exit_code == 0
+        }
+        let spacing = temp.config().spacing()
+        assert (spacing.inner, spacing.top, spacing.right, spacing.bottom) == (8, 32, 12, 0)
+        assert spacing.single_window_max_width == 1600
+        assert spacing.single_window_max_height == 1050
+        assert !temp.config().hud()
+        assert temp.run(["config", "get", "gaps.top"]).stdout == .Some("32")
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "settings.gaps.inner") == "8"
+        assert at(show, "settings.gaps.left") == "0"
+        assert at(show, "settings.single_window_max_width") == "1600"
+        assert at(show, "settings.single_window_max_height") == "1050"
+        let shown = temp.run(["config", "show"]).output()
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(shown)).spacing() == spacing
+        // Zero is the default and leaves the file.
+        assert temp.run(["config", "set", "gaps.inner", "0"]).exit_code == 0
+        assert !temp.read().contains("inner")
+        let too_big = temp.run(["config", "set", "gaps.inner", "49"])
+        assert too_big.exit_code == 1
+        assert too_big.problem().contains("settings.gaps.inner must be between 0 and 48 px, got 49")
+        let not_a_number = temp.run(["config", "set", "gaps.left", "wide"])
+        assert not_a_number.exit_code == 1
+        assert not_a_number.problem().contains("whole number")
+        assert temp.config().spacing().right == 12
+    }
+}
+
+/// `spaceman config get <key>`, which must succeed.
+fn get(temp: TempConfig, key: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let got = temp.run(["config", "get", key.clone()])
+    assert got.exit_code == 0
+    got.output()
+}
+
+fn set(temp: TempConfig, key: str, value: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let set = temp.run(["config", "set", key.clone(), value.clone()])
+    assert set.exit_code == 0
+    assert get(temp, key) == value
+}
+
+/// `[settings.gaps]` as the file spells it, as JSON with sorted keys.
+fn written_gaps(temp: TempConfig) -> str needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    let is_inside = false
+    for line in temp.read().lines() {
+        if line.starts_with("[") { is_inside = line == "[settings.gaps]" } else if is_inside && spaceman.split_once(line, " = ") is .Some((key, value)) {
+            keys.push("\"$key\":$value")
+        }
+    }
+    keys.sort()
+    "{${std.text.join(keys, ",")}}"
+}
+
+test "config sets outer around explicit edges and reports resolved ones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-outer")
+        defer temp.remove()
+        assert get(temp, "gaps.outer") == "0"
+        set(temp, "gaps.outer", "8")
+        assert written_gaps(temp) == "{\"outer\":8}"
+        set(temp, "gaps.inner", "6")
+        set(temp, "gaps.top", "32")
+        assert written_gaps(temp) == "{\"inner\":6,\"outer\":8,\"top\":32}"
+        assert get(temp, "gaps.top") == "32"
+        assert get(temp, "settings.gaps.left") == "8"
+        // A zero edge stays in the file: without it, `outer` would pad that edge again.
+        set(temp, "gaps.top", "0")
+        set(temp, "gaps.outer", "12")
+        assert written_gaps(temp) == "{\"inner\":6,\"outer\":12,\"top\":0}"
+        let edges: [str; 4] = ["gaps.top", "gaps.bottom", "gaps.left", "gaps.right"]
+        assert [get(temp, key) for key in edges] == ["0", "12", "12", "12"]
+        let show = temp.run(["config", "show", "--json"]).output()
+        let show = decoded(show)
+        assert at(show, "settings.gaps") == "{\"inner\":6,\"top\":0,\"bottom\":12,\"left\":12,\"right\":12}"
+        let shown = temp.run(["config", "show"]).output()
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(
+            shown
+        )).spacing() == temp.config().spacing()
+        // An unrelated setting keeps the shorthand, and an edge can match `outer` on its own.
+        set(temp, "hud", "false")
+        set(temp, "gaps.left", "12")
+        set(temp, "gaps.outer", "20")
+        assert written_gaps(temp) == "{\"inner\":6,\"left\":12,\"outer\":20,\"top\":0}"
+        // Resetting an explicit edge drops its key so it follows `outer` again.
+        let reset_top = temp.run(["config", "reset", "gaps.top"])
+        assert reset_top.exit_code == 0
+        assert reset_top.stdout == .Some("reset gaps.top = 20")
+        assert written_gaps(temp) == "{\"inner\":6,\"left\":12,\"outer\":20}"
+        assert [get(temp, key) for key in edges] == ["20", "20", "12", "20"]
+        // Back at its default, `outer` leaves the file and every explicit edge stays.
+        set(temp, "gaps.outer", "0")
+        assert written_gaps(temp) == "{\"inner\":6,\"left\":12}"
+        assert [get(temp, key) for key in edges] == ["0", "0", "12", "0"]
+        // Resetting `gaps.outer` also removes it without touching explicit edges.
+        set(temp, "gaps.outer", "8")
+        let reset_outer = temp.run(["config", "reset", "gaps.outer"])
+        assert reset_outer.exit_code == 0
+        assert reset_outer.stdout == .Some("reset gaps.outer = 0")
+        assert written_gaps(temp) == "{\"inner\":6,\"left\":12}"
+    }
+}
+
+test "config outer reports the fallback and never one inferred from the edges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-outer-get")
+        defer temp.remove()
+        temp.write("version = 1\n[settings.gaps]\ntop = 9\nbottom = 9\nleft = 9\nright = 9\n")
+        assert get(temp, "gaps.outer") == "0"
+        let json = temp.run(["config", "get", "settings.gaps.outer", "--json"])
+        let json = parsed_json(json)
+        assert json.encode() == "{\"key\":\"gaps.outer\",\"value\":0}"
+        let json = temp.run(["config", "set", "gaps.outer", "4", "--json"])
+        let json = parsed_json(json)
+        assert at(json, "key") == "\"gaps.outer\""
+        assert at(json, "value") == "4"
+        assert get(temp, "gaps.outer") == "4"
+        assert get(temp, "gaps.right") == "9"
+    }
+}
+
+test "config refuses an invalid outer and leaves the file alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-outer-invalid")
+        defer temp.remove()
+        temp.write("version = 1\n[settings.gaps]\nouter = 8\ntop = 0\n")
+        let before = temp.read()
+        let items: Vec<(str, str)> = [
+            ("129", "settings.gaps.outer must be between 0 and 128 px, got 129"),
+            ("wide", "invalid value for gaps.outer: expected a whole number of points"),
+            ("1.5", "invalid value for gaps.outer: expected a whole number of points")
+        ]
+        for item in items {
+            let refused = temp.run(["config", "set", "gaps.outer", item.0.clone()])
+            assert refused.exit_code == 1
+            let error = refused.problem()
+            assert error.contains(item.1)
+        }
+        assert temp.read() == before
+        let unknown = temp.run(["config", "get", "gaps.outside"]).problem()
+        assert unknown.contains("gaps.inner, gaps.outer, gaps.top")
+        let help = temp.run(["config", "--help"]).output()
+        assert help.contains("gaps.outer")
+    }
+}
+
+test "config without outer still drops a zero edge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-no-outer")
+        defer temp.remove()
+        temp.write("version = 1\n[settings.gaps]\ninner = 6\ntop = 32\nleft = 0\n")
+        set(temp, "gaps.top", "0")
+        assert written_gaps(temp) == "{\"inner\":6,\"left\":0}"
+        set(temp, "gaps.left", "0")
+        assert written_gaps(temp) == "{\"inner\":6}"
+    }
+}
+
+test "config rejects unknown keys invalid values and corrupt existing file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-invalid")
+        defer temp.remove()
+        let bad_key = temp.run(["config", "get", "gap"])
+        assert bad_key.exit_code == 1
+        assert bad_key.problem().contains("valid keys: hud, hud_style")
+        let bad_bool = temp.run(["config", "set", "hud", "maybe"])
+        assert bad_bool.exit_code == 1
+        assert bad_bool.problem().contains("expected 'true' or 'false'")
+        assert !spaceman.files.exists(temp.path)
+        let bad_style = temp.run(["config", "set", "hud_style", "grid"])
+        assert bad_style.exit_code == 1
+        assert bad_style.problem().contains("expected 'icons' or 'layouts'")
+        assert !spaceman.files.exists(temp.path)
+        // Refuse to overwrite an existing invalid config file
+        temp.write("version = 2\n")
+        let refused = temp.run(["config", "set", "hud", "false"])
+        assert refused.exit_code == 1
+        assert refused.problem().contains("unsupported config version")
+        assert temp.read() == "version = 2\n"
+    }
+}
+
+test "config commands accept and preserve shortcuts base modifier" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("shortcuts-modifier")
+        defer temp.remove()
+        temp.write("version = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+        let explicit_path = temp.path.clone()
+        let explicit_check = temp.run(["config", "check", explicit_path])
+        assert explicit_check.exit_code == 0
+        assert explicit_check.stdout == .Some("configuration is valid")
+        let implicit_check = temp.run(["config", "check"])
+        assert implicit_check.exit_code == 0
+        assert implicit_check.stdout == .Some("configuration is valid")
+        let hud = temp.run(["config", "get", "hud"])
+        assert hud.exit_code == 0
+        assert hud.stdout == .Some("true")
+        let set_gap = temp.run(["config", "set", "gaps.inner", "8"])
+        assert set_gap.exit_code == 0
+        assert set_gap.stdout == .Some("set gaps.inner = 8")
+        let gap = temp.run(["config", "get", "gaps.inner"])
+        assert gap.exit_code == 0
+        assert gap.stdout == .Some("8")
+        let recheck = temp.run(["config", "check"])
+        assert recheck.exit_code == 0
+        let parsed = temp.config()
+        assert parsed.spacing().inner == 8
+        assert parsed.shortcuts().modifier.control
+        assert parsed.shortcuts().modifier.option
+        assert !parsed.shortcuts().modifier.command
+        assert !parsed.shortcuts().modifier.shift
+    }
+}
+
+test "config gets sets resets and validates trackpad swipe threshold" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-swipe-threshold")
+        defer temp.remove()
+        assert get(temp, "trackpad_swipe_threshold") == "15"
+        assert get(temp, "settings.trackpad_swipe_threshold") == "15"
+        let items: Vec<str> = ["3", "6", "15", "25", "40"]
+        for valid in items {
+            set(temp, "trackpad_swipe_threshold", valid)
+            assert "${temp.config().trackpad_swipe_threshold().percent()}" == valid
+        }
+        let set_json = temp.json(["config", "set", "settings.trackpad_swipe_threshold", "6", "--json"])
+        assert at(set_json, "key") == "\"trackpad_swipe_threshold\""
+        assert at(set_json, "value") == "6"
+        let show_json = temp.json(["config", "show", "--json"])
+        assert at(show_json, "settings.trackpad_swipe_threshold") == "6"
+        let show_toml = temp.run(["config", "show"]).output()
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(show_toml)).trackpad_swipe_threshold().percent() == 6
+        let items: Vec<(str, str)> = [
+            ("2", "settings.trackpad_swipe_threshold must be between 3 and 40%, got 2"),
+            ("41", "settings.trackpad_swipe_threshold must be between 3 and 40%, got 41"),
+            ("15.5", "invalid value for trackpad_swipe_threshold: expected a whole number between 3 and 40"),
+            ("short", "invalid value for trackpad_swipe_threshold: expected a whole number between 3 and 40")
+        ]
+        for item in items {
+            let refused = temp.run(["config", "set", "trackpad_swipe_threshold", item.0.clone()])
+            assert refused.exit_code == 1
+            let err = refused.problem()
+            assert err.contains(item.1)
+        }
+        assert get(temp, "trackpad_swipe_threshold") == "6"
+        let reset = temp.run(["config", "reset", "trackpad_swipe_threshold"])
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset trackpad_swipe_threshold = 15")
+        assert !temp.read().contains("trackpad_swipe_threshold")
+        assert !temp.read().contains("[settings]")
+        assert get(temp, "trackpad_swipe_threshold") == "15"
+        let help = temp.run(["config", "--help"]).output()
+        assert help.contains("trackpad_swipe_threshold")
+    }
+}

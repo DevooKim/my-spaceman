@@ -1,0 +1,284 @@
+/// Writing a CLI edit back into `config.toml` without reformatting the file.
+///
+/// The CLI edits a typed copy of the config and renders it fresh, which drops every comment and
+/// reorders keys. [[merge_into]] instead applies the difference between the file and that rendering
+/// to the file's own syntax tree: keys and entries the edit did not change keep their text,
+/// comments, and order; changed values keep the comments around them; removed keys and entries go
+/// with the comments attached to them; new ones are added beside their siblings. A comment a
+/// blank line sets off from a removed key or entry is not attached to it: it stays, moved onto
+/// what follows (the next key, the next table, or the end of the file), as Settings does.
+///
+/// `kept`, throughout, collects the comments set off from removed keys and entries, each with the
+/// document position of the table header it sat under (`None` before every header), waiting to
+/// move onto the next table.
+namespace spaceman.cli
+
+/// The `source` file with `rendered`'s content, or `None` when either fails to parse.
+pub fn merge_into(source: str, rendered: str) -> Option<str> {
+    let document = spaceman.toml_edit.Document.parse(source).ok()?
+    let target = spaceman.toml_edit.Document.parse(rendered).ok()?
+    let kept: Vec<(Option<i64>, str)> = []
+    merge_table(mut document.root, target.root, .None, mut kept)
+    restore(mut document, mut kept)
+    .Some("$document")
+}
+
+/// `source` without the entries of its `key` array at the zero-based `positions`, each with the
+/// comments attached to it, or `None` when `key` is not an array or a position is past its end.
+///
+/// [[merge_into]] matches entries by value, so it cannot tell which of two equal entries an
+/// edit removed. An edit that removes entries by position drops them here first; the merge then
+/// pairs the rest one to one.
+pub fn remove_entries(source: str, key: str, positions: Vec<u64>) -> Option<str> {
+    let document = spaceman.toml_edit.Document.parse(source).ok()?
+    let at = document.root.index_of(key)?
+    let count = document.root.entries[at].item.items.len()
+    if positions.any({ position => position >= count }) { return .None }
+    let kept: Vec<(Option<i64>, str)> = []
+    if document.root.entries[at].item.is_array_of_tables() {
+        let left: Vec<spaceman.toml_edit.Item> = []
+        for i in 0..count {
+            let entry = document.root.entries[at].item.items[i]
+            if positions.contains(i) { keep_entry_comment(entry, mut kept) } else { left.push(entry.clone()) }
+        }
+        document.root.entries[at].item.items = left
+    } else if document.root.entries[at].item.is_array() {
+        let items = document.root.entries[at].item.items
+        let steps = [Step { from: .Some(i), value: items[i].clone() } for i in 0..count if !positions.contains(i)]
+        rebuild_array(mut document.root.entries[at].item, steps)
+    } else { return .None }
+    restore(mut document, mut kept)
+    .Some("$document")
+}
+
+/// `header` is the document position of the table header `old`'s keys print under.
+priv fn merge_table(
+    mut old: spaceman.toml_edit.Item,
+    new: spaceman.toml_edit.Item,
+    header: Option<i64>,
+    mut kept: Vec<(Option<i64>, str)>
+) {
+    let left: Vec<spaceman.toml_edit.Entry> = []
+    // The comments set off from the value keys removed since the last value key that stays.
+    let pending = ""
+    for entry in move std.mem.take(mut old.entries) {
+        if new.contains_key(entry.key.name) {
+            if entry.item.is_value() && !pending.is_empty() {
+                spaceman.config.prepend_decor_comment(mut entry.key.leaf, pending)
+                pending = ""
+            }
+            left.push(entry)
+        } else if !entry.item.is_value() { keep_removed(entry.item, header, mut kept) }
+        else if spaceman.config.detached_prefix(entry.key.leaf) is .Some(comment) { push_comment(mut pending, comment) }
+    }
+    if !pending.is_empty() { kept.push((header, pending)) }
+    old.entries = left
+    for entry in new.entries {
+        if old.index_of(entry.key.name) is .Some(at) {
+            merge_item(mut old.entries[at].item, entry.item, header, mut kept)
+        } else {
+            if entry.item.is_value() && !old.dotted { old.implicit = false }
+            old.insert(entry.key.name, detach(entry.item))
+        }
+    }
+}
+
+priv fn merge_item(
+    mut old: spaceman.toml_edit.Item,
+    new: spaceman.toml_edit.Item,
+    header: Option<i64>,
+    mut kept: Vec<(Option<i64>, str)>
+) {
+    if is_same(old, new) { return }
+    if old.is_table() && new.is_table_like() {
+        let own = spaceman.config.explicit_table_position(old)
+        merge_table(mut old, new.clone().into_table(), if own.is_some() { own } else { header }, mut kept)
+    } else if old.is_array_of_tables() && new.is_array_of_tables() {
+        merge_tables(mut old, new, header, mut kept)
+    } else if old.is_value()
+        && (new.is_value() || old.is_inline_table() && new.is_table() || old.is_array() && new.is_array_of_tables()) {
+        merge_value(mut old, new.clone().into_value())
+    } else { old = detach(new) }
+}
+
+priv fn merge_tables(
+    mut old: spaceman.toml_edit.Item,
+    new: spaceman.toml_edit.Item,
+    header: Option<i64>,
+    mut kept: Vec<(Option<i64>, str)>
+) {
+    let merged: Vec<spaceman.toml_edit.Item> = []
+    let next: u64 = 0
+    let plan = align(old.items, new.items)
+    for j in 0..plan.len() {
+        let .Some(i) = plan[j] else {
+            merged.push(detach(new.items[j]))
+            continue
+        }
+        for gone in old.items[next..i] { keep_entry_comment(gone, mut kept) }
+        next = i + 1
+        let table = old.items[i].clone()
+        let own = spaceman.config.explicit_table_position(table)
+        merge_table(mut table, new.items[j], if own.is_some() { own } else { header }, mut kept)
+        merged.push(table)
+    }
+    for gone in old.items[next..] { keep_entry_comment(gone, mut kept) }
+    old = spaceman.toml_edit.Item { kind: .ArrayOfTables, items: merged }
+}
+
+priv fn merge_value(mut old: spaceman.toml_edit.Item, new: spaceman.toml_edit.Item) {
+    if is_same(old, new) { return }
+    if old.is_inline_table() && new.is_inline_table() { merge_inline(mut old, new) }
+    else if old.is_array() && new.is_array() { merge_array(mut old, new) }
+    else { old = spaceman.toml_edit.Item { decor: old.decor.clone(), ..new.clone() } }
+}
+
+priv fn merge_inline(mut old: spaceman.toml_edit.Item, new: spaceman.toml_edit.Item) {
+    old.entries.retain({ entry => new.contains_key(entry.key.name) })
+    for entry in new.entries {
+        if old.index_of(entry.key.name) is .Some(at) { merge_value(mut old.entries[at].item, entry.item) } else {
+            old.insert(entry.key.name, entry.item.clone())
+        }
+    }
+}
+
+priv fn merge_array(mut old: spaceman.toml_edit.Item, new: spaceman.toml_edit.Item) {
+    let steps: Vec<Step> = []
+    let plan = align(old.items, new.items)
+    for j in 0..plan.len() {
+        let value = if plan[j] is .Some(i) {
+            let value = old.items[i].clone()
+            merge_value(mut value, new.items[j])
+            value
+        } else { new.items[j].clone() }
+        steps.push(Step { from: plan[j], value })
+    }
+    rebuild_array(mut old, steps)
+}
+
+/// A new element of an array, and which old element it continues, if any.
+priv struct Step { from: Option<u64>, value: spaceman.toml_edit.Item }
+
+/// Replaces `old`'s elements with `steps`, whose old elements are in order. An old element no
+/// step continues leaves the array; a comment set off above it moves onto the next element that
+/// stays, or before the closing bracket.
+priv fn rebuild_array(mut old: spaceman.toml_edit.Item, move steps: Vec<Step>) {
+    let merged: Vec<spaceman.toml_edit.Item> = []
+    let pending = ""
+    let next: u64 = 0
+    for step in move steps {
+        let Step { from, value } = move step
+        if from is .Some(i) {
+            for gone in old.items[next..i] {
+                if spaceman.config.detached_prefix(gone.decor) is .Some(comment) { push_comment(mut pending, comment) }
+            }
+            next = i + 1
+            if !pending.is_empty() {
+                spaceman.config.prepend_decor_comment(mut value.decor, pending)
+                pending = ""
+            }
+        }
+        merged.push(value)
+    }
+    for gone in old.items[next..] {
+        if spaceman.config.detached_prefix(gone.decor) is .Some(comment) { push_comment(mut pending, comment) }
+    }
+    if !pending.is_empty() {
+        let has_line = old.trailing.starts_with("\r") || old.trailing.starts_with("\n")
+        old.trailing = "${if has_line { pending.trim_end() } else { pending }}${old.trailing}"
+    }
+    old.items = merged
+}
+
+/// Keeps the comments set off inside a removed table or array of tables: above its header, and
+/// above each of its keys (a removed `[[entry]]`'s own keys go with it).
+priv fn keep_removed(item: spaceman.toml_edit.Item, header: Option<i64>, mut kept: Vec<(Option<i64>, str)>) {
+    if item.is_array_of_tables() {
+        for table in item.items { keep_entry_comment(table, mut kept) }
+        return
+    }
+    let own = spaceman.config.explicit_table_position(item)
+    if own.is_some() { keep_entry_comment(item, mut kept) }
+    let header = if own.is_some() { own } else { header }
+    for entry in item.entries {
+        if !entry.item.is_value() { keep_removed(entry.item, header, mut kept) }
+        else if spaceman.config.detached_prefix(entry.key.leaf) is .Some(comment) { kept.push((header, comment.clone())) }
+    }
+}
+
+/// Keeps the comment set off above a removed `[[entry]]` header.
+priv fn keep_entry_comment(table: spaceman.toml_edit.Item, mut kept: Vec<(Option<i64>, str)>) {
+    if spaceman.config.detached_prefix(table.decor) is .Some(comment) { kept.push((table.position, comment.clone())) }
+}
+
+/// Moves each kept comment onto the first table header after the one it sat under, or to the end
+/// of the file, in document order.
+priv fn restore(mut document: spaceman.toml_edit.Document, mut kept: Vec<(Option<i64>, str)>) {
+    kept.sort_by({ a, b => (a.0 ?? std.i64.MIN).cmp(b.0 ?? std.i64.MIN) })
+    while kept.try_pop() is .Some(last) { spaceman.config.splice_comment_after(mut document, last.0, last.1) }
+}
+
+priv fn push_comment(mut text: str, comment: str) {
+    text = if text.is_empty() { comment.clone() } else { spaceman.config.join_comment_prefix(text, comment) }
+}
+
+/// For each new element in order, the old element it continues, if any. Equal lengths pair
+/// elements by position (an edit in place); otherwise a longest common subsequence of equal
+/// elements keeps the untouched entries and their comments around an insertion or removal.
+priv fn align(old: [spaceman.toml_edit.Item], new: [spaceman.toml_edit.Item]) -> Vec<Option<u64>> {
+    if old.len() == new.len() { return [Option.Some(j) for j in 0..new.len()] }
+    let width = new.len() + 1
+    let longest: Vec<u64> = Vec.filled((old.len() + 1) * width, 0)
+    let i = old.len()
+    while i > 0 {
+        i -= 1
+        let j = new.len()
+        while j > 0 {
+            j -= 1
+            longest[i * width + j] = if is_same(old[i], new[j]) { longest[(i + 1) * width + j + 1] + 1 } else {
+                std.num.max(longest[(i + 1) * width + j], longest[i * width + j + 1])
+            }
+        }
+    }
+    let plan: Vec<Option<u64>> = []
+    while plan.len() < new.len() {
+        let j = plan.len()
+        if i < old.len() && is_same(old[i], new[j]) {
+            plan.push(.Some(i))
+            i += 1
+        } else if i < old.len() && longest[(i + 1) * width + j] >= longest[i * width + j + 1] { i += 1 }
+        else { plan.push(.None) }
+    }
+    plan
+}
+
+/// A copy of `item` whose tables carry no position from the document they came from, so
+/// they print beside their siblings in the document they join.
+priv fn detach(item: spaceman.toml_edit.Item) -> spaceman.toml_edit.Item {
+    if item.is_array_of_tables() { return spaceman.toml_edit.Item { kind: .ArrayOfTables, items: [detach(table) for table in item.items] } }
+    if !item.is_table() { return item.clone() }
+    let out = spaceman.toml_edit.Item { implicit: item.implicit, dotted: item.dotted }
+    for entry in item.entries { out.insert(entry.key.name, detach(entry.item)) }
+    out
+}
+
+/// Whether two items hold the same content, however they are written.
+priv fn is_same(a: spaceman.toml_edit.Item, b: spaceman.toml_edit.Item) -> bool {
+    if a.is_table_like() && b.is_table_like() {
+        return a.entries.len() == b.entries.len()
+            && a.entries.all({ entry => b.get(entry.key.name) is .Some(other) && is_same(entry.item, other) })
+    }
+    match (a.kind, b.kind) {
+        (.Array | .ArrayOfTables, .Array | .ArrayOfTables) => {
+            if a.items.len() != b.items.len() { return false }
+            for i in 0..a.items.len() { if !is_same(a.items[i], b.items[i]) { return false } }
+            true
+        }
+        (.String(a), .String(b)) => a == b
+        (.Integer(a), .Integer(b)) => a == b
+        (.Float(a), .Float(b)) => a.to_bits() == b.to_bits()
+        (.Boolean(a), .Boolean(b)) => a == b
+        (.Datetime, .Datetime) => a.repr == b.repr
+        _ => false
+    }
+}

@@ -1,0 +1,125 @@
+/// `[labs]` switches through `spaceman config`: read, written beside the file's other tables,
+/// removed back to their default, and guarded against unknown Lab keys.
+namespace spaceman.cli
+
+test "config gets sets and resets labs activity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-labs-activity")
+        defer temp.remove()
+        temp.write("# Mine.\nversion = 1\n[settings]\nhud = false\n")
+        assert temp.run(["config", "get", "labs.activity"]).stdout == .Some("false")
+        // On writes the switch beside the tables the file already has.
+        let set = temp.run(["config", "set", "labs.activity", "true"])
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set labs.activity = true")
+        let source = temp.read()
+        assert source.contains("[labs]")
+        assert source.contains("activity = true")
+        assert source.contains("hud = false")
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(source)).labs().activity
+        assert temp.run(["config", "get", "labs.activity"]).stdout == .Some("true")
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "labs.activity") == "true"
+        // Unset switches stay out of the JSON instead of printing null.
+        assert at(show, "labs.window_overlay") == ""
+        assert at(show, "labs.scratchpad") == ""
+        let shown = spaceman.unwrap_ok(spaceman.config.Config.parse(temp.run(["config", "show"]).output()))
+        assert shown.labs().activity
+        // Reset removes the switch and the table it emptied.
+        let reset = temp.run(["config", "reset", "labs.activity"])
+        assert reset.exit_code == 0
+        assert reset.stdout == .Some("reset labs.activity = false")
+        let source = temp.read()
+        assert !source.contains("[labs]")
+        assert !spaceman.unwrap_ok(spaceman.config.Config.parse(source)).labs().activity
+        // Off removes only its own key; other switches keep the table.
+        temp.write("version = 1\n[labs]\nscratchpad = true\nactivity = true\n")
+        let off = temp.run(["config", "set", "labs.activity", "false"])
+        assert off.exit_code == 0
+        let source = temp.read()
+        assert !source.contains("activity")
+        assert source.contains("scratchpad = true")
+        assert !spaceman.unwrap_ok(spaceman.config.Config.parse(source)).labs().activity
+        // Every Lab switch shares the same path.
+        assert temp.run(["config", "get", "labs.scratchpad"]).stdout == .Some("true")
+        let bad = temp.run(["config", "set", "labs.activity", "yes"])
+        assert bad.exit_code == 1
+        assert bad.problem().contains("expected 'true' or 'false'")
+        let unknown = temp.run(["config", "get", "labs.warp_drive"])
+        assert unknown.exit_code == 1
+        assert unknown.problem().contains("unknown Lab")
+    }
+}
+
+test "config show lists only the lab switches the file sets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-labs-show-unset")
+        defer temp.remove()
+        temp.write("version = 1\n")
+        let set = temp.run(["config", "set", "labs.scratchpad", "true"])
+        assert set.exit_code == 0
+        let shown = temp.run(["config", "show", "--json"]).output()
+        let show = decoded(shown)
+        assert at(show, "labs.scratchpad") == "true"
+        let items: Vec<str> = ["activity", "focus_follows_mouse", "window_overlay", "command_tab"]
+        for unset in items {
+            assert at(show, "labs.$unset") == ""
+        }
+        let text = temp.run(["config", "show"]).output()
+        assert !text.contains("window_overlay")
+    }
+}
+
+test "rules add windows flag writes the route key and keeps it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("rules-windows-key")
+        defer temp.remove()
+        let items: Vec<Vec<str>> = [
+            ["--workspace", "4", "--windows", "every"],
+            ["--pin", "--windows", "all"],
+            ["--workspace", "4", "--windows=all", "--windows=first"]
+        ]
+        for refused in items {
+            let args: Vec<str> = ["rules", "add", "--app", "com.google.Chrome"]
+            spaceman.extend_from(mut args, refused)
+            assert temp.run(args).exit_code == 1
+        }
+        let route = temp.run(["rules", "add", "--app", "com.google.Chrome", "--workspace=4", "--windows=all"])
+        assert route.exit_code == 0
+        assert route.stdout is .Some(out) && out.ends_with("[windows=all]")
+        // Later edits through the CLI rewrite the file; the key must come through them.
+        let items: Vec<Vec<str>> = [
+            ["config", "set", "layout", "columns"],
+            ["rules", "add", "--app", "com.example.Notes", "--tile"]
+        ]
+        for edit in items {
+            let outcome = temp.run(edit)
+            assert outcome.exit_code == 0
+        }
+        let listed = temp.json(["rules", "list", "--json"])
+        assert at(listed, "rules.0.windows") == "\"all\""
+        assert at(listed, "rules.1.windows") == ""
+        assert spaceman.config.Config.parse(temp.read()).is_ok()
+    }
+}
+
+test "config gets sets and resets menu bar icon" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("config-menu-bar-icon")
+        defer temp.remove()
+        temp.write("version = 1\n")
+        assert temp.run(["config", "get", "menu_bar_icon"]).stdout == .Some("full")
+        let set = temp.run(["config", "set", "settings.menu_bar_icon", "compact"])
+        assert set.exit_code == 0
+        assert set.stdout == .Some("set menu_bar_icon = compact")
+        assert temp.config().menu_bar_icon() == .Compact
+        let show = temp.json(["config", "show", "--json"])
+        assert at(show, "settings.menu_bar_icon") == "\"compact\""
+        let bad = temp.run(["config", "set", "menu_bar_icon", "tiny"])
+        assert bad.exit_code == 1
+        assert bad.problem().contains("expected 'full', 'compact', or 'off'")
+        let reset = temp.run(["config", "reset", "menu_bar_icon"])
+        assert reset.exit_code == 0
+        assert !temp.read().contains("menu_bar_icon =")
+    }
+}

@@ -1,0 +1,179 @@
+namespace spaceman.cli
+
+test "workspaces list assign and clear round trip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("workspaces")
+        defer temp.remove()
+        // Default list has 1..=10 (1-5 main, 6-10 secondary)
+        let initial = temp.json(["workspaces", "list", "--json"])
+        let entries = child(initial, "workspaces")
+        assert entries.len() == 10
+        assert at(entries, "0.workspace") == "1"
+        assert at(entries, "0.monitor") == "\"main\""
+        assert at(entries, "0.configured") == "false"
+        assert at(entries, "5.workspace") == "6"
+        assert at(entries, "5.monitor") == "\"secondary\""
+        assert at(entries, "5.configured") == "false"
+        // Assign workspace 9 to main and workspace D to a named display
+        let assign_9 = temp.run(["workspaces", "assign", "9", "main", "--json"])
+        assert assign_9.exit_code == 0
+        let assign_d = temp.run(["workspaces", "assign", "d", "Studio Display"])
+        assert assign_d.exit_code == 0
+        assert assign_d.stdout == .Some("assigned workspace D -> Studio Display")
+        // Updating existing workspace replaces in place without creating duplicates
+        let update_9 = temp.run(["workspaces", "assign", "9", "secondary"])
+        assert update_9.exit_code == 0
+        let parsed = temp.config()
+        let workspaces = spaceman.Workspaces.default()
+        parsed.configure_workspaces(mut workspaces)
+        assert workspaces.assignment(spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))) == .Preferred(
+            "Studio Display"
+        )
+        // List now includes workspace D
+        let after_assign = temp.json(["workspaces", "list", "--json"])
+        let entries = child(after_assign, "workspaces")
+        assert entries.len() == 11
+        assert at(entries, "8.workspace") == "9"
+        assert at(entries, "8.monitor") == "\"secondary\""
+        assert at(entries, "8.configured") == "true"
+        assert at(entries, "10.workspace") == "\"D\""
+        assert at(entries, "10.monitor") == "\"Studio Display\""
+        assert at(entries, "10.configured") == "true"
+        // Clear workspace 9
+        let clear_9 = temp.run(["workspaces", "clear", "9", "--json"])
+        assert clear_9.exit_code == 0
+        let clear_9_json = parsed_json(clear_9)
+        assert at(clear_9_json, "cleared") == "true"
+        assert at(clear_9_json, "monitor") == "\"secondary\""
+        // Clearing again is idempotent
+        let clear_9_again = temp.run(["workspaces", "clear", "9", "--json"])
+        assert clear_9_again.exit_code == 0
+        let clear_9_again_json = parsed_json(clear_9_again)
+        assert at(clear_9_again_json, "cleared") == "false"
+        assert spaceman.config.Config.parse(temp.read()).is_ok()
+    }
+}
+
+test "workspaces rejects invalid inputs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("workspaces-invalid")
+        defer temp.remove()
+        assert temp.run(["workspaces", "assign", "11", "main"]).exit_code == 1
+        assert temp.run(["workspaces", "assign", "1", "   "]).exit_code == 1
+        assert temp.run(["workspaces", "clear", "AA"]).exit_code == 1
+        assert temp.run(["workspaces", "launch", "2", "not a bundle"]).exit_code == 1
+        assert temp.run(["workspaces", "launch", "2", "-a"]).exit_code == 1
+        assert !spaceman.files.exists(temp.path)
+    }
+}
+
+test "workspaces launch sets preserves across monitor edits and clears" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("workspaces-launch")
+        defer temp.remove()
+        let set_two = temp.run(["workspaces", "launch", "2", "com.tinyspeck.slackmacgap", "--json"])
+        assert set_two.exit_code == 0
+        let set_two_json = parsed_json(set_two)
+        assert at(set_two_json, "workspace") == "2"
+        assert at(set_two_json, "launch") == "\"com.tinyspeck.slackmacgap\""
+        // Assigning and clearing monitor keeps launch intact.
+        assert temp.run(["workspaces", "assign", "2", "secondary"]).exit_code == 0
+        assert temp.run(["workspaces", "clear", "2"]).exit_code == 0
+        let listed = temp.json(["workspaces", "list", "--json"])
+        let two_entry = entry_of(listed, "2")
+        assert at(two_entry, "monitor") == "\"main\""
+        assert at(two_entry, "launch") == "\"com.tinyspeck.slackmacgap\""
+        assert at(two_entry, "configured") == "true"
+        // Named workspace declared solely via launch stays enabled when launch is cleared.
+        assert temp.run(["workspaces", "launch", "M", "com.apple.Music"]).exit_code == 0
+        let clear_m = temp.run(["workspaces", "launch", "M", "--clear", "--json"])
+        assert clear_m.exit_code == 0
+        let clear_m_json = parsed_json(clear_m)
+        assert at(clear_m_json, "cleared") == "true"
+        assert temp.config().named_workspaces() == [spaceman.unwrap_ok(spaceman.WorkspaceId.named('M'))
+        ]
+        // Clearing launch on numbered workspace 2 removes its now-empty [[workspaces]] entry.
+        let clear_two = temp.run(["workspaces", "launch", "2", "--clear", "--json"])
+        assert clear_two.exit_code == 0
+        let clear_two_json = parsed_json(clear_two)
+        assert at(clear_two_json, "cleared") == "true"
+        assert temp.config().workspace_launch(
+            spaceman.WorkspaceId.TWO
+        ).is_none()
+    }
+}
+
+test "workspaces clear keeps solely declared named workspace on main" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("workspaces-clear-named")
+        defer temp.remove()
+        temp.write("version = 1\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"secondary\"\n")
+        let clear_d = temp.run(["workspaces", "clear", "D"])
+        assert clear_d.exit_code == 0
+        assert clear_d.stdout == .Some("cleared workspace D (default: main)")
+        let after_clear = temp.json(["workspaces", "list", "--json"])
+        let d_entry = entry_of(after_clear, "\"D\"")
+        assert at(d_entry, "monitor") == "\"main\""
+        assert at(d_entry, "configured") == "true"
+        let parsed = temp.config()
+        let d = spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+        assert parsed.named_workspaces() == [d]
+        // Clearing again is idempotent and still preserves D on main.
+        let clear_again = temp.run(["workspaces", "clear", "D", "--json"])
+        assert clear_again.exit_code == 0
+        let clear_again_json = parsed_json(clear_again)
+        assert at(clear_again_json, "cleared") == "false"
+        assert at(clear_again_json, "monitor") == "\"main\""
+        assert temp.config().named_workspaces() == [d
+        ]
+        // Clearing an unconfigured named workspace does not declare it.
+        let clear_z = temp.run(["workspaces", "clear", "Z", "--json"])
+        assert clear_z.exit_code == 0
+        let clear_z_json = parsed_json(clear_z)
+        assert at(clear_z_json, "cleared") == "false"
+        assert temp.config().named_workspaces() == [d
+        ]
+        // When a route rule also references D, clearing removes the redundant [[workspaces]] entry.
+        assert temp.run(["rules", "add", "--app", "com.example.App", "--workspace", "D"]).exit_code == 0
+        let clear_routed = temp.run(["workspaces", "clear", "D", "--json"])
+        assert clear_routed.exit_code == 0
+        let clear_routed_json = parsed_json(clear_routed)
+        assert at(clear_routed_json, "cleared") == "true"
+        assert !temp.read().contains("[[workspaces]]")
+        assert temp.config().named_workspaces() == [d
+        ]
+    }
+}
+
+test "workspaces launch supports multi app arrays and keeps single string toml format" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = TempConfig.new("workspaces-multi-launch")
+        defer temp.remove()
+        let single = temp.run(["workspaces", "launch", "2", "com.tinyspeck.slackmacgap", "--json"])
+        assert single.exit_code == 0
+        assert temp.read().contains("launch = \"com.tinyspeck.slackmacgap\"")
+        let multi = temp.run(
+            ["workspaces", "launch", "3", "com.mitchellh.ghostty", "com.apple.Notes", "com.brave.Browser", "--json"]
+        )
+        assert multi.exit_code == 0
+        let multi_json = parsed_json(multi)
+        assert at(multi_json, "launch") == "[\"com.mitchellh.ghostty\",\"com.apple.Notes\",\"com.brave.Browser\"]"
+        // Case-insensitive duplicates are rejected cleanly.
+        let dup = temp.run(["workspaces", "launch", "3", "com.brave.Browser", "com.BRAVE.browser"])
+        assert dup.exit_code == 1
+        // Listing preserves single string for ws 2 and array for ws 3.
+        let listed = temp.json(["workspaces", "list", "--json"])
+        let entries = child(listed, "workspaces")
+        assert at(entries, "1.launch") == "\"com.tinyspeck.slackmacgap\""
+        assert at(entries, "2.launch") == "[\"com.mitchellh.ghostty\",\"com.apple.Notes\",\"com.brave.Browser\"]"
+        // Unrelated `config set` preserves both single-string and array launches intact.
+        assert temp.run(["config", "set", "hud_position", "top"]).exit_code == 0
+        let parsed = temp.config()
+        assert parsed.workspace_launch(spaceman.WorkspaceId.TWO) == .Some("com.tinyspeck.slackmacgap")
+        assert parsed.workspace_launches(spaceman.WorkspaceId.THREE) == [
+            "com.mitchellh.ghostty",
+            "com.apple.Notes",
+            "com.brave.Browser"
+        ]
+    }
+}

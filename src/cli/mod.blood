@@ -1,0 +1,193 @@
+/// The `spaceman` command line: `config`, `rules` and `workspaces`, and every command's help.
+namespace spaceman.cli
+
+/// What a command prints, and the status it exits with.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub exit_code: u8
+    pub stdout: Option<str> = .None
+    pub stderr: Option<str> = .None
+}
+
+pub fn Outcome.ok(move stdout: str) -> Outcome { Outcome { exit_code: 0, stdout: .Some(stdout) } }
+
+pub fn Outcome.usage(move stderr: str) -> Outcome { Outcome { exit_code: 2, stderr: .Some(stderr) } }
+
+pub fn Outcome.of(move result: Result<str, str>) -> Outcome {
+    match move result {
+        .Ok(output) => Outcome.ok(output)
+        .Err(error) => Outcome { exit_code: 1, stderr: .Some(error) }
+    }
+}
+
+/// Prints the outcome and gives its exit status.
+pub fn Outcome.report(me: Outcome) -> u8 needs { std.sys.Stdio } {
+    let written = if me.stdout is .Some(text) { write_line(text) } else { true }
+    if me.stderr is .Some(text) { std.sys.Stdio.eprintln(text) }
+    if written { me.exit_code } else { 1 }
+}
+
+/// Writes a line to standard output; says whether that worked. A reader that went away is fine.
+pub fn write_line(text: str) -> bool needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$text\n")) catch {
+        error => {
+            std.sys.Stdio.eprintln("failed to write output: ${spaceman.files.reason(error)}")
+            return false
+        }
+    }
+    true
+}
+
+/// Runs a command this module handles on its own, on `config_path` when given; `None` for the
+/// others.
+pub fn try_run(
+    executable: str,
+    command: str,
+    rest: [str],
+    config_path: Option<str>
+) -> Option<Outcome> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match command {
+        "-h" | "--help" => return .Some(.ok(root(executable)))
+        "-V" | "--version" => return .Some(.ok(version()))
+        "help" => {
+            if rest.is_empty() { return .Some(.ok(root(executable))) }
+            if subcommand(executable, rest[0]) is .Some(text) { return .Some(.ok(text.clone())) }
+            return .Some(.usage("unknown command: ${rest[0]}\n\n${root_usage(executable)}"))
+        }
+        "config" => return .Some(run_config(executable, rest, config_path))
+        "rules" => return .Some(run_rules(executable, rest, config_path))
+        "workspaces" => return .Some(run_workspaces(executable, rest, config_path))
+        _ => {}
+    }
+    let wants_help = if command == "ctl" { rest.any(is_help_flag) || (rest.len() == 1 && rest[0] == "help") } else {
+        rest.len() == 1 && is_help_flag(rest[0])
+    }
+    if !wants_help { return .None }
+    if subcommand(executable, command) is .Some(text) { .Some(.ok(text.clone())) } else { .None }
+}
+
+/// Whether `SUBCOMMAND ...` asks for help rather than for work.
+priv fn asks_help(args: [str]) -> bool { args[0] == "help" || args.any(is_help_flag) }
+
+/// Splits `--json` off `args`; after `--` everything is positional.
+pub fn split_json_flag(args: [str]) -> Result<(bool, Vec<str>), str> {
+    let json = false
+    let positional: Vec<str> = []
+    let is_literal = false
+    for arg in args {
+        if !is_literal && arg.starts_with("-") {
+            match arg {
+                "--" => is_literal = true
+                "--json" => json = true
+                _ => return .Err("unknown option: $arg")
+            }
+        } else { positional.push(arg.clone()) }
+    }
+    .Ok((json, positional))
+}
+
+/// Runs any command.
+pub fn run(executable: str, command: str, rest: [str]) -> Outcome needs {
+    spaceman.Log,
+    spaceman.macos.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Unix
+} {
+    if try_run(executable, command, rest, .None) is .Some(outcome) { return outcome.clone() }
+    let last = if rest.is_empty() { "" } else { rest[rest.len() - 1].clone() }
+    let applies = last == "--apply"
+    Outcome.of(match (command, rest.len()) {
+        ("replay", 1) => run_replay(rest[0])
+        ("snapshot", 0) => run_retile(false)
+        ("displays", 0) => match spaceman.macos.outputs() {
+            .Ok(outputs) => .Ok(to_json_pretty(outputs.displays().to_vec()))
+            .Err(error) => .Err(snapshot_problem(error))
+        }
+        ("doctor", 0) => run_doctor(.None)
+        ("doctor", 1) => match positive(rest[0]) {
+            .Some(hours) => run_doctor(.Some(hours))
+            .None => .Err("hours must be a positive integer, got ${spaceman.quoted(rest[0])}")
+        }
+        ("config-check", 1) => spaceman.config.load_path(rest[0]).map({ move _ => "configuration is valid" })
+        ("ctl", 1) if last == "restore-command-tab" => restore_command_tab()
+        ("ctl", _) => spaceman.control.send(rest.to_vec())
+        ("open", 1) => match spaceman.deep_link.parse_input(rest[0]) {
+            .Ok(link) => spaceman.control.send(["open", link.canonical_url()])
+            .Err(error) => .Err("$error")
+        }
+        ("hud", 0) => run_hud()
+        ("retile", count) if count == 0 || count == 1 && applies => run_retile(applies)
+        ("watch", count) if count == 1 || count == 2 && applies => watch(rest[0], applies, .None)
+        ("watch-window", count) if count == 2 || count == 3 && applies => watch(rest[1], applies, .Some(rest[0].clone()))
+        ("run", count) if count == 0 || count == 1 && applies => run_persistent(applies)
+        _ => {
+            let usage = root_usage(executable)
+            return Outcome.usage(if spaceman.contains(PLAIN_COMMANDS, command) { usage } else { "unknown command: $command\n$usage" })
+        }
+    })
+}
+
+/// The commands [[try_run]] leaves to [[run]].
+priv const PLAIN_COMMANDS: [str; 12] = [
+    "replay",
+    "config-check",
+    "doctor",
+    "snapshot",
+    "displays",
+    "ctl",
+    "open",
+    "hud",
+    "retile",
+    "watch",
+    "watch-window",
+    "run"
+]
+
+/// `watch`, or `watch-window` with a window to follow.
+priv fn watch(
+    cycles: str,
+    should_apply: bool,
+    window_id: Option<str>
+) -> Result<str, str> needs { spaceman.Log, spaceman.macos.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let window: Option<u32> = .None
+    if window_id is .Some(text) {
+        window = spaceman.parse_u32(text).ok()
+        if (window ?? 0) == 0 { return .Err("window ID must be a positive integer") }
+    }
+    match positive(cycles) {
+        .Some(cycles) => run_watch(cycles, should_apply, window)
+        .None => .Err("cycles must be a positive integer")
+    }
+}
+
+priv fn positive(text: str) -> Option<u64> {
+    let number = spaceman.parse_u64(text).ok()?
+    if number > 0 { .Some(number) } else { .None }
+}
+
+/// `spaceman ctl restore-command-tab`: a running agent lets go of `⌘Tab` and turns it back on;
+/// with no agent (or one that does not answer), this process turns it back on itself.
+priv fn restore_command_tab() -> Result<str, str> needs {
+    spaceman.macos.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Unix
+} {
+    let answer = spaceman.control.send(["restore-command-tab"])
+    if answer.is_ok() { answer } else { spaceman.macos.restore_command_tab() }
+}
+
+/// Runs Spaceman itself.
+pub fn run_agent() {
+    // agent: starts in `agent/`, not from this command line; see `agent/src/main.rs`.
+    spaceman.unwritten()
+}
