@@ -190,27 +190,43 @@ pub service WorkspaceBackend {
     fn flush_state() {}
 }
 
+/// The files the worker writes, each `None` without a `HOME`. Looked up once: the environment stays
+/// as it is while the agent runs.
+pub struct StatePaths {
+    parked: Option<str>
+    workspace_state: Option<str>
+    window_memory: Option<str>
+    config: Option<str>
+    /// The live journal and its rotated generation.
+    journal: Option<(str, str)>
+}
+
+pub fn StatePaths.from_environment() -> StatePaths needs { std.sys.Env } {
+    StatePaths {
+        parked: parked_path(),
+        workspace_state: workspace_state_path(),
+        window_memory: window_memory_path(),
+        config: spaceman.config.config_path(),
+        journal: spaceman.journal.default_paths()
+    }
+}
+
 /// Production: the macOS adapter in `spaceman.macos`. `slider` moves a Scroll workspace's windows
 /// while its strip slides; `journal_failed` keeps a journal that cannot be written to one log line.
 pub layer WorkspaceBackend.Mac(
+    paths: view StatePaths,
     writer: view StateWriter,
-    slider: view std.sync.Shared<std.sync.Mutex<spaceman.macos.InteractivePresenter>>,
+    slider: view spaceman.macos.InteractivePresenter,
     journal_failed: view std.sync.Atomic<bool>
-): WorkspaceBackend needs { spaceman.macos.Native, spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+): WorkspaceBackend needs { spaceman.macos.Native, spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn now() -> u64 { std.sys.Clock.now() }
     fn pause(duration: u64) { spaceman.sleep(duration) }
-    fn slide_begin(windows: [spaceman.PhysicalWindowId]) {
-        std.sync.Shared.with_mutex(slider) { mut slider => slider.begin_session(windows) }
-    }
-    fn slide(positions: [(spaceman.PhysicalWindowId, (i32, i32))]) {
-        std.sync.Shared.with_mutex(slider) { mut slider => slider.submit_positions(positions) }
-    }
+    fn slide_begin(windows: [spaceman.PhysicalWindowId]) { slider.begin_session(windows) }
+    fn slide(positions: [(spaceman.PhysicalWindowId, (i32, i32))]) { slider.submit_positions(positions) }
     fn slide_end() {
-        std.sync.Shared.with_mutex(slider) { mut slider =>
-            // The layout's frames follow; a position still in flight would land over them.
-            let _ = slider.wait_idle(spaceman.millis(250))
-            slider.end_session()
-        }
+        // The layout's frames follow; a position still in flight would land over them.
+        let _ = slider.wait_idle(spaceman.millis(250))
+        slider.end_session()
     }
     fn strip_frames(frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>) { spaceman.macos.set_strip_frames(frames.clone()) }
     fn snapshot(cycle: u64, outputs: spaceman.macos.DisplayOutputs) -> Result<spaceman.NativeObservation, str> {
@@ -294,25 +310,28 @@ pub layer WorkspaceBackend.Mac(
             !cancelled.load(std.sync.Ordering.Acquire)
         })
     }
-    fn persist_parked(parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>) -> Result<(), str> { spaceman.app.persist_parked(parked) }
+    fn persist_parked(parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>) -> Result<(), str> {
+        let .Some(path) = paths.parked else { return .Err("HOME is unavailable") }
+        spaceman.app.persist_parked(path, parked)
+    }
     fn persist_workspace_state(state: spaceman.workspace.WorkspaceState) -> Result<(), str> {
-        let .Some(path) = workspace_state_path() else { return .Err("HOME is unavailable") }
+        let .Some(path) = paths.workspace_state else { return .Err("HOME is unavailable") }
         writer.write(path, spaceman.encode(state), "workspace")
         .Ok(())
     }
     fn persist_window_memory(memory: spaceman.window_memory.WindowMemory) -> Result<(), str> {
-        let .Some(path) = window_memory_path() else { return .Err("HOME is unavailable") }
+        let .Some(path) = paths.window_memory else { return .Err("HOME is unavailable") }
         writer.write_owner_only(path, spaceman.encode(memory), "window memory")
         .Ok(())
     }
     fn persist_workspace_monitor(workspace: spaceman.WorkspaceId, selector: spaceman.DisplaySelector) -> Result<(), str> {
-        let .Some(path) = spaceman.config.config_path() else { return .Err("HOME is unavailable") }
+        let .Some(path) = paths.config else { return .Err("HOME is unavailable") }
         let _ = spaceman.config.save_workspace_monitor_at(path, workspace, selector)?
         .Ok(())
     }
     fn journal(line: spaceman.journal.JournalLine) {
-        let written: Result<(), str> = match spaceman.journal.default_paths() {
-            .Some(paths) => spaceman.journal.append(paths.0, paths.1, line)
+        let written: Result<(), str> = match paths.journal {
+            .Some((live, rotated)) => spaceman.journal.append(live, rotated, line)
             .None => .Err("HOME is unavailable")
         }
         note_journal(written, journal_failed)
@@ -415,9 +434,9 @@ pub fn load_parked() -> Result<Map<spaceman.PhysicalWindowId, spaceman.Rect>, st
 }
 
 pub fn persist_parked(
+    path: str,
     parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>
-) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(path) = parked_path() else { return .Err("HOME is unavailable") }
+) -> Result<(), str> needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let started = std.sys.Clock.now()
     let written = persist_json(path, ParkedWindows { raw: parked.clone() }, "parked-window")
     let elapsed = std.sys.Clock.now() - started

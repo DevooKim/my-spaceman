@@ -405,21 +405,220 @@ pub enum WorkerResult {
 
 /// Startup state initialized before the Rune event loop starts: single-agent
 /// lock, control socket, signal handler, and the window-management worker.
-pub struct PreparedAgent {
-    pub actions: std.sync.Channel<spaceman.app.Action>
-    pub actions_sender: std.sync.Sink<spaceman.app.Action>
-    pub commands: std.sync.Sink<spaceman.app.WorkerCommand>
-    pub results: std.sync.Channel<spaceman.app.WorkerResult>
-    pub cancelled: std.sync.Atomic<bool>
-    pub scope: ManagementScope
-    pub hotkey_workspaces: Vec<spaceman.WorkspaceId>
-    pub settings: RuntimeSettingsSnapshot
-    pub controls: std.sync.Channel<spaceman.control.Request>
-    pub control_server: spaceman.control.Server
-    pub bridge: UiBridge
+pub linear struct PreparedAgent {
+    actions: std.sync.Channel<spaceman.app.Action>
+    actions_sender: std.sync.Sink<spaceman.app.Action>
+    commands: std.sync.Sink<spaceman.app.WorkerCommand>
+    results: std.sync.Channel<spaceman.app.WorkerResult>
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+    scope: ManagementScope
+    hotkey_workspaces: Vec<spaceman.WorkspaceId>
+    settings: RuntimeSettingsSnapshot
+    controls: std.sync.Channel<spaceman.control.Request>
+    control_server: spaceman.control.Server
+    bridge: UiBridge
 }
 
-pub fn prepare() -> Result<(PreparedAgent, UiBridge), str> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.prepare() }
+/// What the worker thread starts from.
+priv linear struct WorkerStart {
+    commands: std.sync.Channel<spaceman.app.WorkerCommand>
+    results: std.sync.Sink<spaceman.app.WorkerResult>
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+    scope: ManagementScope
+    parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>
+    config: spaceman.config.Config
+    workspace_state: Option<spaceman.workspace.WorkspaceState>
+    initial_outputs: Option<spaceman.macos.DisplayOutputs>
+    bridge: UiBridge
+    /// This process's environment: `Env` itself can't cross to a thread.
+    environment: std.sys.EnvMap
+}
+
+/// Ends what [[prepare]] started, for a host that never gets to the main thread.
+pub fn PreparedAgent.close(move me: PreparedAgent) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let PreparedAgent { actions, actions_sender, commands, results, cancelled, controls, control_server, bridge, .. } = move me
+    std.sync.Channel.release(move actions)
+    actions_sender.release()
+    commands.release()
+    std.sync.Channel.release(move results)
+    cancelled.release_atomic()
+    controls.close_drain({ move request => request.drop() })
+    control_server.close()
+    bridge.release()
+}
+
+pub fn prepare() -> Result<(PreparedAgent, UiBridge), str> needs {
+    spaceman.macos.Native, spaceman.Log, MainWake, AutoreleasePool, spaceman.agent_log.Descriptors, std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Process, SignalQueue, std.sys.Signals, std.sys.Stdio, std.sys.Threads, std.sys.Unix
+} {
+    spaceman.macos.redirect_stderr_to_log()
+    spaceman.Log.line(
+        "agent started (pid ${std.sys.Process.pid()}, version ${spaceman.updater.build_version()}, my-spaceman ${spaceman.fork.VERSION})"
+    )
+    let scope = ManagementScope.from_environment()?
+    let controls = std.sync.Channel.unbounded<spaceman.control.Request>()
+    let control_server = match move spaceman.control.listen(controls.sink()) {
+        .Ok(server) => move server
+        .Err(error) => {
+            controls.close_drain({ move request => request.drop() })
+            return .Err(error)
+        }
+    }
+    let actions = std.sync.Channel.unbounded<spaceman.app.Action>()
+    let actions_sender = actions.sink()
+    let recovered = match recover(actions.sink()) {
+        .Ok(recovered) => recovered
+        .Err(error) => {
+            controls.close_drain({ move request => request.drop() })
+            control_server.close()
+            std.sync.Channel.release(move actions)
+            actions_sender.release()
+            return .Err(error)
+        }
+    }
+    let (parked, config, workspace_state) = recovered
+    let settings = RuntimeSettingsSnapshot.from_config(config)
+    let hotkey_workspaces = hotkey_workspaces(scope, config, workspace_state)
+    let worker_commands = std.sync.Channel.unbounded<spaceman.app.WorkerCommand>()
+    let commands = worker_commands.sink()
+    let results = std.sync.Channel.unbounded<spaceman.app.WorkerResult>()
+    let cancelled = std.sync.Shared.new_atomic(false)
+    let bridge = UiBridge.new(actions_sender.share())
+    let initial_outputs: Option<spaceman.macos.DisplayOutputs> = if workspace_state.is_none() && !parked.is_empty() {
+        spaceman.macos.outputs().ok()
+    } else {
+        .None
+    }
+    spawn_worker(WorkerStart {
+        commands: move worker_commands,
+        results: results.sink(),
+        cancelled: cancelled.share(),
+        scope,
+        parked,
+        config,
+        workspace_state,
+        initial_outputs,
+        bridge: bridge.share(),
+        environment: spaceman.unwrap_ok(try std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()))
+    })
+    let host_bridge = bridge.share()
+    .Ok((
+        PreparedAgent {
+            actions: move actions,
+            actions_sender: move actions_sender,
+            commands: move commands,
+            results: move results,
+            cancelled: move cancelled,
+            scope,
+            hotkey_workspaces,
+            settings,
+            controls: move controls,
+            control_server: move control_server,
+            bridge: move bridge
+        },
+        move host_bridge
+    ))
+}
+
+/// What an earlier run left: the windows it parked, its settings and its workspaces. From here on
+/// a signal asks the app loop to quit, through `actions`.
+priv fn recover(
+    move actions: std.sync.Sink<spaceman.app.Action>
+) -> Result<(Map<spaceman.PhysicalWindowId, spaceman.Rect>, spaceman.config.Config, Option<spaceman.workspace.WorkspaceState>), str> needs {
+    spaceman.macos.Native, spaceman.Log, std.sys.Env, std.sys.Fs, std.sys.Process, SignalQueue, std.sys.Signals, std.sys.Threads
+} {
+    match spaceman.config.seed_first_run_config() {
+        .Ok(true) => spaceman.Log.line(
+            "shortcuts: defaulted base modifier to ctrl+alt on first run (keyboard layout types ASCII punctuation with Option)"
+        )
+        .Ok(false) => {}
+        .Err(error) => spaceman.Log.line("shortcuts: could not write first-run config: $error")
+    }
+    let parked = match load_parked() {
+        .Ok(parked) => parked
+        .Err(error) => {
+            actions.release()
+            return .Err(error)
+        }
+    }
+    let (config, workspace_state) = recover_startup_metadata(spaceman.config.Config.load(), load_workspace_state())
+    // Only the one agent holding the lock: a ⌘Tab an earlier agent left off comes back on,
+    // whatever the Lab says.
+    spaceman.macos.install_panic_hook()
+    if spaceman.macos.recover_at_startup() is .Some(line) { spaceman.Log.line(line) }
+    if quit_on_signals(move actions) is .Err(error) {
+        return .Err("failed to install app signal handler: ${spaceman.files.reason(error)}")
+    }
+    .Ok((parked, config, workspace_state))
+}
+
+/// The workspaces with shortcuts: the numbered ones, and the letters named in the config or
+/// holding windows, in order.
+priv fn hotkey_workspaces(
+    scope: ManagementScope,
+    config: spaceman.config.Config,
+    state: Option<spaceman.workspace.WorkspaceState>
+) -> Vec<spaceman.WorkspaceId> {
+    let configured = spaceman.Workspaces.initial()
+    config.configure_workspaces(mut configured)
+    let found = spaceman.WorkspaceId.numbered()
+    spaceman.extend(mut found, config.named_workspaces())
+    if state is .Some(state) { state.named_workspaces_in_use().for_each({ workspace => found.push(workspace) }) }
+    found.retain({ workspace => scope.manages_selector(configured.assignment(workspace)) })
+    found.sort()
+    found.dedup()
+    found
+}
+
+/// Starts the window-management thread. It works until its commands end, and nothing waits for it.
+priv fn spawn_worker(move start: WorkerStart) needs {
+    spaceman.macos.Sys, spaceman.Log, MainWake, AutoreleasePool, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Threads
+} {
+    match move std.sys.Thread.spawn(move start, std.sys.Thread.Options { name: .Some("spaceman-worker") }, work) {
+        .Ok(thread) => spaceman.let_go(move thread)
+        .Err(refused) => {
+            // Letting go of the channels tells the app loop its worker is gone.
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.close()
+            spaceman.Log.line("could not start the window worker: ${spaceman.files.reason(error)}")
+        }
+    }
+}
+
+priv fn WorkerStart.close(move me: WorkerStart) {
+    let WorkerStart { commands, results, cancelled, bridge, .. } = move me
+    std.sync.Channel.release(move commands)
+    results.release()
+    cancelled.release_atomic()
+    bridge.release()
+}
+
+priv fn work(move start: WorkerStart) needs {
+    spaceman.macos.Sys, spaceman.Log, MainWake, AutoreleasePool, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Threads
+} {
+    let WorkerStart { commands, results, cancelled, scope, parked, config, workspace_state, initial_outputs, bridge, environment } = move start
+    let writer = StateWriter.spawn()
+    let slider = spaceman.macos.InteractivePresenter.new()
+    let journal_failed = std.sync.Atomic.new(false)
+    provide { std.sys.Env.Fixed(environment) } {
+        let paths = StatePaths.from_environment()
+        provide { spaceman.macos.Memory, WorkspaceBackend.Mac(paths, writer, slider, journal_failed) } {
+            run_worker(
+                move commands,
+                move results,
+                move cancelled,
+                scope,
+                parked,
+                config,
+                workspace_state,
+                initial_outputs,
+                move bridge
+            )
+        }
+    }
+    writer.close()
+    slider.close()
+}
 
 /// Installs main-thread AppKit hooks (termination gate, status item, updater,
 /// AX event monitor) once the host's `NSApplication` delegate is active.

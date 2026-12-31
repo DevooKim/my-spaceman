@@ -1,0 +1,66 @@
+/// The signals that ask the agent to quit, waited for on a thread of their own.
+namespace spaceman.app
+
+/// One `struct kevent64_s`, which says which signal came; nobody reads it.
+priv const EVENT_SIZE: u64 = 48
+
+/// Waiting on the watcher's own queue: `std.sys.Signals` can't cross to a thread.
+pub shareable extern service SignalQueue {
+    fn next(
+        queue: i32,
+        changes: Option<std.ffi.Ptr<u8>>,
+        change_count: i32,
+        @ptr mut event: [u8],
+        room: i32,
+        flags: u32,
+        timeout: Option<std.ffi.Ptr<u8>>
+    ) -> i32 fails { std.os.Errno } = "kevent64"
+}
+
+/// The kernel queue of an open watcher. The watcher is never closed: from the first signal on,
+/// the process handles them until it ends.
+priv linear struct SignalWatch { queue: i32, actions: std.sync.Sink<spaceman.app.Action> }
+
+/// Every interrupt, termination or hang-up signal from now on asks the app loop to quit.
+pub fn quit_on_signals(
+    move actions: std.sync.Sink<spaceman.app.Action>
+) -> Result<(), std.sys.IoError> needs { SignalQueue, std.sys.Signals, std.sys.Threads } {
+    let watcher = match move try std.sys.Signals.open([.Int, .Term, .Hup]) {
+        .Ok(watcher) => move watcher
+        .Err(error) => {
+            actions.release()
+            return .Err(error)
+        }
+    }
+    let queue = if std.sys.Signals.poll_fd(watcher) is .Some(queue) { queue.raw_fd() } else { spaceman.unreachable() }
+    let watch = SignalWatch { queue, actions: move actions }
+    match move std.sys.Thread.spawn(move watch, std.sys.Thread.Options { name: .Some("spaceman-signals") }, wait_for_signals) {
+        .Ok(thread) => {
+            spaceman.let_go(move thread)
+            if move std.hot.try_box_new(move watcher) is .Err(watcher) { watcher.close() catch { error => return .Err(error) } }
+            .Ok(())
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.close()
+            let _ = try watcher.close()
+            .Err(error)
+        }
+    }
+}
+
+priv fn SignalWatch.close(move me: SignalWatch) {
+    let SignalWatch { actions, .. } = move me
+    actions.release()
+}
+
+priv fn wait_for_signals(move watch: SignalWatch) needs { SignalQueue } {
+    defer watch.close()
+    let event = Vec.zeroed_u8(EVENT_SIZE)
+    loop {
+        match try SignalQueue.next(watch.queue, .None, 0, mut event, 1, 0, .None) {
+            .Ok(count) => if count > 0 { let _ = watch.actions.send(.Ui(.Quit)) }
+            .Err(error) => if error.code != std.os.EINTR { return }
+        }
+    }
+}
