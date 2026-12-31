@@ -1,0 +1,207 @@
+/// Text to [[spaceman.toml_edit.Document]]: `toml` finds the tokens, and the text between them
+/// becomes the decor of the node next to it.
+namespace spaceman.toml_edit
+
+/// Why a document is not what it should be, and where in its source.
+@derive(Eq, Show)
+pub struct Error { pub message: str, pub span: toml.Span }
+
+pub fn Document.parse(source: str) -> Result<Document, str> {
+    match parse(source) { .Ok(document) => .Ok(document), .Err(error) => .Err(error.in_source(source)) }
+}
+
+/// [[Document.parse]] with the error's place apart from its text.
+pub fn parse(source: str) -> Result<Document, Error> {
+    let tokens = toml.parse_cst_bytes_with(std.bytes.of_str(source), .V1_1) catch { error =>
+        return .Err(Error { message: error.msg.clone(), span: toml.Span { start: error.offset, end: error.offset } })
+    }
+    let document = Document {}
+    let from: u64 = 0
+    let position: i64 = 0
+    for section in tokens.sections {
+        if section.kind is .Root {
+            read_entries(source, section.items, mut from, mut document.root)
+            continue
+        }
+        position += 1
+        let is_array = section.kind is .ArrayTable
+        let brackets: u64 = if is_array { 2 } else { 1 }
+        let open = section.header_indent_span.end
+        let path = keys_of(source, section.header_keys)
+        let first = section.header_keys[0].span.start
+        let last = section.header_keys[section.header_keys.len() - 1].span.end
+        let close = skip_to(source, last, ']')
+        path[path.len() - 1].leaf = Decor.new(source[open + brackets..first], source[last..close])
+        let table = if is_array { Item {} } else { take_implied(mut document.root, path, 0) ?? Item {} }
+        table.decor = Decor.new(source[from..open], source[close + brackets..section.header_eol_span.start])
+        table.implicit = false
+        table.position = .Some(position)
+        table.span = toml.Span { start: open, end: close + brackets }
+        from = section.header_eol_span.end
+        read_entries(source, section.items, mut from, mut table)
+        attach(mut document.root, path, 0, move table, is_array)
+    }
+    document.trailing = source[from..].clone()
+    .Ok(document)
+}
+
+priv fn skip_to(source: str, from: u64, wanted: u8) -> u64 {
+    let at = from
+    while source.byte(at) != wanted { at += 1 }
+    at
+}
+
+priv fn keys_of(source: str, segments: [toml.KeySegment]) -> Vec<Key> {
+    let keys: Vec<Key> = Vec.with_capacity(segments.len())
+    let from = segments[0].span.start
+    for i in 0..segments.len() {
+        let span = segments[i].span
+        let end = if i + 1 < segments.len() { skip_to(source, span.end, '.') } else { span.end }
+        let (repr, dotted) = (source[span.start..span.end].clone(), Decor.new(source[from..span.start], source[span.end..end]))
+        keys.push(Key { name: segments[i].name.clone(), repr: .Some(repr), dotted, span })
+        from = end + 1
+    }
+    keys
+}
+
+/// Adds a section's `key = value` lines to `table`. `from` is where the text no node owns yet starts.
+priv fn read_entries(source: str, lines: [toml.Item], mut from: u64, mut table: Item) {
+    for line in lines {
+        let .Entry(entry) = line else { continue }
+        let end = entry.eol_span.start
+        let path = keys_of(source, entry.keys)
+        place(source, entry.value, entry.value_span, from, end, mut path, mut table)
+        from = entry.eol_span.end
+    }
+}
+
+/// Puts a value under its dotted key. The key's text starts at `from`, the value's ends at `end`.
+priv fn place(source: str, value: toml.CstValue, span: toml.Span, from: u64, end: u64, mut path: Vec<Key>, mut table: Item) {
+    let first = path[0].span.start
+    let last = path[path.len() - 1].span.end
+    let equals = skip_to(source, last, '=')
+    path[path.len() - 1].leaf = Decor.new(source[from..first], source[last..equals])
+    let item = value_of(source, value, span)
+    item.decor = Decor.new(source[equals + 1..span.start], source[span.end..end])
+    descend(mut table, path, 0, move item)
+}
+
+priv fn descend(mut table: Item, path: [Key], depth: u64, move item: Item) {
+    let key = path[depth]
+    if depth + 1 == path.len() {
+        table.entries.push(Entry { key: key.clone(), item })
+        return
+    }
+    let at = table.index_of(key.name) ?? {
+        let kind: Kind = if table.is_inline_table() { .InlineTable } else { .Table }
+        table.entries.push(Entry { key: key.clone(), item: Item { kind, implicit: true, dotted: true, span: key.span } })
+        table.entries.len() - 1
+    }
+    descend(mut table.entries[at].item, path, depth + 1, move item)
+}
+
+/// Takes out the table at `path` when only its children implied it, so its header can claim it.
+priv fn take_implied(mut parent: Item, path: [Key], depth: u64) -> Option<Item> {
+    if parent.is_array_of_tables() {
+        let last = parent.items.len() - 1
+        return take_implied(mut parent.items[last], path, depth)
+    }
+    if depth + 1 == path.len() { return parent.remove(path[depth].name) }
+    let at = parent.index_of(path[depth].name)?
+    take_implied(mut parent.entries[at].item, path, depth + 1)
+}
+
+priv fn attach(mut parent: Item, path: [Key], depth: u64, move table: Item, is_array: bool) {
+    if parent.is_array_of_tables() {
+        let last = parent.items.len() - 1
+        attach(mut parent.items[last], path, depth, move table, is_array)
+        return
+    }
+    let key = path[depth]
+    let is_last = depth + 1 == path.len()
+    if is_last && !is_array {
+        parent.entries.push(Entry { key: key.clone(), item: table })
+        return
+    }
+    let at = parent.index_of(key.name) ?? {
+        let item = if is_last { Item { kind: .ArrayOfTables, span: table.span } } else { Item { implicit: true, span: key.span } }
+        parent.entries.push(Entry { key: key.clone(), item })
+        parent.entries.len() - 1
+    }
+    if is_last { parent.entries[at].item.items.push(table) } else {
+        attach(mut parent.entries[at].item, path, depth + 1, move table, is_array)
+    }
+}
+
+priv fn value_of(source: str, value: toml.CstValue, span: toml.Span) -> Item {
+    let from = span.start + 1
+    let close = span.end - 1
+    let item = match value {
+        .Scalar(_) => {
+            let text = source[span.start..span.end]
+            return Item { kind: scalar(text), repr: .Some(text.clone()), span }
+        }
+        .Array(array) => {
+            let item = Item { kind: .Array, span }
+            for element in array.items {
+                let end = if element.comma_span is .Some(comma) { comma.start } else { close }
+                let next = value_of(source, element.value, element.value_span)
+                next.decor = Decor.new(source[from..element.value_span.start], source[element.value_span.end..end])
+                item.items.push(next)
+                item.trailing_comma = element.comma_span.is_some()
+                from = if item.trailing_comma { end + 1 } else { end }
+            }
+            item
+        }
+        .InlineTable(table) => {
+            let item = Item { kind: .InlineTable, span }
+            for entry in table.entries {
+                let end = if entry.comma_span is .Some(comma) { comma.start } else { close }
+                let path = keys_of(source, entry.keys)
+                place(source, entry.value, entry.value_span, from, end, mut path, mut item)
+                from = if entry.comma_span.is_some() { end + 1 } else { end }
+            }
+            item
+        }
+    }
+    item.trailing = source[from..close].clone()
+    item
+}
+
+/// What a scalar's text means. `toml` has already checked it.
+priv fn scalar(text: str) -> Kind {
+    let quote = text.byte(0)
+    if (quote == '"' || quote == '\'') && !(text.len() >= 6 && text.byte(1) == quote) {
+        if quote == '\'' || !text.contains("\\") { return .String(text[1..text.len() - 1].clone()) }
+    }
+    if text == "true" { return .Boolean(true) }
+    if text == "false" { return .Boolean(false) }
+    let table = toml.parse("v=$text") catch { _ => return spaceman.unreachable() }
+    let .Table(entries) = table else { return spaceman.unreachable() }
+    match entries[0].value {
+        .Str(value) => .String(value.clone())
+        .Int(value) => .Integer(value)
+        .Float(value) => .Float(value)
+        .Bool(value) => .Boolean(value)
+        _ => .Datetime
+    }
+}
+
+/// The error as `toml` prints it, with its line of `source` and a mark under its place.
+pub fn Error.in_source(me: Error, source: str) -> str {
+    let (start, end) = (me.span.start, me.span.end)
+    let line_start: u64 = 0
+    let line: u64 = 1
+    // A place past the last byte belongs to that byte's line.
+    let last = if source.is_empty() { 0 } else { std.num.min(start, source.len() - 1) }
+    for i in 0..last { if source.byte(i) == '\n' { line_start = i + 1; line += 1 } }
+    let line_end = source.len()
+    for i in line_start..source.len() { if source.byte(i) == '\n' { line_end = i; break } }
+    let content = source[line_start..line_end]
+    let column = if start > last { spaceman.chars(source[line_start..last]).len() + start - last } else {
+        spaceman.chars(source[line_start..start]).len()
+    }
+    let marks = std.num.max(1u64, std.num.min(end - start, content.len().saturating_sub(column)))
+    let gutter = " ".repeat("$line".len() + 1)
+    "TOML parse error at line $line, column ${column + 1}\n$gutter|\n$line | $content\n$gutter|${" ".repeat(column + 1)}${"^".repeat(marks)}\n${me.message}\n"
+}

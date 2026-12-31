@@ -1,0 +1,212 @@
+/// A TOML document as a tree that remembers how it was written: every comment, blank line, quote
+/// style and header position. Edits change only what they touch, and rendering an unedited
+/// document gives its text back. It keeps the rules of Rust's `toml_edit`, whose output
+/// `config.toml` was edited with before; `toml` supplies the grammar.
+///
+/// One struct covers every node, so a place in the tree is a path of `entries[i].item` and
+/// `items[i]`: find positions with [[Item.index_of]] and edit in place.
+namespace spaceman.toml_edit
+
+/// The white space and comments around a node: before it, and after it on its line.
+/// `.None` is the default for where the node sits; `.Some("")` is nothing at all.
+@derive(Eq, Show, Default)
+pub struct Decor {
+    pub prefix: Option<str> = .None
+    pub suffix: Option<str> = .None
+}
+
+pub fn Decor.new(prefix: str, suffix: str) -> Decor {
+    let (before, after): (str, str) = (prefix.clone(), suffix.clone())
+    Decor { prefix: .Some(before), suffix: .Some(after) }
+}
+
+pub fn Decor.clear(mut me: Decor) { me = Decor {} }
+
+/// Where a node was in the source it was parsed from.
+pub const NO_SPAN: toml.Span = toml.Span { start: 0, end: 0 }
+
+pub struct Key {
+    pub name: str
+    /// The key as written, quotes included.
+    pub repr: Option<str> = .None
+    /// Around the whole dotted key this one ends.
+    pub leaf: Decor = Decor {}
+    /// Around this segment, inside the dots.
+    pub dotted: Decor = Decor {}
+    pub span: toml.Span = NO_SPAN
+}
+
+pub fn Key.new(name: str) -> Key { Key { name: name.clone() } }
+
+/// Forgets how the key was written.
+pub fn Key.fmt(mut me: Key) {
+    me.repr = .None
+    me.leaf.clear()
+    me.dotted.clear()
+}
+
+pub struct Entry { pub key: Key, pub item: Item }
+
+pub enum Kind {
+    String(str)
+    Integer(i64)
+    Float(f64)
+    Boolean(bool)
+    Datetime
+    Array
+    InlineTable
+    Table
+    ArrayOfTables
+}
+
+pub struct Item {
+    pub kind: Kind = .Table
+    /// A scalar as written.
+    pub repr: Option<str> = .None
+    pub decor: Decor = Decor {}
+    /// What a table or an inline table holds.
+    pub entries: Vec<Entry> = []
+    /// What an array or an array of tables holds.
+    pub items: Vec<Item> = []
+    /// The text before an array's `]`, after its last comma; in an inline table, after its `{`.
+    pub trailing: str = ""
+    pub trailing_comma: bool = false
+    /// A table no header names, which only its children imply.
+    pub implicit: bool = false
+    /// A table that stands for the dots of `a.b = 1`.
+    pub dotted: bool = false
+    /// Which header of the file this table's is; `.None` for a table an edit made.
+    pub position: Option<i64> = .None
+    pub span: toml.Span = NO_SPAN
+}
+
+pub fn Item.table() -> Item { Item {} }
+pub fn Item.inline_table() -> Item { Item { kind: .InlineTable } }
+pub fn Item.array() -> Item { Item { kind: .Array } }
+pub fn Item.array_of_tables() -> Item { Item { kind: .ArrayOfTables } }
+pub fn Item.from_str(value: str) -> Item { Item { kind: .String(value.clone()) } }
+pub fn Item.from_integer(value: i64) -> Item { Item { kind: .Integer(value) } }
+pub fn Item.from_float(value: f64) -> Item { Item { kind: .Float(value) } }
+pub fn Item.from_bool(value: bool) -> Item { Item { kind: .Boolean(value) } }
+
+pub fn Item.is_table(me: Item) -> bool { me.kind is .Table }
+pub fn Item.is_inline_table(me: Item) -> bool { me.kind is .InlineTable }
+pub fn Item.is_table_like(me: Item) -> bool { me.kind is .Table | .InlineTable }
+pub fn Item.is_array(me: Item) -> bool { me.kind is .Array }
+pub fn Item.is_array_of_tables(me: Item) -> bool { me.kind is .ArrayOfTables }
+/// Whether this is written after a `=`, rather than under a header.
+pub fn Item.is_value(me: Item) -> bool { !(me.kind is .Table | .ArrayOfTables) }
+
+pub fn Item.as_str(me: Item) -> Option<view str> { if me.kind is .String(value) { .Some(value) } else { .None } }
+pub fn Item.as_integer(me: Item) -> Option<i64> { if me.kind is .Integer(value) { .Some(value) } else { .None } }
+pub fn Item.as_float(me: Item) -> Option<f64> { if me.kind is .Float(value) { .Some(value) } else { .None } }
+pub fn Item.as_bool(me: Item) -> Option<bool> { if me.kind is .Boolean(value) { .Some(value) } else { .None } }
+
+/// Where `key` is among the table's entries.
+pub fn Item.index_of(me: Item, key: str) -> Option<u64> { me.entries.find_index({ entry => entry.key.name == key }) }
+
+pub fn Item.contains_key(me: Item, key: str) -> bool { me.index_of(key).is_some() }
+
+pub fn Item.get(me: Item, key: str) -> Option<view Item> from { me } {
+    if me.index_of(key) is .Some(at) { .Some(me.entries[at].item) } else { .None }
+}
+
+pub fn Item.key(me: Item, key: str) -> Option<view Key> from { me } {
+    if me.index_of(key) is .Some(at) { .Some(me.entries[at].key) } else { .None }
+}
+
+/// Whether a table holds no entries, or an array no items.
+pub fn Item.is_empty(me: Item) -> bool { me.entries.is_empty() && me.items.is_empty() }
+
+/// Puts `item` under `key`, in the place of what was there. The key is then written plainly.
+pub fn Item.insert(mut me: Item, key: str, move item: Item) {
+    let item = if me.is_inline_table() { item.into_value() } else { item }
+    match me.index_of(key) {
+        .Some(at) => { me.entries[at].key.fmt(); me.entries[at].item = item }
+        .None => me.entries.push(Entry { key: Key.new(key), item })
+    }
+}
+
+/// [[Item.insert]] that keeps how `key` is written.
+pub fn Item.insert_formatted(mut me: Item, move key: Key, move item: Item) {
+    match me.index_of(key.name) {
+        .Some(at) => me.entries[at] = Entry { key, item }
+        .None => me.entries.push(Entry { key, item })
+    }
+}
+
+/// Where `key`'s entry is, after adding `item` there when it is missing.
+pub fn Item.ensure(mut me: Item, key: str, move item: Item) -> u64 {
+    if me.index_of(key) is .Some(at) { return at }
+    me.entries.push(Entry { key: Key.new(key), item })
+    me.entries.len() - 1
+}
+
+pub fn Item.remove(mut me: Item, key: str) -> Option<Item> {
+    let at = me.index_of(key)?
+    let entry = spaceman.remove_at(mut me.entries, at)
+    .Some(entry.item)
+}
+
+/// Sorts the entries, and those of dotted tables among them, by name.
+pub fn Item.sort_values_by(mut me: Item, order: (str, str) -> std.Ordering) {
+    me.entries.sort_by({ a, b => order(a.key.name, b.key.name) })
+    for entry in mut me.entries {
+        if entry.item.dotted { entry.item.sort_values_by(order) }
+    }
+}
+
+/// Drops the white space and comments around everything the table or array directly holds.
+pub fn Item.fmt(mut me: Item) {
+    for entry in mut me.entries {
+        if entry.item.is_value() {
+            entry.key.leaf.clear()
+            entry.key.dotted.clear()
+            entry.item.decor.clear()
+        }
+    }
+    if me.is_array() {
+        for i in 0..me.items.len() { me.items[i].decor = Decor.new(if i == 0 { "" } else { " " }, "") }
+        me.trailing_comma = false
+        me.trailing = ""
+    }
+}
+
+/// The table as an inline one, or the array of tables as an array; a value stays as it is.
+pub fn Item.into_value(move me: Item) -> Item {
+    if me.is_value() { return me }
+    let value = Item { kind: if me.is_table() { .InlineTable } else { .Array } }
+    for entry in move me.entries {
+        let Entry { key, item } = move entry
+        value.entries.push(Entry { key, item: item.into_value() })
+    }
+    for item in move me.items { value.items.push(item.into_value()) }
+    value.fmt()
+    value
+}
+
+/// The inline table as one with a header; a table stays as it is.
+pub fn Item.into_table(move me: Item) -> Item {
+    if !me.is_inline_table() { return me }
+    let table = Item { entries: move me.entries }
+    table.fmt()
+    table
+}
+
+pub struct Document {
+    /// The table every key and header hangs from.
+    pub root: Item = Item {}
+    /// What follows the last key or header.
+    pub trailing: str = ""
+}
+
+pub fn Document.new() -> Document { Document { root: Item { position: .Some(0) } } }
+
+impl Show for Document { fn show(x: Document, mut s: str) { write_document(x, mut s) } }
+
+/// An item prints as the value it is after a `=`, without what surrounds it there.
+impl Show for Item {
+    fn show(x: Item, mut s: str) {
+        if x.is_value() { write_value(x, "", "", mut s) } else { write_body(x, mut s) }
+    }
+}

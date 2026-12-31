@@ -1,0 +1,347 @@
+/// [[spaceman.toml_edit.Document]] back to text, and values to fresh text.
+namespace spaceman.toml_edit
+
+/// Appends `text`, whose line ends are `\n` whatever the file had.
+priv fn push_decor(mut out: str, text: Option<str>, otherwise: str) {
+    let .Some(text) = text else { out.push(otherwise); return }
+    if !text.contains("\r") { out.push(text); return }
+    for part in text.split("\r") { out.push(part) }
+}
+
+priv fn key_text(key: Key) -> str { if key.repr is .Some(repr) { repr.clone() } else { quoted_key(key.name) } }
+
+/// The dotted key that `key` ends, `before` being its other segments: `a.b. ` for `a.b. c`.
+priv fn write_key(mut out: str, before: str, key: Key, prefix: str, suffix: str) {
+    push_decor(mut out, key.leaf.prefix, prefix)
+    if !before.is_empty() {
+        out.push(before)
+        push_decor(mut out, key.dotted.prefix, "")
+    }
+    out.push(key_text(key))
+    push_decor(mut out, key.leaf.suffix, suffix)
+}
+
+/// `before` with `key` and its dot, ready for the next segment.
+priv fn extended(before: str, key: Key) -> str {
+    let out = before.clone()
+    if !before.is_empty() { push_decor(mut out, key.dotted.prefix, "") }
+    out.push(key_text(key))
+    push_decor(mut out, key.dotted.suffix, "")
+    out.push(".")
+    out
+}
+
+/// How many `key = value` lines a table's own section has.
+priv fn count_values(table: Item) -> u64 {
+    let count: u64 = 0
+    for entry in table.entries {
+        if entry.item.dotted { count += count_values(entry.item) } else if entry.item.is_value() { count += 1 }
+    }
+    count
+}
+
+/// Writes the `key = value` lines of a table and of the dotted tables in it.
+priv fn write_body(table: Item, mut out: str) { write_lines(table, "", mut out) }
+
+priv fn write_lines(table: Item, before: str, mut out: str) {
+    for entry in table.entries {
+        if entry.item.dotted { write_lines(entry.item, extended(before, entry.key), mut out) }
+        else if entry.item.is_value() {
+            write_key(mut out, before, entry.key, "", " ")
+            out.push("=")
+            write_value(entry.item, " ", "", mut out)
+            out.push("\n")
+        }
+    }
+}
+
+/// Writes a value; `prefix` and `suffix` surround it when its decor does not say.
+priv fn write_value(item: Item, prefix: str, suffix: str, mut out: str) {
+    push_decor(mut out, item.decor.prefix, prefix)
+    if item.is_inline_table() {
+        out.push("{")
+        push_decor(mut out, .Some(item.trailing.clone()), "")
+        let left = count_values(item)
+        write_pairs(item, "", mut left, mut out)
+        out.push("}")
+    } else if item.is_array() {
+        out.push("[")
+        for i in 0..item.items.len() {
+            if i > 0 { out.push(",") }
+            write_value(item.items[i], if i == 0 { "" } else { " " }, "", mut out)
+        }
+        if item.trailing_comma && !item.items.is_empty() { out.push(",") }
+        push_decor(mut out, .Some(item.trailing.clone()), "")
+        out.push("]")
+    } else if item.repr is .Some(repr) { out.push(repr) } else {
+        match item.kind {
+            .String(value) => out.push(quoted_value(value))
+            .Integer(value) => out.push("$value")
+            .Float(value) => out.push(float_text(value))
+            .Boolean(value) => out.push("$value")
+            _ => spaceman.unreachable<()>()
+        }
+    }
+    push_decor(mut out, item.decor.suffix, suffix)
+}
+
+/// Writes an inline table's pairs; `left` counts those still to come.
+priv fn write_pairs(table: Item, before: str, mut left: u64, mut out: str) {
+    for entry in table.entries {
+        if entry.item.dotted {
+            write_pairs(entry.item, extended(before, entry.key), mut left, mut out)
+            continue
+        }
+        left -= 1
+        write_key(mut out, before, entry.key, " ", " ")
+        out.push("=")
+        write_value(entry.item, " ", if left == 0 { " " } else { "" }, mut out)
+        if left > 0 { out.push(",") }
+    }
+}
+
+/// A table's place in the output: its header's text, and the entry and item numbers that lead to it.
+priv struct Section {
+    position: i64
+    steps: Vec<u64>
+    header: str
+    is_array: bool
+}
+
+priv fn write_document(document: Document, mut out: str) {
+    push_decor(mut out, document.root.decor.prefix, "")
+    let sections: Vec<Section> = []
+    let steps: Vec<u64> = []
+    let last: i64 = 0
+    collect_sections(document.root, "", "", mut steps, false, mut last, mut sections)
+    // Stable: a table without a position of its own stays after the one before it.
+    sections.sort_by({ a, b => a.position.cmp(b.position) })
+    let is_first: bool = true
+    for section in sections { write_section(document.root, section, 0, mut is_first, mut out) }
+    push_decor(mut out, document.root.decor.suffix, "")
+    push_decor(mut out, .Some(document.trailing.clone()), "")
+}
+
+priv fn collect_sections(
+    table: Item,
+    header: str,
+    before: str,
+    mut steps: Vec<u64>,
+    is_array: bool,
+    mut last: i64,
+    mut sections: Vec<Section>
+) {
+    if !table.dotted {
+        if table.position is .Some(position) { last = position }
+        sections.push(Section { position: last, steps: steps.clone(), header: header.clone(), is_array })
+    }
+    for i in 0..table.entries.len() {
+        let entry = table.entries[i]
+        if entry.item.is_value() { continue }
+        let name = ""
+        write_key(mut name, before, entry.key, "", "")
+        let next = extended(before, entry.key)
+        steps.push(i)
+        if entry.item.is_table() {
+            collect_sections(entry.item, name, next, mut steps, false, mut last, mut sections)
+        } else {
+            for j in 0..entry.item.items.len() {
+                steps.push(j)
+                collect_sections(entry.item.items[j], name, next, mut steps, true, mut last, mut sections)
+                let _ = steps.pop() ?? 0
+            }
+        }
+        let _ = steps.pop() ?? 0
+    }
+}
+
+priv fn write_section(node: Item, section: Section, depth: u64, mut is_first: bool, mut out: str) {
+    if depth < section.steps.len() {
+        let step = section.steps[depth]
+        let child = if node.is_array_of_tables() { node.items[step] } else { node.entries[step].item }
+        write_section(child, section, depth + 1, mut is_first, mut out)
+        return
+    }
+    let is_empty = count_values(node) == 0
+    if depth == 0 { if !is_empty { is_first = false } }
+    else if section.is_array || !(node.implicit && is_empty) {
+        push_decor(mut out, node.decor.prefix, if is_first { "" } else { "\n" })
+        is_first = false
+        out.push(if section.is_array { "[[" } else { "[" })
+        out.push(section.header)
+        out.push(if section.is_array { "]]" } else { "]" })
+        push_decor(mut out, node.decor.suffix, "")
+        out.push("\n")
+    }
+    write_body(node, mut out)
+}
+
+/// `value` as TOML writes a float: always with a point.
+pub fn float_text(value: f64) -> str {
+    if value.is_nan() { return if value.to_bits() >> 63 == 1 { "-nan" } else { "nan" } }
+    if value.is_infinite() { return if value < 0.0 { "-inf" } else { "inf" } }
+    let text = ""
+    text.push("$value")
+    if text.contains(".") || text.contains("e") { text } else { "$text.0" }
+}
+
+/// What a string holds that some quote styles cannot.
+@derive(Default)
+priv struct Metrics {
+    single: u64 = 0
+    double: u64 = 0
+    codes: bool = false
+    escape: bool = false
+    newline: bool = false
+}
+
+priv fn Metrics.of(text: str) -> Metrics {
+    let found = Metrics {}
+    let (singles, doubles) = (0u64, 0u64)
+    for byte in std.bytes.of_str(text) {
+        singles = if byte == '\'' { singles + 1 } else { 0 }
+        doubles = if byte == '"' { doubles + 1 } else { 0 }
+        found.single = std.num.max(found.single, singles)
+        found.double = std.num.max(found.double, doubles)
+        if byte == '\\' { found.escape = true }
+        if byte == '\n' { found.newline = true } else if byte != '\t' && spaceman.is_control(byte.to_u32()) && byte < 128 { found.codes = true }
+    }
+    found
+}
+
+/// `text` as a TOML string, in the first quote style that shows it plainly.
+pub fn quoted_value(text: str) -> str {
+    let found = Metrics.of(text)
+    let plain = !found.codes && !found.escape
+    if plain && found.double == 0 && !found.newline { return escaped(text, false) }
+    if !found.codes && found.single == 0 && !found.newline { return "'$text'" }
+    let start = if found.newline { "\n" } else { "" }
+    if plain && found.double <= 2 { return escaped(text, true) }
+    if !found.codes && found.single <= 2 { return "'''$start$text'''" }
+    escaped(text, found.newline)
+}
+
+/// `name` as a TOML key: bare when it can be.
+pub fn quoted_key(name: str) -> str {
+    if toml.is_valid_bare_key(name) { return name.clone() }
+    let found = Metrics.of(name)
+    let codes = found.codes || found.newline
+    if !codes && found.single == 0 && (found.escape || found.double > 0) { return "'$name'" }
+    escaped(name, false)
+}
+
+/// `text` in double quotes, one or three of them.
+priv fn escaped(text: str, multiline: bool) -> str {
+    let quotes = if multiline { "\"\"\"" } else { "\"" }
+    let out = quotes.clone()
+    if multiline && text.contains("\n") { out.push("\n") }
+    let from: u64 = 0
+    let doubles: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        doubles = if byte == '"' { doubles + 1 } else { 0 }
+        let escape = match byte {
+            '"' => if doubles > (if multiline { 2u64 } else { 0u64 }) { "\\\"" } else { continue }
+            '\\' => "\\\\"
+            '\n' => if multiline { continue } else { "\\n" }
+            '\t' => "\\t"
+            '\r' => "\\r"
+            8 => "\\b"
+            12 => "\\f"
+            _ => if byte < 32 || byte == 127 { unicode_escape(byte) } else { continue }
+        }
+        out.push(text[from..i])
+        out.push(escape)
+        from = i + 1
+        doubles = 0
+    }
+    out.push(text[from..])
+    out.push(quotes)
+    out
+}
+
+priv fn unicode_escape(byte: u8) -> str {
+    let out = "\\u"
+    std.text.push_hex_u64_upper(mut out, byte.to_u64(), 4)
+    out
+}
+
+/// `value` as a whole TOML document: a table's own keys first, then its tables, arrays of more
+/// than one item on lines of their own. A missing (`null`) field is left out.
+pub fn to_string_pretty<T: std.Json>(value: T) -> str {
+    let json = std.json.Value.parse(std.json.encode(value)) catch { _ => return spaceman.unreachable() }
+    let out = ""
+    write_fresh(json, "", false, mut out)
+    out
+}
+
+/// Whether `value` gets a header, or several: a table, or a list of only tables.
+priv fn has_header(value: std.json.Value) -> bool {
+    if value.is_object() { return true }
+    let .List(items) = value else { return false }
+    if items.len() == 0 { return false }
+    for i in 0..items.len() { if !std.buf.get(items, i).is_object() { return false } }
+    true
+}
+
+priv fn write_fresh(table: std.json.Value, header: str, is_array: bool, mut out: str) {
+    let .Object { keys, values } = table else { return }
+    let (lines, tables) = (0u64, 0u64)
+    for i in 0..values.len() {
+        let value = std.buf.get(values, i)
+        if has_header(value) { tables += 1 } else if !value.is_null() { lines += 1 }
+    }
+    if !header.is_empty() && (is_array || lines > 0 || tables == 0) {
+        if !out.is_empty() { out.push("\n") }
+        out.push(if is_array { "[[$header]]\n" } else { "[$header]\n" })
+    }
+    for i in 0..keys.len() {
+        let value = std.buf.get(values, i)
+        if value.is_null() || has_header(value) { continue }
+        out.push(quoted_key(std.buf.get(keys, i)))
+        out.push(" = ")
+        write_fresh_value(value, mut out)
+        out.push("\n")
+    }
+    for i in 0..keys.len() {
+        let value = std.buf.get(values, i)
+        if !has_header(value) { continue }
+        let name = quoted_key(std.buf.get(keys, i))
+        if !header.is_empty() { name = "$header.$name" }
+        if value is .List(items) {
+            for j in 0..items.len() { write_fresh(std.buf.get(items, j), name, true, mut out) }
+        } else { write_fresh(value, name, false, mut out) }
+    }
+}
+
+priv fn write_fresh_value(value: std.json.Value, mut out: str) {
+    match value {
+        .Null => ()
+        .Bool(on) => out.push("$on")
+        .Number(number) => out.push(number.text)
+        .Str(text) => out.push(quoted_value(text))
+        .List(items) => {
+            let is_long = items.len() >= 2
+            out.push("[")
+            for i in 0..items.len() {
+                if is_long { out.push("\n    ") }
+                write_fresh_value(std.buf.get(items, i), mut out)
+                if is_long { out.push(",") }
+            }
+            out.push(if is_long { "\n]" } else { "]" })
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            let separator = " "
+            for i in 0..keys.len() {
+                if std.buf.get(values, i).is_null() { continue }
+                out.push(separator)
+                out.push(quoted_key(std.buf.get(keys, i)))
+                out.push(" = ")
+                write_fresh_value(std.buf.get(values, i), mut out)
+                separator = ", "
+            }
+            out.push(if separator == " " { "}" } else { " }" })
+        }
+    }
+}
