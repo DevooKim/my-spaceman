@@ -1,0 +1,173 @@
+/// What every overlay shares: which display each panel of a pool shows, where a panel sits, and
+/// the news from the agent. The panels never activate Spaceman or take the keyboard, sit above
+/// normal windows on every Space, and belong to this process, which `spaceman.macos` never tiles.
+namespace spaceman.agent.overlay
+
+/// Every pool holds a panel for as many displays as the runtime manages.
+pub const POOL: u64 = spaceman.app.HUD_MAX_DISPLAYS
+
+/// While a panel shows, how often an overlay checks that its display is still connected, so
+/// unplugging a monitor never strands a panel on the main display.
+pub const DISPLAY_CHECK: u64 = spaceman.millis(250)
+
+/// `NSStatusWindowLevel`: the Workspace HUD and the Window overlay.
+pub const LEVEL_STATUS: i64 = 25
+/// Above the status bar: the Desk Switcher.
+pub const LEVEL_ABOVE_STATUS: i64 = 26
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Top, Bottom }
+
+/// Where a panel sits on its display.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    FullScreen
+    /// Centred along one edge, `margin` clear of it.
+    Edge { edge: Edge, size: ui.Size, margin: f32 }
+    /// At a point of the display, measured from its top left; fractions of a point count.
+    At { x: f32, y: f32, size: ui.Size }
+}
+
+/// One panel an overlay keeps open. A panel left out of the list is closed and its memory freed;
+/// one listed with `shown: false` stays warm, so it shows within a frame.
+@derive(Eq)
+pub struct Panel {
+    pub win: spaceman.agent.Win
+    pub display: u32
+    pub place: Place
+    pub shown: bool = true
+    pub level: i64 = LEVEL_STATUS
+    /// The parts that take the pointer, in the panel's own points. The rest lets it through.
+    pub takes: Vec<ui.Rect> = []
+}
+
+/// Which display each panel in a pool shows: every display a panel already showed and `wanted`
+/// still lists stays put, the rest are freed, and new displays take free panels in order.
+/// Displays past the pool size get none.
+pub fn assign_panels<T: Eq + std.Clone>(current: [Option<T>], wanted: [T]) -> Vec<Option<T>> {
+    let panels: Vec<Option<T>> = []
+    for display in current {
+        panels.push(if display is .Some(id) && spaceman.contains(wanted, id) { .Some(id.clone()) } else { .None })
+    }
+    for id in wanted {
+        if panels.any({ display => display is .Some(shown) && shown == id }) { continue }
+        if panels.find_index({ display => display.is_none() }) is .Some(free) { panels[free] = .Some(id.clone()) }
+    }
+    panels
+}
+
+/// Converts a global `frame` on a display whose full desktop bounds are `screen` into points from
+/// the display's top left.
+pub fn local_rect(frame: spaceman.Rect, screen: spaceman.Rect) -> ui.Rect {
+    ui.Rect {
+        x: (frame.x - screen.x).to_f32()
+        y: (frame.y - screen.y).to_f32()
+        w: frame.width.to_f32()
+        h: frame.height.to_f32()
+    }
+}
+
+/// `place` on `screen` in AppKit's space, whose origin is the panel's bottom left.
+pub fn frame(place: Place, screen: spaceman.agent.Screen) -> ui.Rect {
+    let top = screen.y + screen.h
+    match place {
+        .FullScreen => ui.Rect { x: screen.x, y: screen.y, w: screen.w, h: screen.h }
+        .Edge { edge, size, margin } => ui.Rect {
+            x: screen.x + (screen.w - size.w) * 0.5
+            y: if edge == .Top { top - margin - size.h } else { screen.y + margin }
+            w: size.w
+            h: size.h
+        }
+        .At { x, y, size } => ui.Rect { x: screen.x + x, y: top - y - size.h, w: size.w, h: size.h }
+    }
+}
+
+/// The panel's window title, which names it to the window server and to the host's native calls.
+pub fn title(win: spaceman.agent.Win) -> str {
+    match win {
+        .Anchor => "Spaceman Agent"
+        .Settings => "Spaceman"
+        .Hud(at) => numbered("Spaceman HUD", at)
+        .WindowOverlay(at) => numbered("Spaceman Window Overlay", at)
+        .DragOutline => "Spaceman Drag Outline"
+        .FocusBorder => "Spaceman Focus Border"
+        .FocusDim(at) => numbered("Spaceman Focus Dim", at)
+        .GhostSlots(at) => numbered("Spaceman Ghost Slots", at)
+        .Switcher => "Spaceman Desk Switcher"
+    }
+}
+
+priv fn numbered(name: str, at: u8) -> str { if at == 0 { name.clone() } else { "$name ${at + 1}" } }
+
+/// Every panel the overlays keep open.
+pub fn panels(app: spaceman.agent.Ui, mut out: Vec<Panel>) {
+    spaceman.agent.hud.panels(app, mut out)
+    spaceman.agent.window_overlay.panels(app, mut out)
+    spaceman.agent.drag_overlay.panels(app, mut out)
+    spaceman.agent.focus_overlay.panels(app, mut out)
+    spaceman.agent.ghost_overlay.panels(app, mut out)
+    spaceman.agent.switcher.panels(app, mut out)
+}
+
+pub fn draw(win: spaceman.agent.Win, app: spaceman.agent.Ui, mut v: ui.View<spaceman.agent.Msg>) {
+    let p = spaceman.agent.controls.Paint.english(app.look.dark, 2.0)
+    match win {
+        .Hud(_) => spaceman.agent.hud.draw(app, win, p, mut v)
+        .WindowOverlay(_) => spaceman.agent.window_overlay.draw(app, win, p, mut v)
+        .DragOutline => spaceman.agent.drag_overlay.draw(app, win, p, mut v)
+        .FocusBorder | .FocusDim(_) => spaceman.agent.focus_overlay.draw(app, win, p, mut v)
+        .GhostSlots(_) => spaceman.agent.ghost_overlay.draw(app, win, p, mut v)
+        .Switcher => spaceman.agent.switcher.draw(app, win, p, mut v)
+        .Anchor | .Settings => ()
+    }
+}
+
+/// Draws the overlays' Playground stages; each draws only when its scene is set.
+pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    spaceman.agent.hud.stage(app, p, mut v)
+    spaceman.agent.window_overlay.stage(app, p, mut v)
+    spaceman.agent.drag_overlay.stage(app, p, mut v)
+    spaceman.agent.focus_overlay.stage(app, p, mut v)
+    spaceman.agent.ghost_overlay.stage(app, p, mut v)
+    spaceman.agent.switcher.stage(app, p, mut v)
+}
+
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    let changed = spaceman.agent.hud.poll(mut app, now)
+    changed = spaceman.agent.window_overlay.poll(mut app, now) || changed
+    changed = spaceman.agent.drag_overlay.poll(mut app, now) || changed
+    changed = spaceman.agent.focus_overlay.poll(mut app, now) || changed
+    changed = spaceman.agent.ghost_overlay.poll(mut app, now) || changed
+    spaceman.agent.switcher.poll(mut app, now) || changed
+}
+
+/// Takes in what the agent published since the last turn. Answers whether Settings changed; an
+/// overlay's own news always redraws its panels.
+pub fn apply_news(mut app: spaceman.agent.Ui, move news: spaceman.app.UiNews, now: u64) -> bool needs { spaceman.agent.World } {
+    let changed = false
+    let (snapshot, inventory, undo_kept, config_changed) = (news.snapshot, news.inventory, news.undo_kept, news.config_changed)
+    if snapshot is .Some(published) {
+        let next = published.clone()
+        spaceman.agent.onboarding.filter(app, mut next)
+        app.agent = .Some(next)
+        changed = true
+    }
+    if news.switcher is .Some(state) {
+        if state.open { spaceman.agent.hud.dismiss(mut app) }
+        spaceman.agent.switcher.apply(mut app, state, now)
+    }
+    // The Desk Switcher shows every workspace, so the HUD keeps quiet under it.
+    if !spaceman.agent.switcher.is_open(app) {
+        if news.hud_scrub is .Some(scrub) { spaceman.agent.hud.scrub(mut app, scrub, now) }
+        if news.hud is .Some(event) { spaceman.agent.hud.trigger(mut app, event, now) }
+        if news.toast is .Some(toast) { spaceman.agent.hud.toast(mut app, toast, now) }
+    }
+    if news.window_overlay is .Some(overlay) { spaceman.agent.window_overlay.apply(mut app, overlay, now) }
+    if news.drag_outline is .Some(outline) { spaceman.agent.drag_overlay.apply(mut app, outline, now) }
+    if news.focus_cues is .Some(cues) { spaceman.agent.focus_overlay.apply(mut app, cues, now) }
+    if news.ghost_displays is .Some(displays) { spaceman.agent.ghost_overlay.apply(mut app, displays, now) }
+    if inventory is .Some(open) { spaceman.agent.onboarding.inventory(mut app, open); changed = true }
+    if undo_kept is .Some(kept) { spaceman.agent.onboarding.undo_kept(mut app, kept); changed = true }
+    if config_changed { changed = app.config_changed() || changed } else { changed = app.flush_pending_reload() || changed }
+    changed
+}

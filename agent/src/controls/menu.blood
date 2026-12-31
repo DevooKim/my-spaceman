@@ -1,0 +1,155 @@
+/// The one anchored menu: what opens it, and how it draws.
+namespace spaceman.agent.controls
+
+pub enum MenuItem {
+    /// A quiet label over the entries below it.
+    Header(str)
+    Line
+    Entry {
+        label: str
+        msg: spaceman.agent.Msg
+        /// The app bundle whose icon leads the entry.
+        path: Option<str> = .None
+        /// Entries of a menu with app icons keep the column when theirs is missing.
+        icon: bool = false
+        checked: bool = false
+        danger: bool = false
+    }
+}
+
+/// Which entry a step from `at` lands on, wrapping past either end and skipping what is not one.
+pub fn step(items: [MenuItem], at: Option<u64>, down: bool) -> Option<u64> {
+    let count = items.len()
+    let next = at ?? (if down { count.saturating_sub(1) } else { 0 })
+    for _ in 0..count {
+        next = if down { (next + 1) % count } else { (next + count - 1) % count }
+        if items[next] is .Entry { .. } { return .Some(next) }
+    }
+    .None
+}
+
+priv const MENU_W: f32 = 220.0
+priv const MENU_PAD: f32 = 4.0
+priv const ENTRY_H: f32 = 28.0
+priv const LINE_H: f32 = 9.0
+/// Between a menu and what opened it, and between a menu and the window's edges.
+priv const MENU_GAP: f32 = 4.0
+
+/// Opens `menu` under the control or row this is called in, on a press or Return. Call it first
+/// inside the container.
+pub fn opens_menu(mut v: ui.View<spaceman.agent.Msg>, menu: spaceman.agent.Menu) {
+    v.on_click(.OpenMenu(menu, ui.Rect.zero()))
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Key)) { move ev =>
+        match ev.kind {
+            .Down { button: .Left, .. } => .Send(.OpenMenu(menu, ev.rect))
+            .Key { key: .Enter | .Space, repeat: false } => .Send(.OpenMenu(menu, ev.rect))
+            _ => .Pass
+        }
+    }
+}
+
+/// Opens `menu` at a secondary press on the container this is called in.
+pub fn opens_context_menu(mut v: ui.View<spaceman.agent.Msg>, menu: spaceman.agent.Menu) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        match ev.kind {
+            .Down { button: .Right, .. } => .Send(.OpenMenu(menu, ui.Rect { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, w: 0.0, h: 0.0 }))
+            _ => .Pass
+        }
+    }
+}
+
+/// A button that opens `menu`, with a chevron.
+pub fn menu_button(mut v: ui.View<spaceman.agent.Msg>, p: Paint, key: str, label: str, menu: spaceman.agent.Menu) {
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style { focus_for: id, ..button_style(p, .Secondary) })
+    let box = ui.Box {
+        style, w: .Hug, h: .Fixed { pt: ROW_H_COMPACT }, gap: 6.0, align: .Center
+        pad: ui.Insets { left: BUTTON_PX, top: 0.0, right: 8.0, bottom: 0.0 }
+    }
+    v.row(key, box) { mut v =>
+        opens_menu(mut v, menu)
+        text(mut v, p, "label", label, .Strong, .Text)
+        icon(mut v, p, "chevron", "chevron.down", 10.0, .Muted)
+    }
+}
+
+priv fn height(items: [MenuItem]) -> f32 {
+    let total = 2.0 * MENU_PAD
+    for item in items { total += if item is .Line { LINE_H } else { ENTRY_H } }
+    total
+}
+
+/// Where a menu of `size` opens for a control at `from`: under it, or over it when the window ends
+/// first, and never past the window's edges.
+pub fn menu_place(from: ui.Rect, size: ui.Size, window: ui.Size) -> (f32, f32) {
+    let below = from.y + from.h + MENU_GAP
+    let y = if below + size.h + MENU_GAP <= window.h { below } else { from.y - MENU_GAP - size.h }
+    // A control on the right half lines its menu up with its own right edge.
+    let x = if from.x + from.w * 0.5 > window.w * 0.6 { from.x + from.w - size.w } else { from.x }
+    (
+        std.num.max<f32>(MENU_GAP, std.num.min<f32>(x, window.w - size.w - MENU_GAP)),
+        std.num.max<f32>(MENU_GAP, std.num.min<f32>(y, window.h - size.h - MENU_GAP))
+    )
+}
+
+/// Draws the open menu over the window.
+pub fn menu(mut v: ui.View<spaceman.agent.Msg>, p: Paint, items: [MenuItem], from: ui.Rect, at: Option<u64>) {
+    let window = v.vp()
+    let tall = std.num.min<f32>(height(items), window.h - 2.0 * MENU_GAP)
+    let (x, y) = menu_place(from, ui.Size { w: MENU_W, h: tall }, window)
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    v.stack("menu", ui.Box { style: cover, ..ui.Box.fill() }) { mut v =>
+        v.rect("outside", ui.Box.fill())
+        v.on_click(.CloseMenu)
+        v.decorative()
+        v.key(.Down, ui.Mods {}, .StepMenu(true))
+        v.key(.Up, ui.Mods {}, .StepMenu(false))
+        v.key(.Enter, ui.Mods {}, .PickMenu)
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        place(mut v, "place", x, y) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true
+                bg: .Some(if p.dark { p.c.layer_01 } else { p.c.bg_base })
+                radius: RADIUS_LG
+                border_w: p.hair
+                border: .Some(p.c.border_base)
+                shadow_blur: 16.0
+                shadow_dy: 8.0
+                shadow_alpha: if p.dark { 0.4 } else { 0.12 }
+                fade_enter: true
+            })
+            v.scroll("entries", ui.Box { style: panel, pad: ui.Insets.all(MENU_PAD), ..ui.Box.fixed(MENU_W, tall) }) { mut v =>
+                for i in 0..items.len() { entry(mut v, p, items[i], i, at == .Some(i)) }
+            }
+        }
+    }
+}
+
+priv fn entry(mut v: ui.View<spaceman.agent.Msg>, p: Paint, item: MenuItem, index: u64, lit: bool) {
+    match item {
+        .Header(title) => v.row_ix(index, ui.Box { h: .Fixed { pt: ENTRY_H }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            text(mut v, p, "title", title, .Meta, .Faint)
+        }
+        .Line => v.col_ix(index, ui.Box { h: .Fixed { pt: LINE_H }, justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let line = v.style(ui.Style { bg: .Some(p.c.border_base) })
+            v.rect("line", ui.Box { style: line, h: .Fixed { pt: p.hair } })
+            v.decorative()
+        }
+        .Entry { label, msg, path, icon: spine, checked, danger } => {
+            let style = v.style(ui.Style {
+                radius: RADIUS_SM
+                bg: .Some(if lit { p.c.layer_02 } else { ui.Color.clear() })
+                hover_bg: .Some(p.c.layer_02)
+                pressed_bg: .Some(p.c.layer_03)
+            })
+            let row = ui.Box { style, h: .Fixed { pt: ENTRY_H }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }
+            v.row_ix(index, row) { mut v =>
+                v.on_click(msg.clone())
+                v.describe(if checked { ui.SELECTABLE | ui.CHECKED } else { ui.SELECTABLE }, "")
+                if spine || path.is_some() { app_icon(mut v, p, "app", path, label, ICON) }
+                text_in(mut v, p, "label", label, .RowTitle, if danger { .Danger } else { .Text }, .Fill, .Left)
+                if checked { icon(mut v, p, "check", "checkmark", 12.0, .Text) }
+            }
+        }
+    }
+}

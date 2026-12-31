@@ -1,0 +1,313 @@
+// The agent's AppKit ground that Blood's `ui` has no call for: the 25 ms pump and the fast wake
+// that keep running inside AppKit's nested loops (a tracking menu, a window being resized), the
+// wait between two turns of the UI loop, system appearance changes, and window attributes.
+// Everything runs on the main thread except `spaceman_host_wake`.
+#import <AppKit/AppKit.h>
+#include <stdatomic.h>
+
+// Runs one pump of the agent. The answer is one of PUMP_*.
+typedef uint32_t (*SpacemanPump)(uint64_t pump, uint32_t fast);
+enum { PUMP_IDLE = 0, PUMP_NEWS = 1, PUMP_BUSY = 2 };
+
+// What changed since the UI loop last asked (`spaceman_host_changes`).
+enum { CHANGED_LOOK = 1, CHANGED_REOPEN = 2, CHANGED_DISPLAYS = 4 };
+
+static SpacemanPump g_pump;
+static uint64_t g_pump_state;
+static CFRunLoopTimerRef g_timer;
+static _Atomic(CFRunLoopSourceRef) g_wake;
+static bool g_deferred;
+static uint32_t g_changes;
+
+// Ends the UI loop's `nextEventMatchingMask:`.
+static void end_wait(void) {
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+                                   modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+                                         subtype:0 data1:0 data2:0]
+             atStart:NO];
+}
+
+static void changed(uint32_t what) {
+    g_changes |= what;
+    end_wait();
+}
+
+void spaceman_host_wake(void) {
+    CFRunLoopSourceRef wake = atomic_load(&g_wake);
+    if (!wake) return;
+    CFRunLoopSourceSignal(wake);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+static void run_pump(uint32_t fast) {
+    if (!g_pump) return;
+    @autoreleasepool {
+        uint32_t answer = g_pump(g_pump_state, fast);
+        if (answer == PUMP_BUSY) {
+            // A pump is already running below a nested loop: run the fast path once it ends.
+            if (fast) g_deferred = true;
+            return;
+        }
+        // A wake means there is something to look at: a hotkey's work, or news from the worker.
+        if (fast || answer == PUMP_NEWS) end_wait();
+        if (g_deferred) {
+            g_deferred = false;
+            spaceman_host_wake();
+        }
+    }
+}
+
+static void follow_pointers(void);
+static void on_timer(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    follow_pointers();
+    run_pump(0);
+}
+static void on_wake(void *info) { (void)info; run_pump(1); }
+
+void spaceman_host_start(SpacemanPump pump, uint64_t state, double interval, double tolerance) {
+    g_pump = pump;
+    g_pump_state = state;
+    CFRunLoopSourceContext source = { .perform = on_wake };
+    CFRunLoopSourceRef wake = CFRunLoopSourceCreate(NULL, 0, &source);
+    CFRunLoopAddSource(CFRunLoopGetMain(), wake, kCFRunLoopCommonModes);
+    atomic_store(&g_wake, wake);
+    g_timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + interval, interval, 0, 0, on_timer, NULL);
+    CFRunLoopTimerSetTolerance(g_timer, tolerance);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), g_timer, kCFRunLoopCommonModes);
+}
+
+void spaceman_host_set_tolerance(double tolerance) {
+    if (g_timer) CFRunLoopTimerSetTolerance(g_timer, tolerance);
+}
+
+// The source stays allocated: a wake from another thread may hold it, and the process is ending.
+void spaceman_host_stop(void) {
+    CFRunLoopSourceRef wake = atomic_exchange(&g_wake, NULL);
+    if (wake) CFRunLoopSourceInvalidate(wake);
+    if (g_timer) {
+        CFRunLoopTimerInvalidate(g_timer);
+        CFRelease(g_timer);
+        g_timer = NULL;
+    }
+    g_pump = NULL;
+    g_deferred = false;
+}
+
+// Sleeps until AppKit has an event for the next turn of the UI loop, or `ms` pass. Timers and
+// sources run meanwhile. Answers whether an event waits; it stays in the queue.
+uint32_t spaceman_host_wait(uint64_t ms) {
+    @autoreleasepool {
+        NSDate *until = ms ? [NSDate dateWithTimeIntervalSinceNow:(double)ms / 1000.0] : NSDate.distantPast;
+        return [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
+                                     inMode:NSDefaultRunLoopMode dequeue:NO] != nil;
+    }
+}
+
+@interface SpacemanSystem : NSObject
+@end
+@implementation SpacemanSystem
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change
+                       context:(void *)context {
+    (void)path; (void)object; (void)change; (void)context;
+    changed(CHANGED_LOOK);
+}
+- (void)displayOptions:(NSNotification *)note { (void)note; changed(CHANGED_LOOK); }
+- (void)displays:(NSNotification *)note { (void)note; changed(CHANGED_DISPLAYS); }
+- (void)reopen:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event; (void)reply;
+    changed(CHANGED_REOPEN);
+}
+@end
+
+static SpacemanSystem *g_system;
+
+// Makes this an accessory app (no Dock icon) before `ui` opens its first window, which keeps the
+// policy it finds.
+void spaceman_host_prepare(void) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+}
+
+// Watches the system once `ui` has finished launching the application: `finishLaunching` installs
+// AppKit's own reopen handler, so ours goes on top of it here.
+void spaceman_host_watch(void) {
+    if (g_system) return;
+    g_system = [SpacemanSystem new];
+    [NSApp addObserver:g_system forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+    [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserver:g_system selector:@selector(displayOptions:)
+               name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter
+        addObserver:g_system selector:@selector(displays:)
+               name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    [NSAppleEventManager.sharedAppleEventManager
+        setEventHandler:g_system andSelector:@selector(reopen:reply:)
+          forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+}
+
+uint32_t spaceman_host_changes(void) {
+    uint32_t changes = g_changes;
+    g_changes = 0;
+    return changes;
+}
+
+uint32_t spaceman_host_is_dark(void) {
+    NSAppearance *look = [NSApplication sharedApplication].effectiveAppearance;
+    return [[look bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]]
+        isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+uint32_t spaceman_host_reduce_motion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+
+// The first of the user's preferred languages as a UTF-8 tag; answers its length.
+uint64_t spaceman_host_language(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        NSString *tag = [NSUserDefaults.standardUserDefaults stringArrayForKey:@"AppleLanguages"].firstObject;
+        NSUInteger used = 0;
+        [tag getBytes:out maxLength:cap usedLength:&used encoding:NSUTF8StringEncoding options:0
+                range:NSMakeRange(0, tag.length) remainingRange:NULL];
+        return used;
+    }
+}
+
+// Writes the frame of display `at` in AppKit's space (x, y from the main display's bottom left,
+// width, height), main display first. Answers its window server number, or 0 past the last.
+uint32_t spaceman_host_screen(uint64_t at, float *frame, uint64_t cap) {
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = NSScreen.screens;
+        if (at >= screens.count || cap < 4) return 0;
+        NSRect rect = screens[at].frame;
+        frame[0] = (float)rect.origin.x;
+        frame[1] = (float)rect.origin.y;
+        frame[2] = (float)rect.size.width;
+        frame[3] = (float)rect.size.height;
+        return [screens[at].deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    }
+}
+
+static NSString *text(const uint8_t *bytes, uint64_t len) {
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+}
+
+static NSWindow *window_titled(const uint8_t *title, uint64_t len) {
+    NSString *name = text(title, len);
+    for (NSWindow *window in NSApp.windows) {
+        if ([window.title isEqualToString:name]) return window;
+    }
+    return nil;
+}
+
+// Restores the frame AppKit saved under the window's own title, and saves later ones there.
+void spaceman_host_remember_frame(const uint8_t *title, uint64_t len) {
+    @autoreleasepool { [window_titled(title, len) setFrameAutosaveName:text(title, len)]; }
+}
+
+// Brings the window to the desktop in use when Spaceman activates, instead of macOS going to the
+// desktop it was left on, then activates.
+void spaceman_host_bring_forward(const uint8_t *title, uint64_t len) {
+    @autoreleasepool {
+        NSWindow *window = window_titled(title, len);
+        window.collectionBehavior |= NSWindowCollectionBehaviorMoveToActiveSpace;
+        [NSApp activateIgnoringOtherApps:YES];
+        [window makeKeyAndOrderFront:nil];
+    }
+}
+
+void spaceman_host_dock_icon(uint32_t shown) {
+    [NSApp setActivationPolicy:shown ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory];
+}
+
+uint32_t spaceman_host_is_key(const uint8_t *title, uint64_t len) {
+    @autoreleasepool { return [NSApp.keyWindow.title isEqualToString:text(title, len)]; }
+}
+
+// Keeps the window above other apps' windows without activating it, or puts it back.
+void spaceman_host_float(const uint8_t *title, uint64_t len, uint32_t floating) {
+    @autoreleasepool {
+        NSWindow *window = window_titled(title, len);
+        if (floating || window.level == NSFloatingWindowLevel) {
+            window.level = floating ? NSFloatingWindowLevel : NSNormalWindowLevel;
+        }
+    }
+}
+
+// Panels only some parts of which take the pointer. AppKit has no such window, so each pump lets
+// the pointer through while it is outside every part.
+@interface SpacemanPanel : NSObject
+@property (nonatomic, weak) NSWindow *window;
+@property (nonatomic) NSData *takes;
+@end
+@implementation SpacemanPanel
+@end
+static NSMutableDictionary<NSString *, SpacemanPanel *> *g_panels;
+
+static void follow_pointer(SpacemanPanel *panel) {
+    NSWindow *window = panel.window;
+    // A press that began on the panel stays with it until the button is up.
+    if (!window.isVisible || (!window.ignoresMouseEvents && NSEvent.pressedMouseButtons)) return;
+    NSPoint at = [window convertPointFromScreen:NSEvent.mouseLocation];
+    at.y = window.frame.size.height - at.y;
+    const float *part = panel.takes.bytes;
+    bool inside = false;
+    for (NSUInteger i = 0; i < panel.takes.length / (4 * sizeof(float)) && !inside; i++, part += 4) {
+        inside = NSPointInRect(at, NSMakeRect(part[0], part[1], part[2], part[3]));
+    }
+    if (window.ignoresMouseEvents == inside) window.ignoresMouseEvents = !inside;
+}
+
+static void follow_pointers(void) {
+    for (NSString *name in g_panels) follow_pointer(g_panels[name]);
+}
+
+// An overlay panel's level, and the parts of it (x, y from the top, width, height each) that take
+// the pointer; none at all lets every click through.
+void spaceman_host_tune_panel(const uint8_t *title, uint64_t len, int64_t level, const float *takes, uint64_t count) {
+    @autoreleasepool {
+        if (!g_panels) g_panels = [NSMutableDictionary new];
+        NSString *name = text(title, len);
+        SpacemanPanel *panel = [SpacemanPanel new];
+        panel.window = window_titled(title, len);
+        panel.takes = [NSData dataWithBytes:takes length:count * sizeof(float)];
+        panel.window.level = level;
+        if (count) {
+            g_panels[name] = panel;
+            follow_pointer(panel);
+        } else {
+            [g_panels removeObjectForKey:name];
+            panel.window.ignoresMouseEvents = YES;
+        }
+    }
+}
+
+uint32_t spaceman_host_app_running(const uint8_t *bundle, uint64_t len) {
+    @autoreleasepool {
+        return [NSRunningApplication runningApplicationsWithBundleIdentifier:text(bundle, len)].count > 0;
+    }
+}
+
+void spaceman_host_alert(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {
+    @autoreleasepool {
+        spaceman_host_prepare();
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = text(title, title_len);
+        alert.informativeText = text(body, body_len);
+        [alert runModal];
+    }
+}
+
+// Asks AppKit to end the application, which runs `spaceman`'s termination gate.
+void spaceman_host_terminate(void) { [NSApp terminate:nil]; }
+
+// Starts a program without waiting for it.
+void spaceman_host_launch(const uint8_t *path, uint64_t path_len, const uint8_t *arg, uint64_t arg_len) {
+    @autoreleasepool {
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:text(path, path_len)];
+        task.arguments = @[ text(arg, arg_len) ];
+        [task launchAndReturnError:NULL];
+    }
+}
