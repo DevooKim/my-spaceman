@@ -10,9 +10,9 @@ made on 2026-12-31 (MY-153), with Blood 0.0.28. Check what has changed since bef
   [`blood`](https://github.com/anomalyco/spaceman/tree/blood) branch: a rewrite, in beta, which its
   README calls feature-complete against 0.3.11. No signed build was out yet, and fixes still went
   into the Rust `dev` as well.
-- **The fork** was ported file by file on the branch `my-153-blood-port`. The branch is not pushed: it
-  is only in the clone on the author's Mac. It passes its 2,583 tests, and it ran as the real window
-  manager for five minutes.
+- **The fork** was ported file by file on the branch
+  [`my-153-blood-port`](https://github.com/DevooKim/my-spaceman/tree/my-153-blood-port). It passes its
+  2,583 tests, and it ran as the real window manager for five minutes.
 - **The fork stays on Rust** until upstream releases its Blood version or stops fixing `dev`. With Blood
   the app is smaller, and it builds and starts faster. Once it runs, nothing is noticeably faster
   ([Numbers](#numbers)).
