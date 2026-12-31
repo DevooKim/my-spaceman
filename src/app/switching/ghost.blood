@@ -2,28 +2,44 @@
 /// `UiGhostDisplay` snapshots for visible workspaces.
 namespace spaceman.app
 
-pub fn WorkspaceRuntime.alloc_launch_seq(mut me: WorkspaceRuntime) -> u64 { me.alloc_launch_seq() }
+pub fn WorkspaceRuntime.alloc_launch_seq(mut me: WorkspaceRuntime) -> u64 {
+    let seq = std.num.max(me.next_launch_seq, 1)
+    me.next_launch_seq = seq.saturating_add(1)
+    seq
+}
 
 /// Whether `bundle_id`'s initial launched window is expected to tile rather than float, pin,
 /// or be ignored by app-wide rules, built-in defaults, or `settings.float_new_windows`.
-pub fn WorkspaceRuntime.bundle_launches_tiled(
-    me: WorkspaceRuntime,
-    bundle_id: str
-) -> bool { me.bundle_launches_tiled(bundle_id) }
+pub fn WorkspaceRuntime.bundle_launches_tiled(me: WorkspaceRuntime, bundle_id: str) -> bool {
+    let patch = me.config.bundle_patch(bundle_id)
+    !patch.floats()
+        && !patch.is_ignored()
+        && (!me.config.float_new_windows() || patch.management == .Some(.Tile))
+}
 
-pub fn WorkspaceRuntime.is_pending_launch_active(
-    me: WorkspaceRuntime,
-    pending: PendingLaunch,
-    now: u64
-) -> bool { me.is_pending_launch_active(pending, now) }
+pub fn WorkspaceRuntime.is_pending_launch_active(me: WorkspaceRuntime, pending: PendingLaunch, now: u64) -> bool {
+    !pending.satisfied
+        && now.saturating_sub(pending.launched_at) < LAUNCH_ROUTE_TIMEOUT
+        && me.workspaces.is_enabled(pending.workspace)
+        && me.scope.manages_selector(me.workspaces.assignment(pending.workspace))
+}
 
 /// Earliest instant an active unsatisfied pending launch expires, so `MainThreadAgent`
 /// schedules a retile at `launched_at + LAUNCH_ROUTE_TIMEOUT` even on an idle desk.
 pub fn WorkspaceRuntime.earliest_pending_launch_expiry(
     me: WorkspaceRuntime
-) -> Option<u64> needs { WorkspaceBackend } { me.earliest_pending_launch_expiry() }
+) -> Option<u64> needs { WorkspaceBackend } {
+    if me.pending_launches.is_empty() { return .None }
+    let now = WorkspaceBackend.now()
+    spaceman.min_of(me.pending_launches.values_view(), { pending =>
+        if me.is_pending_launch_active(pending, now) { Option.Some(pending.launched_at + LAUNCH_ROUTE_TIMEOUT) } else { .None }
+    })
+}
 
-pub fn WorkspaceRuntime.clear_all_pending_launches(mut me: WorkspaceRuntime) { me.clear_all_pending_launches() }
+pub fn WorkspaceRuntime.clear_all_pending_launches(mut me: WorkspaceRuntime) {
+    me.pending_launches.clear()
+    me.workspaces.clear_ghost_stages()
+}
 
 /// Syncs `workspace`'s reserved ghost slots against active `PendingLaunch`es, claiming any
 /// ghost slot whose arriving window is now bound as a tile on `workspace`.
@@ -31,10 +47,139 @@ pub fn WorkspaceRuntime.claim_and_sync_ghost_stage(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     canvas: spaceman.Rect
-) -> bool needs { WorkspaceBackend } { me.claim_and_sync_ghost_stage(workspace, canvas) }
+) -> bool needs { WorkspaceBackend } {
+    if me.pending_launches.is_empty() && !me.workspaces.engine(workspace).has_ghost_stage() { return false }
+    let now = WorkspaceBackend.now()
+    let here = [at for at in 0..me.pending_launches.len()
+        if me.pending_launches.values_view()[at].workspace == workspace]
+    here.sort_by_key({ at => me.pending_launches.values_view()[at].order })
+    // Each ghost slot a window arrived for, and the slot that window took.
+    let claims: Vec<(spaceman.SlotId, spaceman.SlotId)> = []
+    let claimed_real: Set<spaceman.SlotId> = Set.new()
+    for at in here {
+        let pending = me.pending_launches.values_view()[at]
+        if !me.is_pending_launch_active(pending, now) {
+            let launches = me.pending_launches.values_view_mut()
+            launches[at].ghost_slot = .None
+            continue
+        }
+        let ghost_slot = pending.ghost_slot
+        let real_slot = if pending.claimant is .Some(claimant) {
+            me.workspaces.engine(workspace).slot_for_window(claimant)
+        } else { me.unclaimed_tile(workspace, pending.bundle_id, claimed_real) }
+        let floated = real_slot.is_none()
+            && pending.claimant is .Some(claimant)
+            && me.workspaces.floating_workspace_of(claimant) == .Some(workspace)
+        if real_slot is .Some(real_slot) {
+            let _ = claimed_real.insert(real_slot)
+            if ghost_slot is .Some(ghost_slot) { claims.push((ghost_slot, real_slot)) }
+        }
+        if floated || real_slot.is_some() {
+            let launches = me.pending_launches.values_view_mut()
+            launches[at].satisfy()
+        }
+    }
+    let ghosts: Vec<spaceman.SlotId> = []
+    for at in here {
+        let pending = me.pending_launches.values_view()[at]
+        if pending.ghost_slot is .Some(slot)
+            && me.is_pending_launch_active(pending, now)
+            && me.bundle_launches_tiled(pending.bundle_id) { ghosts.push(slot) }
+    }
+    let anchor = me.insertion_anchor(workspace)
+    let mode = me.config.layout_for(workspace)
+    me.workspaces.engines[workspace.index()].sync_ghost_slots(ghosts, claims, mode, canvas, anchor)
+}
+
+/// The first tile on `workspace` of the app `bundle_id` that no other launch has `claimed`.
+priv fn WorkspaceRuntime.unclaimed_tile(
+    me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    bundle_id: str,
+    claimed: Set<spaceman.SlotId>
+) -> Option<spaceman.SlotId> {
+    for slot in me.workspaces.engine(workspace).model().workspace.slots {
+        if slot.bound_window() is .Some(window)
+            && !claimed.contains(slot.id)
+            && me.bundle_id(window.app) is .Some(known)
+            && spaceman.config.same_bundle_id(known, bundle_id) { return .Some(slot.id) }
+    }
+    .None
+}
 
 /// Active title-free Ghost Slot overlays across currently visible managed displays.
 pub fn WorkspaceRuntime.ghost_displays(
     me: WorkspaceRuntime,
     visible: [ResolvedWorkspace]
-) -> Vec<UiGhostDisplay> needs { WorkspaceBackend } { me.ghost_displays(visible) }
+) -> Vec<UiGhostDisplay> needs { WorkspaceBackend } {
+    if me.pending_launches.is_empty() { return [] }
+    let now = WorkspaceBackend.now()
+    let awake = false
+    let displays: Vec<UiGhostDisplay> = []
+    for resolved in visible {
+        if !me.scope.manages_selector(resolved.selector) { continue }
+        let workspace = resolved.workspace
+        let active = [at for at in 0..me.pending_launches.len()
+            if me.pending_launches.values_view()[at].workspace == workspace
+                && me.shows_ghost(me.pending_launches.values_view()[at], now)]
+        if active.is_empty() { continue }
+        if !awake {
+            if WorkspaceBackend.displays_asleep() { return [] }
+            awake = true
+        }
+        active.sort_by_key({ at => me.pending_launches.values_view()[at].order })
+        let engine = me.workspaces.engine(workspace)
+        let real_tiles = engine.bound_windows().len()
+        let settings = me.layout_settings(workspace, resolved.output)
+        if me.workspaces.deck(workspace).is_monocle() {
+            if real_tiles > 0 { continue }
+            let first = me.pending_launches.values_view()[active[0]]
+            if first.ghost_slot is .Some(slot_id) {
+                displays.push(UiGhostDisplay {
+                    display_id: resolved.display_id.clone(),
+                    screen: resolved.screen,
+                    workspace: .Some(workspace),
+                    slots: [
+                        UiGhostSlot {
+                            key: spaceman.runtime.ghost_slot_key(slot_id),
+                            bundle_id: first.bundle_id.clone(),
+                            frame: settings.single(),
+                            single: true
+                        }
+                    ]
+                })
+            }
+            continue
+        }
+        let placements = engine.ghost_placements(settings)
+        let single = real_tiles == 0 && placements.len() == 1
+        let slots: Vec<UiGhostSlot> = []
+        for item in placements {
+            let (slot_id, frame) = item
+            for at in active {
+                let pending = me.pending_launches.values_view()[at]
+                if pending.ghost_slot != .Some(slot_id) { continue }
+                slots.push(UiGhostSlot {
+                    key: spaceman.runtime.ghost_slot_key(slot_id), bundle_id: pending.bundle_id.clone(), frame, single
+                })
+                break
+            }
+        }
+        if !slots.is_empty() {
+            displays.push(UiGhostDisplay {
+                display_id: resolved.display_id.clone(),
+                screen: resolved.screen,
+                workspace: .Some(workspace),
+                slots
+            })
+        }
+    }
+    displays
+}
+
+/// Whether a ghost holds the place of the window `pending` waits for.
+priv fn WorkspaceRuntime.shows_ghost(me: WorkspaceRuntime, pending: PendingLaunch, now: u64) -> bool {
+    pending.ghost_slot.is_some()
+        && me.is_pending_launch_active(pending, now)
+        && me.bundle_launches_tiled(pending.bundle_id)
+}

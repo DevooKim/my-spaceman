@@ -24,6 +24,13 @@ pub struct PendingLaunch {
     pub claimant: Option<spaceman.PhysicalWindowId>
 }
 
+/// The window arrived: nothing is awaited or reserved any more.
+pub fn PendingLaunch.satisfy(mut me: PendingLaunch) {
+    me.satisfied = true
+    me.claimant = .None
+    me.ghost_slot = .None
+}
+
 pub struct LaunchOutcome {
     pub focused_existing: bool
     pub launched_any: bool
@@ -41,7 +48,7 @@ pub struct LaunchDisposition {
 pub fn LaunchDisposition.routed_target(
     me: LaunchDisposition,
     target: spaceman.WorkspaceId
-) -> Option<spaceman.WorkspaceId> { me.routed_target(target) }
+) -> Option<spaceman.WorkspaceId> { if me.overrides_home && me.target.is_some() { .Some(target) } else { .None } }
 
 pub fn WorkspaceRuntime.switch_workspace(
     mut me: WorkspaceRuntime,
@@ -49,7 +56,79 @@ pub fn WorkspaceRuntime.switch_workspace(
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     origin: CommandOrigin
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.switch_workspace(workspace, move outputs, cancelled, origin) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let prior = me.active_always_on_choice()
+    let workspace = me.resolve_switch_workspace(workspace, outputs)
+    let launch_bundles = me.config.workspace_launches(workspace.canonical()).to_vec()
+    let focus_before = me.current_focus()
+    let was_focused_on_workspace = focus_before is .Some(window)
+        && me.workspaces.workspace_of_any(window) == .Some(workspace)
+    let saved_intent = me.workspaces.focus_intent(workspace)
+    if !was_focused_on_workspace && !launch_bundles.is_empty() {
+        let allow_parked = !me.is_visible(workspace, outputs)
+        let pre_switch_frames: Option<Option<Map<u32, spaceman.Rect>>> = .None
+        let float = me.workspaces.preferred_float_focus(workspace)
+        let remembered = if float.is_some() { float } else { me.workspaces.preferred_focus(workspace) }
+        let first_live: Option<spaceman.PhysicalWindowId> = .None
+        let remembered_is_launch = false
+        for bundle_id in launch_bundles {
+            let candidates = me.live_bundle_windows_on(workspace, bundle_id, allow_parked, mut pre_switch_frames)
+            if first_live.is_none() { first_live = spaceman.nth(candidates, 0) }
+            if remembered is .Some(window) && candidates.contains(window) {
+                remembered_is_launch = true
+                break
+            }
+        }
+        if !remembered_is_launch && first_live is .Some(first) { me.workspaces.remember_focus(workspace, first) }
+    }
+    let status = match me.switch_with(workspace, outputs.clone(), cancelled, .CycleFocus, origin) {
+        .Ok(status) => status
+        .Err(error) => {
+            me.workspaces.restore_focus_intent(workspace, saved_intent)
+            return .Err(error)
+        }
+    }
+    let had_choice = me.focus.empty_choice().is_some()
+    me.note_workspace_choice(workspace, outputs, move prior)
+    let refresh_menu = me.focus.empty_choice().is_some() != had_choice
+    if !launch_bundles.is_empty() {
+        let output = output_for(me.workspaces, workspace, outputs)
+        let outcome = me.activate_or_launch_for_workspace(
+            workspace,
+            launch_bundles,
+            was_focused_on_workspace,
+            focus_before,
+            origin,
+            outputs
+        ).map_err(WorkerError.from_str)?
+        if outcome.focused_existing { refresh_menu = true }
+        let displaced_changed = false
+        for old_ws in outcome.displaced_workspaces {
+            let old_output = output_for(me.workspaces, old_ws, outputs)
+            let old_canvas = me.layout_settings(old_ws, old_output).canvas()
+            if me.claim_and_sync_ghost_stage(old_ws, old_canvas) {
+                displaced_changed = true
+                if me.is_visible(old_ws, outputs) && !me.workspaces.engine(old_ws).bound_windows().is_empty() {
+                    status.failed += me.layout_workspace(old_ws, old_output, cancelled).failed
+                }
+            }
+        }
+        let canvas = me.layout_settings(workspace, output).canvas()
+        let stage_changed = me.claim_and_sync_ghost_stage(workspace, canvas)
+        if stage_changed && !me.workspaces.engine(workspace).bound_windows().is_empty() {
+            status.failed += me.layout_workspace(workspace, output, cancelled).failed
+        }
+        if outcome.launched_any || stage_changed || displaced_changed {
+            let visible = me.visible_workspaces(outputs)
+            status.ghost_displays = me.ghost_displays(visible)
+            status.close_recheck = spaceman.min_of(
+                [status.close_recheck, me.earliest_pending_launch_expiry()], { at => at }
+            )
+        }
+    }
+    if refresh_menu { me.refresh_menu(mut status, outputs) }
+    .Ok(status)
+}
 
 pub fn WorkspaceRuntime.activate_or_launch_for_workspace(
     mut me: WorkspaceRuntime,
@@ -59,18 +138,91 @@ pub fn WorkspaceRuntime.activate_or_launch_for_workspace(
     focus_before: Option<spaceman.PhysicalWindowId>,
     origin: CommandOrigin,
     outputs: spaceman.macos.DisplayOutputs
-) -> Result<LaunchOutcome, str> needs { spaceman.Log, WorkspaceBackend } { me.activate_or_launch_for_workspace(workspace, launch_bundles, was_focused_on_workspace, focus_before, origin, outputs) }
+) -> Result<LaunchOutcome, str> needs { spaceman.Log, WorkspaceBackend } {
+    let server_frames: Option<Option<Map<u32, spaceman.Rect>>> = .None
+    let live_launch_windows: Vec<spaceman.PhysicalWindowId> = []
+    let launched_any = false
+    let displaced_workspaces: Vec<spaceman.WorkspaceId> = []
+    for bundle_id in launch_bundles {
+        let live_on_workspace = me.live_bundle_windows_on(workspace, bundle_id, false, mut server_frames)
+        if !live_on_workspace.is_empty() {
+            if me.bundle_holds_route(bundle_id) { me.satisfy_pending_launch(bundle_id) }
+            live_launch_windows.append_move(move live_on_workspace)
+            continue
+        }
+        if me.bundle_has_live_window(bundle_id, mut server_frames) { continue }
+        let key = std.text.ascii_lower_str(bundle_id)
+        let now = WorkspaceBackend.now()
+        if me.pending_launches.get_view(key) is .Some(pending)
+            && pending.workspace == workspace
+            && now.saturating_sub(pending.launched_at) < LAUNCH_DEBOUNCE {
+            spaceman.Log.line("switch launch debounced: $bundle_id for workspace $workspace")
+            continue
+        }
+        if !WorkspaceBackend.launch_application(bundle_id) { continue }
+        spaceman.Log.line("switch launch: $bundle_id for workspace $workspace")
+        // A repeated launch keeps its place in the queue and its ghost.
+        let kept: Option<(u64, Option<spaceman.SlotId>)> = if me.pending_launches.get_view(key) is .Some(pending)
+            && pending.workspace == workspace
+            && me.is_pending_launch_active(pending, now) { .Some((pending.order, pending.ghost_slot)) } else { .None }
+        let (order, reserved) = kept ?? (me.alloc_launch_seq(), .None)
+        let ghost_slot: Option<spaceman.SlotId> = if me.bundle_launches_tiled(bundle_id) {
+            .Some(reserved ?? spaceman.runtime.ghost_slot_id(order))
+        } else { .None }
+        // The workspace that reserved a tile for this app until now.
+        let displaced: Option<spaceman.WorkspaceId> = if me.pending_launches.get_view(key) is .Some(previous)
+            && previous.workspace != workspace
+            && previous.ghost_slot.is_some() { .Some(previous.workspace) } else { .None }
+        me.pending_launches.insert(key, PendingLaunch {
+            bundle_id: bundle_id.clone(),
+            workspace,
+            launched_at: now,
+            order,
+            ghost_slot,
+            satisfied: false,
+            claimant: .None
+        })
+        if displaced is .Some(displaced) && !displaced_workspaces.contains(displaced) {
+            displaced_workspaces.push(displaced)
+        }
+        launched_any = true
+    }
+    let focused_existing = false
+    if spaceman.nth(live_launch_windows, 0) is .Some(target) {
+        let current = me.current_focus()
+        let already_on_launch = current is .Some(window) && live_launch_windows.contains(window)
+        let repeat_stepped = was_focused_on_workspace && current != focus_before
+        if !already_on_launch && !repeat_stepped {
+            let reported = WorkspaceBackend.focused_window()
+            if me.request_focus(target, [reported]) {
+                if me.stays_on_screen(target) { let _ = me.note_requested_shown_focus(target, workspace, outputs) }
+                me.workspaces.remember_focus(workspace, target)
+                me.focus.settle_fullscreen(workspace)
+                let output = output_for(me.workspaces, workspace, outputs)
+                me.follow_pointer_for_workspace(origin, workspace, output, .Focused(target), outputs)
+                me.persist_workspace_state_if_changed()?
+                focused_existing = true
+            }
+        }
+    }
+    .Ok(LaunchOutcome { focused_existing, launched_any, displaced_workspaces })
+}
 
 pub fn WorkspaceRuntime.active_pending_launch(
     me: WorkspaceRuntime,
     bundle_id: str
-) -> Option<view PendingLaunch> needs { WorkspaceBackend } { me.active_pending_launch(bundle_id) }
+) -> Option<view PendingLaunch> needs { WorkspaceBackend } {
+    let pending = me.pending_launches.get_view(std.text.ascii_lower_str(bundle_id))?
+    if me.is_pending_launch_active(pending, WorkspaceBackend.now()) { .Some(pending) } else { .None }
+}
 
 /// The workspace a recent `launch` switch armed for `bundle_id`'s arriving initial window.
 pub fn WorkspaceRuntime.pending_launch_workspace(
     me: WorkspaceRuntime,
     bundle_id: str
-) -> Option<spaceman.WorkspaceId> needs { WorkspaceBackend } { me.pending_launch_workspace(bundle_id) }
+) -> Option<spaceman.WorkspaceId> needs { WorkspaceBackend } {
+    me.active_pending_launch(bundle_id).map({ move pending => pending.workspace })
+}
 
 /// Returns `bundle_id`'s active pending-launch claimant, clearing it if the window closed
 /// (absent from the app's snapshot and neither owned nor parked).
@@ -78,19 +230,35 @@ pub fn WorkspaceRuntime.sync_pending_launch_claimant(
     mut me: WorkspaceRuntime,
     bundle_id: str,
     windows: [spaceman.ObservedWindow]
-) -> Option<spaceman.PhysicalWindowId> needs { WorkspaceBackend } { me.sync_pending_launch_claimant(bundle_id, windows) }
+) -> Option<spaceman.PhysicalWindowId> needs { WorkspaceBackend } {
+    let claimant = me.active_pending_launch(bundle_id)?.claimant?
+    if !windows.any({ window => window.id == claimant })
+        && me.workspaces.workspace_of_any(claimant).is_none()
+        && !me.parked.contains_key(claimant) {
+        me.clear_pending_launch_claimant(bundle_id)
+        return .None
+    }
+    .Some(claimant)
+}
 
 /// Clears a pending launch's recorded claimant without satisfying the launch.
-pub fn WorkspaceRuntime.clear_pending_launch_claimant(
-    mut me: WorkspaceRuntime,
-    bundle_id: str
-) { me.clear_pending_launch_claimant(bundle_id) }
+pub fn WorkspaceRuntime.clear_pending_launch_claimant(mut me: WorkspaceRuntime, bundle_id: str) {
+    if me.pending_launches.index_of_opt(std.text.ascii_lower_str(bundle_id)) is .Some(at) {
+        let launches = me.pending_launches.values_view_mut()
+        launches[at].claimant = .None
+    }
+}
 
 /// Clears any pending-launch claimant belonging to a terminated app when no longer owned or parked.
-pub fn WorkspaceRuntime.clear_pending_launch_claimant_for_app(
-    mut me: WorkspaceRuntime,
-    app: spaceman.AppInstanceId
-) { me.clear_pending_launch_claimant_for_app(app) }
+pub fn WorkspaceRuntime.clear_pending_launch_claimant_for_app(mut me: WorkspaceRuntime, app: spaceman.AppInstanceId) {
+    let launches = me.pending_launches.values_view_mut()
+    for at in 0..launches.len() {
+        if launches[at].claimant is .Some(window)
+            && window.app == app
+            && me.workspaces.workspace_of_any(window).is_none()
+            && !me.parked.contains_key(window) { launches[at].claimant = .None }
+    }
+}
 
 /// Resolves a window's rule disposition against any active pending launch for `bundle_id`.
 pub fn WorkspaceRuntime.resolve_launch_disposition(
@@ -101,7 +269,23 @@ pub fn WorkspaceRuntime.resolve_launch_disposition(
     app_owns_tiled: bool,
     app_launch_satisfied: bool,
     mut launch_claimant: Option<spaceman.PhysicalWindowId>
-) -> LaunchDisposition needs { WorkspaceBackend } { me.resolve_launch_disposition(bundle_id, window, app_owns_window, app_owns_tiled, app_launch_satisfied, mut launch_claimant) }
+) -> LaunchDisposition needs { WorkspaceBackend } {
+    let is_claimant = launch_claimant == .Some(window.id)
+    let target: Option<spaceman.WorkspaceId> = if !app_launch_satisfied && (is_claimant || launch_claimant.is_none()) {
+        me.pending_launch_workspace(bundle_id)
+    } else { .None }
+    let launch_patch = spaceman.config.DispositionPatch { management: .None, home: target }
+    let config_patch = me.config.patch(bundle_id, window)
+    let overrides_home = (is_claimant || !app_owns_window || (!config_patch.floats() && !app_owns_tiled))
+        && !config_patch.is_ignored()
+        && !me.config.matches_title_route(bundle_id, window)
+    if is_claimant && !overrides_home {
+        me.clear_pending_launch_claimant(bundle_id)
+        launch_claimant = .None
+    }
+    let rules = if overrides_home { launch_patch.over(config_patch) } else { config_patch.over(launch_patch) }
+    LaunchDisposition { rules, target, overrides_home, force_route: is_claimant && overrides_home }
+}
 
 /// Records the window claiming `app`'s pending launch so a rolled-back park retries the same
 /// window on the next cycle instead of losing the route to a visible sibling.
@@ -115,25 +299,88 @@ pub fn WorkspaceRuntime.note_pending_launch_window(
     claimed_affinity: bool,
     mut launch_claimant: Option<spaceman.PhysicalWindowId>,
     mut launch_candidates: Vec<(str, spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
-) -> bool { me.note_pending_launch_window(app, window, launch_target, routed_target, expected_target, claimed_affinity, mut launch_claimant, mut launch_candidates) }
+) -> bool {
+    if launch_target.is_none() { return false }
+    if routed_target is .Some(target) && claimed_affinity {
+        if me.pending_launches.index_of_opt(std.text.ascii_lower_str(app.bundle_id)) is .Some(at)
+            && !me.pending_launches.values_view()[at].satisfied {
+            let launches = me.pending_launches.values_view_mut()
+            launches[at].claimant = .Some(window)
+        }
+        launch_claimant = .Some(window)
+        launch_candidates.push((app.bundle_id.clone(), window, target))
+        return true
+    }
+    if launch_claimant.is_none() && (claimed_affinity || me.workspaces.app_holds_route(app.id)) {
+        let owner = me.workspaces.workspace_of_any(window)
+        if (if owner.is_some() { owner } else { expected_target }) is .Some(expected) { launch_candidates.push((app.bundle_id.clone(), window, expected)) }
+        return true
+    }
+    false
+}
 
 /// Marks `bundle_id`'s pending launch satisfied once a non-splash window claims it.
-pub fn WorkspaceRuntime.satisfy_pending_launch(
-    mut me: WorkspaceRuntime,
-    bundle_id: str
-) { me.satisfy_pending_launch(bundle_id) }
+pub fn WorkspaceRuntime.satisfy_pending_launch(mut me: WorkspaceRuntime, bundle_id: str) {
+    if me.pending_launches.index_of_opt(std.text.ascii_lower_str(bundle_id)) is .Some(at) {
+        let launches = me.pending_launches.values_view_mut()
+        launches[at].satisfy()
+    }
+}
 
 /// Marks pending launches satisfied once their claimant lands on the launch target (or, when
 /// unclaimed, their app holds a route), and drops expired entries.
 pub fn WorkspaceRuntime.settle_pending_launches(
     mut me: WorkspaceRuntime,
     launch_candidates: [(str, spaceman.PhysicalWindowId, spaceman.WorkspaceId)]
-) needs { WorkspaceBackend } { me.settle_pending_launches(launch_candidates) }
+) needs { WorkspaceBackend } {
+    if me.pending_launches.is_empty() { return }
+    let now = WorkspaceBackend.now()
+    for key in me.pending_launches.keys() {
+        let .Some(at) = me.pending_launches.index_of_opt(key) else { continue }
+        if me.launch_settled(key, me.pending_launches.values_view()[at], launch_candidates) {
+            let launches = me.pending_launches.values_view_mut()
+            launches[at].satisfy()
+        }
+        let pending = me.pending_launches.values_view()[at]
+        let keep_for = if pending.satisfied { LAUNCH_DEBOUNCE } else {
+            std.num.max(LAUNCH_ROUTE_TIMEOUT, LAUNCH_DEBOUNCE)
+        }
+        if now.saturating_sub(pending.launched_at) >= keep_for { let _ = me.pending_launches.remove(key) }
+    }
+}
 
-pub fn WorkspaceRuntime.bundle_holds_route(
+/// Whether the window the launch under `key` waits for has landed.
+priv fn WorkspaceRuntime.launch_settled(
     me: WorkspaceRuntime,
-    bundle_id: str
-) -> bool { me.bundle_holds_route(bundle_id) }
+    key: str,
+    pending: PendingLaunch,
+    launch_candidates: [(str, spaceman.PhysicalWindowId, spaceman.WorkspaceId)]
+) -> bool {
+    if pending.satisfied { return true }
+    if pending.claimant is .Some(claimant) {
+        let expected = pending.workspace
+        for candidate in launch_candidates {
+            if std.text.eq_ignore_ascii_case(candidate.0, key) && candidate.1 == claimant {
+                expected = candidate.2
+                break
+            }
+        }
+        return me.workspaces.workspace_of_any(claimant) == .Some(expected)
+    }
+    for candidate in launch_candidates {
+        if std.text.eq_ignore_ascii_case(candidate.0, key)
+            && me.workspaces.workspace_of_any(candidate.1) != .Some(candidate.2) { return false }
+    }
+    me.bundle_holds_route(key)
+}
+
+pub fn WorkspaceRuntime.bundle_holds_route(me: WorkspaceRuntime, bundle_id: str) -> bool {
+    for at in 0..me.memory.bundles.len() {
+        if std.text.eq_ignore_ascii_case(me.memory.bundles.values_view()[at], bundle_id)
+            && me.workspaces.app_holds_route(me.memory.bundles.keys_view()[at]) { return true }
+    }
+    false
+}
 
 pub fn WorkspaceRuntime.live_bundle_windows_on(
     mut me: WorkspaceRuntime,
@@ -141,22 +388,69 @@ pub fn WorkspaceRuntime.live_bundle_windows_on(
     bundle_id: str,
     allow_parked: bool,
     mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>
-) -> Vec<spaceman.PhysicalWindowId> needs { WorkspaceBackend } { me.live_bundle_windows_on(workspace, bundle_id, allow_parked, mut server_frames) }
+) -> Vec<spaceman.PhysicalWindowId> needs { WorkspaceBackend } {
+    if me.workspaces.windows(workspace).is_empty() { return [] }
+    let candidates = if allow_parked {
+        let windows = me.workspaces.windows(workspace)
+        let onscreen = WorkspaceBackend.onscreen_window_frames()
+        windows.retain({ window =>
+            let shown = onscreen is .Some(frames) && frames.contains(window.window_id)
+            let set_aside = !shown && WorkspaceBackend.confirms_set_aside(window)
+            !set_aside && (!me.parked.contains_key(window) || !(WorkspaceBackend.frame(window) is .Err(.Gone)))
+        })
+        windows
+    } else { me.shown_focus_candidates(workspace) }
+    let live: Vec<spaceman.PhysicalWindowId> = []
+    for window in candidates {
+        if me.window_matches_bundle(window, bundle_id) && me.window_is_alive(window, mut server_frames) {
+            live.push(window)
+        }
+    }
+    live
+}
 
 pub fn WorkspaceRuntime.bundle_has_live_window(
     mut me: WorkspaceRuntime,
     bundle_id: str,
     mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>
-) -> bool needs { WorkspaceBackend } { me.bundle_has_live_window(bundle_id, mut server_frames) }
+) -> bool needs { WorkspaceBackend } {
+    for other in spaceman.WorkspaceId.all_slots() {
+        if !me.workspaces.is_enabled(other) { continue }
+        for window in me.workspaces.windows(other) {
+            if me.window_matches_bundle(window, bundle_id) && me.window_is_alive(window, mut server_frames) {
+                return true
+            }
+        }
+    }
+    let scratchpad = me.workspaces.scratchpad()
+    for entry in scratchpad.entries() {
+        if me.window_matches_bundle(entry.window, bundle_id) && me.window_is_alive(entry.window, mut server_frames) {
+            return true
+        }
+    }
+    false
+}
 
 pub fn WorkspaceRuntime.window_matches_bundle(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     bundle_id: str
-) -> bool needs { WorkspaceBackend } { me.window_matches_bundle(window, bundle_id) }
+) -> bool needs { WorkspaceBackend } {
+    if me.bundle_id(window.app) is .Some(known) { return std.text.eq_ignore_ascii_case(known, bundle_id) }
+    let .Some(probe) = WorkspaceBackend.window_rule_probe(window) else { return false }
+    let matched = std.text.eq_ignore_ascii_case(probe.bundle_id, bundle_id)
+    if !probe.bundle_id.is_empty() && probe.bundle_id != "unknown" {
+        let _ = me.memory.bundles.ensure(window.app, move probe.bundle_id)
+    }
+    matched
+}
 
 pub fn WorkspaceRuntime.window_is_alive(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>
-) -> bool needs { WorkspaceBackend } { me.window_is_alive(window, mut server_frames) }
+) -> bool needs { WorkspaceBackend } {
+    if server_frames.is_none() { server_frames = .Some(WorkspaceBackend.window_server_frames()) }
+    if server_frames is .Some(.Some(frames)) { return frames.contains(window.window_id) }
+    WorkspaceBackend.is_process_running(window.app) && !(WorkspaceBackend.frame(window) is .Err(.Gone))
+}

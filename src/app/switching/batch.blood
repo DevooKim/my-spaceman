@@ -42,7 +42,39 @@ pub fn WorkspaceRuntime.restore_incoming(
     incoming: [spaceman.PhysicalWindowId],
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Batch needs { spaceman.Log, WorkspaceBackend } { me.restore_incoming(incoming, outputs, cancelled) }
+) -> Batch needs { spaceman.Log, WorkspaceBackend } {
+    let batch = Batch {}
+    let removed: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    for window in incoming {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            batch.stopped = .Some(.Cancelled)
+            break
+        }
+        let .Some(record) = me.parked.record(window).cloned() else { continue }
+        let (outcome, refuted) = match me.incoming_recovery_target(window, outputs) {
+            .Some(target) => me.write_recovery_frame_noting_refuted(window, target)
+            .None => (spaceman.macos.ApplyOutcome.Applied, false)
+        }
+        if !me.parked.contains_key(window) { removed.push((window, record)) }
+        if refuted && me.parked.contains_key(window) {
+            spaceman.Log.line("switch: skipping $window; Accessibility cannot reach it, recovery kept")
+            batch.unreachable.push(window)
+            continue
+        }
+        match outcome {
+            .Applied => batch.done.push(window)
+            .Gone => batch.gone.push(window)
+            outcome => {
+                batch.done.push(window)
+                batch.stopped = .Some(.Window(window, outcome))
+                break
+            }
+        }
+    }
+    if batch.stopped.is_none() { removed.append_move(me.confirm_restored(batch.done, outputs)) }
+    me.persist_removals_or_rollback(move removed)
+    batch
+}
 
 /// Retire the records of `windows` the window server shows at their
 /// recovery frames, from one snapshot; returns them for one persist.
@@ -50,7 +82,12 @@ pub fn WorkspaceRuntime.confirm_restored(
     mut me: WorkspaceRuntime,
     windows: [spaceman.PhysicalWindowId],
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<(spaceman.PhysicalWindowId, ParkRecord)> needs { spaceman.Log, WorkspaceBackend } { me.confirm_restored(windows, outputs) }
+) -> Vec<(spaceman.PhysicalWindowId, ParkRecord)> needs { spaceman.Log, WorkspaceBackend } {
+    let pending = [window for window in windows if me.parked.contains_key(window)]
+    if pending.is_empty() { return [] }
+    let frames = me.reveal_frames(pending)
+    me.confirm_restored_from_frames(pending, spaceman.borrowed(frames), outputs, true)
+}
 
 /// Park `outgoing` (back to front) for a switch: read every window, make
 /// all their recovery frames durable in one persist, and only then move
@@ -62,21 +99,86 @@ pub fn WorkspaceRuntime.park_outgoing(
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Batch needs { spaceman.Log, WorkspaceBackend } { me.park_outgoing(outgoing, output, outputs, cancelled) }
+) -> Batch needs { spaceman.Log, WorkspaceBackend } {
+    let batch = Batch {}
+    let server_frames = WorkspaceBackend.window_server_frames()
+    let plans: Vec<ParkPlan> = []
+    for window in outgoing {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            batch.stopped = .Some(.Cancelled)
+            return batch
+        }
+        match me.plan_park(window, output, .Keep, outputs, spaceman.borrowed(server_frames)) {
+            .Ok(.Some(plan)) => plans.push(plan)
+            .Ok(.None) => batch.done.push(window)
+            .Err(.Gone) => batch.gone.push(window)
+            .Err(outcome) => {
+                batch.stopped = .Some(.Window(window, outcome))
+                return batch
+            }
+        }
+    }
+    if me.record_recoveries(plans) is .Err(window) {
+        batch.stopped = .Some(.Window(window, .Unavailable))
+        return batch
+    }
+    for at in 0..plans.len() {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            batch.stopped = .Some(.Cancelled)
+            me.discard_unmoved(plans[at..])
+            return batch
+        }
+        let window = plans[at].window
+        match me.write_park(plans[at]) {
+            .Applied => batch.done.push(window)
+            .Gone => batch.gone.push(window)
+            outcome => {
+                batch.stopped = .Some(.Window(window, outcome))
+                me.discard_unmoved(plans[at + 1..])
+                return batch
+            }
+        }
+    }
+    batch
+}
 
 /// Record every plan's recovery frame and persist them in one write. On
 /// failure memory rolls back and the first window is named.
 pub fn WorkspaceRuntime.record_recoveries(
     mut me: WorkspaceRuntime,
     plans: [ParkPlan]
-) -> Result<(), spaceman.PhysicalWindowId> needs { spaceman.Log, WorkspaceBackend } { me.record_recoveries(plans) }
+) -> Result<(), spaceman.PhysicalWindowId> needs { spaceman.Log, WorkspaceBackend } {
+    let previous: Vec<(spaceman.PhysicalWindowId, Option<ParkRecord>)> = []
+    for plan in plans {
+        if me.parked.get(plan.window) == .Some(plan.recovery) { continue }
+        let display = me.recovery_display(plan.recovery)
+        let record = me.parked.insert(plan.window, plan.recovery, move display)
+        previous.push((plan.window, record))
+    }
+    if previous.is_empty() { return .Ok(()) }
+    if me.persist_parked() is .Err(error) {
+        for item in move previous {
+            let (window, record) = item
+            if move record is .Some(record) { me.parked.put(window, move record) } else { let _ = me.parked.remove(window) }
+        }
+        spaceman.Log.line("failed to persist parked windows: $error")
+        return .Err(plans[0].window)
+    }
+    .Ok(())
+}
 
 /// Drop the records a stopped batch made for windows it never moved, in
 /// one persist; they are still on screen.
 pub fn WorkspaceRuntime.discard_unmoved(
     mut me: WorkspaceRuntime,
-    move plans: Vec<ParkPlan>
-) needs { spaceman.Log, WorkspaceBackend } { me.discard_unmoved(move plans) }
+    plans: [ParkPlan]
+) needs { spaceman.Log, WorkspaceBackend } {
+    let unmoved: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    for plan in plans {
+        if !plan.was_parked && me.parked.remove(plan.window) is .Some(record) { unmoved.push((plan.window, record)) }
+    }
+    me.persist_removals_or_rollback(move unmoved)
+}
 
 /// Undo a partially applied switch: bring the outgoing windows back and
 /// hide any incoming windows that were already revealed.
@@ -87,4 +189,31 @@ pub fn WorkspaceRuntime.rollback_switch(
     incoming_originals: Map<spaceman.PhysicalWindowId, ParkRecord>,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) needs { spaceman.Log, WorkspaceBackend } { me.rollback_switch(move parked_outgoing, revealed, incoming_originals, output, outputs) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    me.guard_reported_focus()
+    let _ = me.restore_windows(move parked_outgoing)
+    for window in revealed {
+        if incoming_originals.get_view(window) is .Some(original) && !me.reinstate_parked(window, original) {
+            spaceman.Log.line("rollback reinstate_parked failed for $window")
+        }
+        // A pending restore may land after rollback. Supersede that write
+        // even when its recovery entry has not yet been retired.
+        let outcome = me.park_window_without_dialog_capture(window, output, outputs)
+        if !(outcome is .Applied) {
+            spaceman.Log.line("rollback park: $window (${spaceman.variant_name(outcome)})")
+        }
+        if !(outcome is .Applied | .Gone) {
+            // An app that is not answering cannot be read, so the park
+            // above was never sent, while the restore written on the
+            // window's cached handle still lands once the app answers.
+            // Send a park on that handle from the recovery frame; it
+            // lands right behind the restore (#722).
+            let _ = me.park_from_recovery(window, output, outputs)
+        }
+        // Spaceman revealed this window itself and issued its park. Even
+        // when that write could not land (mid Space slide), seeing it on
+        // screen right after is not the app or the user summoning it, so it
+        // settles like any park and heal leaves it alone (#329).
+        me.parked.park_issued(window, WorkspaceBackend.now())
+    }
+}

@@ -25,9 +25,9 @@ pub struct UiSwitcherSnapshot {
 }
 
 /// Where a quick `⌘Tab` goes: the most recent window other than the active one.
-pub fn UiSwitcherSnapshot.previous_target(
-    me: UiSwitcherSnapshot
-) -> Option<view UiSwitcherWindow> { me.previous_target() }
+pub fn UiSwitcherSnapshot.previous_target(me: UiSwitcherSnapshot) -> Option<view UiSwitcherWindow> {
+    spaceman.find_view(me.recent, { window => !(me.active is .Some(active) && window == active) })
+}
 
 /// Gives the float `window_id` a chip on `workspace`'s cards when the chip limit left it
 /// off, in place of the least recent other one, so the switcher never selects a float it
@@ -37,7 +37,28 @@ pub fn UiSwitcherSnapshot.keep_float(
     workspace: spaceman.WorkspaceId,
     window_id: u32,
     move bundle: Option<str>
-) { me.keep_float(workspace, window_id, move bundle) }
+) {
+    let rank = me.recent.find_index({ window => window.window == window_id })
+    let active = me.active is .Some(window)
+        && window.workspace == workspace
+        && window.target == .Window(window_id)
+    for d in 0..me.displays.len() {
+        for w in 0..me.displays[d].workspaces.len() {
+            let card = me.displays[d].workspaces[w]
+            if card.workspace != workspace || card.floating.any({ chip => chip.window_id == window_id }) { continue }
+            let chip = UiSwitcherFloat { window_id, bundle: bundle.clone(), rank, active }
+            if card.floating.len() < HUD_MAX_FLOATING {
+                me.displays[d].workspaces[w].floating.push(chip)
+                continue
+            }
+            // The least recent chip that is not the focused one; never-focused ones first.
+            let stale = spaceman.max_index(card.floating, { chip =>
+                if chip.active { Option<u64>.None } else { .Some(chip.rank ?? std.u64.MAX) }
+            })
+            if stale is .Some(index) { me.displays[d].workspaces[w].floating[index] = chip }
+        }
+    }
+}
 
 /// What the `⌘Tab` switcher shows now, published as it opens, moves and closes, for the switcher
 /// panel to draw.
@@ -105,7 +126,30 @@ pub struct UiSwitcherDisplay {
 
 /// Converts this display's cached switcher row into a [`UiHudDisplay`] for zero-worker
 /// interactive HUD scrubbing.
-pub fn UiSwitcherDisplay.to_hud_display(me: UiSwitcherDisplay) -> UiHudDisplay { me.to_hud_display() }
+pub fn UiSwitcherDisplay.to_hud_display(me: UiSwitcherDisplay) -> UiHudDisplay {
+    let workspaces: Vec<UiHudWorkspace> = []
+    for card in me.workspaces {
+        let floating: Vec<str> = []
+        for chip in card.floating {
+            if chip.bundle is .Some(bundle) && !floating.contains(bundle) { floating.push(bundle.clone()) }
+        }
+        workspaces.push(UiHudWorkspace {
+            workspace: card.workspace,
+            fullscreen: card.fullscreen,
+            front_tile: card.front_tile,
+            tiles: [tile.tile.clone() for tile in card.tiles],
+            floating
+        })
+    }
+    UiHudDisplay {
+        id: me.id.clone(),
+        visible: me.visible,
+        from: .None,
+        workspaces,
+        order: me.order.clone(),
+        portrait: me.portrait
+    }
+}
 
 @derive(Eq, Show)
 pub struct UiSwitcherWorkspace {
@@ -121,9 +165,17 @@ pub struct UiSwitcherWorkspace {
     pub rank: Option<u64>
 }
 
-/// Unvisited tiles in preference order: in Fullscreen Layout, the front tile first
-/// (when unvisited), followed by the remaining unvisited tiles in layout order.
-pub fn UiSwitcherWorkspace.unvisited_tiles(me: UiSwitcherWorkspace) -> Vec<UiSwitcherTile> { me.unvisited_tiles() }
+/// Where the unvisited tiles are in `tiles`, in preference order: in Fullscreen Layout, the
+/// front tile first (when unvisited), followed by the remaining unvisited tiles in layout order.
+pub fn UiSwitcherWorkspace.unvisited_tiles(me: UiSwitcherWorkspace) -> Vec<u64> {
+    let unvisited = [at for at in 0..me.tiles.len() if me.tiles[at].rank.is_none()]
+    if me.fullscreen && me.front_tile is .Some(key)
+        && unvisited.find_index({ at => me.tiles[at].tile.key == key }) is .Some(front) {
+        let front_at = spaceman.remove_at(mut unvisited, front)
+        spaceman.insert_at(mut unvisited, 0, front_at)
+    }
+    unvisited
+}
 
 @derive(Eq, Show)
 pub struct UiSwitcherTile {
@@ -146,33 +198,63 @@ pub struct UiSwitcherFloat {
 /// `window` took focus the runtime accepts (a report nothing holds back, or a focus
 /// Spaceman gave it): it leads the history. Unmanaged windows and hidden Scratchpad
 /// windows are not in it.
-pub fn WorkspaceRuntime.note_mru_focus(
-    mut me: WorkspaceRuntime,
-    window: spaceman.PhysicalWindowId
-) { me.note_mru_focus(window) }
+pub fn WorkspaceRuntime.note_mru_focus(mut me: WorkspaceRuntime, window: spaceman.PhysicalWindowId) {
+    if me.mru_entry_for(window) is .Some(entry) { let _ = me.focus.mru.touch(entry) }
+}
 
 /// What `window` is now: a tile's slot or a float, or nothing.
 pub fn WorkspaceRuntime.mru_entry_for(
     me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> Option<spaceman.window_mru.MruEntry> { me.mru_entry_for(window) }
+) -> Option<spaceman.window_mru.MruEntry> {
+    if me.workspaces.workspace_of(window) is .Some(workspace) {
+        let slots = me.workspaces.engine(workspace).model().workspace.slots
+        let slot = spaceman.find_view(slots, { slot => slot.identity_window() == window })?.id
+        return .Some(spaceman.window_mru.MruEntry { identity: .Tile { workspace, slot }, workspace, window })
+    }
+    let workspace = me.workspaces.floating_workspace_of(window)?
+    .Some(spaceman.window_mru.MruEntry { identity: .Float(window), workspace, window })
+}
 
 /// Brings the history up to the model: a slot keeps its place across a native-tab
 /// replacement, a window that moved or floated keeps its place under its new identity,
 /// and closed, retired and hidden Scratchpad windows leave.
-pub fn WorkspaceRuntime.reconcile_mru(mut me: WorkspaceRuntime) { me.reconcile_mru() }
+pub fn WorkspaceRuntime.reconcile_mru(mut me: WorkspaceRuntime) {
+    let mru = std.mem.take(mut me.focus.mru)
+    let _ = mru.retain_resolved({ entry => me.resolve_mru_entry(entry) })
+    me.focus.mru = mru
+}
 
 pub fn WorkspaceRuntime.resolve_mru_entry(
     me: WorkspaceRuntime,
     entry: spaceman.window_mru.MruEntry
-) -> Option<spaceman.window_mru.MruEntry> { me.resolve_mru_entry(entry) }
+) -> Option<spaceman.window_mru.MruEntry> {
+    match entry.identity {
+        .Tile { workspace, slot } => {
+            if me.workspaces.engine(workspace).model().slot(slot) is .Some(slot) {
+                let window = slot.bound_window() ?? entry.window
+                return .Some(spaceman.window_mru.MruEntry { window, ..entry })
+            }
+        }
+        .Float(window) => if me.workspaces.floating_workspace_of(window) is .Some(workspace) {
+            return .Some(spaceman.window_mru.MruEntry { workspace, ..entry })
+        }
+    }
+    me.mru_entry_for(entry.window)
+}
 
 /// The window `target` names on `workspace`, if it is there.
 pub fn WorkspaceRuntime.switch_target_window(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     target: spaceman.window_mru.SwitchWindowTarget
-) -> Option<spaceman.PhysicalWindowId> { me.switch_target_window(workspace, target) }
+) -> Option<spaceman.PhysicalWindowId> {
+    match target {
+        .Slot(slot) => me.workspaces.engine(workspace).model().slot(slot)?.bound_window()
+        .Window(window_id) =>
+            spaceman.find(me.workspaces.windows(workspace), { window => window.window_id == window_id })
+    }
+}
 
 /// The `⌘Tab` switcher's `M`: moves the window `target` names on `workspace` to `to`,
 /// then shows `to` with it focused.
@@ -184,7 +266,11 @@ pub fn WorkspaceRuntime.switcher_bring(
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     origin: CommandOrigin
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.switcher_bring(workspace, target, to, move outputs, cancelled, origin) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let window = me.switch_target_window(workspace, target).ok_or(WorkerError.from_str("Workspace $workspace has no $target"))?
+    let _ = me.move_window(window, to, outputs.clone(), cancelled)?
+    me.switch_target(to, .Some(.Window(window.window_id)), outputs, cancelled, origin)
+}
 
 /// A drop in the open `⌘Tab` switcher, or its `F`: puts the window `target` names on
 /// `workspace` onto `to`, floating (`Some(true)`), tiled (`Some(false)`) or as it is,
@@ -196,7 +282,26 @@ pub fn WorkspaceRuntime.switcher_place(
     place: UiSwitcherDrop,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } { me.switcher_place(place, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } {
+    let UiSwitcherDrop { workspace, target, to, float } = place
+    let window = me.switch_target_window(workspace, target).ok_or(WorkerError.from_str("Workspace $workspace has no $target"))?
+    let floating = me.workspaces.floating_workspace_of(window).is_some()
+    let toggle = float is .Some(float) && float != floating
+    let moves = to != workspace
+    let here = me.is_visible(workspace, outputs)
+    if toggle && !here && !me.is_visible(to, outputs) {
+        return .Err(WorkerError.from_str("Workspace $to is not on screen, so its windows cannot float or tile from here"))
+    }
+    let status: Option<CycleStatus> = .None
+    if toggle && (!moves || here) {
+        status = .Some(me.toggle_float_window(window, outputs.clone(), cancelled)?)
+        if moves { status = .Some(me.move_window(window, to, outputs.clone(), cancelled)?) }
+    } else {
+        if moves { status = .Some(me.move_window(window, to, outputs.clone(), cancelled)?) }
+        if toggle { status = .Some(me.toggle_float_window(window, outputs.clone(), cancelled)?) }
+    }
+    .Ok(status ?? me.status(0, outputs))
+}
 
 /// What a worker command publishes: its result, plus the Desk Switcher snapshot
 /// (only when `[labs] command_tab` or `[labs] swipe_scrub` is enabled and not
@@ -207,7 +312,23 @@ pub fn WorkspaceRuntime.published_status(
     move result: Result<CycleStatus, WorkerError>,
     outputs: spaceman.macos.DisplayOutputs,
     include_switcher: bool
-) -> WorkerResult needs { WorkspaceBackend, std.sys.Process } { me.published_status(move result, outputs, include_switcher) }
+) -> WorkerResult needs { WorkspaceBackend, std.sys.Process } {
+    let cues_cache = me.cycle_cues_cache.take()
+    let labs = me.config.labs()
+    let want_switcher = include_switcher && (labs.command_tab || labs.swipe_scrub)
+    let want_focus_cues = labs.focus_border || labs.dim_inactive_displays
+    let switcher: Option<UiSwitcherSnapshot> = .None
+    let focus_cues = UiFocusCues {}
+    if want_switcher || want_focus_cues {
+        let reported = WorkspaceBackend.focused_window()
+        let focused = me.effective_focus(reported).filter({ _ => !me.empty_choice_stands(reported) })
+        if want_focus_cues {
+            focus_cues = me.focus_cues_with(outputs, reported, focused, spaceman.borrowed(cues_cache))
+        }
+        if want_switcher { switcher = .Some(me.switcher_snapshot(outputs, focused)) }
+    }
+    .Status { result, switcher, focus_cues }
+}
 
 /// The Desk Switcher's snapshot: the history and every display's workspace cards.
 /// `focused` is the effective focus: the front of the history is active only while it has
@@ -216,21 +337,125 @@ pub fn WorkspaceRuntime.switcher_snapshot(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     focused: Option<spaceman.PhysicalWindowId>
-) -> UiSwitcherSnapshot needs { WorkspaceBackend } { me.switcher_snapshot(outputs, focused) }
+) -> UiSwitcherSnapshot needs { WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    let focused_visible_workspace = me.visible_workspace_of_focus(focused, visible, outputs).ok()
+        .map({ move shown => shown.0.workspace })
+    let focused: Option<spaceman.window_mru.MruEntry> = if focused is .Some(window) {
+        me.mru_entry_for(window)
+    } else { .None }
+    let front = me.focus.mru.front().filter({ entry =>
+        focused is .Some(focused) && focused.identity == entry.identity && shows(visible, entry.workspace)
+    })
+    let active = front.map({ move entry => entry.identity })
+    let displays: Vec<UiSwitcherDisplay> = []
+    let hud = me.hud_for(spaceman.WorkspaceId.ONE, .Workspace, .None, outputs)
+    for display in move hud.displays {
+        let UiHudDisplay { id, visible, portrait, order, workspaces, .. } = display
+        let cards: Vec<UiSwitcherWorkspace> = Vec.with_capacity(workspaces.len())
+        for layout in move workspaces { cards.push(me.switcher_workspace(move layout, active)) }
+        displays.push(UiSwitcherDisplay { id, visible, portrait, order, workspaces: cards })
+    }
+    UiSwitcherSnapshot {
+        active: if front is .Some(entry) { .Some(me.switcher_window(entry)) } else { .None },
+        focused_visible_workspace,
+        recent: [me.switcher_window(entry) for entry in me.focus.mru.entries()],
+        unvisited: me.unvisited_windows(displays),
+        displays
+    }
+}
 
 pub fn WorkspaceRuntime.switcher_window(
     me: WorkspaceRuntime,
     entry: spaceman.window_mru.MruEntry
-) -> UiSwitcherWindow { me.switcher_window(entry) }
+) -> UiSwitcherWindow {
+    UiSwitcherWindow {
+        workspace: entry.workspace,
+        target: entry.identity.target(),
+        bundle: me.bundle_id(entry.window.app).cloned(),
+        window: entry.window.window_id
+    }
+}
 
 /// Every window the cards show that the history has no place for yet.
 pub fn WorkspaceRuntime.unvisited_windows(
     me: WorkspaceRuntime,
     displays: [UiSwitcherDisplay]
-) -> Vec<UiSwitcherWindow> { me.unvisited_windows(displays) }
+) -> Vec<UiSwitcherWindow> {
+    let unvisited: Vec<UiSwitcherWindow> = []
+    for display in displays {
+        for card in display.workspaces {
+            let workspace = card.workspace
+            for at in card.unvisited_tiles() {
+                let tile = card.tiles[at]
+                if tile.window is .Some(window) {
+                    note_unvisited(mut unvisited, workspace, .Slot(spaceman.SlotId { raw: tile.tile.key }), window, tile.tile.bundle)
+                }
+            }
+            for float in card.floating {
+                if float.rank.is_none() {
+                    note_unvisited(mut unvisited, workspace, .Window(float.window_id), float.window_id, float.bundle)
+                }
+            }
+        }
+    }
+    unvisited
+}
+
+priv fn note_unvisited(
+    mut unvisited: Vec<UiSwitcherWindow>,
+    workspace: spaceman.WorkspaceId,
+    target: spaceman.window_mru.SwitchWindowTarget,
+    window: u32,
+    bundle: Option<str>
+) {
+    if unvisited.any({ known => known.window == window }) { return }
+    unvisited.push(UiSwitcherWindow { workspace, target, bundle: bundle.clone(), window })
+}
 
 pub fn WorkspaceRuntime.switcher_workspace(
     me: WorkspaceRuntime,
     move layout: UiHudWorkspace,
     active: Option<spaceman.window_mru.WindowIdentity>
-) -> UiSwitcherWorkspace { me.switcher_workspace(move layout, active) }
+) -> UiSwitcherWorkspace {
+    let mru = me.focus.mru()
+    let UiHudWorkspace { workspace, fullscreen, front_tile, tiles, .. } = layout
+    let cards: Vec<UiSwitcherTile> = Vec.with_capacity(tiles.len())
+    for tile in move tiles {
+        let slot = spaceman.SlotId { raw: tile.key }
+        let identity = spaceman.window_mru.WindowIdentity.Tile { workspace, slot }
+        cards.push(UiSwitcherTile {
+            rank: mru.rank(identity),
+            active: active == .Some(identity),
+            window: me.switch_target_window(workspace, .Slot(slot)).map({ move window => window.window_id }),
+            tile
+        })
+    }
+    let floats = [entry.0 for entry in me.workspaces.floating_entries() if entry.1 == workspace]
+    floats.sort()
+    if floats.len() > HUD_MAX_FLOATING {
+        // Past the chip limit, the focused float and the most recent ones keep a chip:
+        // those are the ones a session selects first.
+        floats.sort_by_key({ window =>
+            let identity = spaceman.window_mru.WindowIdentity.Float(window)
+            (active != .Some(identity), mru.rank(identity) ?? std.u64.MAX)
+        })
+        floats.truncate(HUD_MAX_FLOATING)
+        floats.sort()
+    }
+    let floating: Vec<UiSwitcherFloat> = []
+    for window in floats {
+        let identity = spaceman.window_mru.WindowIdentity.Float(window)
+        floating.push(UiSwitcherFloat {
+            window_id: window.window_id,
+            bundle: me.bundle_id(window.app).cloned(),
+            rank: mru.rank(identity),
+            active: active == .Some(identity)
+        })
+    }
+    let rank = spaceman.min_of(
+        [spaceman.min_of(cards, { tile => tile.rank }), spaceman.min_of(floating, { float => float.rank })],
+        { rank => rank }
+    )
+    UiSwitcherWorkspace { workspace, fullscreen, front_tile, tiles: cards, floating, rank }
+}
