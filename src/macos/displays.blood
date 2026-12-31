@@ -20,16 +20,17 @@ pub struct DisplayTopology {
 }
 
 /// Builds a topology from each connected display's `is_builtin` flag.
-pub fn DisplayTopology.from_builtin_flags(
-    move displays: Vec<bool>
-) -> DisplayTopology { spaceman.macos.DisplayTopology.from_builtin_flags(move displays) }
+pub fn DisplayTopology.from_builtin_flags(move displays: Vec<bool>) -> DisplayTopology {
+    let builtin = displays.count({ is_builtin => is_builtin })
+    DisplayTopology { builtin, external: displays.len() - builtin }
+}
 
 /// True when at least one built-in display is connected and zero external displays are attached.
 /// Desktop Macs (0 built-in displays) return `false`.
-pub fn DisplayTopology.is_builtin_only(me: DisplayTopology) -> bool { me.is_builtin_only() }
+pub fn DisplayTopology.is_builtin_only(me: DisplayTopology) -> bool { me.builtin > 0 && me.external == 0 }
 
 /// True when at least one external display is connected.
-pub fn DisplayTopology.has_external(me: DisplayTopology) -> bool { me.has_external() }
+pub fn DisplayTopology.has_external(me: DisplayTopology) -> bool { me.external > 0 }
 
 /// Maximum distance outside a display's visible tiling frame (in points) that a
 /// synthetic `DisplayOutputs::new` still attributes to that display's reserved
@@ -46,58 +47,120 @@ pub struct DisplayOutputs {
     pub main_index: u64
 }
 
-pub fn DisplayOutputs.new(
-    move displays: Vec<DisplayOutput>
-) -> Result<DisplayOutputs, SnapshotError> { spaceman.macos.DisplayOutputs.new(move displays) }
+pub fn DisplayOutputs.new(move displays: Vec<DisplayOutput>) -> Result<DisplayOutputs, SnapshotError> {
+    let .Some(main_index) = displays.find_index({ item => item.is_main }) else { return .Err(.MainScreenUnavailable) }
+    .Ok(DisplayOutputs { displays, bounds: .None, main_index })
+}
 
 pub fn DisplayOutputs.with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>
-) -> Result<DisplayOutputs, SnapshotError> { spaceman.macos.DisplayOutputs.with_bounds(move displays, move bounds) }
+) -> Result<DisplayOutputs, SnapshotError> {
+    let outputs = DisplayOutputs.new(move displays)?
+    if bounds.len() == outputs.displays.len() { outputs.bounds = .Some(bounds) }
+    .Ok(outputs)
+}
 
-pub fn DisplayOutputs.displays(me: DisplayOutputs) -> [DisplayOutput] { me.displays() }
+pub fn DisplayOutputs.displays(me: DisplayOutputs) -> [DisplayOutput] { me.displays }
 
-pub fn DisplayOutputs.main(me: DisplayOutputs) -> view DisplayOutput { me.main() }
+pub fn DisplayOutputs.main(me: DisplayOutputs) -> view DisplayOutput { me.displays[me.main_index] }
 
-pub fn DisplayOutputs.secondary(me: DisplayOutputs) -> Option<view DisplayOutput> { me.secondary() }
+pub fn DisplayOutputs.secondary(me: DisplayOutputs) -> Option<view DisplayOutput> {
+    spaceman.find_view(me.displays, { item => !item.is_main })
+}
 
 pub fn DisplayOutputs.resolve_exact(
     me: DisplayOutputs,
     selector: spaceman.DisplaySelector
-) -> Option<view DisplayOutput> { me.resolve_exact(selector) }
+) -> Option<view DisplayOutput> from { me } {
+    match selector {
+        .Main => .Some(me.main())
+        .Secondary => me.secondary()
+        .Preferred(preferred) => {
+            for item in me.displays { if item.id == preferred || item.name == preferred { return .Some(item) } }
+            .None
+        }
+    }
+}
 
-pub fn DisplayOutputs.resolve(
-    me: DisplayOutputs,
-    selector: spaceman.DisplaySelector
-) -> view DisplayOutput { me.resolve(selector) }
+pub fn DisplayOutputs.resolve(me: DisplayOutputs, selector: spaceman.DisplaySelector) -> view DisplayOutput from { me } {
+    if me.resolve_exact(selector) is .Some(display) { display } else { me.main() }
+}
 
 /// The canonical `config.toml` selector for `display`: `main`, `secondary` (the first
 /// non-main display), or the display's own ID for every display past those two.
-pub fn DisplayOutputs.selector_for(
-    me: DisplayOutputs,
-    display: DisplayOutput
-) -> spaceman.DisplaySelector { me.selector_for(display) }
+pub fn DisplayOutputs.selector_for(me: DisplayOutputs, display: DisplayOutput) -> spaceman.DisplaySelector {
+    if display.is_main { return .Main }
+    if me.secondary() is .Some(secondary) && secondary.id == display.id { return .Secondary }
+    .Preferred(display.id.clone())
+}
 
 /// Every display left to right, then top to bottom, ties broken by ID.
-pub fn DisplayOutputs.ordered(me: DisplayOutputs) -> Vec<DisplayOutput> { me.ordered() }
+pub fn DisplayOutputs.ordered(me: DisplayOutputs) -> Vec<DisplayOutput> {
+    let displays = me.displays.clone()
+    displays.sort_by({ left, right =>
+        spaceman.then((left.frame.x, left.frame.y).cmp((right.frame.x, right.frame.y)), left.id.cmp(right.id))
+    })
+    displays
+}
 
 /// `display`'s name for people: its product name, and when another connected display
 /// shares that name, where it sits among them in place of the "(1)" / "(2)" macOS appends.
 /// Twins whose horizontal ranges all overlap are a stack ("top", "bottom", "2 from top");
 /// any others go left to right ("left", "right", "2 from left").
-pub fn DisplayOutputs.label(me: DisplayOutputs, display: DisplayOutput) -> str { me.label(display) }
+pub fn DisplayOutputs.label(me: DisplayOutputs, display: DisplayOutput) -> str {
+    let base = product_name(display.name)
+    let twins = me.ordered()
+    twins.retain({ other => product_name(other.name) == base })
+    if twins.len() < 2 { return display.name.clone() }
+    let stacked = is_stack(twins)
+    if stacked {
+        twins.sort_by({ upper, lower =>
+            spaceman.then((upper.frame.y, upper.frame.x).cmp((lower.frame.y, lower.frame.x)), upper.id.cmp(lower.id))
+        })
+    }
+    let .Some(index) = twins.find_index({ other => other.id == display.id }) else { return display.name.clone() }
+    let position: str = match (twins.len(), stacked, index) {
+        (2, true, 0) => "top"
+        (2, true, _) => "bottom"
+        (2, false, 0) => "left"
+        (2, false, _) => "right"
+        (_, true, _) => "${index + 1} from top"
+        (_, false, _) => "${index + 1} from left"
+    }
+    "$base ($position)"
+}
 
-pub fn DisplayOutputs.frames(me: DisplayOutputs) -> Vec<spaceman.Rect> { me.frames() }
+/// Whether every two of `displays` share some horizontal span.
+priv fn is_stack(displays: [DisplayOutput]) -> bool {
+    for i in 1..displays.len() {
+        if !displays[..i].all({ above => overlap_horizontally(above.frame, displays[i].frame) }) { return false }
+    }
+    true
+}
+
+pub fn DisplayOutputs.frames(me: DisplayOutputs) -> Vec<spaceman.Rect> { [display.frame for display in me.displays] }
 
 /// Each display's full bounds, menu bar and Dock included, or its visible
 /// frame when only those were provided.
-pub fn DisplayOutputs.screens(me: DisplayOutputs) -> Vec<spaceman.Rect> { me.screens() }
+pub fn DisplayOutputs.screens(me: DisplayOutputs) -> Vec<spaceman.Rect> {
+    if me.bounds is .Some(bounds) { bounds.clone() } else { me.frames() }
+}
 
-pub fn DisplayOutputs.union(me: DisplayOutputs) -> spaceman.Rect { me.union() }
+pub fn DisplayOutputs.union(me: DisplayOutputs) -> spaceman.Rect {
+    let union = me.main().frame
+    for display in me.displays { union = spaceman.geometry.union_rect(union, display.frame) }
+    union
+}
 
 /// The smallest rectangle around every display's full bounds, menu bar and Dock strips
 /// included: where observation looks for windows (#586).
-pub fn DisplayOutputs.screen_union(me: DisplayOutputs) -> spaceman.Rect { me.screen_union() }
+pub fn DisplayOutputs.screen_union(me: DisplayOutputs) -> spaceman.Rect {
+    let .Some(bounds) = me.bounds else { return me.union() }
+    let union = bounds[me.main_index]
+    for screen in bounds { union = spaceman.geometry.union_rect(union, screen) }
+    union
+}
 
 /// Physical display containing `point`, including its menu-bar and Dock strips.
 ///
@@ -105,25 +168,45 @@ pub fn DisplayOutputs.screen_union(me: DisplayOutputs) -> spaceman.Rect { me.scr
 /// for rounded screen-edge pointer coordinates). When only usable frames were
 /// provided (synthetic fixtures), falls back to the nearest display whose frame
 /// lies within a reserved-strip margin.
-pub fn DisplayOutputs.display_at(
-    me: DisplayOutputs,
-    point: (i32, i32)
-) -> Option<view DisplayOutput> { me.display_at(point) }
+pub fn DisplayOutputs.display_at(me: DisplayOutputs, point: (i32, i32)) -> Option<view DisplayOutput> {
+    let (x, y) = point
+    if me.bounds is .Some(bounds) {
+        if bounds.find_index({ rect => rect.contains(x, y) }) is .Some(index) { return .Some(me.displays[index]) }
+        return me.nearest_within(bounds, x, y, 1)
+    }
+    if me.displays.find_index({ item => item.frame.contains(x, y) }) is .Some(index) { return .Some(me.displays[index]) }
+    me.nearest_within(me.frames(), x, y, SYNTHETIC_STRIP_MARGIN)
+}
 
 /// Physical display for `point`, matching menu-bar and Dock strips and falling
 /// back to the nearest display rather than jumping straight to main.
-pub fn DisplayOutputs.display_for_point(
-    me: DisplayOutputs,
-    point: (i32, i32)
-) -> view DisplayOutput { me.display_for_point(point) }
+pub fn DisplayOutputs.display_for_point(me: DisplayOutputs, point: (i32, i32)) -> view DisplayOutput {
+    if me.display_at(point) is .Some(display) { return display }
+    if me.nearest_within(me.screens(), point.0, point.1, std.i64.MAX) is .Some(display) { display } else { me.main() }
+}
 
+/// The display whose rectangle in `rects` is nearest to the point, at most `max_margin` away on
+/// either axis; main wins a tie, then the first.
 pub fn DisplayOutputs.nearest_within(
     me: DisplayOutputs,
     rects: [spaceman.Rect],
     x: i32,
     y: i32,
     max_margin: i64
-) -> Option<view DisplayOutput> { me.nearest_within(rects, x, y, max_margin) }
+) -> Option<view DisplayOutput> from { me } {
+    let nearest: Option<u64> = .None
+    let lowest: (i64, bool) = (0, false)
+    for i in 0..me.displays.len() {
+        let (dx, dy) = rect_axis_distance(rects[i], x, y)
+        if dx > max_margin || dy > max_margin { continue }
+        let key = (dx * dx + dy * dy, !me.displays[i].is_main)
+        if nearest.is_none() || key < lowest {
+            nearest = .Some(i)
+            lowest = key
+        }
+    }
+    if nearest is .Some(i) { .Some(me.displays[i]) } else { .None }
+}
 
 pub fn outputs() -> Result<DisplayOutputs, SnapshotError> { spaceman.macos.outputs() }
 
@@ -134,10 +217,10 @@ pub fn menu_bar_strips() -> Vec<spaceman.Rect> { spaceman.macos.menu_bar_strips(
 
 pub fn primary_screen_height(screens: spaceman.Foreign) -> Option<f64> { spaceman.macos.primary_screen_height(screens) }
 
-pub fn menu_bar_strip(
-    full: spaceman.Rect,
-    visible: spaceman.Rect
-) -> Option<spaceman.Rect> { spaceman.macos.menu_bar_strip(full, visible) }
+pub fn menu_bar_strip(full: spaceman.Rect, visible: spaceman.Rect) -> Option<spaceman.Rect> {
+    let height = visible.y - full.y
+    if height > 0 { .Some(spaceman.Rect { height, ..full }) } else { .None }
+}
 
 /// Counts online built-in and external displays via `CGGetOnlineDisplayList` and
 /// `CGDisplayIsBuiltin`, including displays in a hardware mirror set that `NSScreen::screens`
@@ -150,7 +233,9 @@ pub fn display_topology() -> Option<DisplayTopology> { spaceman.macos.display_to
 /// awake so fallback refreshes are not suppressed.
 pub fn displays_asleep() -> bool { spaceman.macos.displays_asleep() }
 
-pub fn all_displays_asleep(online: Option<[u32]>, is_asleep: (u32) -> bool) -> bool { spaceman.todo() }
+pub fn all_displays_asleep(online: Option<[u32]>, is_asleep: (u32) -> bool) -> bool {
+    online is .Some(displays) && displays.all({ id => is_asleep(id) })
+}
 
 /// Core Graphics IDs of the online displays, including hardware mirror set members.
 /// Returns `Some(vec![])` when Core Graphics succeeds with zero online displays (closed lid
@@ -181,17 +266,25 @@ pub fn screen_rect(
 
 /// Non-negative distance along each axis from `(x, y)` to the closed pixel
 /// region covered by `rect`.
-pub fn rect_axis_distance(
-    rect: spaceman.Rect,
-    x: i32,
-    y: i32
-) -> (i64, i64) { spaceman.macos.rect_axis_distance(rect, x, y) }
+pub fn rect_axis_distance(rect: spaceman.Rect, x: i32, y: i32) -> (i64, i64) {
+    (span_distance(x.to_i64(), rect.x.to_i64(), rect.width.to_i64()), span_distance(y.to_i64(), rect.y.to_i64(), rect.height.to_i64()))
+}
+
+/// How far `at` lies outside the `length` pixels from `start`.
+priv fn span_distance(at: i64, start: i64, length: i64) -> i64 {
+    let end = start + std.num.max(length - 1, 0)
+    if at < start { start - at } else if at > end { at - end } else { 0 }
+}
 
 /// Whether `first` and `second` share some horizontal span, as stacked displays do.
-pub fn overlap_horizontally(
-    first: spaceman.Rect,
-    second: spaceman.Rect
-) -> bool { spaceman.macos.overlap_horizontally(first, second) }
+pub fn overlap_horizontally(first: spaceman.Rect, second: spaceman.Rect) -> bool {
+    first.x < second.x + second.width && second.x < first.x + first.width
+}
 
 /// `name` without the " (1)" / " (2)" macOS appends to tell same-model displays apart.
-pub fn product_name(name: str) -> view str { spaceman.macos.product_name(name) }
+pub fn product_name(name: str) -> view str {
+    if !name.ends_with(")") { return name }
+    let open = name.rfind(" (") catch { _ => return name }
+    let digits = std.bytes.of_str(name)[open + 2..name.len() - 1]
+    if !digits.is_empty() && digits.all({ c => c >= '0' && c <= '9' }) { name[..open] } else { name }
+}

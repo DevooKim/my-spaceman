@@ -1,0 +1,176 @@
+namespace spaceman.macos
+
+fn display(id: str, name: str, x: i32, is_main: bool) -> DisplayOutput {
+    DisplayOutput {
+        id: id.clone(),
+        name: name.clone(),
+        frame: spaceman.Rect { x, y: 0, width: 100, height: 100 },
+        is_main
+    }
+}
+
+fn three_displays() -> DisplayOutputs {
+    spaceman.unwrap_ok(DisplayOutputs.new(
+        [
+            display("built-in", "Built-in Retina Display", 0, true),
+            display("studio-a", "Studio Display", 100, false),
+            display("studio-b", "Studio Display", -100, false)
+        ]
+    ))
+}
+
+test "selector for names main secondary and every further display by id" {
+    let outputs = three_displays()
+    let selectors: Vec<str> = [outputs.selector_for(display).as_str().to_owned() for display in outputs.displays()]
+    assert selectors == ["main", "secondary", "studio-b"]
+}
+
+test "label tells same named displays apart by position" {
+    let outputs = spaceman.unwrap_ok(DisplayOutputs.new(
+        [
+            display("built-in", "Built-in Retina Display", 0, true),
+            display("dell-a", "DELL U2720Q (1)", -100, false),
+            display("dell-b", "DELL U2720Q (2)", 100, false)
+        ]
+    ))
+    let labels: Vec<str> = [outputs.label(display) for display in outputs.displays()]
+    assert labels == ["Built-in Retina Display", "DELL U2720Q (left)", "DELL U2720Q (right)"]
+    let stacked = spaceman.unwrap_ok(DisplayOutputs.new(
+        [
+            display("upper", "Studio Display", 0, true),
+            DisplayOutput {
+                frame: spaceman.Rect { y: 100, ..display("lower", "Studio Display", 0, false).frame },
+                ..display("lower", "Studio Display", 0, false)
+            }
+        ]
+    ))
+    assert stacked.label(stacked.displays()[1]) == "Studio Display (bottom)"
+    // Offset sideways but still above one another: a stack, not left and right.
+    let offset = spaceman.unwrap_ok(DisplayOutputs.new(
+        [
+            display("upper", "Studio Display", 0, true),
+            DisplayOutput {
+                frame: spaceman.Rect { x: 40, y: 100, ..display("lower", "Studio Display", 0, false).frame },
+                ..display("lower", "Studio Display", 0, false)
+            }
+        ]
+    ))
+    assert offset.label(offset.displays()[0]) == "Studio Display (top)"
+    assert offset.label(offset.displays()[1]) == "Studio Display (bottom)"
+    let tower = spaceman.unwrap_ok(DisplayOutputs.new(
+        {
+            let out: Vec<DisplayOutput> = []
+            let items: Vec<(i32, i32)> = [(0, 0), (10, 100), (-10, 200)]
+            for index in 0..items.len() {
+                out.push(DisplayOutput { frame: spaceman.Rect { x: items[index].0, y: items[index].1, ..display("", "LG", 0, false).frame }, ..display("t$index", "LG (${index + 1})", 0, index == 0) })
+            }
+            out
+        }
+    ))
+    assert tower.label(tower.displays()[2]) == "LG (3 from top)"
+    let three = spaceman.unwrap_ok(DisplayOutputs.new(
+        [display("a", "LG (1)", 0, true), display("b", "LG (2)", 100, false), display("c", "LG (3)", 200, false)]
+    ))
+    assert three.label(three.displays()[1]) == "LG (2 from left)"
+    assert product_name("Display (Work)") == "Display (Work)"
+}
+
+fn shows(outputs: DisplayOutputs, point: (i32, i32), id: str) -> bool { outputs.display_at(point) is .Some(display) && display.id == id }
+
+test "ordered lists displays left to right" {
+    let outputs = three_displays()
+    let ids: Vec<str> = [display.id.clone() for display in outputs.ordered()]
+    assert ids == ["studio-b", "built-in", "studio-a"]
+}
+
+test "display at matches reserved strips with bounds and synthetic frames" {
+    let visible = spaceman.Rect { x: 0, y: 25, width: 1000, height: 750 }
+    let second_visible = spaceman.Rect { x: 1000, ..visible }
+    let synthetic = spaceman.unwrap_ok(DisplayOutputs.new(
+        [
+            DisplayOutput { id: "main", name: "Main", frame: visible, is_main: true },
+            DisplayOutput { id: "second", name: "Second", frame: second_visible, is_main: false }
+        ]
+    ))
+    assert shows(synthetic, (500, 10), "main")
+    assert shows(synthetic, (500, 790), "main")
+    assert shows(synthetic, (1500, 10), "second")
+    assert shows(synthetic, (1500, 790), "second")
+    assert synthetic.display_at((5000, 5000)) == .None
+    assert synthetic.display_for_point((1500, 10)).id == "second"
+    // Full physical bounds also resolve asymmetric Docks unambiguously (e.g. a
+    // bottom Dock on main adjacent to a full-height secondary display).
+    let with_bounds = spaceman.unwrap_ok(DisplayOutputs.with_bounds(
+        [
+            DisplayOutput {
+                id: "main",
+                name: "Main",
+                frame: spaceman.Rect { x: 0, y: 25, width: 1000, height: 700 },
+                is_main: true
+            },
+            DisplayOutput {
+                id: "second",
+                name: "Second",
+                frame: spaceman.Rect { x: 1000, y: 25, width: 1000, height: 775 },
+                is_main: false
+            }
+        ],
+        [
+            spaceman.Rect { x: 0, y: 0, width: 1000, height: 800 },
+            spaceman.Rect { x: 1000, y: 0, width: 1000, height: 800 }
+        ]
+    ))
+    assert shows(with_bounds, (990, 750), "main")
+    assert shows(with_bounds, (1000, 10), "second")
+    assert shows(with_bounds, (2000, 800), "second")
+    assert with_bounds.display_at((2010, 800)) == .None
+}
+
+test "display topology distinguishes laptop builtin clamshell and desktop macs" {
+    // MacBook alone: built-in only.
+    let laptop_only = DisplayTopology.from_builtin_flags([true])
+    assert laptop_only.is_builtin_only()
+    assert !laptop_only.has_external()
+    // MacBook + external monitor: not built-in only, has external.
+    let laptop_docked = DisplayTopology.from_builtin_flags([true, false])
+    assert !laptop_docked.is_builtin_only()
+    assert laptop_docked.has_external()
+    // MacBook in clamshell mode with one external monitor.
+    let clamshell = DisplayTopology.from_builtin_flags([false])
+    assert !clamshell.is_builtin_only()
+    assert clamshell.has_external()
+    // Mac Studio / Mac mini with 1 or 2 external monitors: 0 built-in displays.
+    let studio_single = DisplayTopology.from_builtin_flags([false])
+    let studio_dual = DisplayTopology.from_builtin_flags([false, false])
+    assert !studio_single.is_builtin_only()
+    assert !studio_dual.is_builtin_only()
+    // Empty / headless: neither built-in only nor external.
+    let empty = DisplayTopology.from_builtin_flags([])
+    assert !empty.is_builtin_only()
+    assert !empty.has_external()
+}
+
+test "menu bar strips match notched and standard displays and skip hidden bars" {
+    // Notched built-in display.
+    assert menu_bar_strip(
+        spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 },
+        spaceman.Rect { x: 0, y: 37, width: 1728, height: 1080 }
+    ) == .Some(spaceman.Rect { x: 0, y: 0, width: 1728, height: 37 })
+    // Standard external display.
+    assert menu_bar_strip(
+        spaceman.Rect { x: 1728, y: 0, width: 2560, height: 1440 },
+        spaceman.Rect { x: 1728, y: 25, width: 2560, height: 1415 }
+    ) == .Some(spaceman.Rect { x: 1728, y: 0, width: 2560, height: 25 })
+    // Display with auto-hidden menu bar.
+    assert menu_bar_strip(
+        spaceman.Rect { x: -1440, y: 0, width: 1440, height: 900 },
+        spaceman.Rect { x: -1440, y: 0, width: 1440, height: 900 }
+    ) == .None
+}
+
+test "displays asleep fails awake on cg error and treats empty online list as asleep" {
+    assert !all_displays_asleep(.None, { _ => true })
+    assert all_displays_asleep(.Some([]), { _ => false })
+    assert all_displays_asleep(.Some([1, 2]), { _ => true })
+    assert !all_displays_asleep(.Some([1, 2]), { id => id == 1 })
+}
