@@ -1,0 +1,312 @@
+namespace spaceman.agent.rules
+
+const BOUND_SOURCE: str = "# Spaceman configuration.\nversion = 1\n\n[[rules]]\nbundle_id = \"anomaly.hex\"\naction = \"float\"\n\n# My keys.\n[shortcuts.bindings]\n# Arrows move windows.\n\"alt+left\" = \"move-direction left\"\n"
+
+fn chord(source: str) -> spaceman.shortcuts.Chord { spaceman.unwrap_ok(spaceman.shortcuts.parse_chord(source)) }
+
+fn bound(doc: Doc, source: str) -> Option<Option<str>> {
+    if doc.shortcuts().binding(chord(source)) is .Some(command) {
+        .Some(if command is .Some(value) { .Some(value.description()) } else { .None })
+    } else { .None }
+}
+
+fn saved_doc(doc: Doc) -> Doc {
+    let source = doc.source()
+    let _ = spaceman.unwrap_ok(spaceman.config.Config.parse(source))
+    Doc.parse(source)
+}
+
+test "rebinding a built in keeps comments and unbinds its old chord" {
+    let doc = Doc.parse(BOUND_SOURCE)
+    doc.set_shortcut("focus left", .Some(chord("alt+h")), .Some(chord("ctrl+alt+h")))
+    let doc = saved_doc(doc)
+    let source = doc.source()
+    assert source.contains("# My keys.")
+    assert source.contains("# Arrows move windows.")
+    assert source.contains("\"alt+left\" = \"move-direction left\"")
+    assert source.contains("\"ctrl+alt+h\" = \"focus left\"")
+    assert bound(doc, "alt+h") == .Some(.None)
+    assert doc.rules().len() == 1
+    assert doc.has_custom_shortcuts()
+}
+
+test "moving a built in back home removes both bindings" {
+    let doc = Doc.parse("version = 1\n")
+    doc.set_shortcut("focus left", .Some(chord("alt+h")), .Some(chord("ctrl+alt+h")))
+    doc.set_shortcut("focus left", .Some(chord("alt+h")), .Some(chord("alt+h")))
+    assert doc.source() == "version = 1\n"
+    assert !doc.has_custom_shortcuts()
+}
+
+test "unbinding leaves none on the built in chord" {
+    let doc = Doc.parse("version = 1\n")
+    doc.set_shortcut("float", .Some(chord("alt+shift+space")), .None)
+    let doc = saved_doc(doc)
+    assert bound(doc, "alt+shift+space") == .Some(.None)
+    assert doc.shortcuts().bindings.len() == 1
+    assert doc.source().contains("[shortcuts.bindings]") && !doc.source().contains("[shortcuts]\n")
+}
+
+test "unbinding a custom command removes its binding" {
+    let doc = Doc.parse(BOUND_SOURCE)
+    doc.set_shortcut("move-direction left", .None, .None)
+    let doc = saved_doc(doc)
+    assert !doc.has_custom_shortcuts()
+    assert doc.source().contains("action = \"float\"")
+}
+
+test "taking a chord that holds none replaces it whatever its spelling" {
+    let doc = Doc.parse("version = 1\n[shortcuts.bindings]\n\"Option + H\" = \"none\"\n")
+    doc.set_shortcut("balance", .None, .Some(chord("alt+h")))
+    let doc = saved_doc(doc)
+    assert bound(doc, "alt+h") == .Some(.Some("balance layout"))
+    assert doc.shortcuts().bindings.len() == 1
+}
+
+test "a command keeps one chord" {
+    let doc = Doc.parse(
+        "version = 1\n[shortcuts.bindings]\n\"alt+b\" = \"balance\"\n\"ctrl+alt+b\" = \"balance\"\n"
+    )
+    doc.set_shortcut("balance", .None, .Some(chord("cmd+alt+b")))
+    let doc = saved_doc(doc)
+    assert doc.shortcuts().bindings.len() == 1
+    assert bound(doc, "cmd+alt+b") == .Some(.Some("balance layout"))
+}
+
+test "modifier moves unbound built ins with it" {
+    let doc = Doc.parse(
+        "version = 1\n[shortcuts.bindings]\n\"alt+h\" = \"none\"\n\"alt+shift+h\" = \"none\"\n\"alt+b\" = \"balance\"\n"
+    )
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true, option: true })
+    let doc = saved_doc(doc)
+    let shortcuts = doc.shortcuts()
+    assert shortcuts.modifier.control && shortcuts.modifier.option
+    assert bound(doc, "ctrl+alt+h") == .Some(.None)
+    assert bound(doc, "ctrl+alt+shift+h") == .Some(.None)
+    assert bound(doc, "alt+h") == .None
+    // A binding is an exact chord, so it stays where it was.
+    assert bound(doc, "alt+b") == .Some(.Some("balance layout"))
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    let doc = saved_doc(doc)
+    assert !doc.source().contains("modifier")
+    assert bound(doc, "alt+h") == .Some(.None)
+}
+
+test "modifier keeps fixed scratchpad unbinds in place" {
+    let doc = Doc.parse(
+        "version = 1\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\n[shortcuts.bindings]\n'alt+\\' = 'none'\n'alt+shift+\\' = 'none'\n'alt+h' = 'none'\n'alt+a' = 'none'\n"
+    )
+    let ctrl_alt = spaceman.shortcuts.Modifiers { control: true, option: true }
+    doc.set_shortcut_modifier(ctrl_alt)
+    let doc = saved_doc(doc)
+    // Fixed Scratchpad chords stay on Option+\ and Option+Shift+\.
+    assert bound(doc, "alt+\\") == .Some(.None)
+    assert bound(doc, "alt+shift+\\") == .Some(.None)
+    assert bound(doc, "ctrl+alt+\\") == .None
+    assert bound(doc, "ctrl+alt+shift+\\") == .None
+    // Built-in layout and enabled named workspace unbinds still follow the base modifier.
+    assert bound(doc, "ctrl+alt+h") == .Some(.None)
+    assert bound(doc, "ctrl+alt+a") == .Some(.None)
+    assert bound(doc, "alt+h") == .None
+    assert bound(doc, "alt+a") == .None
+}
+
+test "reset removes the table and keeps everything else" {
+    let doc = Doc.parse(BOUND_SOURCE)
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true, option: true })
+    doc.reset_shortcuts()
+    let doc = saved_doc(doc)
+    let source = doc.source()
+    assert !source.contains("shortcuts")
+    assert source.contains("# Spaceman configuration.")
+    assert doc.shortcuts() == spaceman.shortcuts.Shortcuts.initial()
+}
+
+test "vacating a borrowed built in or scratchpad chord leaves none" {
+    let doc = Doc.parse(
+        "version = 1\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"main\"\n"
+    )
+    // Unbind Focus left (alt+h), Workspace A (alt+a), and Scratchpad (alt+\), borrow each with
+    // Balance, then move Balance away: each vacated implicit chord stays `none`.
+    doc.set_shortcut("focus left", .Some(chord("alt+h")), .None)
+    doc.set_shortcut("balance", .None, .Some(chord("alt+h")))
+    doc.set_shortcut("balance", .None, .Some(chord("ctrl+cmd+b")))
+    let doc = saved_doc(doc)
+    assert bound(doc, "alt+h") == .Some(.None)
+    assert bound(doc, "ctrl+cmd+b") == .Some(.Some("balance layout"))
+    doc.set_shortcut("balance", .None, .Some(chord("alt+a")))
+    doc.set_shortcut("balance", .None, .None)
+    let doc = saved_doc(doc)
+    assert bound(doc, "alt+a") == .Some(.None)
+    doc.set_shortcut("balance", .None, .Some(chord("alt+\\")))
+    doc.set_shortcut("balance", .None, .None)
+    let doc = saved_doc(doc)
+    assert bound(doc, "alt+\\") == .Some(.None)
+}
+
+test "clearing or rebinding explicit built in shortcut preserves retained key comment" {
+    let source = "version = 1\n\n# Shortcut section.\n[shortcuts.bindings]\n# Focus note.\n\"alt+h\" = \"focus left\"\n# Balance note.\n\"alt+shift+b\" = \"balance\"\n"
+    let default = spaceman.unwrap_ok(spaceman.shortcuts.parse_chord("alt+h"))
+    // Clearing keeps alt+h = "none" and its comment.
+    let cleared = Doc.parse(source)
+    cleared.set_shortcut("focus left", .Some(default), .None)
+    let saved = cleared.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert saved.contains("\"alt+h\" = \"none\"")
+    assert saved.contains("# Focus note.")
+    assert saved.contains("# Balance note.")
+    // Rebinding to another chord keeps alt+h = "none" and its comment.
+    let rebound = Doc.parse(source)
+    rebound.set_shortcut(
+        "focus left",
+        .Some(default),
+        .Some(spaceman.unwrap_ok(spaceman.shortcuts.parse_chord("ctrl+cmd+h")))
+    )
+    let saved = rebound.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert saved.contains("\"alt+h\" = \"none\"")
+    assert saved.contains("\"ctrl+cmd+h\" = \"focus left\"")
+    assert saved.contains("# Focus note.")
+    assert saved.contains("# Balance note.")
+}
+
+test "modifier round trip preserves suppression when destination holds explicit binding" {
+    let doc = Doc.parse("version = 1\n")
+    let ctrl_alt = spaceman.shortcuts.Modifiers { control: true, option: true }
+    let ctrl = spaceman.shortcuts.Modifiers { control: true }
+    doc.set_shortcut("focus left", .Some(chord("alt+h")), .Some(chord("ctrl+alt+h")))
+    assert bound(doc, "ctrl+alt+h") == .Some(.Some("focus left"))
+    assert bound(doc, "alt+h") == .Some(.None)
+    // Switch Base modifier to Control+Option (colliding with ctrl+alt+h) and back to Option.
+    doc.set_shortcut_modifier(ctrl_alt)
+    let doc = saved_doc(doc)
+    assert bound(doc, "ctrl+alt+h") == .Some(.Some("focus left"))
+    assert bound(doc, "alt+h") == .None
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    let doc = saved_doc(doc)
+    assert bound(doc, "ctrl+alt+h") == .Some(.Some("focus left"))
+    assert bound(doc, "alt+h") == .Some(.None)
+    // Two-hop Option -> Control+Option -> Control also keeps focus left on ctrl+alt+h alone.
+    doc.set_shortcut_modifier(ctrl_alt)
+    doc.set_shortcut_modifier(ctrl)
+    let doc = saved_doc(doc)
+    assert bound(doc, "ctrl+alt+h") == .Some(.Some("focus left"))
+    assert bound(doc, "ctrl+h") == .Some(.None)
+}
+
+test "resetting shortcuts or choosing option preserves detached section heading" {
+    let source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+    let reset = Doc.parse(source)
+    reset.reset_shortcuts()
+    let reset_saved = saved_doc(reset).source()
+    assert reset_saved.contains("# Keyboard tuning.")
+    assert reset_saved.contains("# Other settings.")
+    assert !reset_saved.contains("[shortcuts]")
+    let option = Doc.parse(source)
+    option.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    let option_saved = saved_doc(option).source()
+    assert option_saved.contains("# Keyboard tuning.")
+    assert option_saved.contains("# Other settings.")
+    assert !option_saved.contains("[shortcuts]")
+}
+
+test "clearing rebinding or migrating shortcut preserves detached body comments" {
+    let source = "version = 1\n\n[shortcuts.bindings]\n# Unrelated binding.\n\"alt+shift+c\" = \"float\"\n\n# Navigation actions.\n\n\"ctrl+alt+h\" = \"focus left\"\n"
+    // Clear custom binding -> preserves detached heading above the removed key.
+    let cleared = Doc.parse(source)
+    cleared.set_shortcut("focus left", .Some(chord("alt+h")), .None)
+    let cleared_saved = saved_doc(cleared).source()
+    assert cleared_saved.contains("# Unrelated binding.")
+    assert cleared_saved.contains("# Navigation actions.")
+    assert cleared_saved.contains("\"alt+h\" = \"none\"")
+    assert !cleared_saved.contains("\"ctrl+alt+h\"")
+    // Rebind custom binding -> preserves detached heading.
+    let rebound = Doc.parse(source)
+    rebound.set_shortcut("focus left", .Some(chord("alt+h")), .Some(chord("ctrl+cmd+h")))
+    let rebound_saved = saved_doc(rebound).source()
+    assert rebound_saved.contains("# Navigation actions.")
+    assert rebound_saved.contains("\"ctrl+cmd+h\" = \"focus left\"")
+    assert rebound_saved.contains("\"alt+h\" = \"none\"")
+    // Rebind back to default (removes default unbind marker via remove_chord) -> preserves heading.
+    let restored = Doc.parse(
+        "version = 1\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Navigation actions.\n\n\"alt+h\" = \"none\"\n"
+    )
+    restored.set_shortcut("focus left", .Some(chord("alt+h")), .Some(chord("alt+h")))
+    let restored_saved = saved_doc(restored).source()
+    assert restored_saved.contains("# Navigation actions.")
+    assert !restored_saved.contains("\"alt+h\"")
+    // Changing base modifier migrates unbind marker -> preserves detached heading.
+    let migrated = Doc.parse(
+        "version = 1\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Navigation actions.\n\n\"alt+h\" = \"none\"\n"
+    )
+    migrated.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true, option: true })
+    let migrated_saved = saved_doc(migrated).source()
+    assert migrated_saved.contains("# Navigation actions.")
+    assert migrated_saved.contains("\"ctrl+alt+h\" = \"none\"")
+    assert !migrated_saved.contains("\"alt+h\"")
+    // Control: directly attached comment (no blank line) still leaves with the removed key.
+    let attached = Doc.parse(
+        "version = 1\n\n[shortcuts.bindings]\n# Unrelated binding.\n\"alt+shift+c\" = \"float\"\n\n# Navigation actions.\n\"ctrl+alt+h\" = \"focus left\"\n"
+    )
+    attached.set_shortcut("focus left", .Some(chord("alt+h")), .None)
+    let attached_saved = saved_doc(attached).source()
+    assert attached_saved.contains("# Unrelated binding.")
+    assert !attached_saved.contains("# Navigation actions.")
+}
+
+test "choosing option or resetting shortcuts preserves detached modifier comment" {
+    let source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\n\n# Base modifier note.\n\nmodifier = \"ctrl+alt\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+    // Choosing Option (removes modifier and empties [shortcuts]) preserves all three comments in order.
+    let option = Doc.parse(source)
+    option.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    let option_saved = saved_doc(option).source()
+    assert !option_saved.contains("[shortcuts]")
+    assert !option_saved.contains("modifier =")
+    let kb = at(option_saved, "# Keyboard tuning.")
+    let note = at(option_saved, "# Base modifier note.")
+    let other = at(option_saved, "# Other settings.")
+    assert kb < note && note < other
+    // Pressing Reset to defaults preserves all three comments in order.
+    let reset = Doc.parse(source)
+    reset.reset_shortcuts()
+    let reset_saved = saved_doc(reset).source()
+    assert !reset_saved.contains("[shortcuts]")
+    let kb = at(reset_saved, "# Keyboard tuning.")
+    let note = at(reset_saved, "# Base modifier note.")
+    let other = at(reset_saved, "# Other settings.")
+    assert kb < note && note < other
+    // Choosing Option with a surviving binding keeps [shortcuts.bindings] and preserves the modifier note.
+    let sibling_source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\n\n# Base modifier note.\n\nmodifier = \"ctrl+alt\"\n\n[shortcuts.bindings]\n\"alt+x\" = \"balance\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+    let sibling = Doc.parse(sibling_source)
+    sibling.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    let sibling_saved = saved_doc(sibling).source()
+    assert sibling_saved.contains("# Keyboard tuning.")
+    assert sibling_saved.contains("# Base modifier note.")
+    assert sibling_saved.contains("\"alt+x\" = \"balance\"")
+    assert !sibling_saved.contains("modifier =")
+    // Control: directly attached modifier note (no blank line) leaves with modifier on Option and Reset.
+    let attached_source = "version = 1\n\n# Keyboard tuning.\n\n[shortcuts]\n\n# Base modifier note.\nmodifier = \"ctrl+alt\"\n\n# Other settings.\n\n[settings]\nhud = false\n"
+    let attached_opt = Doc.parse(attached_source)
+    attached_opt.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    assert !saved_doc(attached_opt).source().contains("# Base modifier note.")
+    let attached_reset = Doc.parse(attached_source)
+    attached_reset.reset_shortcuts()
+    assert !saved_doc(attached_reset).source().contains("# Base modifier note.")
+}
+
+test "option click keep visible in config toml survives shortcut edits and reset" {
+    let doc = Doc.parse("version = 1\n[shortcuts]\noption_click_keep_visible = false\n")
+    assert !doc.shortcuts().option_click_keep_visible
+    assert !doc.has_custom_shortcuts()
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true, option: true })
+    let doc = saved_doc(doc)
+    assert doc.has_custom_shortcuts()
+    assert !doc.shortcuts().option_click_keep_visible
+    // Resetting shortcuts clears the modifier/bindings while preserving option_click_keep_visible.
+    doc.reset_shortcuts()
+    let doc = saved_doc(doc)
+    assert !doc.has_custom_shortcuts()
+    assert !doc.shortcuts().option_click_keep_visible
+    assert doc.shortcuts().modifier == spaceman.shortcuts.Modifiers.OPTION
+    assert doc.source().contains("option_click_keep_visible = false")
+}

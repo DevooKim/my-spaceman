@@ -1,0 +1,505 @@
+namespace spaceman.agent.rules
+
+const SOURCE: str = "# Spaceman configuration.\nversion = 1\n\n[[rules]]\nbundle_id = \"anomaly.hex\"\naction = \"float\"\n\n[[rules]]\n# OpenCode Browser's agent window.\nbundle_id = \"com.brave.Browser\"\ntitle = \"OpenCode Browser agents - Brave\"\naction = \"route\"\nworkspace = 9\n\n[[rules]]\nbundle_id = \"com.apple.MobileSMS\"\naction = \"route\"\nworkspace = \"M\"\n\n[[workspaces]]\nworkspace = \"5\"\nmonitor = \"main\"\n"
+
+fn ws(name: str) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.parse(name)) }
+
+/// Where `needle` starts in `text`, which must hold it.
+fn at(text: str, needle: str) -> u64 { spaceman.unwrap_ok(try text.find(needle)) }
+
+test "reads rules in file order" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.error == .None
+    let rules = doc.rules()
+    assert rules.len() == 3
+    assert rules[0].place == .Float
+    assert rules[1].place == .Workspace(ws("9"))
+    assert rules[1].title == .Some("OpenCode Browser agents - Brave")
+    assert rules[2].place == .Workspace(ws("M"))
+}
+
+test "moving a rule keeps comments and the rest of the file" {
+    let doc = Doc.parse(SOURCE)
+    doc.place(1, .Float)
+    doc.place(0, .Workspace(ws("3")))
+    let source = doc.source()
+    assert source.contains("# OpenCode Browser's agent window.")
+    assert source.contains("title = \"OpenCode Browser agents - Brave\"")
+    let rules = Doc.parse(source).rules()
+    assert rules[0].place == .Workspace(ws("3"))
+    assert rules[1].place == .Float
+    assert spaceman.config.Config.parse(source).is_ok()
+    assert source.contains("workspace = 3\n")
+}
+
+test "adds and removes rules" {
+    let doc = Doc.parse(SOURCE)
+    doc.add("com.tinyspeck.slackmacgap", .Workspace(ws("2")))
+    doc.remove(0)
+    let rules = Doc.parse(doc.source()).rules()
+    assert rules.len() == 3
+    assert rules[0].bundle_id == .Some("com.brave.Browser")
+    assert rules[2].bundle_id == .Some("com.tinyspeck.slackmacgap")
+    assert rules[2].place == .Workspace(ws("2"))
+}
+
+test "adds to an empty file" {
+    let doc = Doc.parse(EMPTY)
+    doc.add("anomaly.hex", .Float)
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+    assert doc.rules().len() == 1
+}
+
+test "workspace displays round trip" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.monitor(ws("5")) == .Some("main")
+    doc.set_monitor(ws("M"), .Some("secondary"))
+    doc.set_monitor(ws("5"), .None)
+    let doc = Doc.parse(doc.source())
+    assert doc.monitor(ws("5")) == .None
+    assert doc.monitor(ws("M")) == .Some("secondary")
+}
+
+test "a broken file is never saved over" {
+    provide { std.sys.Host } {
+        let doc = Doc.parse("version = 1\n[[rules]]\naction = \"route\"\n")
+        assert doc.error.is_some()
+        assert doc.save().is_err()
+    }
+}
+
+test "a tile rule reads back and the hud float replaces it in place" {
+    let doc = Doc.parse(
+        "version = 1\n\n[[rules]]\nbundle_id = \"com.apple.systempreferences\"\naction = \"tile\"\n"
+    )
+    assert doc.error.is_none()
+    assert doc.app_place("com.apple.systempreferences") == .Some(.Tile)
+    // Floating it from the HUD rewrites the tile rule rather than adding a second
+    // rule the first-match tile rule would shadow.
+    doc.set_app_place("com.apple.systempreferences", .Some(.Float))
+    assert doc.rules().len() == 1
+    assert doc.rules()[0].place == .Float
+    doc.place(0, .Tile)
+    assert doc.source().contains("action = \"tile\"")
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+}
+
+test "set app place updates bundle rule without touching title rules" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.app_place("com.brave.Browser") == .None
+    doc.set_app_place("com.brave.Browser", .Some(.Workspace(ws("1"))))
+    assert doc.app_place("com.brave.Browser") == .Some(.Workspace(ws("1")))
+    doc.set_app_place("com.brave.Browser", .Some(.Float))
+    assert doc.app_place("com.brave.Browser") == .Some(.Float)
+    doc.set_app_place("com.brave.Browser", .None)
+    assert doc.app_place("com.brave.Browser") == .None
+    // Title-specific rule on com.brave.Browser stays intact.
+    assert doc.rules().any({ item =>
+        (item.bundle_id == .Some("com.brave.Browser")
+            && item.title == .Some("OpenCode Browser agents - Brave"))
+    })
+}
+
+test "hud setting round trips and cleans up default table" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.hud()
+    doc.set_hud(false)
+    assert !doc.hud()
+    let disabled = doc.source()
+    assert !spaceman.unwrap_ok(spaceman.config.Config.parse(disabled)).hud()
+    assert disabled.contains("# OpenCode Browser's agent window.")
+    doc.set_hud(true)
+    assert doc.hud()
+    let enabled = doc.source()
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(enabled)).hud()
+    assert !enabled.contains("[settings]")
+}
+
+test "hud style round trips and leaves the default out" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.hud_style() == .Icons
+    doc.set_hud_style(.Layouts)
+    assert doc.hud_style() == .Layouts
+    let layouts = doc.source()
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(layouts)).hud_style() == .Layouts
+    assert layouts.contains("hud_style = \"layouts\"")
+    doc.set_hud(false)
+    doc.set_hud_style(.Icons)
+    let icons = doc.source()
+    assert !icons.contains("hud_style")
+    assert !spaceman.unwrap_ok(spaceman.config.Config.parse(icons)).hud()
+    doc.set_hud(true)
+    assert !doc.source().contains("[settings]")
+}
+
+test "hud position round trips and leaves bottom out" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.hud_position() == .Bottom
+    doc.set_hud_position(.Top)
+    assert doc.hud_position() == .Top
+    let top = doc.source()
+    assert top.contains("# OpenCode Browser's agent window.")
+    assert top.contains("hud_position = \"top\"")
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(top)).hud_position() == .Top
+    doc.set_hud(false)
+    doc.set_hud_style(.Layouts)
+    doc.set_hud_position(.Bottom)
+    let bottom = doc.source()
+    assert !bottom.contains("hud_position")
+    assert bottom.contains("hud_style = \"layouts\"")
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(bottom)).hud_position() == .Bottom
+    doc.set_hud(true)
+    doc.set_hud_style(.Icons)
+    assert !doc.source().contains("[settings]")
+}
+
+test "update channel round trips and leaves stable out" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.update_channel() == .Stable
+    doc.set_update_channel(.Dev)
+    assert doc.update_channel() == .Dev
+    let dev = doc.source()
+    assert dev.contains("update_channel = \"dev\"")
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(dev)).update_channel() == .Dev
+    doc.set_update_channel(.Stable)
+    assert !doc.source().contains("[settings]")
+}
+
+test "mouse follows focus round trips preserving comments and leaves off out" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.mouse_follows_focus() == .Off
+    doc.set_mouse_follows_focus(.Display)
+    assert doc.mouse_follows_focus() == .Display
+    let display = doc.source()
+    assert display.contains("# OpenCode Browser's agent window.")
+    assert display.contains("mouse_follows_focus = \"display\"")
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(display)).mouse_follows_focus() == .Display
+    doc.set_mouse_follows_focus(.Window)
+    assert doc.mouse_follows_focus() == .Window
+    let window = doc.source()
+    assert window.contains("mouse_follows_focus = \"window\"")
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(window)).mouse_follows_focus() == .Window
+    doc.set_mouse_follows_focus(.Off)
+    assert doc.mouse_follows_focus() == .Off
+    assert !doc.source().contains("[settings]")
+    assert doc.source().contains("# OpenCode Browser's agent window.")
+}
+
+test "spacing round trips and leaves the file as it was" {
+    let doc = Doc.parse(SOURCE)
+    assert doc.spacing() == spaceman.spacing.Spacing.NONE
+    let spacing = spaceman.spacing.Spacing { inner: 8, single_window_max_width: 1680, ..spaceman.spacing.Spacing.NONE.with_edges(12) }
+    doc.set_spacing(spacing)
+    assert doc.spacing() == spacing
+    let saved = doc.source()
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(saved)).spacing() == spacing
+    assert saved.contains("# OpenCode Browser's agent window.")
+    assert saved.contains("[settings.gaps]\ninner = 8\n")
+    assert saved.contains("single_window_max_width = 1680")
+    assert Doc.parse(saved).spacing() == spacing
+    doc.set_spacing(spaceman.spacing.Spacing { top: 30, ..spacing })
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(doc.source())).spacing().top == 30
+    assert spaceman.unwrap_ok(spaceman.config.Config.parse(doc.source())).spacing().left == 12
+    doc.set_spacing(spaceman.spacing.Spacing.NONE)
+    assert doc.source() == SOURCE
+}
+
+test "spacing lands beside existing settings and keeps their comments" {
+    let source = "[settings]\n# Quiet.\nhud = false\n\n${SOURCE[at(SOURCE, "[[rules]]")..]}"
+    let source = "version = 1\n$source"
+    let doc = Doc.parse(source)
+    doc.set_spacing(spaceman.spacing.Spacing { inner: 6, left: 40, ..spaceman.spacing.Spacing.NONE })
+    let saved = doc.source()
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(saved))
+    assert !config.hud()
+    assert (config.spacing().inner, config.spacing().left) == (6, 40)
+    assert saved.contains("# Quiet.\nhud = false")
+    assert at(saved, "[settings.gaps]") < at(saved, "[[rules]]")
+    doc.set_spacing(spaceman.spacing.Spacing.NONE)
+    assert doc.source() == source
+}
+
+test "spacing ignores values the engine would refuse" {
+    let doc = Doc.parse("version = 1\n[settings.gaps]\ninner = 999\ntop = 9\n")
+    assert doc.error.is_some()
+    assert doc.spacing().inner == 0
+    assert doc.spacing().top == 9
+}
+
+test "inline rules array reads adds moves and removes without losing entries" {
+    let variants: [str; 3] = [
+        "version = 1\nrules = [\n  { bundle_id = \"com.example.First\", action = \"float\" },\n  { bundle_id = \"com.example.Second\", action = \"route\", workspace = \"M\" },\n]\n",
+        "# Spaceman configuration.\nversion = 1\n\nrules = [\n  # Keep this comment.\n  { bundle_id = \"com.example.First\", action = \"float\" },\n  { bundle_id = \"com.example.Second\", action = \"route\", workspace = \"M\" },\n]\n",
+        "version = 1\nrules = [{ bundle_id = \"com.example.First\", action = \"float\" }, { bundle_id = \"com.example.Second\", action = \"route\", workspace = \"M\" }]\n"
+    ]
+    for source in variants {
+        let doc = Doc.parse(source)
+        assert doc.error == .None
+        let initial = doc.rules()
+        assert initial.len() == 2
+        assert initial[0].bundle_id == .Some("com.example.First")
+        assert initial[0].place == .Float
+        assert initial[1].bundle_id == .Some("com.example.Second")
+        assert initial[1].place == .Workspace(ws("M"))
+        assert doc.named_workspaces() == [ws("M")]
+        // Adding a third app keeps both existing inline rules and produces valid TOML.
+        doc.add("com.example.Third", .Float)
+        let after_add = doc.source()
+        assert spaceman.config.Config.parse(after_add).is_ok()
+        let rules = Doc.parse(after_add).rules()
+        assert rules.len() == 3
+        assert rules[0].bundle_id == .Some("com.example.First")
+        assert rules[1].bundle_id == .Some("com.example.Second")
+        assert rules[2].bundle_id == .Some("com.example.Third")
+        assert rules[2].place == .Float
+        // Moving rules updates action/workspace in place without losing the other rules.
+        doc.place(0, .Workspace(ws("3")))
+        doc.place(1, .Float)
+        let after_move = doc.source()
+        assert spaceman.config.Config.parse(after_move).is_ok()
+        let moved = Doc.parse(after_move).rules()
+        assert moved.len() == 3
+        assert moved[0].place == .Workspace(ws("3"))
+        assert moved[1].place == .Float
+        assert moved[2].place == .Float
+        // Removing every rule empties the key cleanly.
+        doc.remove(1)
+        assert doc.rules().len() == 2
+        assert spaceman.config.Config.parse(doc.source()).is_ok()
+        doc.remove(1)
+        doc.remove(0)
+        let empty = doc.source()
+        assert doc.rules().is_empty()
+        assert !empty.contains("rules")
+        assert spaceman.config.Config.parse(empty).is_ok()
+    }
+}
+
+test "empty inline rules array supports adding an app" {
+    let doc = Doc.parse("version = 1\nrules = []\n")
+    assert doc.error == .None
+    assert doc.rules().is_empty()
+    doc.add("com.example.Only", .Workspace(ws("2")))
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    let rules = Doc.parse(saved).rules()
+    assert rules.len() == 1
+    assert rules[0].bundle_id == .Some("com.example.Only")
+    assert rules[0].place == .Workspace(ws("2"))
+}
+
+test "inline workspaces array reads updates adds and clears assignments" {
+    let variants: [str; 2] = [
+        "version = 1\nworkspaces = [{ workspace = 9, monitor = \"main\" }]\n",
+        "# Spaceman configuration.\nversion = 1\n\nworkspaces = [\n  # Keep workspace 9 on main.\n  { workspace = 9, monitor = \"main\" },\n]\n"
+    ]
+    for source in variants {
+        let doc = Doc.parse(source)
+        assert doc.error == .None
+        assert doc.monitor(ws("9")) == .Some("main")
+        assert doc.monitor(ws("2")) == .None
+        // Assigning workspace 2 keeps workspace 9 and writes valid TOML.
+        doc.set_monitor(ws("2"), .Some("secondary"))
+        let after_add = doc.source()
+        assert spaceman.config.Config.parse(after_add).is_ok()
+        let reloaded = Doc.parse(after_add)
+        assert reloaded.monitor(ws("9")) == .Some("main")
+        assert reloaded.monitor(ws("2")) == .Some("secondary")
+        // Updating an existing entry and declaring a named workspace both round-trip.
+        doc.set_monitor(ws("9"), .Some("Studio Display"))
+        doc.set_monitor(ws("D"), .Some("secondary"))
+        let after_update = doc.source()
+        assert spaceman.config.Config.parse(after_update).is_ok()
+        let reloaded = Doc.parse(after_update)
+        assert reloaded.monitor(ws("9")) == .Some("Studio Display")
+        assert reloaded.monitor(ws("D")) == .Some("secondary")
+        assert reloaded.named_workspaces() == [ws("D")]
+        // Clearing numbered overrides removes them, while solely declared named
+        // workspace D stays enabled on its default display ("main").
+        doc.set_monitor(ws("2"), .None)
+        doc.set_monitor(ws("9"), .None)
+        doc.set_monitor(ws("D"), .None)
+        assert doc.monitor(ws("9")) == .None
+        assert doc.monitor(ws("D")) == .Some("main")
+        assert doc.named_workspaces() == [ws("D")]
+        assert spaceman.config.Config.parse(doc.source()).is_ok()
+        // Once a route rule references D, clearing drops the now-redundant entry cleanly.
+        doc.add("com.example.App", .Workspace(ws("D")))
+        doc.set_monitor(ws("D"), .None)
+        let empty = doc.source()
+        assert doc.monitor(ws("D")) == .None
+        assert !empty.contains("workspaces")
+        assert spaceman.config.Config.parse(empty).is_ok()
+    }
+}
+
+test "choosing main in settings retains solely declared named workspace" {
+    let d = ws("D")
+    let items: Vec<str> = [
+        "version = 1\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"secondary\"\n",
+        "version = 1\nworkspaces = [{ workspace = \"D\", monitor = \"secondary\" }]\n"
+    ]
+    for source in items {
+        let doc = Doc.parse(source)
+        assert doc.error == .None
+        assert doc.monitor(d) == .Some("secondary")
+        // Choosing Main in Settings passes `None` to `set_monitor`.
+        doc.set_monitor(d, .None)
+        let saved = doc.source()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(saved))
+        let workspaces = spaceman.Workspaces.initial()
+        config.configure_workspaces(mut workspaces)
+        assert workspaces.is_enabled(d)
+        assert workspaces.assignment(d) == .Main
+        let reloaded = Doc.parse(saved)
+        assert reloaded.workspaces_with_referenced(spaceman.WorkspaceId.numbered()).contains(d)
+        assert reloaded.monitor(d) == .Some("main")
+        // Clearing an unconfigured named workspace does not declare it.
+        doc.set_monitor(ws("Z"), .None)
+        assert !doc.named_workspaces().contains(ws("Z"))
+    }
+    // Control: when a route rule also references D, choosing Main removes the redundant entry
+    // while keeping D enabled through the route rule.
+    let routed = Doc.parse(
+        "version = 1\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"secondary\"\n[[rules]]\ntitle = \"Synthetic\"\naction = \"route\"\nworkspace = \"D\"\n"
+    )
+    routed.set_monitor(d, .None)
+    let saved = routed.source()
+    assert !saved.contains("[[workspaces]]")
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(saved))
+    let workspaces = spaceman.Workspaces.initial()
+    config.configure_workspaces(mut workspaces)
+    assert workspaces.is_enabled(d)
+    assert Doc.parse(saved).workspaces_with_referenced(spaceman.WorkspaceId.numbered()).contains(d)
+}
+
+test "workspace launch round trips and coexists with monitor in tables and inline arrays" {
+    let items: Vec<str> = ["version = 1\n", "version = 1\nworkspaces = [{ workspace = 9, monitor = \"main\" }]\n"]
+    for source in items {
+        let doc = Doc.parse(source)
+        doc.set_launch(ws("2"), .Some("com.tinyspeck.slackmacgap"))
+        doc.set_launch(ws("M"), .Some("com.apple.Music"))
+        let saved = doc.source()
+        let parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(saved))
+        assert parsed.workspace_launch(ws("2")) == .Some("com.tinyspeck.slackmacgap")
+        assert parsed.workspace_launch(ws("M")) == .Some("com.apple.Music")
+        assert doc.named_workspaces().contains(ws("M"))
+        // Setting and clearing monitor on workspace 2 preserves launch.
+        doc.set_monitor(ws("2"), .Some("secondary"))
+        doc.set_monitor(ws("2"), .None)
+        assert doc.launch(ws("2")) == .Some("com.tinyspeck.slackmacgap")
+        assert doc.monitor(ws("2")) == .None
+        // Clearing launch on M keeps solely declared M enabled on main.
+        doc.set_launch(ws("M"), .None)
+        assert doc.launch(ws("M")) == .None
+        assert doc.monitor(ws("M")) == .Some("main")
+        assert spaceman.config.Config.parse(doc.source()).is_ok()
+    }
+}
+
+test "keep named on main preserves monitor comments in tables and inline arrays" {
+    let table_src = "version = 1\n\n[[workspaces]]\nworkspace = \"D\"\n# Docked display note.\nmonitor = \"secondary\" # trailing monitor note\n"
+    let doc = Doc.parse(table_src)
+    doc.set_monitor(ws("D"), .None)
+    let saved = doc.source()
+    assert doc.monitor(ws("D")) == .Some("main")
+    assert saved.contains("# Docked display note.")
+    assert saved.contains("# trailing monitor note")
+    assert spaceman.config.Config.parse(saved).is_ok()
+    let inline_src = "version = 1\nworkspaces = [\n  # Keep D enabled.\n  { workspace = \"D\", monitor = \"secondary\" },\n]\n"
+    let inline_doc = Doc.parse(inline_src)
+    inline_doc.set_monitor(ws("D"), .None)
+    let inline_saved = inline_doc.source()
+    assert inline_doc.monitor(ws("D")) == .Some("main")
+    assert inline_saved.contains("# Keep D enabled.")
+    assert spaceman.config.Config.parse(inline_saved).is_ok()
+}
+
+test "dotted and inline subtable edits keep detached comments in section order" {
+    // 1. Dotted bindings under [shortcuts] with [labs] above and [settings] below:
+    // clearing the binding must keep "# Custom bindings" after [shortcuts] (onto [settings]),
+    // never teleporting it above [labs].
+    let dotted_shortcuts = "version = 1\n\n[labs]\nactivity = true\n\n[shortcuts]\nmodifier = \"control\"\n\n# Custom bindings\n\nbindings.\"alt+b\" = \"balance\"\n\n[settings]\nhud = false\n"
+    let doc = Doc.parse(dotted_shortcuts)
+    doc.set_shortcut("balance", .None, .None)
+    let saved = doc.source()
+    let labs_pos = at(saved, "[labs]")
+    let shortcuts_pos = at(saved, "[shortcuts]")
+    let note_pos = at(saved, "# Custom bindings")
+    let settings_pos = at(saved, "[settings]")
+    assert labs_pos < shortcuts_pos && shortcuts_pos < note_pos && note_pos < settings_pos
+    assert spaceman.config.Config.parse(saved).is_ok()
+    // 2. Inline subtable inside [settings] with a detached heading above it:
+    // clearing spacing removes gaps = { inner = 6 } while keeping "# Gap notes" before [shortcuts].
+    let inline_gaps = "version = 1\n\n[settings]\nhud = false\n\n# Gap notes\n\ngaps = { inner = 6 }\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let doc = Doc.parse(inline_gaps)
+    doc.set_spacing(spaceman.spacing.Spacing.NONE)
+    let saved = doc.source()
+    let settings_pos = at(saved, "[settings]")
+    let note_pos = at(saved, "# Gap notes")
+    let shortcuts_pos = at(saved, "[shortcuts]")
+    assert settings_pos < note_pos && note_pos < shortcuts_pos
+    assert spaceman.config.Config.parse(saved).is_ok()
+    // 3. Root dotted key settings.gaps.inner = 6 before [shortcuts]:
+    // clearing spacing keeps "# Root gap note" above [shortcuts], not at EOF.
+    let root_dotted = "version = 1\n\n# Root gap note\n\nsettings.gaps.inner = 6\n\n[shortcuts]\nmodifier = \"control\"\n"
+    let doc = Doc.parse(root_dotted)
+    doc.set_spacing(spaceman.spacing.Spacing.NONE)
+    let saved = doc.source()
+    let note_pos = at(saved, "# Root gap note")
+    let shortcuts_pos = at(saved, "[shortcuts]")
+    assert note_pos < shortcuts_pos
+    assert spaceman.config.Config.parse(saved).is_ok()
+    // 4. Inline bindings inside [shortcuts] that stays non-empty after set_shortcut:
+    // promoting the inline table must emit valid TOML and keep "# Custom bindings" above it.
+    let inline_bindings_non_empty = "version = 1\n\n[shortcuts]\nmodifier = \"control\"\n\n# Custom bindings\n\nbindings = { \"alt+b\" = \"balance\", \"alt+x\" = \"float\" }\n\n[settings]\nhud = false\n"
+    let doc = Doc.parse(inline_bindings_non_empty)
+    doc.set_shortcut("balance", .None, .None)
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert at(saved, "[shortcuts]") < at(saved, "# Custom bindings")
+        && at(saved, "# Custom bindings") < at(saved, "[shortcuts.bindings]")
+        && at(saved, "[shortcuts.bindings]") < at(saved, "[settings]")
+    // 5. Inline bindings inside [shortcuts] that becomes empty after set_shortcut:
+    // detached "# Custom bindings" must survive between [shortcuts] and [settings].
+    let inline_bindings_empty = "version = 1\n\n[labs]\nactivity = true\n\n[shortcuts]\nmodifier = \"control\"\n\n# Custom bindings\n\nbindings = { \"alt+b\" = \"balance\" }\n\n[settings]\nhud = false\n"
+    let doc = Doc.parse(inline_bindings_empty)
+    doc.set_shortcut("balance", .None, .None)
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert at(saved, "[labs]") < at(saved, "[shortcuts]")
+        && at(saved, "[shortcuts]") < at(saved, "# Custom bindings")
+        && at(saved, "# Custom bindings") < at(saved, "[settings]")
+    // 6. Root inline shortcuts = { modifier = "control" } kept non-empty and emptied:
+    let root_inline_shortcuts = "version = 1\n\n# Shortcut section\n\nshortcuts = { modifier = \"control\" }\n\n[settings]\nhud = false\n"
+    let doc_non_empty = Doc.parse(root_inline_shortcuts)
+    doc_non_empty.set_shortcut("balance", .None, .Some(spaceman.unwrap_ok(spaceman.shortcuts.parse_chord("alt+b"))))
+    let saved_non_empty = doc_non_empty.source()
+    assert spaceman.config.Config.parse(saved_non_empty).is_ok()
+    assert at(saved_non_empty, "# Shortcut section") < at(saved_non_empty, "[shortcuts]")
+        && at(saved_non_empty, "[shortcuts]") < at(saved_non_empty, "[settings]")
+    let doc_empty = Doc.parse(root_inline_shortcuts)
+    doc_empty.set_shortcut_modifier(spaceman.shortcuts.Modifiers.OPTION)
+    let saved_empty = doc_empty.source()
+    assert spaceman.config.Config.parse(saved_empty).is_ok()
+    assert at(saved_empty, "# Shortcut section") < at(saved_empty, "[settings]")
+}
+
+test "multi app workspace launch survives monitor edits in settings doc" {
+    let source = "version = 1\n\n[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n"
+    let doc = Doc.parse(source)
+    assert doc.launches(ws("3")) == ["com.mitchellh.ghostty", "com.apple.Notes"]
+    doc.set_monitor(ws("3"), .None)
+    assert doc.monitor(ws("3")) == .None
+    assert doc.launches(ws("3")) == ["com.mitchellh.ghostty", "com.apple.Notes"]
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+    // Dropping back to one app serializes as a plain TOML string; adding a second writes an array.
+    doc.set_launches(ws("3"), ["com.apple.Notes"])
+    assert doc.source().contains("launch = \"com.apple.Notes\"")
+    doc.set_launches(ws("3"), ["com.apple.Notes", "com.brave.Browser"])
+    assert doc.launches(ws("3")) == ["com.apple.Notes", "com.brave.Browser"]
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+    doc.set_launches(ws("3"), [])
+    assert doc.launches(ws("3")).is_empty()
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+}

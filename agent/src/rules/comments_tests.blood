@@ -1,0 +1,250 @@
+namespace spaceman.agent.rules
+
+test "doc edit and save preserves external edits symlinks and detects conflicts" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "spaceman-agent-doc-${std.sys.Process.pid()}")
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(dir))
+        let target = std.path.join(dir, "dotfiles.toml")
+        let link = std.path.join(dir, "config.toml")
+        spaceman.unwrap_ok(spaceman.files.write(
+            target,
+            "version = 1\n\n[settings]\nhud = true\n\n[[rules]]\nbundle_id = \"com.apple.TextEdit\"\naction = \"route\"\nworkspace = 1\n"
+        ))
+        spaceman.unwrap_ok(spaceman.files.symlink("dotfiles.toml", link))
+        let doc = Doc.load_from(link.clone())
+        let dragged = doc.rules()[0].clone()
+        // Simulate an external save changing hud = true -> hud = false while the user holds the card.
+        spaceman.unwrap_ok(spaceman.files.write(
+            target,
+            "version = 1\n\n[settings]\nhud = false\n\n[[rules]]\nbundle_id = \"com.apple.TextEdit\"\naction = \"route\"\nworkspace = 1\n"
+        ))
+        spaceman.unwrap_ok(doc.edit_and_save({ mut fresh => fresh.place_matching(dragged, .Workspace(ws("2"))) }))
+        // Symlink stays intact and both the external HUD edit and workspace move survive.
+        assert spaceman.unwrap_ok(spaceman.files.lstat(link)).kind is .Symlink
+        let on_disk = spaceman.unwrap_ok(spaceman.files.read_text(target))
+        let parsed = spaceman.unwrap_ok(spaceman.config.Config.parse(on_disk))
+        assert !parsed.hud()
+        assert !doc.hud()
+        assert doc.rules()[0].place == .Workspace(ws("2"))
+        // Shifted index: external edit inserts a new rule above TextEdit before another move.
+        let dragged_again = doc.rules()[0].clone()
+        spaceman.unwrap_ok(spaceman.files.write(
+            target,
+            "version = 1\n\n[settings]\nhud = false\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.apple.TextEdit\"\naction = \"route\"\nworkspace = 2\n"
+        ))
+        spaceman.unwrap_ok(doc.edit_and_save(
+            { mut fresh => fresh.place_matching(dragged_again, .Workspace(ws("3"))) }
+        ))
+        assert doc.rules().len() == 2
+        assert doc.rules()[0].bundle_id == .Some("com.apple.Safari")
+        assert doc.rules()[0].place == .Float
+        assert doc.rules()[1].bundle_id == .Some("com.apple.TextEdit")
+        assert doc.rules()[1].place == .Workspace(ws("3"))
+        // Conflict: external edit deletes TextEdit's rule and changes hud back to true.
+        let stale_rule = doc.rules()[1].clone()
+        spaceman.unwrap_ok(spaceman.files.write(
+            target,
+            "version = 1\n\n[settings]\nhud = true\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"float\"\n"
+        ))
+        let err = spaceman.unwrap_err(doc.edit_and_save(
+            { mut fresh => fresh.place_matching(stale_rule, .Workspace(ws("4"))) }
+        ))
+        assert err.contains("changed externally")
+        // External file survives untouched and doc refreshes to match disk so the user can retry.
+        assert doc.hud()
+        assert doc.rules().len() == 1
+        assert doc.rules()[0].bundle_id == .Some("com.apple.Safari")
+        let disk_after_conflict = spaceman.unwrap_ok(spaceman.files.read_text(target))
+        assert spaceman.unwrap_ok(spaceman.config.Config.parse(disk_after_conflict)).hud()
+        assert !disk_after_conflict.contains("TextEdit")
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "empty inline workspaces array supports assigning a display" {
+    let doc = Doc.parse("version = 1\nworkspaces = []\n")
+    assert doc.error == .None
+    assert doc.monitor(ws("2")) == .None
+    doc.set_monitor(ws("2"), .Some("secondary"))
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert Doc.parse(saved).monitor(ws("2")) == .Some("secondary")
+}
+
+const COMMENTED: str = "version = 1\n\n# My window rules.\n\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.example.B\"\n# action = \"ignore\"\n\n[[rules]]\nbundle_id = \"com.example.C\"\naction = \"float\"\n"
+
+test "removing a rule keeps a commented out rule" {
+    let doc = Doc.parse(COMMENTED)
+    doc.remove(1)
+    let source = doc.source()
+    assert source.contains("Disabled for now")
+    assert source.contains("My window rules")
+    assert spaceman.config.Config.parse(source).is_ok()
+    assert Doc.parse(source).rules().len() == 1
+}
+
+test "removing the first rule keeps the heading comment" {
+    let doc = Doc.parse(COMMENTED)
+    doc.remove(0)
+    let source = doc.source()
+    assert source.contains("My window rules")
+    assert source.contains("Disabled for now")
+    assert spaceman.config.Config.parse(source).is_ok()
+    let rules = Doc.parse(source).rules()
+    assert rules.len() == 1
+    assert rules[0].bundle_id == .Some("com.example.C")
+}
+
+test "control changing a rule keeps both comments" {
+    let doc = Doc.parse(COMMENTED)
+    doc.place(1, .Ignore)
+    assert doc.source().contains("Disabled for now") && doc.source().contains("My window rules")
+}
+
+test "removing all rules or rules before another section keeps detached comments in place" {
+    // Removing both rules in either order preserves both comments.
+    let orders: [[u64; 2]; 2] = [[0, 0], [1, 0]]
+    for order in orders {
+        let doc = Doc.parse(COMMENTED)
+        for index in order {
+            doc.remove(index)
+        }
+        let source = doc.source()
+        assert doc.rules().is_empty()
+        assert source.contains("My window rules")
+        assert source.contains("Disabled for now")
+        assert spaceman.config.Config.parse(source).is_ok()
+    }
+    // With another section following [[rules]], preserved comments stay before that section.
+    let with_following = "$COMMENTED\n[shortcuts.bindings]\n\"alt+h\" = \"none\"\n"
+    let doc = Doc.parse(with_following)
+    doc.remove(1)
+    let source = doc.source()
+    assert at(source, "Disabled for now") < at(source, "[shortcuts.bindings]")
+    assert spaceman.config.Config.parse(source).is_ok()
+    // A comment directly above a removed rule (no blank line) goes with it, while a heading
+    // separated by a blank line above it survives.
+    let attached = "version = 1\n\n# Section heading.\n\n# Float app A.\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.C\"\naction = \"float\"\n"
+    let doc = Doc.parse(attached)
+    doc.remove(0)
+    let source = doc.source()
+    assert source.contains("Section heading")
+    assert !source.contains("Float app A")
+    assert spaceman.config.Config.parse(source).is_ok()
+    // A trailing comment at EOF after the only rule survives removing that rule.
+    let eof_comment = "version = 1\n\n# Heading.\n\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n# Footer at EOF.\n"
+    let doc = Doc.parse(eof_comment)
+    doc.remove(0)
+    let source = doc.source()
+    assert source.contains("Heading.")
+    assert source.contains("Footer at EOF.")
+    assert at(source, "Heading.") < at(source, "Footer at EOF.")
+    assert spaceman.config.Config.parse(source).is_ok()
+    // Detached comments around and inside an inline rules array also survive rule removal.
+    let inline = "version = 1\n\n# Inline rules heading.\n\nrules = [\n  # First block.\n\n  { bundle_id = \"com.example.A\", action = \"float\" },\n\n  # Disabled inline rule:\n  # { bundle_id = \"com.example.B\", action = \"ignore\" },\n\n  { bundle_id = \"com.example.C\", action = \"float\" },\n]\n"
+    let doc = Doc.parse(inline)
+    doc.remove(1)
+    let source = doc.source()
+    assert source.contains("Inline rules heading.")
+    assert source.contains("First block.")
+    assert source.contains("Disabled inline rule:")
+    assert spaceman.config.Config.parse(source).is_ok()
+    doc.remove(0)
+    let empty_inline = doc.source()
+    assert empty_inline.contains("Inline rules heading.")
+    assert empty_inline.contains("First block.")
+    assert empty_inline.contains("Disabled inline rule:")
+    assert spaceman.config.Config.parse(empty_inline).is_ok()
+}
+
+test "workspace display edits preserve key and detached comments" {
+    let nine = spaceman.unwrap_ok(spaceman.WorkspaceId.new(9))
+    // 1. Updating monitor in a [[workspaces]] table preserves the comment above monitor.
+    let doc = Doc.parse(
+        "version = 1\n\n[[workspaces]]\n# Unchanged workspace key.\nworkspace = 9\n# Display note.\nmonitor = \"Studio Display\"\n"
+    )
+    doc.set_monitor(nine, .Some("main"))
+    assert doc.source().contains("# Unchanged workspace key.")
+    assert doc.source().contains("# Display note.")
+    assert doc.monitor(nine) == .Some("main")
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+    // 2. Clearing a [[workspaces]] table preserves detached heading comments above it.
+    let doc = Doc.parse(
+        "version = 1\n\n# Display note.\n\n[[workspaces]]\nworkspace = 9\nmonitor = \"Studio Display\"\n\n[[workspaces]]\nworkspace = 4\nmonitor = \"secondary\"\n"
+    )
+    doc.set_monitor(nine, .None)
+    assert doc.source().contains("# Display note.")
+    assert doc.monitor(nine) == .None
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+    // 3. Clearing the last entry of an inline workspaces array preserves detached comments.
+    let doc = Doc.parse(
+        "version = 1\n\n# Display note.\n\nworkspaces = [\n  { workspace = 9, monitor = \"Studio Display\" },\n]\n"
+    )
+    doc.set_monitor(nine, .None)
+    assert doc.source().contains("# Display note.")
+    assert doc.monitor(nine) == .None
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+    // 4. Control: an attached comment with no blank line above a removed entry still goes with it.
+    let doc = Doc.parse(
+        "version = 1\n\n# Display note.\n[[workspaces]]\nworkspace = 9\nmonitor = \"Studio Display\"\n"
+    )
+    doc.set_monitor(nine, .None)
+    assert !doc.source().contains("# Display note.")
+    assert spaceman.config.Config.parse(doc.source()).is_ok()
+}
+
+test "rule placement and settings edits preserve retained key comments" {
+    let source = "version = 1\n\n# Detached rules heading.\n\n[[rules]]\n# Bundle note.\nbundle_id = \"com.example.App\"\n# Action note.\naction = \"route\"\n# Workspace note.\nworkspace = 2\n"
+    // Route -> route keeps comments above both retained action and workspace keys.
+    let doc = Doc.parse(source)
+    doc.place(0, .Workspace(spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))))
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert saved.contains("# Detached rules heading.")
+    assert saved.contains("# Bundle note.")
+    assert saved.contains("# Action note.")
+    assert saved.contains("# Workspace note.")
+    assert doc.rules()[0].place == .Workspace(spaceman.unwrap_ok(spaceman.WorkspaceId.new(3)))
+    // Route -> float removes workspace and keeps the comment above retained action.
+    let doc = Doc.parse(source)
+    doc.place(0, .Float)
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert !saved.contains("workspace =")
+    assert saved.contains("# Bundle note.")
+    assert saved.contains("# Action note.")
+    assert doc.rules()[0].place == .Float
+    // Settings / gaps / shortcut modifier updates also preserve comments above retained keys.
+    let doc = Doc.parse(
+        "version = 1\n\n[settings]\n# Mode note.\nmouse_follows_focus = \"display\"\n\n[settings.gaps]\n# Gap note.\ninner = 8\n\n[shortcuts]\n# Modifier note.\nmodifier = \"control\"\n"
+    )
+    doc.set_mouse_follows_focus(.Window)
+    let spacing = doc.spacing()
+    spaceman.spacing.SpacingKey.Inner.set(mut spacing, 12)
+    doc.set_spacing(spacing)
+    doc.set_shortcut_modifier(
+        spaceman.shortcuts.Modifiers { control: true, option: true, command: false, shift: false }
+    )
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert saved.contains("# Mode note.")
+    assert saved.contains("# Gap note.")
+    assert saved.contains("# Modifier note.")
+}
+
+test "clearing last layout spacing preserves detached section headings" {
+    let width_source = "version = 1\n\n# Layout notes.\n\n[settings]\nsingle_window_max_width = 1680\n"
+    let doc = Doc.parse(width_source)
+    doc.set_spacing(spaceman.spacing.Spacing.NONE)
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert saved.contains("# Layout notes.")
+    assert !saved.contains("[settings]")
+    let gaps_source = "version = 1\n\n# Gap notes.\n\n[settings.gaps]\ninner = 6\n"
+    let doc = Doc.parse(gaps_source)
+    doc.set_spacing(spaceman.spacing.Spacing.NONE)
+    let saved = doc.source()
+    assert spaceman.config.Config.parse(saved).is_ok()
+    assert saved.contains("# Gap notes.")
+    assert !saved.contains("[settings.gaps]")
+}
