@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Checks folder shape for tracked sources:
-#   prefix family  x.rs or x/ plus 2+ x_*.rs siblings, or 3+ x_*.rs alone: error, "move into x/"
+#   prefix family  x.blood or x/ plus 2+ x_*.blood siblings, or 3+ x_*.blood alone: error, "move into x/"
 #   folder breadth > 40 non-test source files in one folder: warn; > 60: error
 # Files directly in examples/, benches/ and bin/ are skipped (each is its own program). Test files
-# (*_tests.rs, tests.rs, *.test.ts, tests/ ...), generated and vendored files are not counted. The
-# prefix is the stem up to the first "_" (Rust) or "_"/"-" (TypeScript). Existing violations are
+# (*_tests.blood, tests.blood, *.test.ts, tests/ ...), generated and vendored files are not counted. The
+# prefix is the stem up to the first "_" (Blood) or "_"/"-" (TypeScript). Existing violations are
 # listed in scripts/folder-shape-exceptions.txt ("<key> [ceiling]", key is "<dir>/<prefix>_*" or
 # "<dir>/"; the ceiling is optional); ceilings only go down.
 # Usage: scripts/folder-shape.sh [--warn-only] [--update-exceptions [--allow-raise]]
@@ -16,9 +16,9 @@ from collections import defaultdict
 
 WARN, HARD = 40, 60
 EXC = "scripts/folder-shape-exceptions.txt"
-SOURCE = re.compile(r"\.(rs|tsx?|swift)$")
-SKIPPED = re.compile(r"(^|/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?|Pods|DerivedData)/|\.d\.ts$|\.(generated|gen|g|pb)\.(rs|tsx?|swift)$|_generated\.rs$")
-TEST = re.compile(r"(^|/)(tests?|benches|e2e|__tests__)/|(^|/)[^/]*Tests/|(^|/)tests?\.rs$|_tests?\.rs$|\.(test|spec)\.tsx?$|Tests\.swift$")
+SOURCE = re.compile(r"\.(blood|tsx?|swift)$")
+SKIPPED = re.compile(r"(^|/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?|Pods|DerivedData)/|\.d\.ts$|\.(generated|gen|g|pb)\.(blood|tsx?|swift)$|_generated\.blood$")
+TEST = re.compile(r"(^|/)(tests?|benches|e2e|__tests__)/|(^|/)[^/]*Tests/|(^|/)tests?\.blood$|_tests?\.blood$|\.(test|spec)\.tsx?$|Tests\.swift$")
 PROGRAMS = re.compile(r"(^|/)(examples|benches|bin)$")
 args = sys.argv[1:]
 warn_only = "--warn-only" in args
@@ -45,10 +45,10 @@ for folder, paths in by_folder.items():
     stems = []
     for p in paths:
         name = os.path.basename(p)
-        if name.endswith(".rs"):
+        if name.endswith(".blood"):
             if PROGRAMS.search(folder):
                 continue
-            stems.append(("rs", name[:-3], "_"))
+            stems.append(("blood", name[:-6], "_"))
         elif re.search(r"\.tsx?$", name):
             stems.append(("ts", re.sub(r"\.tsx?$", "", name), "_-"))
     members = defaultdict(int)
@@ -60,7 +60,7 @@ for folder, paths in by_folder.items():
         base = prefix if folder == "." else f"{folder}/{prefix}"
         anchored = base in dirs or any(l == lang and s == prefix for l, s, _ in stems)
         if n >= (2 if anchored else 3):
-            found[f"{base}{'_' if lang == 'rs' else '-'}*"] = (n, f"move into {prefix}/")
+            found[f"{base}{'_' if lang == 'blood' else '-'}*"] = (n, f"move into {prefix}/")
 
 def load():
     out = {}

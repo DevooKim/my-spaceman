@@ -9,28 +9,15 @@
 # makes the bundle that way and its sign job signs it (.github/release/).
 # With it, SPACEMAN_RELEASE_CHANNEL (stable or dev) and SPACEMAN_RELEASE_VERSION
 # stamp the channel and version the workflow publishes this build as
-# (src/updater/stamp.rs); set both or neither.
+# (src/updater/stamp.blood); set both or neither.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 bundle="$root/target/Spaceman.app"
 identity=${SPACEMAN_CODESIGN_IDENTITY:-}
-bundle_id=io.devookim.MySpaceman  # src/fork.rs BUNDLE_ID
+bundle_id=io.devookim.MySpaceman  # src/fork.blood BUNDLE_ID
 unsigned=${SPACEMAN_RELEASE_UNSIGNED:-}
 deployment_target=$(/usr/bin/plutil -extract LSMinimumSystemVersion raw "$root/app/Info.plist")
-sdk_version=$(/usr/bin/xcrun --sdk macosx --show-sdk-version)
-cargo_bin=${CARGO:-}
-
-if [ -z "$cargo_bin" ]; then
-  cargo_bin=$(command -v cargo 2>/dev/null || true)
-fi
-if [ -z "$cargo_bin" ] && [ -x "$HOME/.cargo/bin/cargo" ]; then
-  cargo_bin="$HOME/.cargo/bin/cargo"
-fi
-if [ -z "$cargo_bin" ] || ! command -v "$cargo_bin" >/dev/null 2>&1; then
-  echo "cargo was not found; install Rust 1.100.0 or set CARGO to its absolute path." >&2
-  exit 1
-fi
 
 case "$unsigned" in
   ''|1) ;;
@@ -83,33 +70,35 @@ if { [ -n "$release_channel" ] && [ -z "$release_version" ]; } ||
   exit 1
 fi
 
+"$root/scripts/stamp-version" --check
 # Only the Release workflow builds unsigned, and only its builds update themselves from
-# anoma.ly/release (src/updater.rs); every other build is a source build that never checks.
+# anoma.ly/release (src/updater.blood); every other build is a source build that never checks.
+# The stamp is source code, so it goes in for this build and comes out again however it ends.
 if [ -n "$unsigned" ] && [ -n "$release_channel" ]; then
-  export SPACEMAN_RELEASE_BUILD=1
-  export SPACEMAN_RELEASE_CHANNEL="$release_channel" SPACEMAN_RELEASE_VERSION="$release_version"
-else
-  unset SPACEMAN_RELEASE_BUILD SPACEMAN_RELEASE_CHANNEL SPACEMAN_RELEASE_VERSION
+  trap '"$root/scripts/stamp-version"' EXIT
+  trap 'exit 1' HUP INT TERM
+  "$root/scripts/stamp-version" --release "$release_channel" "$release_version"
 fi
-CARGO_TARGET_DIR="$root/target" \
-  "$cargo_bin" build --manifest-path "$root/Cargo.toml" --release --locked --workspace --bins
-# A global MACOSX_DEPLOYMENT_TARGET also applies to host-side proc-macro
-# dylibs, which must remain loadable by the build host. Set the deployment
-# command only on the final app executables before they are signed.
-for executable in spaceman-agent spaceman; do
-  path="$root/target/release/$executable"
-  patched="$path.deployment-target"
-  /usr/bin/vtool -set-build-version macos "$deployment_target" "$sdk_version" \
-    -replace -output "$patched" "$path"
-  /bin/chmod 755 "$patched"
-  /bin/mv "$patched" "$path"
-done
+# Read by Blood when it compiles and links; it takes macOS 14.4 and later, and silently builds for
+# 15.0 when it is given anything older, so check what came out.
+export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
+mkdir -p "$root/target/release"
+build() {
+  "$root/scripts/blood" build "$1" --release --symbols -o "$root/target/release/$2"
+  built_target=$(/usr/bin/vtool -show-build "$root/target/release/$2" | awk '/minos/ { print $2; exit }')
+  [ "$built_target" = "$deployment_target" ] || {
+    echo "$2 was built for macOS $built_target, but app/Info.plist declares $deployment_target." >&2
+    exit 1
+  }
+}
+build spaceman.agent.main spaceman-agent
+build spaceman.main spaceman
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$root/target/release/spaceman-agent" "$bundle/Contents/MacOS/spaceman-agent"
 cp "$root/target/release/spaceman" "$bundle/Contents/MacOS/spaceman"
 cp "$root/app/Info.plist" "$bundle/Contents/Info.plist"
-# My Spaceman identity (src/fork.rs): its own name, bundle ID, version and icon on top of
+# My Spaceman identity (src/fork.blood): its own name, bundle ID, version and icon on top of
 # upstream's app/Info.plist, which stays untouched (with upstream's version) so upstream merges
 # cleanly. The icon is fork/AppIcon.icns (fork/icon.swift), so actool and full Xcode are not needed.
 plist="$bundle/Contents/Info.plist"

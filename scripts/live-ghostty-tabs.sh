@@ -2,6 +2,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$root/target/live"
+"$root/scripts/blood" build spaceman.main -o target/live/spaceman
 output="${TMPDIR:-/tmp}/spaceman-ghostty-live.json"
 initial_output="${output%.json}-initial.json"
 baseline_pids="$(mktemp)"
@@ -155,7 +157,7 @@ if (( initial_window_menu_items < 1 )); then
   exit 1
 fi
 
-cargo run --locked --quiet -- watch-window "$window_id" 1 >"$initial_output"
+target/live/spaceman watch-window "$window_id" 1 >"$initial_output"
 if ! jq -e --argjson window_id "$window_id" '
   any(.steps[0].observation.applications[]?.windows[]?; .id.window_id == $window_id)
 ' "$initial_output" >/dev/null; then
@@ -163,7 +165,7 @@ if ! jq -e --argjson window_id "$window_id" '
   exit 1
 fi
 
-cargo run --locked --quiet -- watch-window "$window_id" 64 --apply >"$output" &
+target/live/spaceman watch-window "$window_id" 64 --apply >"$output" &
 watch_pid=$!
 sleep 1
 

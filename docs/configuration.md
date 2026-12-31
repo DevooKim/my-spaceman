@@ -108,7 +108,7 @@ launch = "com.tinyspeck.slackmacgap"  # optional when monitor is set; bundle ID 
 
 Each rule requires at least one of `bundle_id`, `title`, or `title_contains`, and every matcher
 present must match. Rules run in file order and the first match wins. Unmatched windows use
-Spaceman's built-in defaults: a static list of utilities (`FLOATING_BUNDLES` in `src/defaults.rs`:
+Spaceman's built-in defaults: a static list of utilities (`FLOATING_BUNDLES` in `src/defaults.blood`:
 Stickies, Calculator, Dictionary, Clock, Weather, System Settings, Passwords, Photo Booth, Voice
 Memos, Digital Color Meter, Archive Utility, Keychain Access, 1Password 7 and 8, Bitwarden, Raycast,
 Alfred, CleanShot X, and Hex) floats at native size, as do dialogs, settings windows, secondary

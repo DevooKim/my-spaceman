@@ -6,7 +6,7 @@
 # .sha256. The app is data here: it is never launched.
 #
 # Environment: SPACEMAN_VERSION (the release's version),
-# SPACEMAN_BUNDLE_VERSION (Cargo.toml's, which the bundle carries),
+# SPACEMAN_BUNDLE_VERSION (app/Info.plist's, which the bundle carries),
 # SPACEMAN_SIGNING_IDENTITY, SPACEMAN_KEYCHAIN, SPACEMAN_NOTARY_KEY,
 # SPACEMAN_NOTARY_KEY_ID, SPACEMAN_NOTARY_ISSUER (macos-credentials.sh).
 . "$(dirname "$0")/lib.sh"

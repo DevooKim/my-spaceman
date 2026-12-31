@@ -17,11 +17,6 @@ plist_value() {
   /usr/bin/plutil -extract "$1" raw "$2"
 }
 
-cargo_version=$(awk -F ' *= *' '
-  /^\[package\]$/ { package = 1; next }
-  /^\[/ { package = 0 }
-  package && $1 == "version" { gsub(/"/, "", $2); print $2; exit }
-' "$root/Cargo.toml")
 plist_version=$(plist_value CFBundleShortVersionString "$plist")
 plist_build=$(plist_value CFBundleVersion "$plist")
 bundle_id=$(plist_value CFBundleIdentifier "$plist")
@@ -31,9 +26,7 @@ feed_url=$(plist_value SUFeedURL "$plist")
 sparkle_key=$(plist_value SUPublicEDKey "$plist")
 signed_feed=$(plist_value SURequireSignedFeed "$plist")
 
-[ -n "$cargo_version" ] || fail "Cargo package version is missing"
-[ "$cargo_version" = "$plist_version" ] || \
-  fail "Cargo version $cargo_version does not match Info.plist version $plist_version"
+"$root/scripts/stamp-version" --check || fail "src/version.blood is stale"
 [ "$bundle_id" = "$expected_bundle_id" ] || \
   fail "unexpected bundle identifier $bundle_id (expected $expected_bundle_id)"
 [ "$bundle_executable" = spaceman-agent ] || \
@@ -50,7 +43,7 @@ esac
 
 if [ "${1:-}" = "--metadata-only" ]; then
   printf 'Metadata valid: version %s, bundle ID %s, declared minimum macOS %s\n' \
-    "$cargo_version" "$bundle_id" "$deployment_target"
+    "$plist_version" "$bundle_id" "$deployment_target"
   exit 0
 fi
 
@@ -151,4 +144,4 @@ xcrun stapler validate "$extracted/Spaceman.app" || \
   fail "packed bundle has no valid stapled notarization ticket"
 
 printf 'Release valid: version %s, macOS %s, %s, Developer ID signed, notarized, and Gatekeeper accepted\n' \
-  "$cargo_version" "$deployment_target" "$expected_arch"
+  "$plist_version" "$deployment_target" "$expected_arch"

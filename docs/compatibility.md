@@ -1,6 +1,6 @@
 # Compatibility
 
-Spaceman is macOS-only and declares macOS 14.0 as its minimum deployment target (`arm64` release
+Spaceman is macOS-only and declares macOS 14.4 as its minimum deployment target (`arm64` release
 builds; see [Development](development.md) and [Releasing](releasing.md) for source builds). Clean-machine
 validation across macOS releases remains experimental; see [Known Limitations](limitations.md).
 
