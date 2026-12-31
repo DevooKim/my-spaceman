@@ -64,13 +64,14 @@ priv fn panel_frame(app: spaceman.agent.Ui, panel: spaceman.agent.overlay.Panel)
     .Some(spaceman.agent.overlay.frame(panel.place, screen))
 }
 
-/// Runs the windows until the application ends. `agent` is what runs behind them, if anything.
-pub fn run(mut app: spaceman.agent.Ui, mut agent: Agent) needs { spaceman.agent.World, ui.WindowHost } {
+/// Runs the windows until the application ends. Answers why the agent behind them could not start.
+pub fn show(mut app: spaceman.agent.Ui) -> Result<(), str> needs { spaceman.agent.World, ui.WindowHost, Agent } {
     let host = Loop {}
     let windows = ui.app.Runner.open<spaceman.agent.Win, spaceman.agent.Msg>()
     defer windows.close()
     windows.set_quit_policy(.Explicit)
     look_again(mut app)
+    if app.open { Native.dock_icon(1) }
     let started = false
     loop {
         // The wait is ours (`rest`), so a turn never sleeps.
@@ -81,40 +82,93 @@ pub fn run(mut app: spaceman.agent.Ui, mut agent: Agent) needs { spaceman.agent.
             { win, app, mut v => spaceman.agent.draw(win, app, mut v) },
             { mut app, move msg, mut cmds => spaceman.agent.on(mut app, move msg, mut cmds) }
         )
-        if !alive { break }
+        if !alive { return .Ok(()) }
         if !started {
             // The first window has launched the application, and its delegate is in place.
             started = true
             Native.watch()
-            agent.start(mut app)
+            Agent.start()?
         }
         let was_open = app.open
-        let (settings, panels) = turn(mut app, mut agent, mut host)
+        let (settings, panels) = turn(mut app, mut host)
         settings = settings || app.open != was_open
         if settings { windows.invalidate(.Settings) }
         if panels { for panel in wanted_panels(app) { windows.invalidate(panel.win) } }
         place_windows(app, mut host, windows)
-        let left = if settings || panels { 0 } else { rest(app, host, mut windows) }
-        if !agent.wait(left) { break }
+        if !wait(if settings || panels { 0 } else { rest(app, host, mut windows) }) { return .Ok(()) }
     }
-    agent.stop()
+}
+
+/// Why [[Native.wait]] ended; none when the time passed.
+priv const DUE_TURN: u32 = 1
+priv const DUE_TICK: u32 = 2
+priv const DUE_WAKE: u32 = 4
+
+/// Sleeps until the windows need a turn, at most `ms`, pumping the agent meanwhile. Answers
+/// whether the application goes on.
+priv fn wait(ms: u64) -> bool needs { Native, Agent, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        let due = Native.wait((left + 999_999) / 1_000_000)
+        if due & (DUE_TICK | DUE_WAKE) != 0 && !Agent.pump(due & DUE_TICK == 0) { return false }
+        // A wake means the agent said something; a tick alone changed no window.
+        if due & (DUE_TURN | DUE_WAKE) != 0 || std.sys.Clock.now() >= end { return true }
+    }
 }
 
 /// Everything between two turns of the windows: the system's changes, the agent's news and
 /// requests, what the user asked for, and work due on a clock. Answers whether Settings and the
 /// panels changed.
-priv fn turn(mut app: spaceman.agent.Ui, mut agent: Agent, mut host: Loop) -> (bool, bool) needs { spaceman.agent.World } {
+priv fn turn(mut app: spaceman.agent.Ui, mut host: Loop) -> (bool, bool) needs { spaceman.agent.World, Agent } {
     let now = std.sys.Clock.now()
     let changes = Native.changes()
     if changes != 0 { look_again(mut app) }
     if changes & CHANGED_REOPEN != 0 { open(mut app, mut host) }
-    let (settings, panels) = agent.exchange(mut app, mut host, now)
+    let said = Said {
+        asks: std.mem.take(mut app.asks)
+        recording: app.shortcuts.recording()
+        practicing: spaceman.agent.onboarding.practicing(app)
+        saved: app.shortcuts.saved.take()
+    }
+    let (news, requests) = Agent.exchange(said)
+    let (settings, panels) = spaceman.agent.overlay.apply_news(mut app, news, now)
+    for request in requests { Agent.answer(request, serve(mut app, mut host, request)) }
     panels = spaceman.agent.overlay.poll(mut app, now) || panels
     settings = spaceman.agent.poll(mut app, now) || settings
     (settings || changes != 0, panels || changes != 0)
 }
 
 priv const CHANGED_REOPEN: u32 = 2
+
+/// Does what the agent asks of the windows' host.
+priv fn serve(
+    mut app: spaceman.agent.Ui,
+    mut host: Loop,
+    request: spaceman.app.HostRequest
+) -> Result<(), str> needs { spaceman.agent.World } {
+    match request {
+        .SaveHud(enabled) => {
+            let doc = spaceman.agent.rules.Doc.load()
+            return doc.edit_and_save({ mut doc =>
+                doc.set_hud(enabled)
+                .Ok(())
+            })
+        }
+        .OpenSettings => ()
+        .OpenTarget(target) => app.open_target(target.clone())
+        .OpenSetup => {
+            app.leave()
+            spaceman.agent.onboarding.start(mut app)
+        }
+        .OpenArrange => {
+            app.leave()
+            spaceman.agent.onboarding.open_arrange(mut app)
+        }
+    }
+    open(mut app, mut host)
+    .Ok(())
+}
 
 /// Reads the appearance, Reduce Motion, the language and the displays again.
 pub fn look_again(mut app: spaceman.agent.Ui) needs { Native, std.sys.Env } {

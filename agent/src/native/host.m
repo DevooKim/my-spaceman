@@ -144,7 +144,6 @@ void spaceman_host_prepare(void) {
 // Watches the system once `ui` has finished launching the application: `finishLaunching` installs
 // AppKit's own reopen handler, so ours goes on top of it here.
 void spaceman_host_watch(void) {
-    if (g_system) return;
     g_system = [SpacemanSystem new];
     [NSApp addObserver:g_system forKeyPath:@"effectiveAppearance" options:0 context:NULL];
     [NSWorkspace.sharedWorkspace.notificationCenter

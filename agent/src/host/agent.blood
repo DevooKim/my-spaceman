@@ -1,41 +1,175 @@
-/// The agent behind the windows.
+/// The agent behind the windows: one `spaceman.app.MainThreadAgent`, kept in a `std.hot` box so
+/// the native timer reaches it while AppKit runs a loop of its own.
 namespace spaceman.agent.host
 
-pub struct Agent {
-    /// The agent is done: every parked window is back.
-    pub ended: bool = false
+/// What the windows tell the agent each turn.
+pub struct Said {
+    pub asks: Vec<spaceman.app.UiAction> = []
+    /// Settings › Shortcuts is recording a chord.
+    pub recording: bool = false
+    /// The setup tour's Try it step is showing.
+    pub practicing: bool = false
+    /// A `[shortcuts]` table Settings just saved.
+    pub saved: Option<spaceman.shortcuts.Shortcuts> = .None
 }
 
-pub fn Agent.start(mut me: Agent, mut app: spaceman.agent.Ui) {}
+/// What runs behind the windows. Call it on the main thread, outside its own pump.
+pub service Agent {
+    /// Starts it, once AppKit's application is up.
+    fn start() -> Result<(), str>
+    /// One tick, or the fast path of a wake. Answers whether the application goes on.
+    fn pump(fast: bool) -> bool
+    fn exchange(move said: Said) -> (spaceman.app.UiNews, Vec<spaceman.app.HostRequest>)
+    /// How a request of the agent's went.
+    fn answer(request: spaceman.app.HostRequest, result: Result<(), str>)
+}
 
-/// Why [[Native.wait]] ended; none when the time passed.
-priv const DUE_TURN: u32 = 1
-priv const DUE_TICK: u32 = 2
-priv const DUE_WAKE: u32 = 4
+/// Nothing: the Playground.
+pub layer Agent.Null: Agent {
+    fn start() -> Result<(), str> { .Ok(()) }
+    fn pump(fast: bool) -> bool { true }
+    fn exchange(move said: Said) -> (spaceman.app.UiNews, Vec<spaceman.app.HostRequest>) { (spaceman.app.UiNews {}, []) }
+    fn answer(request: spaceman.app.HostRequest, result: Result<(), str>) {}
+}
 
-/// Sleeps until the windows need a turn, at most `ms`, pumping the agent meanwhile. Answers
-/// whether it goes on.
-pub fn Agent.wait(mut me: Agent, ms: u64) -> bool needs { Native, std.sys.Clock } {
-    let end = std.sys.Clock.now() + ms * 1_000_000
-    loop {
-        let left = end.saturating_sub(std.sys.Clock.now())
-        let due = Native.wait((left + 999_999) / 1_000_000)
-        if due & (DUE_TICK | DUE_WAKE) != 0 { me.pump(due & DUE_TICK == 0) }
-        if me.ended { return false }
-        // A wake means the agent said something; a tick alone changed no window.
-        if due & (DUE_TURN | DUE_WAKE) != 0 || std.sys.Clock.now() >= end { return true }
+/// The agent in the box `live`, which [[launched]] made.
+pub layer Agent.Boxed(live: u64): Agent needs {
+    Native, spaceman.app.AppLoop, spaceman.login_item.LoginItem, spaceman.url_handler.UrlHandler
+} {
+    fn start() -> Result<(), str> {
+        let tolerance = std.hot.with_box_mut<Live, Result<u64, str>>(live) { mut live => live.start() }?
+        Native.start(Native.nested(), live, seconds(spaceman.app.TICK_INTERVAL), seconds(tolerance))
+        .Ok(())
+    }
+    fn pump(fast: bool) -> bool { std.hot.with_box_mut<Live, bool>(live) { mut live => live.pump(fast) } }
+    fn exchange(move said: Said) -> (spaceman.app.UiNews, Vec<spaceman.app.HostRequest>) {
+        let said = Option.Some(said)
+        std.hot.with_box_mut<Live, (spaceman.app.UiNews, Vec<spaceman.app.HostRequest>)>(live) { mut live =>
+            live.exchange(spaceman.unwrap(said.take()))
+        }
+    }
+    fn answer(request: spaceman.app.HostRequest, result: Result<(), str>) {
+        std.hot.with_box_mut<Live, ()>(live) { mut live =>
+            let .Some(agent) = move live.agent.take() else { return }
+            if result is .Err(error) {
+                agent.host_request_failed(request, error)
+            } else if request is .SaveHud(enabled) {
+                agent.hud_saved(enabled)
+            }
+            spaceman.fill(mut live.agent, move agent)
+        }
     }
 }
 
-priv fn Agent.pump(mut me: Agent, fast: bool) {}
+priv linear struct Live {
+    /// The agent before its application is up.
+    prepared: Option<spaceman.app.PreparedAgent>
+    /// Then the agent, until every window is back.
+    agent: Option<spaceman.app.MainThreadAgent>
+    bridge: spaceman.app.UiBridge
+    /// Whether the setup tour is open: it holds automatic tiling until it ends.
+    tour: bool
+    said: Said = Said {}
+    tolerance: u64 = 0
+}
 
-/// Takes in the agent's news and requests, and sends it what the window asks. Answers whether
-/// Settings and the panels changed.
-pub fn Agent.exchange(
-    mut me: Agent,
-    mut app: spaceman.agent.Ui,
-    mut host: Loop,
-    now: u64
-) -> (bool, bool) needs { spaceman.agent.World } { (false, false) }
+/// The box [[Agent.Boxed]] works on, holding an agent yet to start.
+pub fn launched(
+    move prepared: spaceman.app.PreparedAgent,
+    move bridge: spaceman.app.UiBridge,
+    tour: bool
+) -> Result<u64, str> needs { spaceman.app.AppLoop, std.sys.Net, std.sys.Poll } {
+    let live = Live { prepared: .Some(move prepared), agent: .None, bridge: move bridge, tour }
+    match move std.hot.try_box_new(move live) {
+        .Ok(box) => .Ok(box)
+        .Err(live) => {
+            live.close()
+            .Err("no room for the agent")
+        }
+    }
+}
 
-pub fn Agent.stop(mut me: Agent) needs { Native } { Native.stop() }
+/// Ends what is left of the agent in `live`: all of it when a window could not open.
+pub fn close(live: u64) needs { Native, spaceman.app.AppLoop, std.sys.Net, std.sys.Poll } {
+    Native.stop()
+    let held = std.hot.box_into_inner<Live>(live)
+    held.close()
+}
+
+priv fn Live.close(move me: Live) needs { spaceman.app.AppLoop, std.sys.Net, std.sys.Poll } {
+    let Live { prepared, agent, bridge, .. } = move me
+    if move prepared is .Some(prepared) { prepared.close() }
+    if move agent is .Some(agent) { agent.close() }
+    bridge.release()
+}
+
+/// Answers the timer's leeway.
+priv fn Live.start(mut me: Live) -> Result<u64, str> needs {
+    spaceman.app.AppLoop, spaceman.login_item.LoginItem, spaceman.url_handler.UrlHandler
+} {
+    let .Some(prepared) = move me.prepared.take() else { return .Err("the agent starts once") }
+    let agent = match move prepared.start_main_thread(me.tour) {
+        .Ok(agent) => move agent
+        .Err(error) => {
+            spaceman.app.allow_immediate_termination()
+            return .Err(error)
+        }
+    }
+    me.tolerance = agent.timer_tolerance()
+    spaceman.fill(mut me.agent, move agent)
+    .Ok(me.tolerance)
+}
+
+priv fn Live.pump(mut me: Live, fast: bool) -> bool needs { Native, spaceman.app.AppLoop } {
+    let .Some(agent) = move me.agent.take() else { return false }
+    // A table saved by the recorder registers before the recording's hold ends, so the hotkeys
+    // come back once, with the new chord.
+    if me.said.saved.take() is .Some(shortcuts) { agent.apply_shortcuts(shortcuts) }
+    let practicing = me.said.practicing && Native.is_key(std.bytes.of_str(spaceman.agent.overlay.title(.Settings))) != 0
+    agent.hold_hotkeys(me.said.recording, practicing)
+    let outcome = if fast { agent.drain_fast_actions() } else { agent.tick() }
+    let tolerance = agent.timer_tolerance()
+    if tolerance != me.tolerance {
+        Native.set_tolerance(seconds(tolerance))
+        me.tolerance = tolerance
+    }
+    if outcome == .Continue {
+        spaceman.fill(mut me.agent, move agent)
+        return true
+    }
+    agent.close()
+    // AppKit waits for this answer inside its own loop, and ends the process on it.
+    if outcome == .TerminateAppKit { spaceman.app.finish_appkit_termination() }
+    false
+}
+
+priv fn Live.exchange(mut me: Live, move said: Said) -> (spaceman.app.UiNews, Vec<spaceman.app.HostRequest>) {
+    let Said { asks, recording, practicing, saved } = said
+    for ask in move asks { me.bridge.send(ask) }
+    me.said.recording = recording
+    me.said.practicing = practicing
+    if saved.is_some() { me.said.saved = saved }
+    let requests: Vec<spaceman.app.HostRequest> = []
+    if move me.agent.take() is .Some(agent) {
+        requests = agent.take_host_requests()
+        spaceman.fill(mut me.agent, move agent)
+    }
+    (me.bridge.take_news(), requests)
+}
+
+/// The timer's pump while AppKit runs a loop of its own. The layers are new each time, so none of
+/// them may keep what matters.
+@c_fn("spaceman_host_pump")
+pub fn nested_pump(live: u64, fast: u32) {
+    // Busy: the nested loop runs inside a pump, which goes on when it ends.
+    let .Claimed { value: held } = move std.hot.try_box_claim<Live>(live) else { return }
+    let bridge = held.bridge.share()
+    let journal_failed = std.sync.Atomic.new(false)
+    provide {
+        spaceman.agent.Ground, spaceman.app.InputPort.Carbon(bridge, journal_failed)
+    } { let _ = held.pump(fast != 0) }
+    bridge.release()
+    std.hot.box_put<Live>(live, move held)
+}
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1_000_000_000.0 }

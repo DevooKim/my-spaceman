@@ -2,31 +2,71 @@
 /// in one process, on one main thread.
 namespace spaceman.agent
 
+/// What the agent's main thread and its nested pump both provide, but for the input port, which
+/// wants the bridge. `spaceman.agent.World` has the rest.
+pub layer Ground = {
+    spaceman.status_item.StatusItem.MenuBar, spaceman.termination.Termination.Mac
+    spaceman.url_handler.UrlHandler.Mac, spaceman.login_item.LoginItem.System, spaceman.macos.SymbolicHotkeys, spaceman.macos.SkyLightSwitch
+    spaceman.app.WakeSource, spaceman.app.MainWake.Loop, spaceman.agent_log.Descriptors, spaceman.Log.File
+    std.sys.Random.Live, std.sys.Threads.Live, World
+}
+
 pub fn main() -> u8 {
     let args = provide { std.sys.SystemEnv } { std.os.args() }
-    match command(args) {
-        .Err(problem) => { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(problem) }; 2 }
+    let result: Result<(), str> = match command(args) {
+        .Err(usage) => .Err(usage)
         .Ok(.ListScenes) => {
             provide { std.sys.SystemStdio } { for scene in spaceman.agent.playground.scenes() { spaceman.print_line(scene.name) } }
-            0
+            .Ok(())
         }
         .Ok(.Snap(ask)) => {
-            let result = provide { ui.WindowHost } { spaceman.agent.playground.snap(ask) }
-            if result is .Err(problem) {
-                provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("Spaceman failed: $problem") }
-                return 1
-            }
-            0
+            provide { ui.WindowHost } { spaceman.agent.playground.snap(ask) }
         }
         .Ok(.Playground { scene }) => {
-            provide { World, ui.WindowHost } {
+            provide { World, ui.WindowHost, spaceman.agent.host.Agent.Null } {
                 spaceman.agent.host.Native.prepare()
                 let app = spaceman.agent.playground.blank()
                 spaceman.agent.playground.show(mut app, spaceman.agent.playground.scenes().find_index({ item => item.name == scene }) ?? 0)
-                spaceman.agent.host.run(mut app, mut spaceman.agent.host.Agent {})
+                let _ = spaceman.agent.host.show(mut app)
             }
-            0
+            .Ok(())
         }
-        .Ok(.Run | .Watchdog) => 0
+        .Ok(.Watchdog) => {
+            provide { spaceman.macos.Native, std.sys.Host } { spaceman.macos.run_watchdog() }
+            .Ok(())
+        }
+        .Ok(.Run) => {
+            provide {
+                Ground, ui.WindowHost, spaceman.app.AutoreleasePool.Mac, spaceman.app.SignalQueue
+                std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Unix.Live
+            } {
+                match move spaceman.agent.host.launch(args) {
+                    .Err(error) => .Err(error)
+                    .Ok(.None) => .Ok(())
+                    .Ok(.Some(launch)) => {
+                        let (prepared, bridge, app, tour) = move launch
+                        let port = bridge.share()
+                        let journal_failed = std.sync.Atomic.new(false)
+                        let result = provide { spaceman.app.InputPort.Carbon(port, journal_failed) } {
+                            match spaceman.agent.host.launched(move prepared, move bridge, tour) {
+                                .Err(error) => .Err(error)
+                                .Ok(live) => {
+                                    let result = provide { spaceman.agent.host.Agent.Boxed(live) } { spaceman.agent.host.show(mut app) }
+                                    spaceman.agent.host.close(live)
+                                    result
+                                }
+                            }
+                        }
+                        port.release()
+                        result
+                    }
+                }
+            }
+        }
     }
+    if result is .Err(problem) {
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("Spaceman failed: $problem") }
+        return 1
+    }
+    0
 }
