@@ -13,25 +13,6 @@ pub const GEMINI: str = "com.google.GeminiMacOS"
 /// more it stayed in 58 of 58 tries, on a busy Mac too.
 pub const LOAN: u64 = spaceman.millis(200)
 
-/// Where the user left the pointer: `read` says where it is, which differs while it is lent.
-/// Focus follows mouse would take the trip for the user's own movement, and the focus with it.
-pub fn pointer_as_left(read: () -> Option<(i32, i32)>) -> Option<(i32, i32)> needs { Native } { spaceman.todo() }
-
-/// The pointer is about to be moved for good, so it no longer goes back.
-pub fn keep_pointer() needs { Native } { spaceman.macos.keep_pointer() }
-
-/// Runs `focus`, which activates the app of `id`, lending it the pointer if it is Gemini.
-pub fn with_pointer_lent(
-    id: spaceman.PhysicalWindowId,
-    focus: () -> bool
-) -> bool needs { Native, std.sys.Clock } { spaceman.todo() }
-
-/// The loan that keeps Gemini from moving the window `id` as it becomes active.
-pub fn loan(id: spaceman.PhysicalWindowId) -> Option<Loan> needs { Native } { spaceman.macos.loan(id) }
-
-/// The bounds of the display `point` is on, on any thread (`NSScreen` is for the main one only).
-pub fn display_at(arg0: (i32, i32)) -> Option<spaceman.Rect> needs { Native } { spaceman.macos.display_at(arg0) }
-
 /// The user left the pointer at `from`, and it waits at `to`.
 @derive(Copy)
 pub struct Loan {
@@ -39,22 +20,109 @@ pub struct Loan {
     pub to: (i32, i32)
 }
 
-/// The loan running now. Its lock is held while the pointer moves, so nobody sees it on its way.
+/// The loan running now, `.None` while the pointer is the user's.
 @derive(Copy)
 pub struct PointerLoan {
-    pub raw: Option<Loan>
+    pub raw: Option<Loan> = .None
 }
 
-pub fn PointerLoan.state(me: PointerLoan) -> Option<Loan> { me.state() }
-
-pub fn PointerLoan.as_left(me: PointerLoan, read: () -> Option<(i32, i32)>) -> Option<(i32, i32)> { spaceman.todo() }
+pub fn PointerLoan.as_left(me: PointerLoan, read: () -> Option<(i32, i32)>) -> Option<(i32, i32)> {
+    if me.raw is .Some(loan) { .Some(loan.from) } else { read() }
+}
 
 /// Whether the pointer now waits at `loan.to`; a held mouse button keeps it where it is.
-pub fn PointerLoan.lend(me: PointerLoan, loan: Loan, move_to: ((i32, i32)) -> bool) -> bool { spaceman.todo() }
+pub fn PointerLoan.lend(mut me: PointerLoan, loan: Loan, move_to: ((i32, i32)) -> bool) -> bool {
+    let lent = move_to(loan.to)
+    me.raw = if lent { .Some(loan) } else { .None }
+    lent
+}
 
 /// Puts the pointer back, moved as far as the mouse moved it meanwhile.
-pub fn PointerLoan.take_back(
-    me: PointerLoan,
-    read: () -> Option<(i32, i32)>,
-    move_to: ((i32, i32)) -> bool
-) { spaceman.unwritten() }
+pub fn PointerLoan.take_back(mut me: PointerLoan, read: () -> Option<(i32, i32)>, move_to: ((i32, i32)) -> bool) {
+    let .Some(loan) = me.raw else { return }
+    me.raw = .None
+    let (x, y) = read() ?? loan.to
+    let _ = move_to((loan.from.0 + x - loan.to.0, loan.from.1 + y - loan.to.1))
+}
+
+/// [[PointerLoan]] as `native/apply.c` keeps it.
+@derive(Copy, Default) @repr(C)
+pub struct StoredLoan {
+    pub from_x: i32 = 0
+    pub from_y: i32 = 0
+    pub to_x: i32 = 0
+    pub to_y: i32 = 0
+    pub lent: bool = false
+}
+
+/// The process's one loan, which every thread sees: the worker lends, the main thread asks.
+pub shareable extern service PointerLoans {
+    fn lock(mut loan: StoredLoan) = "sp_pointer_loan_lock"
+    fn unlock(loan: StoredLoan) = "sp_pointer_loan_unlock"
+    /// Calls `callback(context)` on a background thread, `ns` from now.
+    fn after(ns: u64, callback: std.ffi.CFn<fn(u64) -> ()>, context: u64) = "sp_after"
+    @c_symbol("spaceman_pointer_loan_over")
+    fn loan_over() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// Reads or changes the loan. Its lock is held while the pointer moves, so nobody sees it on its way.
+priv fn with_loan<R>(body: (mut PointerLoan) -> R) -> R needs { PointerLoans } {
+    let stored = StoredLoan {}
+    PointerLoans.lock(mut stored)
+    let loan = PointerLoan {}
+    if stored.lent { loan.raw = .Some(Loan { from: (stored.from_x, stored.from_y), to: (stored.to_x, stored.to_y) }) }
+    let result = body(mut loan)
+    PointerLoans.unlock(if loan.raw is .Some(Loan { from, to }) {
+        StoredLoan { from_x: from.0, from_y: from.1, to_x: to.0, to_y: to.1, lent: true }
+    } else { StoredLoan {} })
+    result
+}
+
+/// Where the user left the pointer: `read` says where it is, which differs while it is lent.
+/// Focus follows mouse would take the trip for the user's own movement, and the focus with it.
+pub fn pointer_as_left(read: () -> Option<(i32, i32)>) -> Option<(i32, i32)> needs { PointerLoans } {
+    with_loan<Option<(i32, i32)>>({ mut loan => loan.as_left(read) })
+}
+
+/// The pointer is about to be moved for good, so it no longer goes back.
+pub fn keep_pointer() needs { PointerLoans } { with_loan<()>({ mut loan => loan.raw = .None }) }
+
+/// Runs `focus`, which activates the app of `id`, lending it the pointer if it is Gemini.
+pub fn with_pointer_lent(id: spaceman.PhysicalWindowId, focus: () -> bool) -> bool needs { Native } {
+    let lent = loan(id) is .Some(wanted) && with_loan<bool>({ mut loan => loan.lend(wanted, { point => move_pointer(point) }) })
+    let focused = focus()
+    if lent { PointerLoans.after(LOAN, PointerLoans.loan_over(), 0) }
+    focused
+}
+
+@c_fn("spaceman_pointer_loan_over")
+pub fn pointer_loan_over(_context: u64) needs { CoreFoundation, CoreGraphics, PointerLoans } {
+    with_loan<()>({ mut loan => loan.take_back({ => pointer_position() }, { point => move_pointer(point) }) })
+}
+
+/// The loan that keeps Gemini from moving the window `id` as it becomes active.
+pub fn loan(id: spaceman.PhysicalWindowId) -> Option<Loan> needs { Native } {
+    if !is_gemini(id.app) || (frontmost_application() is .Some(front) && front.pid == id.app.pid) { return .None }
+    let window = window_server_frame(id)?
+    let display = display_at((window.x + window.width / 2, window.y + window.height / 2))?
+    let from = pointer_position()?
+    // At the display's right edge all but a sliver of the arrow is out of sight, and halfway down
+    // it is clear of the hot corners.
+    let to = (display.x + display.width - 1, display.y + display.height / 2)
+    if display.contains(from.0, from.1) { .None } else { .Some(Loan { from, to }) }
+}
+
+priv fn is_gemini(app: spaceman.AppInstanceId) -> bool needs { Native } {
+    let .Some(application) = running_application(app) else { return false }
+    defer release(move application)
+    application_bundle_id(application.borrow()) == GEMINI
+}
+
+/// The bounds of the display `point` is on, on any thread (`NSScreen` is for the main one only).
+pub fn display_at(point: (i32, i32)) -> Option<spaceman.Rect> needs { CoreGraphics } {
+    let displays = [0u32; 1]
+    let found: u32 = 0
+    let at = CGPoint { x: point.0.to_f64(), y: point.1.to_f64() }
+    if CoreGraphics.displays_at(move at, 1, mut displays, mut found) != 0 || found == 0 { return .None }
+    .Some(CoreGraphics.display_bounds(displays[0]).rounded())
+}

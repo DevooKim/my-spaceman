@@ -1,0 +1,179 @@
+namespace spaceman.macos
+
+/// #722: a busy app keeps its window's handle, so a park written after a
+/// timed-out restore is still sent and lands behind it; once the app
+/// answers, a failed handle is dropped as before.
+test "a failed handle is kept only while its app does not answer" {
+    assert keeps_failed_handle(.Unanswered)
+    assert !keeps_failed_handle(.Missing)
+    assert !keeps_failed_handle(.Found)
+}
+
+test "a window from another display that lands short is sized again" {
+    // #428: center display above, a taller portrait display to its left.
+    let center = spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 }
+    let portrait = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 }
+    let settings = spaceman.Settings {
+        output: portrait,
+        frame_tolerance: spaceman.reconcile.DEFAULT_FRAME_TOLERANCE,
+        spacing: spaceman.spacing.Spacing.default(),
+        layout: spaceman.config.LayoutMode.default(),
+        scroll: spaceman.config.ScrollSettings.DEFAULT
+    }
+    let clamped = spaceman.Rect { height: 2023, ..portrait }
+    assert arrived_short(.Some(center), portrait, .Some(clamped), settings)
+    // Already on the display: a short frame is the app's own answer.
+    assert !arrived_short(.Some(portrait), portrait, .Some(clamped), settings)
+    // A full-size landing, or one that did not reach its place, needs nothing.
+    assert !arrived_short(.Some(center), portrait, .Some(portrait), settings)
+    let elsewhere = spaceman.Rect { x: 0, ..clamped }
+    assert !arrived_short(.Some(center), portrait, .Some(elsewhere), settings)
+    assert !arrived_short(.None, portrait, .Some(clamped), settings)
+}
+
+test "enhanced ui unsupported is asked once per app" {
+    provide { WithoutEnhancedUi.Live, ManagedWindows.Live, CoreFoundation } {
+        let app = spaceman.AppInstanceId { pid: 900_001, launched_at: 7 }
+        let asks: u64 = 0
+        for _ in 0..2 {
+            assert !enhanced_ui_on(app, { =>
+                asks += 1
+                .Err(.AttributeUnsupported)
+            })
+        }
+        assert asks == 1
+        // A relaunch is a new app and is asked again.
+        let relaunched = spaceman.AppInstanceId { launched_at: 8, ..app }
+        assert enhanced_ui_on(relaunched, { => .Ok(true) })
+        // A transient failure is not remembered.
+        let busy = spaceman.AppInstanceId { pid: 900_002, launched_at: 1 }
+        assert !enhanced_ui_on(busy, { => .Err(.CannotComplete) })
+        assert enhanced_ui_on(busy, { => .Ok(true) })
+        evict_managed_app(app)
+        assert !WithoutEnhancedUi.contains(app)
+    }
+}
+
+/// The table holds a retain count of each handle: one found in it outlives its eviction.
+test "a found handle outlives the table's" {
+    provide { ManagedWindows.Live, CoreFoundation, Accessibility } {
+        let app = spaceman.AppInstanceId { pid: 900_003, launched_at: 1 }
+        let id = spaceman.PhysicalWindowId { app, window_id: 5 }
+        let element = Accessibility.application(app.pid)
+        cache_managed_window(id, element.borrow())
+        cache_managed_window(id, element.borrow())
+        let .Some(found) = ManagedWindows.find(id) else { release(move element); assert false; return }
+        assert cf_equal(found.borrow(), element.borrow())
+        release(move element)
+        prune_managed_app(app, Set.new())
+        let evicted = ManagedWindows.find(id)
+        assert evicted.is_none()
+        if move evicted is .Some(element) { release(move element) }
+        assert cast<AXUIElement>(found.borrow().any()).is_some()
+        release(move found)
+    }
+}
+
+test "a refused size before the move still moves the window" {
+    let calls = CallLog.new()
+    let sizes: Vec<AXError> = [.Success, .CannotComplete]
+    let wrote = write_frame(
+        .SizeMoveSize,
+        { =>
+            calls.note("size")
+            spaceman.unwrap(sizes.try_pop())
+        },
+        { =>
+            calls.note("position")
+            .Success
+        }
+    )
+    assert wrote.written()
+    assert calls.take() == ["size", "position", "size"]
+    calls.close()
+}
+
+test "a refused move or final size is not written" {
+    let refused_move = write_frame(.SizeMoveSize, { => .Success }, { => .CannotComplete })
+    assert !refused_move.written()
+    let sizes: Vec<AXError> = [.CannotComplete, .Success]
+    let write = write_frame(.SizeMoveSize, { => spaceman.unwrap(sizes.try_pop()) }, { => .Success })
+    assert write == FrameWrite { moved: true, sized: false }
+    assert !write.written()
+}
+
+/// #726: a fixed-size window tiled by a `tile` rule refuses every size
+/// write; moved to its tile's corner it keeps its own size there, which
+/// must not block the layout of a workspace it is revealed with.
+test "a window that moves but cannot resize is constrained not unavailable" {
+    let tile = spaceman.Rect { x: 0, y: 30, width: 1280, height: 1410 }
+    let native = spaceman.Rect { width: 620, height: 420, ..tile }
+    let moved_only = FrameWrite { moved: true, sized: false }
+    assert frame_outcome(moved_only, tile, .Some(native), 0) == .Constrained
+    let elsewhere = spaceman.Rect { x: 900, y: 600, ..native }
+    assert frame_outcome(moved_only, tile, .Some(elsewhere), 0) == .Unavailable
+    let refused = FrameWrite { moved: false, sized: false }
+    assert frame_outcome(refused, tile, .Some(native), 0) == .Unavailable
+    assert frame_outcome(refused, tile, .Some(tile), 0) == .Applied
+    assert frame_outcome(moved_only, tile, .None, 0) == .Unavailable
+}
+
+test "warp reassociates immediately after warping and skips while mouse is down" {
+    let calls = CallLog.new()
+    assert !warp_sequence(
+        { => true },
+        { =>
+            calls.note("warp")
+            true
+        },
+        { => calls.note("reassociate") }
+    )
+    assert calls.take().is_empty()
+    assert warp_sequence(
+        { => false },
+        { =>
+            calls.note("warp")
+            true
+        },
+        { => calls.note("reassociate") }
+    )
+    assert calls.take() == ["warp", "reassociate"]
+    calls.close()
+}
+
+test "ax title timeout marks rule probe unresolved instead of untitled" {
+    assert spaceman.unwrap_ok(interpret_ax_title(.Ok("Work"))) == .Some("Work")
+    assert interpret_ax_title(.Err(.NoValue)) == .Ok(.None)
+    assert interpret_ax_title(.Err(.AttributeUnsupported)) == .Ok(.None)
+    assert interpret_ax_title(.Err(.CannotComplete)) == .Err(.Unavailable)
+    assert interpret_ax_title(.Err(.APIDisabled)) == .Err(.Unavailable)
+}
+
+test "prune managed app evicts older incarnations reusing the same pid" {
+    let older_app = spaceman.AppInstanceId { pid: 42, launched_at: 100 }
+    let current_app = spaceman.AppInstanceId { pid: 42, launched_at: 200 }
+    let other_app = spaceman.AppInstanceId { pid: 99, launched_at: 50 }
+    let kept_current = spaceman.PhysicalWindowId { app: current_app, window_id: 1 }
+    let closed_current = spaceman.PhysicalWindowId { app: current_app, window_id: 2 }
+    let stale_reused_pid = spaceman.PhysicalWindowId { app: older_app, window_id: 3 }
+    let unrelated = spaceman.PhysicalWindowId { app: other_app, window_id: 4 }
+    let current = spaceman.set_of<spaceman.PhysicalWindowId>([kept_current])
+    assert keep_cached_window(kept_current, current_app, current)
+    assert !keep_cached_window(closed_current, current_app, current)
+    assert !keep_cached_window(stale_reused_pid, current_app, current)
+    assert keep_cached_window(unrelated, current_app, current)
+}
+
+test "apply with missing onscreen snapshot reports unavailable instead of gone" {
+    let window = spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 42, launched_at: 100 }, window_id: 7 }
+    let frame = spaceman.Rect { x: 0, y: 0, width: 800, height: 600 }
+    let placements: Vec<spaceman.Placement> = [
+        spaceman.Placement { slot: spaceman.SlotId { raw: 1 }, window: .Some(window), frame }
+    ]
+    let unavailable = apply_with_onscreen(placements, .None, { => false }, { => true }, { _, _, _ => spaceman.unreachable() })
+    assert unavailable.len() == 1
+    assert unavailable[0].outcome == .Unavailable
+    let deferred = apply_with_onscreen(placements, .None, { => true }, { => true }, { _, _, _ => spaceman.unreachable() })
+    assert deferred.len() == 1
+    assert deferred[0].outcome == .Deferred
+}

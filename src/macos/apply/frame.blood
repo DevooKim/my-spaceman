@@ -6,7 +6,26 @@ pub fn apply_element(
     window: Ref<AXUIElement>,
     target: spaceman.Rect,
     settings: spaceman.Settings
-) -> ApplyResult needs { Native } { spaceman.macos.apply_element(id, window, target, settings) }
+) -> ApplyResult needs { Native } {
+    let before = window_frame(window)
+    if before is .Some(frame) && frame.approximately_equals(target, settings.frame_tolerance) {
+        return ApplyResult { window: id, target, actual: before, outcome: .Applied }
+    }
+    let (write, actual) = apply_frame_with(
+        before,
+        target,
+        settings,
+        { => set_size(window, target) },
+        { => set_position(window, target) },
+        { => window_frame(window) }
+    )
+    ApplyResult {
+        window: id
+        target
+        actual
+        outcome: frame_outcome(write, target, actual, settings.frame_tolerance)
+    }
+}
 
 pub fn apply_frame_with(
     before: Option<spaceman.Rect>,
@@ -15,7 +34,31 @@ pub fn apply_frame_with(
     set_size: () -> AXError,
     set_position: () -> AXError,
     read_frame: () -> Option<spaceman.Rect>
-) -> (FrameWrite, Option<spaceman.Rect>) { spaceman.todo() }
+) -> (FrameWrite, Option<spaceman.Rect>) {
+    let plan = write_plan(before, target, settings)
+    let write = write_frame(plan, set_size, set_position)
+    let actual = read_frame()
+    if plan != .SizeMoveSize && drifted(actual, target, settings.frame_tolerance) {
+        // The app answered the single resize by moving the window off its
+        // spot (an anchor it keeps, a frame it re-asserts); write the frame
+        // the long way, as every window was written before #797.
+        write = write_frame(.SizeMoveSize, set_size, set_position)
+        actual = read_frame()
+    }
+    if write.written() && arrived_short(before, target, actual, settings) {
+        // By the readback the app has seen its new screen; size it again.
+        let _ = set_size()
+        actual = read_frame()
+    }
+    if write.moved && drifted(actual, target, settings.frame_tolerance) {
+        // The trailing resize still pulled the window back to an app anchor
+        // (such as Little Arc's bottom-right corner); place it at the tile's
+        // origin without resizing again, as `set_restore_frame` does (#705).
+        write.moved = set_position() == .Success
+        actual = read_frame()
+    }
+    (write, actual)
+}
 
 /// Which parts of a tile frame write the window accepted.
 @derive(Copy, Eq, Show)
@@ -24,7 +67,7 @@ pub struct FrameWrite {
     pub sized: bool
 }
 
-pub fn FrameWrite.written(me: FrameWrite) -> bool { me.written() }
+pub fn FrameWrite.written(me: FrameWrite) -> bool { me.moved && me.sized }
 
 /// The order a tile frame is written in. Each size write makes the app lay
 /// its window out again, so a window that stays on its display gets one.
@@ -43,37 +86,63 @@ pub enum WritePlan {
 /// How to write `target` to a window now at `before` on `settings.output`.
 /// A single size write is safe only when the frame between the two writes
 /// stays inside the display, so macOS has nothing to clamp.
-pub fn write_plan(
-    before: Option<spaceman.Rect>,
-    target: spaceman.Rect,
-    settings: spaceman.Settings
-) -> WritePlan { spaceman.macos.write_plan(before, target, settings) }
+pub fn write_plan(before: Option<spaceman.Rect>, target: spaceman.Rect, settings: spaceman.Settings) -> WritePlan {
+    let .Some(before) = before else { return .SizeMoveSize }
+    let output = settings.output
+    let tolerance = settings.frame_tolerance
+    if !output.contains_center(before) { return .SizeMoveSize }
+    let grows = target.width >= before.width && target.height >= before.height
+    let shrinks = target.width <= before.width && target.height <= before.height
+    if grows && fits(output, spaceman.Rect { width: before.width, height: before.height, ..target }, tolerance) {
+        .PositionThenSize
+    } else if shrinks
+        && fits(output, spaceman.Rect { width: target.width, height: target.height, ..before }, tolerance) {
+        .SizeThenPosition
+    } else { .SizeMoveSize }
+}
 
-pub fn fits(
-    outer: spaceman.Rect,
-    inner: spaceman.Rect,
-    tolerance: i32
-) -> bool { spaceman.macos.fits(outer, inner, tolerance) }
+pub fn fits(outer: spaceman.Rect, inner: spaceman.Rect, tolerance: i32) -> bool {
+    let outer_right = outer.x.to_i64() + outer.width.to_i64()
+    let outer_bottom = outer.y.to_i64() + outer.height.to_i64()
+    let tolerance = tolerance.to_i64()
+    inner.x.to_i64() + tolerance >= outer.x.to_i64()
+        && inner.y.to_i64() + tolerance >= outer.y.to_i64()
+        && inner.x.to_i64() + inner.width.to_i64() <= outer_right + tolerance
+        && inner.y.to_i64() + inner.height.to_i64() <= outer_bottom + tolerance
+}
 
 /// Whether a single-resize write left the window away from its target
 /// position, which the long write order may still fix. A window at its spot
 /// but short of its size is the app's own answer (a minimum size, #726).
-pub fn drifted(
-    actual: Option<spaceman.Rect>,
-    target: spaceman.Rect,
-    tolerance: i32
-) -> bool { spaceman.macos.drifted(actual, target, tolerance) }
+pub fn drifted(actual: Option<spaceman.Rect>, target: spaceman.Rect, tolerance: i32) -> bool {
+    actual is .Some(actual) && !actual.position_approximately_equals(target, tolerance)
+}
 
 /// Write a tile frame in `plan`'s order. In [`WritePlan::SizeMoveSize`] the
 /// first size write only helps a window that is leaving a smaller display fit
 /// where it lands, so it is best effort: a window that refuses it on its old
 /// display (a clamped or slow app) must still move. Whether the frame was
 /// written rests on the move and the final size alone.
-pub fn write_frame(
-    plan: WritePlan,
-    set_size: () -> AXError,
-    set_position: () -> AXError
-) -> FrameWrite { spaceman.todo() }
+pub fn write_frame(plan: WritePlan, set_size: () -> AXError, set_position: () -> AXError) -> FrameWrite {
+    match plan {
+        .PositionThenSize => {
+            let moved = set_position() == .Success
+            let sized = set_size() == .Success
+            FrameWrite { moved, sized }
+        }
+        .SizeThenPosition => {
+            let sized = set_size() == .Success
+            let moved = set_position() == .Success
+            FrameWrite { moved, sized }
+        }
+        .SizeMoveSize => {
+            let _ = set_size()
+            let moved = set_position() == .Success
+            let sized = set_size() == .Success
+            FrameWrite { moved, sized }
+        }
+    }
+}
 
 /// The outcome of a tile frame write read back as `actual`. A window whose
 /// size cannot be set (a fixed-size window under a `tile` rule) refuses every
@@ -85,7 +154,14 @@ pub fn frame_outcome(
     target: spaceman.Rect,
     actual: Option<spaceman.Rect>,
     tolerance: i32
-) -> ApplyOutcome { spaceman.macos.frame_outcome(write, target, actual, tolerance) }
+) -> ApplyOutcome {
+    match actual {
+        .Some(actual) if actual.approximately_equals(target, tolerance) => .Applied
+        .Some(_) if write.written() => .Constrained
+        .Some(actual) if write.moved && actual.position_approximately_equals(target, tolerance) => .Constrained
+        _ => .Unavailable
+    }
+}
 
 /// Whether a window that came from another display landed at its target but
 /// short of its size. macOS fits the final size write to the display the
@@ -96,4 +172,10 @@ pub fn arrived_short(
     target: spaceman.Rect,
     actual: Option<spaceman.Rect>,
     settings: spaceman.Settings
-) -> bool { spaceman.macos.arrived_short(before, target, actual, settings) }
+) -> bool {
+    let (.Some(before), .Some(actual)) = (before, actual) else { return false }
+    let tolerance = settings.frame_tolerance
+    !settings.output.contains_center(before)
+        && actual.position_approximately_equals(target, tolerance)
+        && (actual.height + tolerance < target.height || actual.width + tolerance < target.width)
+}

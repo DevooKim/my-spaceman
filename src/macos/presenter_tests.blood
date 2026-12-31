@@ -1,0 +1,364 @@
+namespace spaceman.macos
+
+@derive(Copy, Eq, Show)
+priv enum PresenterEvent {
+    Suspend(i32)
+    Restore(i32)
+    Started(u32, (i32, i32))
+    Wrote(u32, (i32, i32))
+}
+
+/// Records every sink call across lanes and can hold one app's writes until released.
+@derive(Default)
+priv struct RecorderState {
+    events: Vec<PresenterEvent> = []
+    blocked: Set<i32> = Set.new()
+    enhanced: Map<i32, EnhancedUi> = Map.new()
+}
+
+priv linear struct Recorder { state: std.sync.Shared<std.sync.Mutex<RecorderState>> }
+
+priv fn Recorder.record(me: Recorder, event: PresenterEvent) { me.state.with_mutex({ mut state => state.events.push(event) }) }
+
+priv fn Recorder.block(me: Recorder, pid: i32) { me.state.with_mutex({ mut state => let _ = state.blocked.insert(pid) }) }
+
+priv fn Recorder.unblock(me: Recorder, pid: i32) { me.state.with_mutex({ mut state => let _ = state.blocked.remove(pid) }) }
+
+priv fn Recorder.set_enhanced(me: Recorder, pid: i32, outcome: EnhancedUi) {
+    me.state.with_mutex({ mut state => state.enhanced.insert(pid, outcome) })
+}
+
+priv fn Recorder.events(me: Recorder) -> Vec<PresenterEvent> { me.state.with_mutex({ mut state => state.events.clone() }) }
+
+priv fn Recorder.wait_until(me: Recorder, seen: ([PresenterEvent]) -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + spaceman.seconds(5)
+    while !seen(me.events()) {
+        if std.sys.Clock.now() > deadline { return false }
+        spaceman.sleep(spaceman.millis(1))
+    }
+    true
+}
+
+priv fn Recorder.count(me: Recorder, event: PresenterEvent) -> u64 { me.events().count({ seen => seen == event }) }
+
+priv fn Recorder.writes(me: Recorder, window_id: u32) -> Vec<(i32, i32)> {
+    let points: Vec<(i32, i32)> = []
+    for event in me.events() { if event is .Wrote(id, point) && id == window_id { points.push(point) } }
+    points
+}
+
+priv layer PresenterBackend.Fake(recorder: view Recorder): PresenterBackend needs { std.sys.Clock } {
+    fn suspend_enhanced_ui(app: spaceman.AppInstanceId, mut sink: AppSink) -> EnhancedUi {
+        recorder.record(.Suspend(app.pid))
+        recorder.state.with_mutex({ mut state => state.enhanced.get_cloned(app.pid) }) ?? .Suspended
+    }
+    fn restore_enhanced_ui(app: spaceman.AppInstanceId, mut sink: AppSink) { recorder.record(.Restore(app.pid)) }
+    fn set_position(window: spaceman.PhysicalWindowId, position: (i32, i32), mut sink: AppSink) -> WriteOutcome {
+        recorder.record(.Started(window.window_id, position))
+        while recorder.state.with_mutex({ mut state => state.blocked.contains(window.app.pid) }) { spaceman.sleep(spaceman.millis(1)) }
+        recorder.record(.Wrote(window.window_id, position))
+        .Written
+    }
+    fn close(mut sink: AppSink) {}
+}
+
+/// What a thread of the fake gets: its part of the work, and the recorder.
+priv linear struct Recorded<W> { work: W, recorder: Recorder }
+
+priv fn Recorder.share(me: Recorder) -> Recorder { Recorder { state: me.state.share() } }
+
+priv fn Recorder.close(move me: Recorder) {
+    let Recorder { state } = me
+    state.release_mutex()
+}
+
+priv fn serve_fake_lanes(move given: Recorded<LaneStarter>) needs { std.sys.Clock, std.sys.Threads } {
+    let Recorded { work, recorder } = given
+    work.serve({ move work =>
+        let options = work.options()
+        match move std.sys.Thread.spawn(Recorded<LaneWork> { work, recorder: recorder.share() }, options, run_fake_lane) {
+            .Ok(thread) => .Some(thread)
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = refused
+                let Recorded { work, recorder } = arg
+                work.close()
+                recorder.close()
+                .None
+            }
+        }
+    })
+    recorder.close()
+}
+
+priv fn run_fake_lane(move given: Recorded<LaneWork>) needs { std.sys.Clock } {
+    let Recorded { work, recorder } = given
+    provide { PresenterBackend.Fake(recorder) } { run_lane(work) }
+    recorder.close()
+}
+
+priv fn moved_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+priv fn recorded_presenter(
+    idle_restore: u64,
+    max_lanes: u64
+) -> (InteractivePresenter, Recorder) needs { std.sys.Clock, std.sys.Threads } {
+    let recorder = Recorder { state: std.sync.Shared.new_mutex<RecorderState>(RecorderState {}) }
+    let presenter = InteractivePresenter.with_starter(idle_restore, max_lanes, { move starter =>
+        let given = Recorded<LaneStarter> { work: starter, recorder: recorder.share() }
+        match move std.sys.Thread.spawn(given, std.sys.Thread.Options {}, serve_fake_lanes) {
+            .Ok(thread) => .Some(thread)
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = refused
+                let Recorded { work, recorder } = arg
+                work.close()
+                recorder.close()
+                .None
+            }
+        }
+    })
+    (presenter, recorder)
+}
+
+priv const WAIT: u64 = spaceman.seconds(5)
+
+test "a busy app skips stale frames and gets the newest" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(IDLE_RESTORE, MAX_LANES)
+        let a = moved_window(1, 10)
+        recorder.block(1)
+        presenter.submit_positions([(a, (0, 0))])
+        assert recorder.wait_until({ events => spaceman.contains(events, .Started(10, (0, 0))) })
+        for step in 1..=3i32 { presenter.submit_positions([(a, (step, step))]) }
+        assert presenter.stats().coalesced == 2
+        recorder.unblock(1)
+        assert presenter.wait_idle(WAIT)
+        assert recorder.writes(10) == [(0, 0), (3, 3)]
+        let stats = presenter.stats()
+        assert stats.written == 2 && stats.submitted == 4 && stats.dropped == 0
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "a slow app never holds back another" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(IDLE_RESTORE, MAX_LANES)
+        recorder.block(1)
+        presenter.submit_positions([(moved_window(1, 10), (5, 5))])
+        assert recorder.wait_until({ events => spaceman.contains(events, .Started(10, (5, 5))) })
+        for step in 0..3i32 {
+            presenter.submit_positions([(moved_window(2, 20), (step, 0))])
+            assert recorder.wait_until({ events => spaceman.contains(events, .Wrote(20, (step, 0))) })
+        }
+        // The slow app is still blocked.
+        assert recorder.writes(10).is_empty()
+        recorder.unblock(1)
+        assert presenter.wait_idle(WAIT)
+        assert recorder.writes(10) == [(5, 5)]
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "enhanced ui turns off once per session and back on once after it" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.millis(30), MAX_LANES)
+        let (a, b) = (moved_window(1, 10), moved_window(2, 20))
+        presenter.begin_session([a, b])
+        for step in 0..20i32 {
+            presenter.submit_positions([(a, (step, 0)), (b, (0, step))])
+            assert presenter.wait_idle(WAIT)
+        }
+        assert recorder.count(.Restore(1)) == 0
+        presenter.end_session()
+        assert recorder.wait_until({ events =>
+            spaceman.contains(events, .Restore(1)) && spaceman.contains(events, .Restore(2))
+        })
+        let events = recorder.events()
+        for (pid, id) in [(1i32, 10u32), (2, 20)] {
+            assert recorder.count(.Suspend(pid)) == 1
+            assert recorder.count(.Restore(pid)) == 1
+            assert recorder.writes(id).len() == 20
+            let suspend = spaceman.unwrap(events.find_index({ event => event == .Suspend(pid) }))
+            let restore = spaceman.unwrap(events.find_index({ event => event == .Restore(pid) }))
+            for at in 0..events.len() { if events[at] is .Wrote(window, _) && window == id { assert suspend < at && at < restore } }
+        }
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "a new session inside the idle delay keeps enhanced ui off" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.seconds(2), MAX_LANES)
+        let a = moved_window(1, 10)
+        for step in 0..3i32 {
+            presenter.begin_session([a])
+            presenter.submit_positions([(a, (step, 0))])
+            assert presenter.wait_idle(WAIT)
+            presenter.end_session()
+        }
+        assert presenter.restore_now(WAIT)
+        assert recorder.count(.Suspend(1)) == 1
+        assert recorder.count(.Restore(1)) == 1
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "closing the presenter restores enhanced ui" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.seconds(60), MAX_LANES)
+        let a = moved_window(1, 10)
+        presenter.begin_session([a])
+        presenter.submit_positions([(a, (1, 1))])
+        assert presenter.wait_idle(WAIT)
+        presenter.close()
+        assert recorder.count(.Suspend(1)) == 1
+        assert recorder.count(.Restore(1)) == 1
+        recorder.close()
+    }
+}
+
+test "restore now skips the idle delay" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.seconds(60), MAX_LANES)
+        let a = moved_window(1, 10)
+        presenter.begin_session([a])
+        presenter.submit_positions([(a, (1, 1))])
+        assert presenter.restore_now(WAIT)
+        assert recorder.writes(10) == [(1, 1)]
+        assert recorder.count(.Restore(1)) == 1
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "frames outside a session still hold enhanced ui until idle" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.millis(30), MAX_LANES)
+        presenter.submit_positions([(moved_window(1, 10), (1, 1))])
+        assert recorder.wait_until({ events => spaceman.contains(events, .Restore(1)) })
+        assert recorder.count(.Suspend(1)) == 1
+        assert recorder.writes(10) == [(1, 1)]
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "unsupported apps are asked once and never restored" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.seconds(60), MAX_LANES)
+        recorder.set_enhanced(3, .Unsupported)
+        let c = moved_window(3, 30)
+        for step in 0..2i32 {
+            presenter.begin_session([c])
+            presenter.submit_positions([(c, (step, 0))])
+            assert presenter.restore_now(WAIT)
+        }
+        assert recorder.count(.Suspend(3)) == 1
+        assert recorder.count(.Restore(3)) == 0
+        assert recorder.writes(30) == [(0, 0), (1, 0)]
+        presenter.close()
+        recorder.close()
+    }
+}
+
+test "apps with enhanced ui already off are left alone" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.seconds(60), MAX_LANES)
+        recorder.set_enhanced(4, .AlreadyOff)
+        let d = moved_window(4, 40)
+        presenter.begin_session([d])
+        presenter.submit_positions([(d, (2, 2))])
+        assert presenter.restore_now(WAIT)
+        presenter.close()
+        assert recorder.count(.Restore(4)) == 0
+        recorder.close()
+    }
+}
+
+test "lanes are bounded and exit once idle" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (presenter, recorder) = recorded_presenter(spaceman.millis(10), 2)
+        let windows = [moved_window(1, 10), moved_window(2, 20), moved_window(3, 30)]
+        presenter.begin_session(windows)
+        presenter.submit_positions([(window, (7, 7)) for window in windows])
+        assert presenter.wait_idle(WAIT)
+        assert presenter.active_lanes() == 2
+        for id in [10u32, 20, 30] { assert recorder.writes(id) == [(7, 7)] }
+        assert presenter.restore_now(WAIT)
+        let deadline = std.sys.Clock.now() + WAIT
+        while presenter.active_lanes() > 0 && std.sys.Clock.now() < deadline { spaceman.sleep(spaceman.millis(5)) }
+        assert presenter.active_lanes() == 0
+        presenter.submit_positions([(moved_window(1, 10), (8, 8))])
+        assert presenter.wait_idle(WAIT)
+        assert recorder.writes(10) == [(7, 7), (8, 8)]
+        presenter.close()
+        recorder.close()
+    }
+}
+
+/// Lanes that cannot start lose their frames, and nobody waits for them.
+test "without a thread to start lanes every frame is dropped" {
+    provide { std.sys.Clock.Live } {
+        let presenter = InteractivePresenter.with_starter(IDLE_RESTORE, MAX_LANES, { move starter =>
+            starter.close()
+            .None
+        })
+        presenter.submit_positions([(moved_window(1, 10), (1, 1)), (moved_window(1, 11), (2, 2)), (moved_window(2, 20), (3, 3))])
+        let stats = presenter.stats()
+        assert stats.submitted == 3 && stats.dropped == 3
+        assert presenter.wait_idle(WAIT) && presenter.active_lanes() == 0
+        presenter.close()
+    }
+}
+
+/// The real backend, on an app that does not run: nothing is asked of any app.
+test "the real lanes report the windows of an app that is gone" {
+    provide { Native, spaceman.Log.Null, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let presenter = InteractivePresenter.new()
+        let gone = moved_window(2_000_000_000, 10)
+        presenter.begin_session([gone])
+        presenter.submit_positions([(gone, (1, 1))])
+        assert presenter.restore_now(WAIT)
+        assert presenter.stats().gone == 1
+        presenter.close()
+    }
+}
+
+/// An element standing for window `id`, with the retain count the cache takes over.
+priv fn listed_handle(id: u32) -> (u32, Ref<AXUIElement>) needs { CoreFoundation, Accessibility } {
+    let element = Accessibility.application(id.to_i32())
+    defer release(move element)
+    (id, retain_ref(element.borrow()))
+}
+
+test "window handle cache remembers missing ids without thrashing while picking up new windows" {
+    provide { CoreFoundation, Accessibility } {
+        let cache = WindowHandleCache {}
+        let walks: u64 = 0
+        let expected = Accessibility.application(20)
+        // Initial lookup enumerates once and caches window 10.
+        assert cache.get_or_enumerate(10, { => walks += 1; [listed_handle(10)] }).is_some()
+        assert cache.get_or_enumerate(10, { => spaceman.unreachable() }).is_some()
+        assert walks == 1
+        // Window 10 closes mid-hold: mark_gone prevents repeated 120 Hz AXWindows walks.
+        cache.mark_gone(10)
+        for _ in 0..5 { assert cache.get_or_enumerate(10, { => walks += 1; [] }).is_none() }
+        assert walks == 1
+        // A genuinely new window 20 opened mid-hold triggers one re-enumeration and resolves.
+        let found = cache.get_or_enumerate(20, { => walks += 1; [listed_handle(20)] })
+        assert found is .Some(handle) && cf_equal(handle, expected.borrow())
+        assert walks == 2
+        // An unknown window 99 absent from enumeration is recorded missing and not re-walked.
+        assert cache.get_or_enumerate(99, { => walks += 1; [listed_handle(20)] }).is_none()
+        assert walks == 3
+        assert cache.get_or_enumerate(99, { => walks += 1; [] }).is_none()
+        assert walks == 3
+        cache.clear()
+        release(move expected)
+    }
+}

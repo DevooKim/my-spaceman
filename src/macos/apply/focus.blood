@@ -17,18 +17,41 @@ pub const FRONTMOST_REASSERTS: u32 = 3
 /// automatically to `AXFrontmost` + AppKit's `activateWithOptions` (#92).
 pub fn focus_window(
     id: spaceman.PhysicalWindowId
-) -> bool needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.focus_window(id) }
+) -> bool needs { Native, spaceman.Log, std.sys.Clock } {
+    // My Spaceman (MY-144): Gemini would move its window to the pointer's display.
+    with_pointer_lent(id, { =>
+        focus_window_with(
+            { => focus_single_window_once(id) },
+            { => focus_app_once(id) },
+            { => is_frontmost(id.app) },
+            { ns => spaceman.sleep(ns) }
+        )
+    })
+}
+
+priv fn is_frontmost(app: spaceman.AppInstanceId) -> bool needs { Native } {
+    frontmost_application() is .Some(front) && front.pid == app.pid
+}
 
 /// My Spaceman (MY-149): give `id` the keyboard and leave its window under the ones over it, for
 /// [`focus_window`] to raise. False without SkyLight, and when its app is in front already: a
 /// window that takes the keyboard from another of its app is raised with it.
 pub fn focus_under(
     id: spaceman.PhysicalWindowId
-) -> bool needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.focus_under(id) }
+) -> bool needs { Native, spaceman.Log, std.sys.Clock } {
+    if is_frontmost(id.app) { return false }
+    with_pointer_lent(id, { =>
+        let pool = open_pool()
+        defer close_pool(move pool)
+        process_incarnation_matches(id.app)
+            && prepare_single_window(id).is_ok()
+            && activate_single_window(id.app.pid, id.window_id)
+    })
+}
 
-pub fn raise_window(
-    id: spaceman.PhysicalWindowId
-) -> bool needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.raise_window(id) }
+pub fn raise_window(id: spaceman.PhysicalWindowId) -> bool needs { Native, spaceman.Log, std.sys.Clock } {
+    raise_window_with_focus(id, false).is_ok()
+}
 
 @derive(Copy, Eq, Show)
 pub enum SingleWindowFocus {
@@ -51,14 +74,62 @@ pub enum AppFocus {
     WindowGone
 }
 
-pub fn reassert_whole_app(focus_whole_app: () -> AppFocus, mut window_gone: bool) -> bool { spaceman.todo() }
+pub fn reassert_whole_app(focus_whole_app: () -> AppFocus, mut window_gone: bool) -> bool {
+    match focus_whole_app() {
+        .Focused | .Unavailable => true
+        .WindowGone => {
+            window_gone = true
+            false
+        }
+    }
+}
 
 pub fn focus_window_with(
     focus_single_window: () -> SingleWindowFocus,
     focus_whole_app: () -> AppFocus,
     is_frontmost: () -> bool,
     sleep: (u64) -> ()
-) -> bool { spaceman.todo() }
+) -> bool {
+    match focus_single_window() {
+        .Focused => {
+            let retried_single = false
+            let window_gone = false
+            let _ = confirm_frontmost(
+                is_frontmost,
+                { =>
+                    if !retried_single {
+                        retried_single = true
+                        match focus_single_window() {
+                            .Focused => true
+                            .Unavailable => reassert_whole_app(focus_whole_app, mut window_gone)
+                            .WindowUnavailable => {
+                                window_gone = true
+                                false
+                            }
+                        }
+                    } else {
+                        reassert_whole_app(focus_whole_app, mut window_gone)
+                    }
+                },
+                sleep
+            )
+            !window_gone
+        }
+        .Unavailable => match focus_whole_app() {
+            .Focused => {
+                let window_gone = false
+                let _ = confirm_frontmost(
+                    is_frontmost,
+                    { => reassert_whole_app(focus_whole_app, mut window_gone) },
+                    sleep
+                )
+                !window_gone
+            }
+            .Unavailable | .WindowGone => false
+        }
+        .WindowUnavailable => false
+    }
+}
 
 /// Some apps (Arc) accept a focus request yet stay behind while the app focus
 /// left keeps the keyboard (#268). Poll the frontmost app briefly and repeat
@@ -66,28 +137,72 @@ pub fn focus_window_with(
 /// `FRONTMOST_REASSERTS` times, stopping early if `reassert` reports the
 /// target window is gone. An app already in front needs no wait at all (#628).
 /// Returns how many repeats were attempted.
-pub fn confirm_frontmost(
-    is_frontmost: () -> bool,
-    reassert: () -> bool,
-    sleep: (u64) -> ()
-) -> u32 { spaceman.todo() }
+pub fn confirm_frontmost(is_frontmost: () -> bool, reassert: () -> bool, sleep: (u64) -> ()) -> u32 {
+    if is_frontmost() { return 0 }
+    let reasserts: u32 = 0
+    for poll in 1..=FRONTMOST_REASSERT_EVERY * (FRONTMOST_REASSERTS + 1) {
+        sleep(FRONTMOST_POLL)
+        if is_frontmost() { break }
+        if poll % FRONTMOST_REASSERT_EVERY == 0 && reasserts < FRONTMOST_REASSERTS {
+            reasserts += 1
+            if !reassert() { break }
+        }
+    }
+    reasserts
+}
 
 pub fn focus_single_window_once(
     id: spaceman.PhysicalWindowId
-) -> SingleWindowFocus needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.focus_single_window_once(id) }
+) -> SingleWindowFocus needs { Native, spaceman.Log, std.sys.Clock } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    single_window_sequence(
+        { => process_incarnation_matches(id.app) },
+        { => evict_managed_app(id.app) },
+        { => prepare_single_window(id) },
+        { => activate_single_window(id.app.pid, id.window_id) },
+        { => raise_fronted_window(id) }
+    )
+}
 
 pub fn prepare_single_window(
     id: spaceman.PhysicalWindowId
-) -> Result<(), WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.prepare_single_window(id) }
+) -> Result<(), WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    with_managed_window_result<()>(id, { window =>
+        interpret_main_preflight(turn_on(window, "AXMain"), { => window_frame(window).is_some() })
+    })
+}
 
-pub fn interpret_main_preflight(
-    main_error: AXError,
-    has_frame: () -> bool
-) -> Result<(), WindowAccessError> { spaceman.todo() }
+pub fn interpret_main_preflight(main_error: AXError, has_frame: () -> bool) -> Result<(), WindowAccessError> {
+    match main_error {
+        .Success => .Ok(())
+        .InvalidUIElement => .Err(.Gone)
+        _ => if has_frame() { .Ok(()) } else { .Err(.Unavailable) }
+    }
+}
 
 pub fn raise_fronted_window(
     id: spaceman.PhysicalWindowId
-) -> Result<(), WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.raise_fronted_window(id) }
+) -> Result<(), WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    with_managed_window_result<()>(id, { window =>
+        let raised = perform_action(window, "AXRaise")
+        let _ = turn_on(window, "AXFocused")
+        interpret_raise(raised)
+    })
+}
+
+/// Sets the attribute `name` of `element` to true.
+priv fn turn_on(element: Ref<AXUIElement>, name: str) -> AXError needs { Native } {
+    set_attribute(element, name, CoreFoundation.boolean(true).any())
+}
+
+priv fn interpret_raise(raised: AXError) -> Result<(), WindowAccessError> {
+    match raised {
+        .Success => .Ok(())
+        .InvalidUIElement => .Err(.Gone)
+        _ => .Err(.Unavailable)
+    }
+}
 
 /// Resolve the target window and mark it `AXMain` before asking SkyLight to
 /// front the process for this window alone, so a closed or unreachable window
@@ -99,11 +214,44 @@ pub fn single_window_sequence(
     prepare_window: () -> Result<(), WindowAccessError>,
     activate_single_window: () -> bool,
     raise: () -> Result<(), WindowAccessError>
-) -> SingleWindowFocus { spaceman.todo() }
+) -> SingleWindowFocus {
+    if !incarnation_matches() {
+        evict_stale_app()
+        return .WindowUnavailable
+    }
+    match prepare_window() {
+        .Ok(()) => ()
+        .Err(.Gone) => return .WindowUnavailable
+        .Err(.Unavailable) => return .Unavailable
+    }
+    if !activate_single_window() { return .Unavailable }
+    match raise() {
+        .Ok(()) => .Focused
+        .Err(.Gone) => .WindowUnavailable
+        .Err(.Unavailable) => .Unavailable
+    }
+}
 
-pub fn focus_app_once(
-    id: spaceman.PhysicalWindowId
-) -> AppFocus needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.focus_app_once(id) }
+pub fn focus_app_once(id: spaceman.PhysicalWindowId) -> AppFocus needs { Native, spaceman.Log, std.sys.Clock } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    focus_sequence(
+        { => raise_window_with_focus(id, true) },
+        { =>
+            let application = application_element(id.app.pid)
+            defer release(move application)
+            turn_on(application.borrow(), "AXFrontmost")
+        },
+        { =>
+            let .Some(application) = running_application(id.app) else { return false }
+            defer release(move application)
+            AppKit.app_activate(application.borrow(), ACTIVATE_IGNORING_OTHER_APPS)
+        }
+    )
+}
+
+/// `NSApplicationActivateIgnoringOtherApps`
+const ACTIVATE_IGNORING_OTHER_APPS: u64 = 2
 
 /// Raise the target window and make it main first, so the app brings that
 /// window (not whichever of its windows was main before) forward when it
@@ -114,9 +262,29 @@ pub fn focus_sequence(
     raise: () -> Result<(), WindowAccessError>,
     bring_frontmost: () -> AXError,
     activate: () -> bool
-) -> AppFocus { spaceman.todo() }
+) -> AppFocus {
+    match raise() {
+        .Ok(()) => ()
+        .Err(.Gone) => return .WindowGone
+        .Err(.Unavailable) => return .Unavailable
+    }
+    let frontmost = bring_frontmost() == .Success
+    let activated = activate()
+    if frontmost || activated { .Focused } else { .Unavailable }
+}
 
 pub fn raise_window_with_focus(
     id: spaceman.PhysicalWindowId,
     focus: bool
-) -> Result<(), WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.raise_window_with_focus(id, focus) }
+) -> Result<(), WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    with_managed_window_result<()>(id, { window =>
+        if focus {
+            // Best-effort attributes before `AXRaise`; some apps ignore them.
+            // `AXMain` picks which of the app's windows becomes key when the
+            // app activates.
+            let _ = turn_on(window, "AXMain")
+            let _ = turn_on(window, "AXFocused")
+        }
+        interpret_raise(perform_action(window, "AXRaise"))
+    })
+}

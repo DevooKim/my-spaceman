@@ -1,0 +1,137 @@
+namespace spaceman.macos
+
+priv const TILE_DISPLAY: spaceman.Rect = spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 }
+
+priv fn tile_settings() -> spaceman.Settings {
+    spaceman.Settings {
+        output: TILE_DISPLAY,
+        frame_tolerance: spaceman.reconcile.DEFAULT_FRAME_TOLERANCE,
+        spacing: spaceman.spacing.Spacing.default(),
+        layout: spaceman.config.LayoutMode.default(),
+        scroll: spaceman.config.ScrollSettings.DEFAULT
+    }
+}
+
+priv fn right_half() -> spaceman.Rect { spaceman.Rect { x: 1280, width: 1280, ..TILE_DISPLAY } }
+
+/// #797: entering Fullscreen Layout grows a right-hand tile to the whole
+/// display. Moving first keeps the old size inside the display, so the
+/// one size write is not clamped at the right edge.
+test "a tile growing on its display moves then sizes once" {
+    assert write_plan(.Some(right_half()), TILE_DISPLAY, tile_settings()) == .PositionThenSize
+}
+
+/// Leaving Fullscreen Layout shrinks it back: shrink in place, then move.
+test "a tile shrinking on its display sizes once then moves" {
+    assert write_plan(.Some(TILE_DISPLAY), right_half(), tile_settings()) == .SizeThenPosition
+}
+
+test "a tile moving on its display at its size is written once" {
+    let left = spaceman.Rect { x: 0, ..right_half() }
+    assert write_plan(.Some(right_half()), left, tile_settings()) == .PositionThenSize
+}
+
+/// #428: a window coming from another display, or one whose frame is
+/// unknown, keeps the size, move, size order.
+test "a window from another display or of unknown frame is sized twice" {
+    let portrait = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 }
+    assert write_plan(.Some(portrait), TILE_DISPLAY, tile_settings()) == .SizeMoveSize
+    assert write_plan(.None, TILE_DISPLAY, tile_settings()) == .SizeMoveSize
+}
+
+/// Wider but shorter: neither single order keeps the frame between the
+/// writes inside the display for every shape, so it takes the long way.
+test "a tile growing one way and shrinking the other is sized twice" {
+    let tall = spaceman.Rect { x: 1280, width: 1280, ..TILE_DISPLAY }
+    let wide = spaceman.Rect { height: 705, ..TILE_DISPLAY }
+    assert write_plan(.Some(tall), wide, tile_settings()) == .SizeMoveSize
+}
+
+/// A window hanging off its display's bottom edge would be clamped if
+/// it shrank in place first, so the long order fits it instead.
+test "a shrink whose in place frame leaves the display is sized twice" {
+    let hanging = spaceman.Rect { x: 100, y: 900, width: 1200, height: 1000 }
+    let target = spaceman.Rect { x: 0, y: 30, width: 1000, height: 1000 }
+    assert tile_settings().output.contains_center(hanging)
+    assert write_plan(.Some(hanging), target, tile_settings()) == .SizeMoveSize
+}
+
+test "each plan writes in its own order" {
+    let items: Vec<(WritePlan, Vec<str>)> = [
+        (.PositionThenSize, ["position", "size"]),
+        (.SizeThenPosition, ["size", "position"]),
+        (.SizeMoveSize, ["size", "position", "size"])
+    ]
+    for item in items {
+        let calls = CallLog.new()
+        let write = write_frame(
+            item.0,
+            { =>
+                calls.note("size")
+                .Success
+            },
+            { =>
+                calls.note("position")
+                .Success
+            }
+        )
+        assert write.written()
+        assert calls.take() == item.1
+        calls.close()
+    }
+}
+
+/// #726: a fixed-size window refuses its one size write and still moves.
+test "a refused single size write still moves the window" {
+    let items: Vec<WritePlan> = [.PositionThenSize, .SizeThenPosition]
+    for plan in items {
+        assert write_frame(plan, { => .CannotComplete }, { => .Success }) == FrameWrite {
+            moved: true,
+            sized: false
+        }
+    }
+}
+
+/// A single resize that left the window off its spot is written again
+/// the long way; one only short of its size (a minimum) is not.
+test "only a window off its spot is written again" {
+    let target = right_half()
+    let tolerance = tile_settings().frame_tolerance
+    let short = spaceman.Rect { width: 900, ..target }
+    assert !drifted(.Some(short), target, tolerance)
+    assert !drifted(.Some(target), target, tolerance)
+    assert !drifted(.None, target, tolerance)
+    let anchored = spaceman.Rect { x: 1660, ..short }
+    assert drifted(.Some(anchored), target, tolerance)
+}
+
+/// #705: Arc's Little Arc under a `tile` rule keeps its own size and
+/// re-asserts its bottom-right anchor whenever resized; a final
+/// `set_position` without another resize places it at its tile's origin.
+test "a window whose resize reanchors it is moved into its tile last" {
+    let target = right_half()
+    let corner = spaceman.Rect { x: 1660, y: 800, width: 900, height: 640 }
+    let current = std.cell.Cell.new(corner)
+    let calls = CallLog.new()
+    let (write, actual) = apply_frame_with(
+        .Some(corner),
+        target,
+        tile_settings(),
+        { =>
+            calls.note("size")
+            // The app keeps its size and snaps back to its corner on resize.
+            current.set(corner)
+            .Success
+        },
+        { =>
+            calls.note("position")
+            current.set(spaceman.Rect { x: target.x, y: target.y, ..current.get() })
+            .Success
+        },
+        { => .Some(current.get()) }
+    )
+    assert calls.take() == ["position", "size", "size", "position", "size", "position"]
+    assert actual == .Some(spaceman.Rect { x: target.x, y: target.y, ..corner })
+    assert frame_outcome(write, target, actual, tile_settings().frame_tolerance) == .Constrained
+    calls.close()
+}

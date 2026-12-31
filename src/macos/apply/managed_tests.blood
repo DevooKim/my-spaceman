@@ -1,0 +1,83 @@
+namespace spaceman.macos
+
+priv fn apply_test_app(pid: i32) -> spaceman.AppInstanceId { spaceman.AppInstanceId { pid, launched_at: 1 } }
+
+priv fn tags(groups: [(spaceman.AppInstanceId, str)]) -> str { std.text.join([group.1.clone() for group in groups], "") }
+
+/// #797: the window the user is looking at moves before hidden ones.
+test "the frontmost apps windows are written first" {
+    let groups: Vec<(spaceman.AppInstanceId, str)> = [(apply_test_app(1), "a"), (apply_test_app(2), "b"), (apply_test_app(3), "c")]
+    focus_first(mut groups, .Some(apply_test_app(3)))
+    assert tags(groups) == "cab"
+    focus_first(mut groups, .None)
+    focus_first(mut groups, .Some(apply_test_app(9)))
+    assert tags(groups) == "cab"
+}
+
+/// Each app has exactly one lane, so its windows stay in order; lanes
+/// are capped, and the first app leads the first lane.
+test "apps share a bounded number of lanes in turn" {
+    assert lane_assignment(2, 6) == [[0], [1]]
+    assert lane_assignment(8, 3) == [[0, 3, 6], [1, 4, 7], [2, 5]]
+    let lanes = lane_assignment(13, 6)
+    assert lanes.len() == 6
+    let every: Vec<u64> = []
+    for lane in lanes { every.append_copy(lane) }
+    every.sort()
+    assert every == [app for app in 0..13u64]
+    assert lane_assignment(0, 6).is_empty()
+}
+
+/// Apps that do not run: their windows are answered for without anything being written.
+priv fn job_of_nobody(apps: u64) -> Job {
+    let job = Job {
+        wanted: []
+        settings: spaceman.Settings.for_output(spaceman.Rect { x: 0, y: 0, width: 800, height: 600 })
+        dragged: .None
+        apps: []
+    }
+    for at in 0..apps {
+        let app = apply_test_app(2_000_000_000 + at.to_i32())
+        for window in 0..2u32 {
+            job.wanted.push((spaceman.PhysicalWindowId { app, window_id: window + 1 }, spaceman.Rect {}))
+        }
+        job.apps.push((app, [at * 2, at * 2 + 1]))
+    }
+    job
+}
+
+test "the crew answers for every window, on the lanes or without them, and stops when cancelled" {
+    provide { Native, spaceman.Log.Null, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let cancelled = std.sync.Shared.new_atomic(false)
+        let crew = ApplyCrew.start(cancelled.share())
+        assert crew.thread.is_some()
+        let inline = ApplyCrew { thread: .None }
+        for apps in [1u64, 2, 9] {
+            for cancel in [false, true] {
+                cancelled.with({ flag => flag.store(cancel, .Release) })
+                let (job, applied) = cancelled.with({ flag => write_job(crew, job_of_nobody(apps), flag) })
+                assert job.apps.len() == apps && applied.len() == apps
+                let (_, alone) = cancelled.with({ flag => write_job(inline, job_of_nobody(apps), flag) })
+                for answers in [answered(applied), answered(alone)] {
+                    assert answers == if cancel { Vec<u64>.new() } else { [index for index in 0..apps * 2] }
+                }
+            }
+        }
+        inline.close()
+        crew.close()
+        cancelled.release_atomic()
+    }
+}
+
+/// The positions `applied` has an answer for, in order; none may claim a frame was written.
+priv fn answered(applied: [AppApplied]) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    for app in applied {
+        for item in app.results {
+            assert item.1.actual.is_none() && item.1.outcome is .Gone | .Unavailable
+            positions.push(item.0)
+        }
+    }
+    positions.sort()
+    positions
+}

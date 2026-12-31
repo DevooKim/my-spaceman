@@ -5,7 +5,7 @@
 /// between apps: each app's windows are still written in order, on one lane.
 /// A lane opens, uses and drops its own app's `AXUIElement` handles; only
 /// window IDs, frames and [`ApplyResult`]s cross into or out of it, and every
-/// lane joins before [`apply_managed`] returns, so one layout is still one
+/// lane is done before [`apply_managed`] returns, so one layout is still one
 /// write pass of the worker. A lone app stays on the worker thread, where its
 /// handles also refresh the worker's handle cache.
 namespace spaceman.macos
@@ -15,77 +15,272 @@ namespace spaceman.macos
 /// writes reaches at the same moment.
 pub const MAX_APPLY_LANES: u64 = 6
 
+/// What one layout writes, and to which apps. Plain data, so it may go to the crew and back.
+priv struct Job {
+    wanted: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>
+    settings: spaceman.Settings
+    dragged: Option<spaceman.PhysicalWindowId>
+    /// Each running app with the positions of its windows in `wanted`.
+    apps: Vec<(spaceman.AppInstanceId, Vec<u64>)>
+}
+
+/// What writing one app's windows produced.
+priv struct AppApplied {
+    /// The app's position in `Job.apps`.
+    app: u64
+    results: Vec<(u64, ApplyResult)> = []
+    /// The app is gone: drop its windows' cached handles on the worker.
+    evict: bool = false
+}
+
+/// Runs the lanes. The worker's backend is a layer with state, and no lane may be started from
+/// inside one, so a thread that waits outside it starts them.
+pub linear struct ApplyCrew {
+    /// None when it couldn't start: the worker then writes every app itself.
+    priv thread: Option<CrewThread>
+}
+
+priv linear struct CrewThread {
+    handle: std.sys.Thread<()>
+    jobs: std.sync.Sink<Job>
+    done: std.sync.Channel<(Job, Vec<AppApplied>)>
+}
+
+/// What the crew's thread owns.
+priv linear struct Crew {
+    jobs: std.sync.Channel<Job>
+    done: std.sync.Sink<(Job, Vec<AppApplied>)>
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Starts the crew of the worker whose writes `cancelled` interrupts: the same flag
+/// [`apply_managed`] is given.
+pub fn ApplyCrew.start(
+    move cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+) -> ApplyCrew needs { Sys, spaceman.Log, std.sys.Threads, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Job>(1)
+    let done = std.sync.Channel.new<(Job, Vec<AppApplied>)>(1)
+    let sink = jobs.sink()
+    let crew = Crew { jobs, done: done.sink(), cancelled }
+    match move std.sys.Thread.spawn(crew, std.sys.Thread.Options { name: .Some("spaceman-apply") }, serve_jobs) {
+        .Ok(handle) => ApplyCrew { thread: .Some(CrewThread { handle, jobs: sink, done }) }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = refused
+            arg.close()
+            sink.release()
+            std.sync.Channel.release(move done)
+            ApplyCrew { thread: .None }
+        }
+    }
+}
+
+pub fn ApplyCrew.close(move me: ApplyCrew) {
+    let ApplyCrew { thread } = me
+    match move thread {
+        .Some(running) => {
+            let CrewThread { handle, jobs, done } = running
+            jobs.release()
+            handle.join()
+            std.sync.Channel.release(move done)
+        }
+        .None => {}
+    }
+}
+
+priv fn Crew.close(move me: Crew) {
+    let Crew { jobs, done, cancelled } = me
+    std.sync.Channel.release(move jobs)
+    done.release()
+    cancelled.release_atomic()
+}
+
+priv fn serve_jobs(move crew: Crew) needs { Sys, spaceman.Log, std.tasks.Tasks } {
+    provide { Memory } {
+        loop {
+            let job = crew.jobs.recv() catch { std.sync.ChannelClosed {} => break }
+            let applied = crew.cancelled.with({ cancelled => job.run_lanes(cancelled) })
+            let _ = crew.done.try_send((job, applied))
+        }
+    }
+    crew.close()
+}
+
 /// Apply `placements`, the windows of `first_app` (the app the user is
 /// looking at) before any other app's. Results come back in placement order;
-/// a placement cut short by `should_continue` has none. An app that hangs
+/// a placement cut short by `cancelled` has none. An app that hangs
 /// holds the return for at most one Accessibility timeout per pending write
 /// on its lane, as it would on the worker.
 pub fn apply_managed(
+    crew: ApplyCrew,
     placements: [spaceman.Placement],
     settings: spaceman.Settings,
     dragged: Option<spaceman.PhysicalWindowId>,
     first_app: Option<spaceman.AppInstanceId>,
-    should_continue: () -> bool
-) -> Vec<ApplyResult> needs { Native, spaceman.Log } { spaceman.todo() }
+    cancelled: std.sync.Atomic<bool>
+) -> Vec<ApplyResult> needs { Native, spaceman.Log } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    let wanted: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = Vec.with_capacity(placements.len())
+    for placement in placements {
+        if cancelled.load(.Acquire) { break }
+        if placement.window is .Some(window) { wanted.push((window, placement.frame)) }
+    }
+    if mouse_down() && dragged.is_none() { return [untouched(item.0, item.1, .Deferred) for item in wanted] }
+    let groups = group_placements_by_app(wanted)
+    focus_first(mut groups, first_app)
+    let results: Vec<Option<ApplyResult>> = [Option<ApplyResult>.None for _ in 0..wanted.len()]
+    let live: Vec<(spaceman.AppInstanceId, Vec<u64>)> = Vec.with_capacity(groups.len())
+    for group in move groups {
+        if process_incarnation_matches(group.0) { live.push(group) } else {
+            evict_placed_windows(wanted, group.1)
+            for index in group.1 { results[index] = .Some(untouched(wanted[index].0, wanted[index].1, .Gone)) }
+        }
+    }
+    let (job, applied) = write_job(crew, Job { wanted, settings, dragged, apps: live }, cancelled)
+    for app in applied {
+        if app.evict { evict_placed_windows(job.wanted, job.apps[app.app].1) }
+        for item in app.results { results[item.0] = .Some(item.1) }
+    }
+    let landed: Vec<ApplyResult> = Vec.with_capacity(results.len())
+    for result in results { if result is .Some(result) { landed.push(result) } }
+    landed
+}
+
+/// Writes a lone app here, where its handles also refresh the worker's cache, and two or more on
+/// the crew's lanes.
+priv fn write_job(
+    crew: ApplyCrew,
+    move job: Job,
+    cancelled: std.sync.Atomic<bool>
+) -> (Job, Vec<AppApplied>) needs { Native, spaceman.Log } {
+    let alone = job.apps.len() < 2
+    if !alone && crew.thread is .Some(running) {
+        match move running.jobs.try_send(move job) {
+            .Ok(_) => return running.done.recv() catch { std.sync.ChannelClosed {} => spaceman.unreachable() }
+            .Err(.Full { item } | .Closed { item }) => job = item
+        }
+    }
+    let applied = [job.apply_app(at, alone, cancelled) for at in 0..job.apps.len()]
+    (job, applied)
+}
 
 /// Move `first_app`'s group to the front, keeping the others in order.
-pub fn focus_first<T>(
-    mut groups: [(spaceman.AppInstanceId, T)],
-    first_app: Option<spaceman.AppInstanceId>
-) { spaceman.unwritten() }
+pub fn focus_first<T>(mut groups: Vec<(spaceman.AppInstanceId, T)>, first_app: Option<spaceman.AppInstanceId>) {
+    let .Some(first) = first_app else { return }
+    let .Some(at) = groups.find_index({ group => group.0.pid == first.pid }) else { return }
+    while at > 0 {
+        groups.swap(at, at - 1)
+        at -= 1
+    }
+}
 
 /// Spread `count` apps over at most `lanes` lanes, in turn: lane `n` takes
 /// apps `n`, `n + lanes`, ..., so the first app leads the first lane.
-pub fn lane_assignment(count: u64, lanes: u64) -> Vec<Vec<u64>> { spaceman.macos.lane_assignment(count, lanes) }
-
-/// What writing one app's windows produced. Plain data, so it may leave a lane.
-pub struct AppApplied {
-    pub indices: Vec<u64>
-    pub results: Vec<(u64, ApplyResult)>
-    /// The app is gone: drop its windows' cached handles on the worker.
-    pub evict: bool
+pub fn lane_assignment(count: u64, lanes: u64) -> Vec<Vec<u64>> {
+    let lanes = std.num.min(count, lanes)
+    [[lane + turn * lanes for turn in 0..(count - lane + lanes - 1) / lanes] for lane in 0..lanes]
 }
 
-pub struct Job<F> {
-    pub placements: [(spaceman.PhysicalWindowId, spaceman.Rect)]
-    pub settings: spaceman.Settings
-    pub dragged: Option<spaceman.PhysicalWindowId>
-    pub should_continue: view F
+/// Writes the apps at once, each on one lane; the first lane is the calling thread.
+priv fn Job.run_lanes(
+    me: Job,
+    cancelled: std.sync.Atomic<bool>
+) -> Vec<AppApplied> needs { Native, spaceman.Log, std.tasks.Tasks } {
+    let lanes = lane_assignment(me.apps.len(), MAX_APPLY_LANES)
+    let written = std.tasks.run_workers<Vec<AppApplied>>(lanes.len(), { lane =>
+        let pool = open_pool()
+        defer close_pool(move pool)
+        [me.apply_app(at, false, cancelled) for at in lanes[lane]]
+    })
+    let applied: Vec<AppApplied> = Vec.with_capacity(me.apps.len())
+    for lane in move written { applied.append_move(move lane) }
+    applied
 }
-
-pub fn Job.run_lanes<F>(
-    me: Job<F>,
-    groups: [(spaceman.AppInstanceId, Vec<u64>)]
-) -> Vec<AppApplied> needs { Native, spaceman.Log } { spaceman.todo() }
 
 /// Write one app's windows in its `AXWindows` order. `cache` keeps the
-/// handles in the calling thread's cache, which only the worker reads.
-pub fn Job.apply_app<F>(
-    me: Job<F>,
-    app_id: spaceman.AppInstanceId,
-    indices: [u64],
-    cache: bool
-) -> AppApplied needs { Native, spaceman.Log } { spaceman.todo() }
+/// handles in the worker's cache, which no lane may touch.
+priv fn Job.apply_app(
+    me: Job,
+    at: u64,
+    cache: bool,
+    cancelled: std.sync.Atomic<bool>
+) -> AppApplied needs { Native, spaceman.Log } {
+    let applied = AppApplied { app: at }
+    if cancelled.load(.Acquire) { return applied }
+    let app_id = me.apps[at].0
+    let app = application_element(app_id.pid)
+    defer release(move app)
+    let windows = match move attribute<CFArray>(app.borrow(), "AXWindows") {
+        .Ok(windows) => windows
+        .Err(error) => {
+            applied.evict = error == .InvalidUIElement
+            me.add_missing(me.apps[at].1, if applied.evict { .Gone } else { .Unavailable }, mut applied.results)
+            return applied
+        }
+    }
+    defer release(move windows)
+    let animations = WindowAnimationGuard.new(app_id, app.borrow())
+    defer animations.drop()
+    let pending = me.apps[at].1.clone()
+    let lookup_failed = false
+    for window in cf_array_items<AXUIElement>(windows.borrow()) {
+        set_ax_timeout(window)
+        let .Some(found) = physical_window_id(app_id, window) else {
+            if !is_non_standard_window_element(window) { lookup_failed = true }
+            continue
+        }
+        let next: u64 = 0
+        while next < pending.len() {
+            let index = pending[next]
+            let (id, target) = me.wanted[index]
+            if id.window_id != found.window_id {
+                next += 1
+                continue
+            }
+            let _ = spaceman.remove_at(mut pending, next)
+            if cancelled.load(.Acquire) { return applied }
+            if cache { cache_managed_window(id, window) }
+            let result = if me.dragged == .Some(id) {
+                ApplyResult { window: id, target, actual: window_frame(window), outcome: .Deferred }
+            } else { apply_element(id, window, target, me.settings) }
+            applied.results.push((index, result))
+        }
+        if pending.is_empty() { break }
+    }
+    // `AXWindows` lists only the showing desktop's windows, so a window
+    // missing from it may live on another macOS desktop. Its cached
+    // handle still reaches it: a rolled-back switch parks it again
+    // through that handle (#775). A truly closed window's handle is
+    // dropped the next time an operation on it fails.
+    me.add_missing(pending, if lookup_failed { .Unavailable } else { .Gone }, mut applied.results)
+    applied
+}
 
-pub fn Job.missing<F>(
-    me: Job<F>,
-    indices: [u64],
-    outcome: ApplyOutcome
-) -> Vec<(u64, ApplyResult)> { spaceman.todo() }
+priv fn Job.add_missing(me: Job, indices: [u64], outcome: ApplyOutcome, mut results: Vec<(u64, ApplyResult)>) {
+    for index in indices {
+        let (window, target) = me.wanted[index]
+        results.push((index, untouched(window, target, outcome)))
+    }
+}
 
 pub fn group_placements_by_app(
     placements: [(spaceman.PhysicalWindowId, spaceman.Rect)]
-) -> Vec<(spaceman.AppInstanceId, Vec<u64>)> { spaceman.macos.group_placements_by_app(placements) }
+) -> Vec<(spaceman.AppInstanceId, Vec<u64>)> {
+    let groups: Vec<(spaceman.AppInstanceId, Vec<u64>)> = []
+    for index in 0..placements.len() {
+        let app = placements[index].0.app
+        match groups.find_index({ group => group.0 == app }) {
+            .Some(at) => groups[at].1.push(index)
+            .None => groups.push((app, [index]))
+        }
+    }
+    groups
+}
 
 /// Drop the cached handles of windows whose app is gone or relaunched.
-pub fn evict_placed_windows(
+priv fn evict_placed_windows(
     placements: [(spaceman.PhysicalWindowId, spaceman.Rect)],
     indices: [u64]
-) needs { Native } { spaceman.macos.evict_placed_windows(placements, indices) }
-
-pub fn fill_missing_results(
-    placements: [(spaceman.PhysicalWindowId, spaceman.Rect)],
-    indices: [u64],
-    mut results: [Option<ApplyResult>],
-    outcome: ApplyOutcome
-) { spaceman.macos.fill_missing_results(placements, indices, mut results, outcome) }
+) needs { ManagedWindows } {
+    for index in indices { evict_managed_window(placements[index].0) }
+}

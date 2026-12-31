@@ -5,11 +5,57 @@ namespace spaceman.macos
 /// Returns `Err(WindowAccessError::Unavailable)` when the app did not answer Accessibility.
 pub fn is_rescuable_offscreen_window(
     id: spaceman.PhysicalWindowId
-) -> Result<bool, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.is_rescuable_offscreen_window(id) }
+) -> Result<bool, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    let .Some((_, layer)) = modal_window_server_entry(id) else { return .Ok(false) }
+    let .Some(application) = running_application(id.app) else { return .Ok(false) }
+    defer release(move application)
+    if AppKit.app_is_hidden(application.borrow()) { return .Ok(false) }
+    let accessory = app_policy(application.borrow()) == .Accessory
+    let bundle_id = application_bundle_id(application.borrow())
+    let app = application_element(id.app.pid)
+    defer release(move app)
+    let focused_started = std.sys.Clock.now()
+    let focused_transient_error = false
+    match move attribute<AXUIElement>(app.borrow(), "AXFocusedWindow") {
+        .Ok(focused) => {
+            defer release(move focused)
+            set_ax_timeout(focused.borrow())
+            if physical_window_id(id.app, focused.borrow()) == .Some(id) {
+                return rescuable(bundle_id, accessory, layer, focused.borrow())
+            }
+        }
+        .Err(error) => {
+            if error == .APIDisabled || unanswered(error, focused_started) { return .Err(.Unavailable) }
+            focused_transient_error = is_transient_ax_error(error)
+        }
+    }
+    let windows = match move attribute<CFArray>(app.borrow(), "AXWindows") {
+        .Ok(windows) => windows
+        .Err(error) => return if is_transient_ax_error(error) || focused_transient_error { .Err(.Unavailable) } else { .Ok(false) }
+    }
+    defer release(move windows)
+    for window in cf_array_items<AXUIElement>(windows.borrow()) {
+        set_ax_timeout(window)
+        if physical_window_id(id.app, window) == .Some(id) { return rescuable(bundle_id, accessory, layer, window) }
+    }
+    if focused_transient_error { .Err(.Unavailable) } else { .Ok(false) }
+}
 
-pub fn frame(
-    id: spaceman.PhysicalWindowId
-) -> Result<spaceman.Rect, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.frame(id) }
+priv fn rescuable(
+    bundle_id: str,
+    accessory: bool,
+    layer: i64,
+    window: Ref<AXUIElement>
+) -> Result<bool, WindowAccessError> needs { Native } {
+    is_rescuable_window_element(bundle_id, accessory, layer, window).map_err({ move _error => WindowAccessError.Unavailable })
+}
+
+pub fn frame(id: spaceman.PhysicalWindowId) -> Result<spaceman.Rect, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    with_managed_window_attempt<spaceman.Rect>(id, { window =>
+        let started = std.sys.Clock.now()
+        match window_frame(window) { .Some(frame) => .Ok(frame), .None => .Err(Attempt.failed_read(started)) }
+    })
+}
 
 @derive(Copy, Show, std.Json)
 pub struct ApplyResult {
@@ -35,16 +81,78 @@ pub enum WindowAccessError {
     Unavailable
 }
 
+/// The Accessibility handle of each window the worker last observed or wrote. Only the worker's own
+/// thread asks: an apply lane opens its own handles.
+pub shareable service ManagedWindows {
+    /// The cached handle, the caller's to release: it stays good if the table drops it meanwhile.
+    fn find(id: spaceman.PhysicalWindowId) -> Option<Owned<AXUIElement>>
+    fn remember(id: spaceman.PhysicalWindowId, window: Ref<AXUIElement>)
+    fn forget(id: spaceman.PhysicalWindowId)
+    fn forget_app(app: spaceman.AppInstanceId)
+    /// Drops what [[keep_cached_window]] does not keep.
+    fn prune(app: spaceman.AppInstanceId, current: Set<spaceman.PhysicalWindowId>)
+}
+
+pub layer ManagedWindows.Live(): ManagedWindows needs { CoreFoundation } {
+    let state: std.sync.Shared<std.sync.Mutex<Map<spaceman.PhysicalWindowId, Ref<AXUIElement>>>> =
+        std.sync.Shared.new_mutex<Map<spaceman.PhysicalWindowId, Ref<AXUIElement>>>(Map.new())
+    fn find(id: spaceman.PhysicalWindowId) -> Option<Owned<AXUIElement>> {
+        std.sync.Shared.with_mutex(state) { mut windows =>
+            match windows.get_cloned(id) { .Some(window) => .Some(retain(window)), .None => .None }
+        }
+    }
+    fn remember(id: spaceman.PhysicalWindowId, window: Ref<AXUIElement>) {
+        std.sync.Shared.with_mutex(state) { mut windows =>
+            let kept = retain_ref(window)
+            if windows.get_cloned(id) is .Some(old) { release_ref(old) }
+            windows.insert(id, kept)
+        }
+    }
+    fn forget(id: spaceman.PhysicalWindowId) {
+        std.sync.Shared.with_mutex(state) { mut windows => if windows.remove(id) is .Some(old) { release_ref(old) } }
+    }
+    fn forget_app(app: spaceman.AppInstanceId) {
+        std.sync.Shared.with_mutex(state) { mut windows => retain_windows(mut windows, { window => window.app != app }) }
+    }
+    fn prune(app: spaceman.AppInstanceId, current: Set<spaceman.PhysicalWindowId>) {
+        std.sync.Shared.with_mutex(state) { mut windows =>
+            retain_windows(mut windows, { window => keep_cached_window(window, app, current) })
+        }
+    }
+}
+
+priv fn retain_windows(
+    mut windows: Map<spaceman.PhysicalWindowId, Ref<AXUIElement>>,
+    keep: (spaceman.PhysicalWindowId) -> bool
+) needs { CoreFoundation } {
+    windows.retain({ id, window =>
+        let kept = keep(id)
+        if !kept { release_ref(window) }
+        kept
+    })
+}
+
 pub fn apply(
     placements: [spaceman.Placement],
     settings: spaceman.Settings
-) -> Vec<ApplyResult> needs { Native, spaceman.Log } { spaceman.macos.apply(placements, settings) }
+) -> Vec<ApplyResult> needs { Native, spaceman.Log } { apply_while(placements, settings, { => true }) }
 
 pub fn apply_while(
     placements: [spaceman.Placement],
     settings: spaceman.Settings,
     should_continue: () -> bool
-) -> Vec<ApplyResult> needs { Native, spaceman.Log } { spaceman.todo() }
+) -> Vec<ApplyResult> needs { Native, spaceman.Log } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    let onscreen = onscreen_windows()
+    apply_with_onscreen(
+        placements,
+        spaceman.borrowed(onscreen),
+        { => mouse_down() },
+        should_continue,
+        { window, frame, onscreen => apply_window(window, frame, settings, onscreen) }
+    )
+}
 
 pub fn apply_with_onscreen(
     placements: [spaceman.Placement],
@@ -52,7 +160,20 @@ pub fn apply_with_onscreen(
     is_mouse_down: () -> bool,
     should_continue: () -> bool,
     apply_one: (spaceman.PhysicalWindowId, spaceman.Rect, Map<i32, Map<u32, i64>>) -> Option<ApplyResult>
-) -> Vec<ApplyResult> { spaceman.todo() }
+) -> Vec<ApplyResult> {
+    // Without a WindowServer snapshot we cannot tell gone windows from live ones.
+    let missing: ApplyOutcome = if onscreen.is_some() { .Gone } else if is_mouse_down() { .Deferred } else { .Unavailable }
+    let results: Vec<ApplyResult> = []
+    for placement in placements {
+        if !should_continue() { break }
+        let .Some(window) = placement.window else { continue }
+        let applied = if onscreen is .Some(onscreen) {
+            apply_one(window, placement.frame, onscreen)
+        } else { Option<ApplyResult>.None }
+        results.push(applied ?? ApplyResult { window, target: placement.frame, actual: .None, outcome: missing })
+    }
+    results
+}
 
 /// What window rules match on, for a window no observation lists (one an app reopened at a
 /// parking spot). Its title stays in memory only; never log it.
@@ -65,13 +186,27 @@ pub struct WindowRuleProbe {
 }
 
 /// Reads `id`'s app bundle ID and window title for rule matching.
-pub fn window_rule_probe(
-    id: spaceman.PhysicalWindowId
-) -> Option<WindowRuleProbe> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.window_rule_probe(id) }
+pub fn window_rule_probe(id: spaceman.PhysicalWindowId) -> Option<WindowRuleProbe> needs { Native, spaceman.Log, std.sys.Clock } {
+    let bundle_id = running_bundle_id(id.app)?
+    let read = with_managed_window_result<Option<str>>(id, { window => interpret_ax_title(text_attribute(window, "AXTitle")) })
+    .Some(match move read {
+        .Ok(title) => WindowRuleProbe { bundle_id, title, resolved: true }
+        .Err(_) => WindowRuleProbe { bundle_id, title: .None, resolved: false }
+    })
+}
 
-pub fn interpret_ax_title(
-    result: Result<str, AXError>
-) -> Result<Option<str>, WindowAccessError> { spaceman.macos.interpret_ax_title(result) }
+priv fn running_bundle_id(app: spaceman.AppInstanceId) -> Option<str> needs { Native } {
+    let application = running_application(app)?
+    defer release(move application)
+    app_bundle_id(application.borrow())
+}
+
+pub fn interpret_ax_title(move result: Result<str, AXError>) -> Result<Option<str>, WindowAccessError> {
+    match move result {
+        .Ok(title) => .Ok(.Some(title))
+        .Err(error) => if error is .NoValue | .AttributeUnsupported { .Ok(.None) } else { .Err(.Unavailable) }
+    }
+}
 
 /// How long a failed Accessibility call must have waited before the failure
 /// counts as its app not answering: most of the 0.5 s messaging timeout. A
@@ -89,24 +224,29 @@ pub enum Attempt {
 }
 
 /// A read that returned nothing after `started`.
-pub fn Attempt.failed_read(
-    started: u64
-) -> Attempt needs { std.sys.Clock } { spaceman.macos.Attempt.failed_read(started) }
+pub fn Attempt.failed_read(started: u64) -> Attempt needs { std.sys.Clock } {
+    if std.sys.Clock.now() - started >= UNANSWERED_AFTER { .Unanswered } else { .Unavailable }
+}
 
-pub fn Attempt.from_window_access_error(
-    error: WindowAccessError
-) -> Attempt { spaceman.macos.Attempt.from_window_access_error(error) }
+pub fn Attempt.from_window_access_error(error: WindowAccessError) -> Attempt {
+    match error {
+        .Gone => .Gone
+        .Unavailable => .Unavailable
+    }
+}
 
-pub fn WindowAccessError.from_attempt(
-    attempt: Attempt
-) -> WindowAccessError { spaceman.macos.WindowAccessError.from_attempt(attempt) }
+pub fn WindowAccessError.from_attempt(attempt: Attempt) -> WindowAccessError {
+    match attempt {
+        .Gone => .Gone
+        .Unavailable | .Unanswered => .Unavailable
+    }
+}
 
 /// Whether `result`, returned after `started`, is an app sitting out the
 /// messaging timeout rather than an answer.
-pub fn unanswered(
-    result: AXError,
-    started: u64
-) -> bool needs { std.sys.Clock } { spaceman.macos.unanswered(result, started) }
+pub fn unanswered(result: AXError, started: u64) -> bool needs { std.sys.Clock } {
+    result == .CannotComplete && std.sys.Clock.now() - started >= UNANSWERED_AFTER
+}
 
 /// What a write did. `Read` carries the frame it already read after its last
 /// write, so the confirmation does not read it again; `Unanswered` means the
@@ -122,7 +262,9 @@ pub enum Write {
 pub fn set_position_only(
     id: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.set_position_only(id, target) }
+) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } {
+    write_position(id, target, { actual, target => position_matches(actual, target) })
+}
 
 /// Move a parked window back to its recovery frame `target`: position first,
 /// then the recorded size if an app changed it while parked. The size write is
@@ -131,7 +273,30 @@ pub fn set_position_only(
 pub fn set_restore_frame(
     id: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.set_restore_frame(id, target) }
+) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } {
+    write_window(
+        id, target, { window => restore_frame(window, target) }, { actual, target => position_matches(actual, target) }
+    )
+}
+
+priv fn restore_frame(window: Ref<AXUIElement>, target: spaceman.Rect) -> Write needs { Native, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let result = set_position(window, target)
+    if unanswered(result, started) { return .Unanswered }
+    let started = std.sys.Clock.now()
+    let .Some(actual) = window_frame(window) else {
+        return if Attempt.failed_read(started) == .Unanswered { .Unanswered } else { .Sent(result) }
+    }
+    if actual.width == target.width && actual.height == target.height { return .Read(result, .Some(actual)) }
+    let _ = set_size(window, target)
+    let started = std.sys.Clock.now()
+    match window_frame(window) {
+        .Some(actual) => if actual.position_approximately_equals(target, 1) {
+            .Read(result, .Some(actual))
+        } else { send_position(window, target) }
+        .None => if Attempt.failed_read(started) == .Unanswered { .Unanswered } else { .Sent(result) }
+    }
+}
 
 /// Park a window at `target`, a [`crate::geometry::parked_frame`] position.
 /// macOS may hold it above the requested corner to keep its title bar on
@@ -139,71 +304,182 @@ pub fn set_restore_frame(
 pub fn set_parked_position(
     id: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } { spaceman.macos.set_parked_position(id, target) }
+) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } {
+    write_position(id, target, { actual, target =>
+        spaceman.geometry.parked_at(actual, target, POSITION_CONFIRM_TOLERANCE)
+    })
+}
 
-pub fn write_position(
+priv fn write_position(
     id: spaceman.PhysicalWindowId,
     target: spaceman.Rect,
     confirmed: (spaceman.Rect, spaceman.Rect) -> bool
-) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } { spaceman.todo() }
+) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } {
+    write_window(id, target, { window => send_position(window, target) }, confirmed)
+}
 
 /// One position write, timed on its own.
-pub fn send_position(
-    window: Ref<AXUIElement>,
-    target: spaceman.Rect
-) -> Write needs { Native, std.sys.Clock } { spaceman.macos.send_position(window, target) }
+pub fn send_position(window: Ref<AXUIElement>, target: spaceman.Rect) -> Write needs { Native, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let result = set_position(window, target)
+    if unanswered(result, started) { .Unanswered } else { .Sent(result) }
+}
 
 /// Write to `id` with window animations off, then confirm the frame it reads
 /// back. An app that sits out the messaging timeout is not read back nor
 /// looked up again: either would only wait out the same timeout (#899).
-pub fn write_window(
+priv fn write_window(
     id: spaceman.PhysicalWindowId,
     target: spaceman.Rect,
     write: (Ref<AXUIElement>) -> Write,
     confirmed: (spaceman.Rect, spaceman.Rect) -> bool
-) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } { spaceman.todo() }
+) -> ApplyOutcome needs { Native, spaceman.Log, std.sys.Clock } {
+    let landed = with_managed_window_attempt<()>(id, { window =>
+        let (result, actual) = match write_unanimated(id.app, window, write) {
+            .Unanswered => return .Err(.Unanswered)
+            .Sent(result) => (result, window_frame(window))
+            .Read(result, actual) => (result, actual)
+        }
+        if actual is .Some(actual) && confirmed(actual, target) { .Ok(()) } else if result == .InvalidUIElement {
+            .Err(.Gone)
+        } else { .Err(.Unavailable) }
+    })
+    match landed {
+        .Ok(_) => .Applied
+        .Err(.Gone) => .Gone
+        .Err(.Unavailable) => .Unavailable
+    }
+}
 
-pub fn position_matches(
-    actual: spaceman.Rect,
-    target: spaceman.Rect
-) -> bool { spaceman.macos.position_matches(actual, target) }
+/// What `write` does with the window animations of `app` off.
+priv fn write_unanimated(
+    app: spaceman.AppInstanceId,
+    window: Ref<AXUIElement>,
+    write: (Ref<AXUIElement>) -> Write
+) -> Write needs { Native } {
+    let application = application_element(app.pid)
+    defer release(move application)
+    let animations = WindowAnimationGuard.new(app, application.borrow())
+    defer animations.drop()
+    write(window)
+}
+
+pub fn position_matches(actual: spaceman.Rect, target: spaceman.Rect) -> bool {
+    actual.position_approximately_equals(target, POSITION_CONFIRM_TOLERANCE)
+}
 
 pub const POSITION_CONFIRM_TOLERANCE: i32 = 64
 
 /// Move the mouse pointer to `point` in global display coordinates and
 /// immediately re-associate mouse movement so macOS does not suppress real
 /// input for 250 ms afterwards. Never warps while a mouse button is held.
-pub fn warp_pointer(point: (i32, i32)) -> bool needs { Native } { spaceman.macos.warp_pointer(point) }
+pub fn warp_pointer(point: (i32, i32)) -> bool needs { Native } {
+    // My Spaceman (MY-144)
+    keep_pointer()
+    move_pointer(point)
+}
 
-pub fn move_pointer(point: (i32, i32)) -> bool needs { Native } { spaceman.macos.move_pointer(point) }
+pub fn move_pointer(point: (i32, i32)) -> bool needs { CoreGraphics } {
+    warp_sequence(
+        { => any_mouse_button_down() },
+        { => CoreGraphics.warp_pointer(move CGPoint { x: point.0.to_f64(), y: point.1.to_f64() }) == 0 },
+        { => let _ = CoreGraphics.associate_pointer(1) }
+    )
+}
 
-pub fn warp_sequence(is_mouse_down: () -> bool, warp: () -> bool, reassociate: () -> ()) -> bool { spaceman.todo() }
+pub fn warp_sequence(is_mouse_down: () -> bool, warp: () -> bool, reassociate: () -> ()) -> bool {
+    if is_mouse_down() { return false }
+    let warped = warp()
+    reassociate()
+    warped
+}
 
 pub fn apply_window(
     id: spaceman.PhysicalWindowId,
     target: spaceman.Rect,
     settings: spaceman.Settings,
     onscreen: Map<i32, Map<u32, i64>>
-) -> Option<ApplyResult> needs { Native, spaceman.Log } { spaceman.macos.apply_window(id, target, settings, onscreen) }
+) -> Option<ApplyResult> needs { Native, spaceman.Log } {
+    if mouse_down() { return .Some(untouched(id, target, .Deferred)) }
+    let .Some(application) = running_application(id.app) else { return .Some(untouched(id, target, .Gone)) }
+    defer release(move application)
+    let .Some(listed) = onscreen.get_view(id.app.pid) else { return .Some(untouched(id, target, .Gone)) }
+    if !listed.contains(id.window_id) { return .Some(untouched(id, target, .Gone)) }
+    let accessory = app_policy(application.borrow()) == .Accessory
+    let bundle_id = application_bundle_id(application.borrow())
+    let app = application_element(id.app.pid)
+    defer release(move app)
+    let .Ok(windows) = attribute<CFArray>(app.borrow(), "AXWindows") else { return .Some(untouched(id, target, .Unavailable)) }
+    defer release(move windows)
+    for window in cf_array_items<AXUIElement>(windows.borrow()) {
+        set_ax_timeout(window)
+        if physical_window_id(id.app, window) != .Some(id) { continue }
+        if !(observe_window(id, bundle_id, false, accessory, window, listed, settings.output) is .Ok(.Observed(_))) {
+            return .Some(ApplyResult { window: id, target, actual: window_frame(window), outcome: .Unavailable })
+        }
+        let animations = WindowAnimationGuard.new(id.app, app.borrow())
+        defer animations.drop()
+        return .Some(apply_element(id, window, target, settings))
+    }
+    .None
+}
 
-pub fn enhanced_ui_unsupported() -> Set<spaceman.AppInstanceId> needs { Native } { spaceman.macos.enhanced_ui_unsupported() }
+priv fn untouched(window: spaceman.PhysicalWindowId, target: spaceman.Rect, outcome: ApplyOutcome) -> ApplyResult {
+    ApplyResult { window, target, actual: .None, outcome }
+}
+
+/// Apps that answered `AXEnhancedUserInterface` with `AttributeUnsupported`,
+/// as the presenter keeps them: asking again on every layout pass is a wasted
+/// round trip (#797). Plain app IDs shared by the apply lanes, never a handle.
+pub shareable service WithoutEnhancedUi {
+    fn contains(app: spaceman.AppInstanceId) -> bool
+    fn insert(app: spaceman.AppInstanceId)
+    fn remove(app: spaceman.AppInstanceId)
+}
+
+pub layer WithoutEnhancedUi.Live(): WithoutEnhancedUi {
+    let state: std.sync.Shared<std.sync.Mutex<Set<spaceman.AppInstanceId>>> = std.sync.Shared.new_mutex<Set<spaceman.AppInstanceId>>(Set.new())
+    fn contains(app: spaceman.AppInstanceId) -> bool { std.sync.Shared.with_mutex(state) { mut apps => apps.contains(app) } }
+    fn insert(app: spaceman.AppInstanceId) { std.sync.Shared.with_mutex(state) { mut apps => let _ = apps.insert(app) } }
+    fn remove(app: spaceman.AppInstanceId) { std.sync.Shared.with_mutex(state) { mut apps => let _ = apps.remove(app) } }
+}
 
 /// Whether `app`'s enhanced UI is on and must be turned off for a write.
 /// `read` asks the app; an app that does not support the attribute is
 /// remembered and never asked again.
-pub fn enhanced_ui_on(app: spaceman.AppInstanceId, read: () -> Result<bool, AXError>) -> bool needs { Native } { spaceman.todo() }
+pub fn enhanced_ui_on(
+    app: spaceman.AppInstanceId,
+    read: () -> Result<bool, AXError>
+) -> bool needs { WithoutEnhancedUi } {
+    if WithoutEnhancedUi.contains(app) { return false }
+    match read() {
+        .Ok(on) => on
+        .Err(error) => {
+            if error == .AttributeUnsupported { WithoutEnhancedUi.insert(app) }
+            false
+        }
+    }
+}
 
+/// Keeps an app's enhanced UI off until it is dropped.
 pub linear struct WindowAnimationGuard {
-    pub application: Ref<AXUIElement>
-    pub restore_enhanced_ui: bool
+    priv application: Ref<AXUIElement>
+    priv restore_enhanced_ui: bool
 }
 
 pub fn WindowAnimationGuard.new(
     app: spaceman.AppInstanceId,
     application: Ref<AXUIElement>
-) -> WindowAnimationGuard needs { Native } { spaceman.macos.WindowAnimationGuard.new(app, application) }
+) -> WindowAnimationGuard needs { Native } {
+    let restore_enhanced_ui = enhanced_ui_on(app, { => bool_attribute(application, ENHANCED_UI) })
+    if restore_enhanced_ui { let _ = set_attribute(application, ENHANCED_UI, CoreFoundation.boolean(false).any()) }
+    WindowAnimationGuard { application, restore_enhanced_ui }
+}
 
-pub fn WindowAnimationGuard.drop(move me: WindowAnimationGuard) needs { Native } { spaceman.macos.WindowAnimationGuard.drop(move me) }
+pub fn WindowAnimationGuard.drop(move me: WindowAnimationGuard) needs { Native } {
+    let WindowAnimationGuard { application, restore_enhanced_ui } = me
+    if restore_enhanced_ui { let _ = set_attribute(application, ENHANCED_UI, CoreFoundation.boolean(true).any()) }
+}
 
 /// How resolving a window afresh through its app's `AXWindows` went, after an
 /// operation on its cached handle failed.
@@ -228,50 +504,131 @@ pub fn keeps_failed_handle(lookup: WindowLookup) -> bool { lookup == .Unanswered
 pub fn with_managed_window_result<T>(
     id: spaceman.PhysicalWindowId,
     operation: (Ref<AXUIElement>) -> Result<T, WindowAccessError>
-) -> Result<T, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.todo() }
+) -> Result<T, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    with_managed_window_attempt<T>(id, { window => operation(window).map_err({ move error => Attempt.from_window_access_error(error) }) })
+}
 
 pub fn with_managed_window_attempt<T>(
     id: spaceman.PhysicalWindowId,
     operation: (Ref<AXUIElement>) -> Result<T, Attempt>
-) -> Result<T, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } { spaceman.todo() }
+) -> Result<T, WindowAccessError> needs { Native, spaceman.Log, std.sys.Clock } {
+    let was_cached = false
+    match move ManagedWindows.find(id) {
+        .Some(window) => {
+            defer release(move window)
+            was_cached = true
+            match move operation(window.borrow()) {
+                .Ok(value) => return .Ok(value)
+                // The app sat out the timeout on its cached handle; its
+                // `AXWindows` would too, and an app that does not answer keeps
+                // that handle anyway (#722, #899).
+                .Err(attempt) => if attempt == .Unanswered { return .Err(.Unavailable) }
+            }
+        }
+        .None => {}
+    }
+    // Resolve the window afresh once before reporting it unavailable or gone.
+    let (lookup, result) = resolve_managed_window<T>(id, { window =>
+        operation(window).map_err({ move attempt => WindowAccessError.from_attempt(attempt) })
+    })
+    if was_cached && !keeps_failed_handle(lookup) && result.is_err() { evict_managed_window(id) }
+    result
+}
 
 pub fn resolve_managed_window<T>(
     id: spaceman.PhysicalWindowId,
     operation: (Ref<AXUIElement>) -> Result<T, WindowAccessError>
-) -> (WindowLookup, Result<T, WindowAccessError>) needs { Native, spaceman.Log, std.sys.Clock } { spaceman.todo() }
+) -> (WindowLookup, Result<T, WindowAccessError>) needs { Native, spaceman.Log, std.sys.Clock } {
+    if !process_incarnation_matches(id.app) {
+        evict_managed_app(id.app)
+        return (.Missing, .Err(.Gone))
+    }
+    let app = application_element(id.app.pid)
+    defer release(move app)
+    match move attribute<CFArray>(app.borrow(), "AXWindows") {
+        .Ok(windows) => {
+            defer release(move windows)
+            for window in cf_array_items<AXUIElement>(windows.borrow()) {
+                set_ax_timeout(window)
+                if physical_window_id(id.app, window) == .Some(id) {
+                    let result = operation(window)
+                    if result.is_ok() { cache_managed_window(id, window) }
+                    return (.Found, result)
+                }
+            }
+        }
+        .Err(error) => match error {
+            .InvalidUIElement => return (.Missing, .Err(.Gone))
+            .NoValue | .AttributeUnsupported => {}
+            _ => return (.Unanswered, .Err(.Unavailable))
+        }
+    }
+    // Modal panels (e.g. AppKit `runModalForWindow:`) can appear in `AXFocusedWindow`
+    // while omitted from `AXWindows`. Only treat a transient error as `Unanswered` if AX is
+    // disabled, the probe sat out the timeout, or WindowServer still lists `id`.
+    let focused_started = std.sys.Clock.now()
+    match move attribute<AXUIElement>(app.borrow(), "AXFocusedWindow") {
+        .Ok(focused) => {
+            defer release(move focused)
+            set_ax_timeout(focused.borrow())
+            if physical_window_id(id.app, focused.borrow()) == .Some(id) {
+                let result = operation(focused.borrow())
+                if result.is_ok() { cache_managed_window(id, focused.borrow()) }
+                return (.Found, result)
+            }
+        }
+        .Err(error) => if error == .APIDisabled
+            || unanswered(error, focused_started)
+            || (is_transient_ax_error(error) && modal_window_server_entry(id).is_some()) {
+            return (.Unanswered, .Err(.Unavailable))
+        }
+    }
+    (.Missing, .Err(.Gone))
+}
 
 /// Reads `AXMinimized` from the cached handle only, with a short timeout, so
 /// an unresponsive app cannot hold up the cycle; no handle means no evidence.
-pub fn cached_window_is_minimized(
-    id: spaceman.PhysicalWindowId
-) -> bool needs { Native } { spaceman.macos.cached_window_is_minimized(id) }
+pub fn cached_window_is_minimized(id: spaceman.PhysicalWindowId) -> bool needs { Native } {
+    cached_window_flag(id, "AXMinimized")
+}
 
 /// Whether the cached window is in macOS native fullscreen (`AXFullScreen`).
-pub fn cached_window_is_fullscreen(
-    id: spaceman.PhysicalWindowId
-) -> bool needs { Native } { spaceman.macos.cached_window_is_fullscreen(id) }
+pub fn cached_window_is_fullscreen(id: spaceman.PhysicalWindowId) -> bool needs { Native } {
+    cached_window_flag(id, "AXFullScreen")
+}
 
-pub fn cached_window_flag(
-    id: spaceman.PhysicalWindowId,
-    attribute: str
-) -> bool needs { Native } { spaceman.macos.cached_window_flag(id, attribute) }
+priv fn cached_window_flag(id: spaceman.PhysicalWindowId, attribute: str) -> bool needs { Native } {
+    let .Some(window) = ManagedWindows.find(id) else { return false }
+    defer release(move window)
+    let _ = Accessibility.set_timeout(window.borrow(), 0.05)
+    let value = optional_bool_attribute(window.borrow(), attribute) == .Ok(true)
+    set_ax_timeout(window.borrow())
+    value
+}
 
 pub fn cache_managed_window(
     id: spaceman.PhysicalWindowId,
     window: Ref<AXUIElement>
-) needs { Native } { spaceman.macos.cache_managed_window(id, window) }
+) needs { ManagedWindows } { ManagedWindows.remember(id, window) }
 
-pub fn evict_managed_window(id: spaceman.PhysicalWindowId) needs { Native } { spaceman.macos.evict_managed_window(id) }
+pub fn evict_managed_window(id: spaceman.PhysicalWindowId) needs { ManagedWindows } { ManagedWindows.forget(id) }
 
-pub fn evict_managed_app(app: spaceman.AppInstanceId) needs { Native } { spaceman.macos.evict_managed_app(app) }
+pub fn evict_managed_app(app: spaceman.AppInstanceId) needs { ManagedWindows, WithoutEnhancedUi } {
+    ManagedWindows.forget_app(app)
+    WithoutEnhancedUi.remove(app)
+}
 
 pub fn prune_managed_app(
     app: spaceman.AppInstanceId,
     current: Set<spaceman.PhysicalWindowId>
-) needs { Native } { spaceman.macos.prune_managed_app(app, current) }
+) needs { ManagedWindows } { ManagedWindows.prune(app, current) }
 
 pub fn keep_cached_window(
     window: spaceman.PhysicalWindowId,
     app: spaceman.AppInstanceId,
     current: Set<spaceman.PhysicalWindowId>
-) -> bool { spaceman.macos.keep_cached_window(window, app, current) }
+) -> bool {
+    if window.app == app { current.contains(window) } else {
+        window.app.pid != app.pid || window.app.launched_at > app.launched_at
+    }
+}

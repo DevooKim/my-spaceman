@@ -42,12 +42,14 @@ pub enum WriteOutcome {
     Failed
 }
 
-/// One app's side of the presenter. A lane creates it with [`PresenterBackend::open`] and uses and
-/// drops it on that lane's thread only, so it may own native handles.
-pub trait AppSink {
-    fn suspend_enhanced_ui(mut me: Self) -> EnhancedUi
-    fn restore_enhanced_ui(mut me: Self)
-    fn set_position(mut me: Self, window: spaceman.PhysicalWindowId, position: (i32, i32)) -> WriteOutcome
+/// How a lane reaches its apps. [`PresenterBackend.Ax`] is the real one; tests record instead. Each
+/// lane provides its own, so an [`AppSink`] never leaves the lane's thread.
+pub service PresenterBackend {
+    fn suspend_enhanced_ui(app: spaceman.AppInstanceId, mut sink: AppSink) -> EnhancedUi
+    fn restore_enhanced_ui(app: spaceman.AppInstanceId, mut sink: AppSink)
+    fn set_position(window: spaceman.PhysicalWindowId, position: (i32, i32), mut sink: AppSink) -> WriteOutcome
+    /// Releases what `sink` holds.
+    fn close(mut sink: AppSink)
 }
 
 /// Running totals, for diagnostics and tests.
@@ -64,85 +66,159 @@ pub struct PresenterStats {
     pub dropped: u64 = 0
 }
 
-pub struct Counters {
-    pub submitted: std.sync.Atomic<u64>
-    pub coalesced: std.sync.Atomic<u64>
-    pub written: std.sync.Atomic<u64>
-    pub gone: std.sync.Atomic<u64>
-    pub failed: std.sync.Atomic<u64>
-    pub dropped: std.sync.Atomic<u64>
+/// [`PresenterStats`] while the lanes count.
+priv struct Counters {
+    submitted: std.sync.Atomic<u64>
+    coalesced: std.sync.Atomic<u64>
+    written: std.sync.Atomic<u64>
+    gone: std.sync.Atomic<u64>
+    failed: std.sync.Atomic<u64>
+    dropped: std.sync.Atomic<u64>
 }
 
-pub fn bump(counter: std.sync.Atomic<u64>, by: u64) { spaceman.macos.bump(counter, by) }
-
-pub struct Shared {
-    pub unsupported: Set<spaceman.AppInstanceId>
-    pub idle_restore: u64
-    pub counters: Counters
+priv fn Counters.new() -> Counters {
+    Counters {
+        submitted: std.sync.Atomic.new(0)
+        coalesced: std.sync.Atomic.new(0)
+        written: std.sync.Atomic.new(0)
+        gone: std.sync.Atomic.new(0)
+        failed: std.sync.Atomic.new(0)
+        dropped: std.sync.Atomic.new(0)
+    }
 }
 
-pub struct Mailbox {
-    pub state: LaneState = LaneState {}
-    /// Wakes the lane: new frames, a new hold, a release or shutdown.
-    pub wake: std.sync.WaitFlag
-    /// Signalled when the lane finishes a batch or exits.
-    pub idle: std.sync.WaitFlag
-}
+priv fn bump(counter: std.sync.Atomic<u64>, by: u64) { let _ = counter.fetch_add(by, .Relaxed) }
 
+/// What a lane and the presenter both see, under one lock.
 @derive(Default)
-pub struct LaneState {
+priv struct LaneState {
     /// The newest unwritten position per window.
-    pub frames: Map<spaceman.PhysicalWindowId, (i32, i32)> = Map.new()
-    pub apps: Map<spaceman.AppInstanceId, Hold> = Map.new()
-    pub busy: bool = false
+    frames: Map<spaceman.PhysicalWindowId, (i32, i32)> = Map.new()
+    apps: Map<spaceman.AppInstanceId, Hold> = Map.new()
+    busy: bool = false
     /// Set once the lane has taken work, so a lane started for an update can't exit before the
     /// update lands.
-    pub served: bool = false
-    pub shutdown: bool = false
-    pub exited: bool = false
+    served: bool = false
+    shutdown: bool = false
+    exited: bool = false
 }
 
-pub fn LaneState.quiescent(me: LaneState, now: u64) -> bool { me.quiescent(now) }
+priv fn LaneState.quiescent(me: LaneState, now: u64) -> bool {
+    me.exited
+        || (me.frames.is_empty() && !me.busy && !me.apps.values_view().any({ hold => hold.release_due(now) }))
+}
 
 /// Whether an app's enhanced UI should stay off: held for a session, or until `release_at`.
-@derive(Copy, Show, Default)
-pub struct Hold {
-    pub held: bool = false
-    pub release_at: Option<u64> = .None
+@derive(Copy, Default)
+priv struct Hold {
+    held: bool = false
+    release_at: Option<u64> = .None
 }
 
-pub fn Hold.release_due(me: Hold, now: u64) -> bool { me.release_due(now) }
+priv fn Hold.release_due(me: Hold, now: u64) -> bool { !me.held && me.release_at is .Some(at) && at <= now }
 
-pub struct Lane {
-    pub mailbox: Mailbox
-    pub thread: Option<std.sys.Thread<()>>
+/// The presenter's side of a lane.
+priv linear struct Lane {
+    id: u64
+    state: std.sync.Shared<std.sync.Mutex<LaneState>>
+    /// Wakes the lane: new frames, a new hold, a release or shutdown. A signal says only "look
+    /// again", so one waiting signal is enough.
+    wake: std.sync.Sink<()>
+    /// Signalled when the lane finishes a batch or exits.
+    idle: std.sync.Channel<()>
+    thread: std.sys.Thread<()>
 }
 
-/// Writes interactive window positions through per-app lanes. See the module docs.
+/// The lane's side, which its thread owns.
+pub linear struct LaneWork {
+    priv id: u64
+    priv state: std.sync.Shared<std.sync.Mutex<LaneState>>
+    priv wake: std.sync.Channel<()>
+    priv idle: std.sync.Sink<()>
+    priv unsupported: std.sync.Shared<std.sync.Mutex<Set<spaceman.AppInstanceId>>>
+    priv counters: std.sync.Shared<Counters>
+}
+
+/// What the thread that starts lanes owns. It exists because the presenter is lent to a layer, and
+/// no thread may be started from inside a layer that holds state.
+pub linear struct LaneStarter {
+    priv asked: std.sync.Channel<LaneWork>
+    priv started: std.sync.Sink<Option<std.sys.Thread<()>>>
+}
+
+priv linear struct StarterThread {
+    handle: std.sys.Thread<()>
+    ask: std.sync.Sink<LaneWork>
+    started: std.sync.Channel<Option<std.sys.Thread<()>>>
+}
+
+/// Writes interactive window positions through per-app lanes. See the top of the file.
 pub linear struct InteractivePresenter {
-    pub shared: Shared
-    pub lanes: Map<u64, Lane>
-    pub routes: Map<spaceman.AppInstanceId, u64>
-    pub next_lane: u64
-    pub max_lanes: u64
-    pub session: Set<spaceman.AppInstanceId>
+    priv idle_restore: u64
+    priv unsupported: std.sync.Shared<std.sync.Mutex<Set<spaceman.AppInstanceId>>>
+    priv counters: std.sync.Shared<Counters>
+    priv lanes: std.sync.Mutex<Lanes>
 }
 
-pub fn InteractivePresenter.new() -> InteractivePresenter { spaceman.macos.InteractivePresenter.new() }
-
-pub fn InteractivePresenter.initial() -> InteractivePresenter { spaceman.macos.InteractivePresenter.initial() }
-
-pub fn InteractivePresenter.with_backend(
-    idle_restore: u64,
+/// Only the presenter's own thread uses it: the lock is there because callers hold a view.
+priv linear struct Lanes {
+    /// None when it couldn't start: frames are then dropped, as when no lane can start.
+    starter: Option<StarterThread>
+    running: Vec<Lane>
+    routes: Map<spaceman.AppInstanceId, u64>
+    next_lane: u64
     max_lanes: u64
-) -> InteractivePresenter { spaceman.todo() }
+    session: Set<spaceman.AppInstanceId>
+}
+
+pub fn InteractivePresenter.new() -> InteractivePresenter needs { Sys, spaceman.Log, std.sys.Clock, std.sys.Threads } {
+    InteractivePresenter.with_starter(IDLE_RESTORE, MAX_LANES, { move starter => start_ax_lanes(starter) })
+}
+
+/// A presenter whose lanes the thread `start` makes from the [`LaneStarter`] it is given.
+pub fn InteractivePresenter.with_starter(
+    idle_restore: u64,
+    max_lanes: u64,
+    start: (move LaneStarter) -> Option<std.sys.Thread<()>>
+) -> InteractivePresenter {
+    let asked = std.sync.Channel.new<LaneWork>(1)
+    let started = std.sync.Channel.new<Option<std.sys.Thread<()>>>(1)
+    let ask = asked.sink()
+    let starter: Option<StarterThread> = match move start(LaneStarter { asked, started: started.sink() }) {
+        .Some(handle) => .Some(StarterThread { handle, ask, started })
+        .None => {
+            ask.release()
+            close_started(started)
+            .None
+        }
+    }
+    InteractivePresenter {
+        idle_restore
+        unsupported: std.sync.Shared.new_mutex<Set<spaceman.AppInstanceId>>(Set.new())
+        counters: std.sync.Shared.new(Counters.new())
+        lanes: std.sync.Mutex.new(Lanes {
+            starter
+            running: Vec.new_linear()
+            routes: Map.new()
+            next_lane: 0
+            max_lanes: std.num.max(max_lanes, 1)
+            session: Set.new()
+        })
+    }
+}
 
 /// Starts (or widens) a motion over `windows`: each of their apps turns enhanced UI off now
-/// and keeps it off until [`Self::end_session`].
-pub fn InteractivePresenter.begin_session(
-    me: InteractivePresenter,
-    windows: [spaceman.PhysicalWindowId]
-) needs { std.sys.Clock } { spaceman.unwritten() }
+/// and keeps it off until [`InteractivePresenter.end_session`].
+pub fn InteractivePresenter.begin_session(me: InteractivePresenter, windows: [spaceman.PhysicalWindowId]) {
+    me.lanes.with({ mut lanes =>
+        for at in 0..windows.len() {
+            let app = windows[at].app
+            if windows[..at].any({ window => window.app == app }) { continue }
+            let _ = lanes.session.insert(app)
+            let _ = me.post(mut lanes, app, true, { mut state => state.apps.insert(app, Hold { held: true }) })
+        }
+    })
+}
 
 /// Sets each window's next position and wakes its app's lane. A position its lane hasn't
 /// written yet is replaced. Windows outside the session are still moved, and their app's
@@ -150,157 +226,564 @@ pub fn InteractivePresenter.begin_session(
 pub fn InteractivePresenter.submit_positions(
     me: InteractivePresenter,
     positions: [(spaceman.PhysicalWindowId, (i32, i32))]
-) needs { std.sys.Clock } { spaceman.unwritten() }
+) needs { std.sys.Clock } {
+    let release_at = std.sys.Clock.now() + me.idle_restore
+    let (coalesced, dropped) = me.lanes.with({ mut lanes =>
+        let coalesced: u64 = 0
+        let dropped: u64 = 0
+        for at in 0..positions.len() {
+            let app = positions[at].0.app
+            if positions[..at].any({ frame => frame.0.app == app }) { continue }
+            let held = lanes.session.contains(app)
+            let posted = me.post(mut lanes, app, true, { mut state =>
+                let slot = state.apps.ensure_default(app)
+                let holds = state.apps.values_view_mut()
+                if held { holds[slot] = Hold { held: true } } else if !holds[slot].held { holds[slot].release_at = .Some(release_at) }
+                for (window, position) in positions[at..] {
+                    if window.app != app { continue }
+                    if state.frames.contains(window) { coalesced += 1 }
+                    state.frames.insert(window, position)
+                }
+            })
+            if !posted { dropped += count_of(positions, { frame => frame.0.app == app }) }
+        }
+        (coalesced, dropped)
+    })
+    me.counters.with({ counters =>
+        bump(counters.submitted, positions.len())
+        bump(counters.coalesced, coalesced)
+        bump(counters.dropped, dropped)
+    })
+}
 
 /// Ends the motion. Frames already submitted are still written; each app's enhanced UI
 /// comes back on once it has had no frames for the idle-restore delay.
-pub fn InteractivePresenter.end_session(
-    me: InteractivePresenter
-) needs { std.sys.Clock } { spaceman.unwritten() }
+pub fn InteractivePresenter.end_session(me: InteractivePresenter) needs { std.sys.Clock } {
+    let release_at = std.sys.Clock.now() + me.idle_restore
+    me.lanes.with({ mut lanes =>
+        let session = std.mem.take(mut lanes.session)
+        for app in session.items_view() {
+            let _ = me.post(mut lanes, app, false, { mut state =>
+                let _ = state.apps.modify(app, { mut hold => hold = Hold { release_at: .Some(release_at) } })
+            })
+        }
+    })
+}
 
 /// Ends any motion, writes what's pending and restores every app's enhanced UI without the
 /// idle delay, waiting up to `timeout`. For pause, quit and handing windows back to the
 /// layout engine. Returns whether every lane finished in time.
-pub fn InteractivePresenter.restore_now(
-    me: InteractivePresenter,
-    timeout: u64
-) -> bool needs { std.sys.Clock } { spaceman.todo() }
+pub fn InteractivePresenter.restore_now(me: InteractivePresenter, timeout: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    me.lanes.with({ mut lanes =>
+        lanes.session.clear()
+        for lane in lanes.running {
+            lane.state.with_mutex({ mut state =>
+                let holds = state.apps.values_view_mut()
+                for hold in mut holds { hold = Hold { release_at: .Some(now) } }
+            })
+            let _ = lane.wake.try_send(())
+        }
+    })
+    me.wait_idle(timeout)
+}
 
 /// Waits up to `timeout` until every submitted frame is written and every due restore is
 /// done. Returns whether that happened in time.
-pub fn InteractivePresenter.wait_idle(
-    me: InteractivePresenter,
-    timeout: u64
-) -> bool needs { std.sys.Clock } { spaceman.todo() }
+pub fn InteractivePresenter.wait_idle(me: InteractivePresenter, timeout: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout
+    me.lanes.with({ mut lanes =>
+        for lane in lanes.running {
+            loop {
+                let now = std.sys.Clock.now()
+                if lane.state.with_mutex({ mut state => state.quiescent(now) }) { break }
+                if now >= deadline { return false }
+                let _ = lane.idle.recv_timeout(deadline - now)
+            }
+        }
+        true
+    })
+}
 
-/// Stops every lane; each restores the enhanced UI it turned off before exiting.
-pub fn InteractivePresenter.close(move me: InteractivePresenter) { me.close() }
-
-pub fn InteractivePresenter.stats(me: InteractivePresenter) -> PresenterStats { spaceman.todo() }
+pub fn InteractivePresenter.stats(me: InteractivePresenter) -> PresenterStats {
+    me.counters.with({ counters =>
+        PresenterStats {
+            submitted: counters.submitted.load(.Relaxed)
+            coalesced: counters.coalesced.load(.Relaxed)
+            written: counters.written.load(.Relaxed)
+            gone: counters.gone.load(.Relaxed)
+            failed: counters.failed.load(.Relaxed)
+            dropped: counters.dropped.load(.Relaxed)
+        }
+    })
+}
 
 /// Lanes still running. Lanes exit once their apps are restored and idle.
-pub fn InteractivePresenter.active_lanes(mut me: InteractivePresenter) -> u64 { spaceman.todo() }
+pub fn InteractivePresenter.active_lanes(me: InteractivePresenter) -> u64 {
+    me.lanes.with({ mut lanes =>
+        let exited = [lane.id for lane in lanes.running if lane.state.with_mutex({ mut state => state.exited })]
+        for id in exited { lanes.retire(id) }
+        lanes.running.len()
+    })
+}
+
+/// Stops every lane; each restores the enhanced UI it turned off before exiting.
+pub fn InteractivePresenter.close(move me: InteractivePresenter) {
+    let InteractivePresenter { unsupported, counters, lanes, .. } = me
+    let Lanes { starter, running, .. } = lanes.into_inner()
+    for lane in running {
+        lane.state.with_mutex({ mut state => state.shutdown = true })
+        let _ = lane.wake.try_send(())
+    }
+    running.drain_with({ move lane => lane.join() })
+    match move starter {
+        .Some(thread) => {
+            let StarterThread { handle, ask, started } = thread
+            ask.release()
+            handle.join()
+            close_started(started)
+        }
+        .None => {}
+    }
+    unsupported.release_mutex()
+    counters.release()
+}
 
 /// Applies `update` to `app`'s lane under its lock and wakes it, starting a lane when
 /// `spawn` allows. Returns whether a lane took the update.
-pub fn InteractivePresenter.post(
-    mut me: InteractivePresenter,
+priv fn InteractivePresenter.post(
+    me: InteractivePresenter,
+    mut lanes: Lanes,
     app: spaceman.AppInstanceId,
     spawn: bool,
     update: (mut LaneState) -> ()
-) -> bool needs { std.sys.Clock } { spaceman.todo() }
+) -> bool {
+    for _ in 0..3 {
+        let .Some(id) = me.route(mut lanes, app, spawn) else { return false }
+        let .Some(at) = lanes.running.find_index({ lane => lane.id == id }) else {
+            let _ = lanes.routes.remove(app)
+            continue
+        }
+        let taken = lanes.running[at].state.with_mutex({ mut state =>
+            if !state.exited { update(mut state) }
+            !state.exited
+        })
+        if taken {
+            let _ = lanes.running[at].wake.try_send(())
+            return true
+        }
+        lanes.retire(id)
+        if !spawn { return false }
+    }
+    false
+}
 
-pub fn InteractivePresenter.route(
-    mut me: InteractivePresenter,
+priv fn InteractivePresenter.route(
+    me: InteractivePresenter,
+    mut lanes: Lanes,
     app: spaceman.AppInstanceId,
     spawn: bool
-) -> Option<u64> needs { std.sys.Clock } { spaceman.todo() }
-
-pub fn InteractivePresenter.least_busy_lane(me: InteractivePresenter) -> Option<u64> { spaceman.todo() }
-
-pub fn InteractivePresenter.spawn_lane(
-    mut me: InteractivePresenter
-) -> Option<u64> needs { std.sys.Clock } { spaceman.todo() }
-
-pub fn InteractivePresenter.retire(mut me: InteractivePresenter, id: u64) { spaceman.unwritten() }
-
-/// Stops every lane; each restores the enhanced UI it turned off before exiting.
-pub fn InteractivePresenter.drop(mut me: InteractivePresenter) { spaceman.unwritten() }
-
-pub fn lock<T>(mutex: T) -> T { spaceman.todo() }
-
-/// An open sink plus what this lane did to its app's enhanced UI. Dropping it restores enhanced
-/// UI if this lane turned it off, so release, shutdown and unwinding all put it back.
-pub struct SinkSlot {
-    pub suspended: Option<EnhancedUi>
+) -> Option<u64> {
+    if lanes.routes.get_cloned(app) is .Some(id) { return .Some(id) }
+    if !spawn { return .None }
+    let fresh = if lanes.running.len() < lanes.max_lanes { me.spawn_lane(mut lanes) } else { Option<u64>.None }
+    let id = fresh ?? lanes.least_busy()?
+    lanes.routes.insert(app, id)
+    .Some(id)
 }
 
-pub fn SinkSlot.drop(mut me: SinkSlot) { spaceman.unwritten() }
-
-/// Marks the lane exited however its thread ends.
-pub struct ExitGuard {
-    pub raw: view Mailbox
+priv fn Lanes.least_busy(me: Lanes) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for lane in me.running {
+        let load = (count_of(me.routes.values_view(), { id => id == lane.id }), lane.id)
+        if best is .Some(least) && least <= load { continue }
+        best = .Some(load)
+    }
+    if best is .Some(least) { .Some(least.1) } else { .None }
 }
 
-pub fn ExitGuard.drop(mut me: ExitGuard) { me.drop() }
+priv fn count_of<T>(items: [T], wanted: T -> bool) -> u64 {
+    let count: u64 = 0
+    for item in items { if wanted(item) { count += 1 } }
+    count
+}
 
+priv fn InteractivePresenter.spawn_lane(me: InteractivePresenter, mut lanes: Lanes) -> Option<u64> {
+    let .Some(starter) = lanes.starter else { return .None }
+    let id = lanes.next_lane
+    let state = std.sync.Shared.new_mutex<LaneState>(LaneState {})
+    let woken = std.sync.Channel.new<()>(1)
+    let idle = std.sync.Channel.new<()>(1)
+    let wake = woken.sink()
+    let work = LaneWork {
+        id, state: state.share(), wake: woken, idle: idle.sink(), unsupported: me.unsupported.share(), counters: me.counters.share()
+    }
+    if starter.start(work) is .Some(thread) {
+        lanes.next_lane += 1
+        lanes.running.push_linear(Lane { id, state, wake, idle, thread })
+        return .Some(id)
+    }
+    state.release_mutex()
+    wake.release()
+    std.sync.Channel.release(move idle)
+    .None
+}
+
+/// Forgets the lane `id`, which has exited.
+priv fn Lanes.retire(mut me: Lanes, id: u64) {
+    if me.running.find_index({ lane => lane.id == id }) is .Some(at) {
+        if me.running.try_remove(at) is .Some(lane) { lane.join() }
+    }
+    me.routes.retain({ _, lane => lane != id })
+}
+
+priv fn Lane.join(move me: Lane) {
+    let Lane { state, wake, idle, thread, .. } = me
+    thread.join()
+    state.release_mutex()
+    wake.release()
+    std.sync.Channel.release(move idle)
+}
+
+/// The lane's thread, `.None` when none could be started.
+priv fn StarterThread.start(me: StarterThread, move work: LaneWork) -> Option<std.sys.Thread<()>> {
+    match move me.ask.try_send(move work) {
+        .Ok(_) => me.started.recv() catch { std.sync.ChannelClosed {} => Option<std.sys.Thread<()>>.None }
+        .Err(.Full { item } | .Closed { item }) => {
+            item.close()
+            .None
+        }
+    }
+}
+
+/// Starts lanes as they are asked for, with `start`, until the presenter closes.
+pub fn LaneStarter.serve(move me: LaneStarter, start: (move LaneWork) -> Option<std.sys.Thread<()>>) {
+    loop {
+        let work = me.asked.recv() catch { std.sync.ChannelClosed {} => break }
+        let answer = me.started.try_send(move start(move work))
+        if move answer is .Err(.Full { item } | .Closed { item }) { join_started(item) }
+    }
+    me.close()
+}
+
+pub fn LaneStarter.close(move me: LaneStarter) {
+    let LaneStarter { asked, started } = me
+    asked.close_drain({ move work => work.close() })
+    started.release()
+}
+
+priv fn close_started(move started: std.sync.Channel<Option<std.sys.Thread<()>>>) {
+    started.close_drain({ move thread => join_started(thread) })
+}
+
+priv fn join_started(move thread: Option<std.sys.Thread<()>>) { if move thread is .Some(thread) { thread.join() } }
+
+pub fn LaneWork.close(move me: LaneWork) {
+    let LaneWork { state, wake, idle, unsupported, counters, .. } = me
+    state.release_mutex()
+    std.sync.Channel.release(move wake)
+    idle.release()
+    unsupported.release_mutex()
+    counters.release()
+}
+
+/// A thread's name says which lane it is.
+pub fn LaneWork.options(me: LaneWork) -> std.sys.Thread.Options {
+    std.sys.Thread.Options { name: .Some("spaceman-presenter-${me.id}") }
+}
+
+/// An open sink plus what this lane did to its app's enhanced UI.
 @derive(Default)
-pub struct Batch {
-    pub suspend: Vec<spaceman.AppInstanceId> = []
-    pub frames: Vec<(spaceman.PhysicalWindowId, (i32, i32))> = []
-    pub release: Vec<spaceman.AppInstanceId> = []
+priv struct SinkSlot {
+    sink: AppSink = AppSink {}
+    suspended: Option<EnhancedUi> = .None
 }
 
-pub fn run_lane(
-    shared: Shared,
-    mailbox: Mailbox
-) needs { std.sys.Clock } { spaceman.unwritten() }
+/// Restores enhanced UI if this lane turned it off, so release and shutdown both put it back.
+priv fn SinkSlot.close(mut me: SinkSlot, app: spaceman.AppInstanceId) needs { PresenterBackend } {
+    if me.suspended == .Some(.Suspended) { PresenterBackend.restore_enhanced_ui(app, mut me.sink) }
+    PresenterBackend.close(mut me.sink)
+}
 
-pub fn open_slot(
-    shared: Shared,
-    mut slots: Map<spaceman.AppInstanceId, SinkSlot>,
-    app: spaceman.AppInstanceId
-) -> SinkSlot { spaceman.todo() }
+/// One round of a lane's work. The lane keeps it, so a motion's frames reuse its buffers.
+@derive(Default)
+priv struct Batch {
+    suspend: Vec<spaceman.AppInstanceId> = []
+    frames: Map<spaceman.PhysicalWindowId, (i32, i32)> = Map.new()
+    release: Vec<spaceman.AppInstanceId> = []
+}
 
-/// Waits for and takes the lane's next work, or returns `None` when the lane should exit:
-/// on shutdown, or once it has served its apps and holds none.
-pub fn next_batch(
-    shared: Shared,
-    mailbox: Mailbox,
-    slots: Map<spaceman.AppInstanceId, SinkSlot>
-) -> Option<Batch> needs { std.sys.Clock } { spaceman.todo() }
+/// The life of a lane, on its own thread.
+pub fn run_lane(move work: LaneWork) needs { PresenterBackend, std.sys.Clock } {
+    let slots: Map<spaceman.AppInstanceId, SinkSlot> = Map.new()
+    let batch = Batch {}
+    while work.next_batch(slots, mut batch) {
+        for app in batch.suspend {
+            let at = slots.ensure_default(app)
+            let open = slots.values_view_mut()
+            if open[at].suspended.is_some() { continue }
+            let outcome = PresenterBackend.suspend_enhanced_ui(app, mut open[at].sink)
+            open[at].suspended = .Some(outcome)
+            if outcome == .Unsupported { work.unsupported.with_mutex({ mut apps => let _ = apps.insert(app) }) }
+        }
+        for at in 0..batch.frames.len() {
+            let window = batch.frames.keys_view()[at]
+            let slot = slots.ensure_default(window.app)
+            let open = slots.values_view_mut()
+            let outcome = PresenterBackend.set_position(window, batch.frames.values_view()[at], mut open[slot].sink)
+            work.counters.with({ counters =>
+                match outcome {
+                    .Written => bump(counters.written, 1)
+                    .Gone => bump(counters.gone, 1)
+                    .Failed => bump(counters.failed, 1)
+                }
+            })
+        }
+        for app in batch.release { if slots.remove(app) is .Some(slot) { slot.close(app) } }
+    }
+    // Enhanced UI is back on before the lane reports itself exited.
+    for at in 0..slots.len() {
+        let app = slots.keys_view()[at]
+        let open = slots.values_view_mut()
+        open[at].close(app)
+    }
+    work.state.with_mutex({ mut state =>
+        state.exited = true
+        state.busy = false
+    })
+    let _ = work.idle.try_send(())
+    work.close()
+}
+
+/// What a lane does after looking at its state.
+priv enum Next {
+    Work
+    Exit
+    /// Look again at a signal, or at the time given.
+    Wait(Option<u64>)
+}
+
+/// Waits for and takes the lane's next work into `batch`, or returns false when the lane should
+/// exit: on shutdown, or once it has served its apps and holds none.
+priv fn LaneWork.next_batch(
+    me: LaneWork,
+    slots: Map<spaceman.AppInstanceId, SinkSlot>,
+    mut batch: Batch
+) -> bool needs { std.sys.Clock } {
+    batch.suspend.clear()
+    batch.frames.clear()
+    batch.release.clear()
+    me.state.with_mutex({ mut state => state.busy = false })
+    let _ = me.idle.try_send(())
+    loop {
+        let now = std.sys.Clock.now()
+        let next = me.state.with_mutex({ mut state =>
+            me.unsupported.with_mutex({ mut unsupported => state.take(now, slots, unsupported, mut batch) })
+        })
+        match next {
+            .Work => return true
+            .Exit => return false
+            .Wait(.Some(at)) => { let _ = me.wake.recv_timeout(at.saturating_sub(now)) }
+            .Wait(.None) => { let _ = (try me.wake.recv()).is_ok() }
+        }
+    }
+}
+
+/// Moves what is due from `me` into the empty `batch`.
+priv fn LaneState.take(
+    mut me: LaneState,
+    now: u64,
+    slots: Map<spaceman.AppInstanceId, SinkSlot>,
+    unsupported: Set<spaceman.AppInstanceId>,
+    mut batch: Batch
+) -> Next {
+    if me.shutdown { return .Exit }
+    std.mem.swap(mut me.frames, mut batch.frames)
+    // Apps that are held or about to move need enhanced UI off first, even when their release
+    // is also due in this batch: they move, then restore.
+    for window in batch.frames.keys_view() { note_suspend(window.app, slots, unsupported, mut batch.suspend) }
+    let next_release: Option<u64> = .None
+    for at in 0..me.apps.len() {
+        let app = me.apps.keys_view()[at]
+        let hold = me.apps.values_view()[at]
+        if hold.held { note_suspend(app, slots, unsupported, mut batch.suspend) }
+        if hold.release_due(now) { batch.release.push(app) } else if hold.release_at is .Some(at) {
+            next_release = .Some(if next_release is .Some(first) { std.num.min(first, at) } else { at })
+        }
+    }
+    me.apps.retain({ _, hold => hold.held || (hold.release_at.is_some() && !hold.release_due(now)) })
+    if !(batch.suspend.is_empty() && batch.frames.is_empty() && batch.release.is_empty()) {
+        me.busy = true
+        me.served = true
+        return .Work
+    }
+    if me.apps.is_empty() && me.served {
+        // Decided under the same lock a poster checks, so no update can land after this.
+        me.exited = true
+        return .Exit
+    }
+    .Wait(next_release)
+}
+
+/// Adds `app` to `suspend` unless its enhanced UI was already dealt with.
+priv fn note_suspend(
+    app: spaceman.AppInstanceId,
+    slots: Map<spaceman.AppInstanceId, SinkSlot>,
+    unsupported: Set<spaceman.AppInstanceId>,
+    mut suspend: Vec<spaceman.AppInstanceId>
+) {
+    if unsupported.contains(app) || (slots.get_view(app) is .Some(slot) && slot.suspended.is_some()) { return }
+    if !spaceman.contains(suspend, app) { suspend.push(app) }
+}
 
 pub const ENHANCED_UI: str = "AXEnhancedUserInterface"
-
-/// The Accessibility backend: position-only `AXPosition` writes through handles the lane
-/// resolves once per hold.
-@derive(Copy, Show, Default)
-pub struct AxBackend {}
-
-pub fn AxBackend.open(me: AxBackend, app: spaceman.AppInstanceId) -> AxAppSink needs { Native } { me.open(app) }
 
 /// Per-hold window handle cache that enumerates `AXWindows` at most once per unseen window ID
 /// and remembers closed/missing IDs for the rest of the hold so a closed window never triggers
 /// repeated 120 Hz Accessibility IPC walks while a newly opened window still resolves once.
+/// It owns a retain count of every handle in it.
+@derive(Default)
 pub struct WindowHandleCache {
-    pub handles: Map<u32, Ref<AXUIElement>>
-    pub missing: Set<u32>
+    priv handles: Map<u32, Ref<AXUIElement>> = Map.new()
+    priv missing: Set<u32> = Set.new()
 }
 
-pub fn WindowHandleCache.initial() -> WindowHandleCache { spaceman.todo() }
+pub fn WindowHandleCache.clear(mut me: WindowHandleCache) needs { CoreFoundation } {
+    for handle in me.handles.values_view() { release_ref(handle) }
+    me.handles.clear()
+    me.missing.clear()
+}
 
-impl Default for WindowHandleCache { fn default() -> WindowHandleCache { WindowHandleCache.initial() } }
-
-pub fn WindowHandleCache.clear(mut me: WindowHandleCache) { spaceman.unwritten() }
-
+/// The handle of `window_id`, good until the cache changes. `enumerate` hands over a retain count
+/// of each handle it lists.
 pub fn WindowHandleCache.get_or_enumerate(
     mut me: WindowHandleCache,
     window_id: u32,
     enumerate: () -> Vec<(u32, Ref<AXUIElement>)>
-) -> Option<Ref<AXUIElement>> { me.get_or_enumerate(window_id, enumerate) }
-
-pub fn WindowHandleCache.mark_gone(mut me: WindowHandleCache, window_id: u32) { spaceman.unwritten() }
-
-/// One app's Accessibility handles, owned by its lane.
-pub struct AxAppSink {
-    pub app: spaceman.AppInstanceId
-    pub application: Ref<AXUIElement>
-    pub windows: WindowHandleCache
+) -> Option<Ref<AXUIElement>> needs { CoreFoundation } {
+    if me.missing.contains(window_id) { return .None }
+    if me.handles.get_cloned(window_id) is .Some(known) { return .Some(known) }
+    for (found, handle) in enumerate() {
+        let _ = me.missing.remove(found)
+        if me.handles.get_cloned(found) is .Some(old) { release_ref(old) }
+        me.handles.insert(found, handle)
+    }
+    let handle = me.handles.get_cloned(window_id)
+    if handle.is_none() { let _ = me.missing.insert(window_id) }
+    handle
 }
 
-pub fn AxAppSink.incarnation_live(mut me: AxAppSink) -> bool needs { Native } { me.incarnation_live() }
+pub fn WindowHandleCache.mark_gone(mut me: WindowHandleCache, window_id: u32) needs { CoreFoundation } {
+    if me.handles.remove(window_id) is .Some(handle) { release_ref(handle) }
+    let _ = me.missing.insert(window_id)
+}
 
-pub fn AxAppSink.window(
-    mut me: AxAppSink,
-    id: spaceman.PhysicalWindowId
-) -> Option<Ref<AXUIElement>> needs { Native, spaceman.Log } { me.window(id) }
+/// One app's Accessibility handles, owned by its lane.
+@derive(Default)
+pub struct AppSink {
+    /// Made at the first use.
+    priv application: Option<Ref<AXUIElement>> = .None
+    priv windows: WindowHandleCache = WindowHandleCache {}
+}
 
-pub fn AxAppSink.suspend_enhanced_ui(mut me: AxAppSink) -> EnhancedUi needs { Native } { me.suspend_enhanced_ui() }
+/// The Accessibility backend: position-only `AXPosition` writes through handles the lane
+/// resolves once per hold.
+pub layer PresenterBackend.Ax: PresenterBackend needs { Native, spaceman.Log } {
+    fn suspend_enhanced_ui(app: spaceman.AppInstanceId, mut sink: AppSink) -> EnhancedUi {
+        if !sink.incarnation_live(app) { return .AlreadyOff }
+        let application = sink.element(app)
+        match bool_attribute(application, ENHANCED_UI) {
+            .Ok(true) => if set_attribute(application, ENHANCED_UI, CoreFoundation.boolean(false).any()) == .Success {
+                .Suspended
+            } else { .AlreadyOff }
+            .Err(.AttributeUnsupported) => .Unsupported
+            _ => .AlreadyOff
+        }
+    }
+    fn restore_enhanced_ui(app: spaceman.AppInstanceId, mut sink: AppSink) {
+        if !sink.incarnation_live(app) { return }
+        let _ = set_attribute(sink.element(app), ENHANCED_UI, CoreFoundation.boolean(true).any())
+    }
+    fn set_position(window: spaceman.PhysicalWindowId, position: (i32, i32), mut sink: AppSink) -> WriteOutcome {
+        if !sink.incarnation_live(window.app) { return .Gone }
+        let application = sink.element(window.app)
+        let element = sink.windows.get_or_enumerate(window.window_id, { => app_windows(window.app, application) })
+        let .Some(element) = element else { return .Gone }
+        match spaceman.macos.set_position(element, spaceman.Rect { x: position.0, y: position.1 }) {
+            .Success => .Written
+            .InvalidUIElement => {
+                sink.windows.mark_gone(window.window_id)
+                .Gone
+            }
+            _ => .Failed
+        }
+    }
+    fn close(mut sink: AppSink) {
+        sink.windows.clear()
+        if sink.application is .Some(application) { release_ref(application) }
+        sink.application = .None
+    }
+}
 
-pub fn AxAppSink.restore_enhanced_ui(mut me: AxAppSink) needs { Native } { me.restore_enhanced_ui() }
+priv fn AppSink.incarnation_live(mut me: AppSink, app: spaceman.AppInstanceId) -> bool needs { Native } {
+    if process_incarnation_matches(app) { return true }
+    me.windows.clear()
+    false
+}
 
-pub fn AxAppSink.set_position(
-    mut me: AxAppSink,
-    window: spaceman.PhysicalWindowId,
-    arg1: (i32, i32)
-) -> WriteOutcome needs { Native, spaceman.Log } { me.set_position(window, arg1) }
+priv fn AppSink.element(mut me: AppSink, app: spaceman.AppInstanceId) -> Ref<AXUIElement> needs { Native } {
+    if me.application is .Some(application) { return application }
+    let made = application_element(app.pid)
+    defer release(move made)
+    let kept = retain_ref(made.borrow())
+    me.application = .Some(kept)
+    kept
+}
+
+/// The windows `application` lists, each with a retain count of its own.
+priv fn app_windows(
+    app: spaceman.AppInstanceId,
+    application: Ref<AXUIElement>
+) -> Vec<(u32, Ref<AXUIElement>)> needs { Native, spaceman.Log } {
+    let .Ok(windows) = attribute<CFArray>(application, "AXWindows") else { return [] }
+    defer release(move windows)
+    let found: Vec<(u32, Ref<AXUIElement>)> = []
+    for window in cf_array_items<AXUIElement>(windows.borrow()) {
+        let .Some(id) = physical_window_id(app, window) else { continue }
+        set_ax_timeout(window)
+        found.push((id.window_id, retain_ref(window)))
+    }
+    found
+}
+
+priv fn start_ax_lanes(
+    move starter: LaneStarter
+) -> Option<std.sys.Thread<()>> needs { Sys, spaceman.Log, std.sys.Clock, std.sys.Threads } {
+    let options = std.sys.Thread.Options { name: .Some("spaceman-presenter") }
+    match move std.sys.Thread.spawn(starter, options, serve_ax_lanes) {
+        .Ok(thread) => .Some(thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = refused
+            arg.close()
+            .None
+        }
+    }
+}
+
+priv fn serve_ax_lanes(move starter: LaneStarter) needs { Sys, spaceman.Log, std.sys.Clock, std.sys.Threads } {
+    starter.serve({ move work =>
+        let options = work.options()
+        match move std.sys.Thread.spawn(work, options, run_ax_lane) {
+            .Ok(thread) => .Some(thread)
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = refused
+                arg.close()
+                .None
+            }
+        }
+    })
+}
+
+priv fn run_ax_lane(move work: LaneWork) needs { Sys, spaceman.Log, std.sys.Clock } {
+    provide { Memory, PresenterBackend.Ax } { run_lane(work) }
+}

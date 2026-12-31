@@ -1,0 +1,440 @@
+namespace spaceman.macos
+
+/// What a test's fakes were asked, in order. Several closures of one call may note into it.
+pub linear struct CallLog { raw: std.sync.Mutex<Vec<str>> }
+
+pub fn CallLog.new() -> CallLog { CallLog { raw: std.sync.Mutex.new<Vec<str>>([]) } }
+
+pub fn CallLog.note(me: CallLog, call: str) { me.raw.with({ mut calls => calls.push(call.clone()) }) }
+
+pub fn CallLog.contains(me: CallLog, call: str) -> bool { me.raw.with({ mut calls => spaceman.contains(calls, call) }) }
+
+pub fn CallLog.len(me: CallLog) -> u64 { me.raw.with({ mut calls => calls.len() }) }
+
+/// The calls since the last `take`.
+pub fn CallLog.take(me: CallLog) -> Vec<str> { me.raw.with({ mut calls => std.mem.take(mut calls) }) }
+
+pub fn CallLog.close(move me: CallLog) {
+    let CallLog { raw } = me
+    let _ = raw.into_inner()
+}
+
+test "focus raises the target window before bringing the app forward" {
+    let calls = CallLog.new()
+    let focused = focus_sequence(
+        { =>
+            calls.note("raise")
+            .Ok(())
+        },
+        { =>
+            calls.note("frontmost")
+            .Success
+        },
+        { =>
+            calls.note("activate")
+            false
+        }
+    )
+    assert focused == .Focused
+    assert calls.take() == ["raise", "frontmost", "activate"]
+    calls.close()
+}
+
+test "either app step brings the app forward" {
+    // macOS 14+ ignores the AppKit call from a background app.
+    assert focus_sequence({ => .Ok(()) }, { => .Success }, { => false }) == .Focused
+    // An app that refuses `AXFrontmost` but honours AppKit.
+    assert focus_sequence({ => .Ok(()) }, { => .CannotComplete }, { => true }) == .Focused
+}
+
+test "focus fails when the app stays behind or the window cannot raise" {
+    assert focus_sequence({ => .Ok(()) }, { => .CannotComplete }, { => false }) == .Unavailable
+    assert focus_sequence(
+        { => .Err(.Unavailable) },
+        { => spaceman.unreachable() },
+        { => spaceman.unreachable() }
+    ) == .Unavailable
+    assert focus_sequence(
+        { => .Err(.Gone) },
+        { => spaceman.unreachable() },
+        { => spaceman.unreachable() }
+    ) == .WindowGone
+}
+
+test "single window sequence preflights window before skylight and guards stale pids" {
+    let calls = CallLog.new()
+    assert single_window_sequence(
+        { =>
+            calls.note("incarnation")
+            true
+        },
+        { => calls.note("evict") },
+        { =>
+            calls.note("prepare")
+            .Ok(())
+        },
+        { =>
+            calls.note("skylight")
+            true
+        },
+        { =>
+            calls.note("raise")
+            .Ok(())
+        }
+    ) == .Focused
+    assert calls.take() == ["incarnation", "prepare", "skylight", "raise"]
+    // Stale PID incarnation evicts the cached app without preflighting, SkyLight, or AXRaise.
+    assert single_window_sequence(
+        { =>
+            calls.note("incarnation")
+            false
+        },
+        { => calls.note("evict") },
+        { => spaceman.unreachable() },
+        { => spaceman.unreachable() },
+        { => spaceman.unreachable() }
+    ) == .WindowUnavailable
+    assert calls.take() == ["incarnation", "evict"]
+    // Gone AXUIElement aborts before SkyLight can front the process.
+    assert single_window_sequence(
+        { =>
+            calls.note("incarnation")
+            true
+        },
+        { => spaceman.unreachable() },
+        { =>
+            calls.note("prepare")
+            .Err(.Gone)
+        },
+        { => spaceman.unreachable() },
+        { => spaceman.unreachable() }
+    ) == .WindowUnavailable
+    assert calls.take() == ["incarnation", "prepare"]
+    // Transient AX preflight failure (busy app) falls back instead of reporting gone.
+    assert single_window_sequence(
+        { => true },
+        { => spaceman.unreachable() },
+        { =>
+            calls.note("prepare")
+            .Err(.Unavailable)
+        },
+        { => spaceman.unreachable() },
+        { => spaceman.unreachable() }
+    ) == .Unavailable
+    assert calls.take() == ["prepare"]
+    // SkyLight refusal skips AXRaise so the AXFrontmost fallback raises the window once.
+    assert single_window_sequence(
+        { => true },
+        { => {} },
+        { =>
+            calls.note("prepare")
+            .Ok(())
+        },
+        { =>
+            calls.note("skylight")
+            false
+        },
+        { => spaceman.unreachable() }
+    ) == .Unavailable
+    assert calls.take() == ["prepare", "skylight"]
+    // Window gone during post-SkyLight AXRaise reports WindowUnavailable (no fallback).
+    assert single_window_sequence(
+        { => true },
+        { => {} },
+        { => .Ok(()) },
+        { => true },
+        { => .Err(.Gone) }
+    ) == .WindowUnavailable
+    // Transient post-SkyLight AXRaise failure (e.g. busy app after restore) falls back.
+    assert single_window_sequence(
+        { => true },
+        { => {} },
+        { => .Ok(()) },
+        { => true },
+        { => .Err(.Unavailable) }
+    ) == .Unavailable
+    assert interpret_main_preflight(.Success, { => spaceman.unreachable() }) == .Ok(())
+    assert interpret_main_preflight(.InvalidUIElement, { => spaceman.unreachable() }) == .Err(.Gone)
+    assert interpret_main_preflight(.AttributeUnsupported, { => true }) == .Ok(())
+    assert interpret_main_preflight(.CannotComplete, { => false }) == .Err(.Unavailable)
+    calls.close()
+}
+
+test "single window focus succeeds without calling ax frontmost" {
+    let single_calls = 0u64
+    let slept = 0u64
+    assert focus_window_with(
+        { =>
+            single_calls += 1
+            .Focused
+        },
+        { => spaceman.unreachable() },
+        { => true },
+        { _ => slept += 1 }
+    )
+    assert single_calls == 1
+    assert slept == 0
+    // Cross-app switch where frontmost settles on the first poll still avoids AXFrontmost.
+    let polls = 0u64
+    assert focus_window_with(
+        { => .Focused },
+        { => spaceman.unreachable() },
+        { =>
+            polls += 1
+            polls >= 2
+        },
+        { _ => {} }
+    )
+    assert polls == 2
+}
+
+test "unavailable single window focus falls back immediately to ax frontmost" {
+    let calls = CallLog.new()
+    let slept = 0u64
+    assert focus_window_with(
+        { =>
+            calls.note("single")
+            .Unavailable
+        },
+        { =>
+            calls.note("app")
+            .Focused
+        },
+        { => true },
+        { _ => slept += 1 }
+    )
+    assert calls.take() == ["single", "app"]
+    assert slept == 0
+    // When fallback also fails, focus_window reports failure without polling.
+    assert !focus_window_with(
+        { => .Unavailable },
+        { => .Unavailable },
+        { => false },
+        { _ => spaceman.unreachable() }
+    )
+    assert !focus_window_with(
+        { => .WindowUnavailable },
+        { => spaceman.unreachable() },
+        { => false },
+        { _ => spaceman.unreachable() }
+    )
+    calls.close()
+}
+
+test "fallback reassert keeps polling on transient unavailable and aborts on window gone" {
+    // Initial fallback succeeds, reassert #1 is transiently unavailable, then frontmost settles.
+    let app_calls = 0u64
+    let polls = 0u64
+    assert focus_window_with(
+        { => .Unavailable },
+        { =>
+            app_calls += 1
+            if app_calls == 1 { .Focused } else { .Unavailable }
+        },
+        { =>
+            polls += 1
+            polls >= 7
+        },
+        { _ => {} }
+    )
+    assert app_calls == 2
+    assert polls == 7
+    // Initial fallback succeeds, reassert #1 proves the window vanished -> aborts at 50 ms.
+    let app_calls = 0u64
+    let slept = 0u64
+    assert !focus_window_with(
+        { => .Unavailable },
+        { =>
+            app_calls += 1
+            if app_calls == 1 { .Focused } else { .WindowGone }
+        },
+        { => false },
+        { _ => slept += 1 }
+    )
+    assert app_calls == 2
+    assert slept == 5
+}
+
+test "single window focus retries once then falls back to ax frontmost when app stays behind" {
+    // First reassert (#268) retries single-window so sibling windows stay tucked behind.
+    let calls = CallLog.new()
+    assert focus_window_with(
+        { =>
+            calls.note("single")
+            .Focused
+        },
+        { => spaceman.unreachable() },
+        { => calls.len() >= 2 },
+        { _ => {} }
+    )
+    assert calls.take() == ["single", "single"]
+    // If the app still stays behind after the single-window retry, fall back to AXFrontmost.
+    assert focus_window_with(
+        { =>
+            calls.note("single")
+            .Focused
+        },
+        { =>
+            calls.note("app")
+            .Focused
+        },
+        { => calls.contains("app") },
+        { _ => {} }
+    )
+    assert calls.take() == ["single", "single", "app"]
+    // Never-frontmost app bounds total retries to FRONTMOST_REASSERTS.
+    assert focus_window_with(
+        { =>
+            calls.note("single")
+            .Focused
+        },
+        { =>
+            calls.note("app")
+            .Focused
+        },
+        { => false },
+        { _ => {} }
+    )
+    assert calls.take() == ["single", "single", "app", "app"]
+    // If reassert #2 (whole-app fallback) proves the window vanished, abort at 100 ms.
+    let slept = 0u64
+    assert !focus_window_with(
+        { => .Focused },
+        { => .WindowGone },
+        { => false },
+        { _ => slept += 1 }
+    )
+    assert slept == 10
+    calls.close()
+}
+
+test "transient reassert unavailability keeps polling and preserves initial focus" {
+    // Initial single-window focus lands, but the app is transiently AX-busy at the
+    // 50 ms reassert before NSWorkspace reports it frontmost at 60 ms.
+    let single_calls = 0u64
+    let app_calls = 0u64
+    let polls = 0u64
+    let focused = focus_window_with(
+        { =>
+            single_calls += 1
+            if single_calls == 1 { .Focused } else { .Unavailable }
+        },
+        { =>
+            app_calls += 1
+            .Unavailable
+        },
+        { =>
+            polls += 1
+            // Poll 0 (initial) + polls 1..=5 behind, poll 6 frontmost.
+            polls >= 7
+        },
+        { _ => {} }
+    )
+    assert focused
+    assert single_calls == 2
+    assert app_calls == 1
+    assert polls == 7
+    // If the fallback proves the window is actually gone during a reassert, abort and fail.
+    let attempts = 0u64
+    let slept = 0u64
+    let gone = focus_window_with(
+        { =>
+            attempts += 1
+            if attempts == 1 { .Focused } else { .Unavailable }
+        },
+        { => .WindowGone },
+        { => false },
+        { _ => slept += 1 }
+    )
+    assert !gone
+    assert slept == 5
+}
+
+test "window unavailable on reassert aborts polling immediately and returns false" {
+    let attempts = 0u64
+    let looks = 0u64
+    let slept = 0u64
+    let focused = focus_window_with(
+        { =>
+            attempts += 1
+            if attempts == 1 { .Focused } else { .WindowUnavailable }
+        },
+        { => spaceman.unreachable() },
+        { =>
+            looks += 1
+            // Even if another window of the same app becomes frontmost after abort,
+            // the gone target window must still report false.
+            looks > 6
+        },
+        { _ => slept += 1 }
+    )
+    assert !focused
+    assert attempts == 2
+    assert slept == 5
+}
+
+test "an app that comes forward needs no repeat" {
+    let polls = 0u64
+    let repeats = confirm_frontmost(
+        { =>
+            polls += 1
+            polls >= 2
+        },
+        { => spaceman.unreachable() },
+        { _ => {} }
+    )
+    assert repeats == 0
+    assert polls == 2
+}
+
+/// #628: an app that is already in front costs no poll interval.
+test "an app already in front is confirmed without sleeping" {
+    let slept = 0u64
+    let repeats = confirm_frontmost({ => true }, { => spaceman.unreachable() }, { _ => slept += 1 })
+    assert repeats == 0
+    assert slept == 0
+}
+
+/// The fast path must not skip Arc's repeat (#92): an app behind at
+/// the first look still gets polled and the focus repeated.
+test "an app behind at the first look still gets polled and repeated" {
+    let looks = 0u64
+    let repeats = confirm_frontmost(
+        { =>
+            looks += 1
+            looks >= 7
+        },
+        { => true },
+        { _ => {} }
+    )
+    assert repeats == 1
+    assert looks == 7
+}
+
+test "confirm frontmost bounds reasserts when app never comes forward" {
+    let sleeps: Vec<u64> = []
+    let repeats = confirm_frontmost({ => false }, { => true }, { duration => sleeps.push(duration) })
+    assert repeats == FRONTMOST_REASSERTS
+    assert sleeps.all({ item => item == FRONTMOST_POLL })
+}
+
+test "an app that stays behind gets the focus repeated" {
+    // Arc accepts `AXFrontmost` and stays behind; a repeat brings it forward.
+    let repeats = std.cell.Cell.new(0u64)
+    let count = confirm_frontmost(
+        { => repeats.get() >= 1 },
+        { =>
+            repeats.set(repeats.get() + 1)
+            true
+        },
+        { _ => {} }
+    )
+    assert count == 1
+}
+
+test "an app that never comes forward stops after a bounded wait" {
+    let waited = 0u64
+    let count = confirm_frontmost({ => false }, { => true }, { step => waited += step })
+    assert count == FRONTMOST_REASSERTS
+    assert waited <= FRONTMOST_POLL * 20
+}
