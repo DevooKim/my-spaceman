@@ -1,5 +1,17 @@
 # My Spaceman changelog
 
+## 0.16.0 (upstream 0.3.11)
+
+- My Spaceman is written in Blood instead of Rust (MY-153): the engine, the macOS layer, the CLI and
+  every window. Shortcuts, `config.toml`, the saved workspaces and the other state files are
+  unchanged and read as they are. `git merge upstream/dev` no longer applies to code; see
+  [README.md](README.md).
+- Needs macOS 14.4 (was 14.0), the oldest version Blood's runtime starts on.
+- The Settings window, setup tour, HUD, `⌘Tab` switcher and window overlay are redrawn with Blood's
+  `ui`. The HUD, switcher and overlay card have nearly solid plates instead of Liquid Glass, and
+  panels fade in without growing.
+- `ctl status` prints its JSON keys in a fixed order instead of alphabetically.
+
 ## 0.15.1 (upstream 0.3.11)
 
 - Fixed: `column center` did nothing on the first and the last Scroll column, or while the whole
