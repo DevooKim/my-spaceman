@@ -1,0 +1,213 @@
+namespace spaceman.geometry
+
+const AREA: spaceman.Rect = spaceman.Rect { x: 0, y: 0, width: 2000, height: 1200 }
+const NARROW_TILE: spaceman.Rect = spaceman.Rect { x: 0, y: 0, width: 500, height: 1200 }
+
+priv fn rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect { spaceman.Rect { x, y, width, height } }
+
+test "a default first float no longer shrinks to its tile" {
+    let lifted = centered_float(AREA, NARROW_TILE)
+    assert (lifted.width, lifted.height) == (1440, 936)
+    assert (lifted.x, lifted.y) == (280, 132)
+}
+
+test "a first float clamps to its tile and maximum when asked" {
+    let lift = FloatLift { clamp_to_tile: true }
+    assert lifted_float(AREA, NARROW_TILE, lift).width == 500
+    let capped = FloatLift { max: .Some((1000, 600)) }
+    let lifted = lifted_float(AREA, NARROW_TILE, capped)
+    assert (lifted.width, lifted.height) == (1000, 600)
+}
+
+test "an explicit float size is bounded only by the display" {
+    let lift = FloatLift { width: .Points(3000), height: .Percent(50), max: .None, clamp_to_tile: false }
+    assert lifted_float(AREA, NARROW_TILE, lift) == rect(0, 300, 2000, 600)
+}
+
+test "a frame is covered only when every pixel is hidden" {
+    let frame = rect(100, 100, 400, 300)
+    assert !covered(frame, [])
+    assert covered(frame, [rect(0, 0, 1000, 1000)])
+    assert covered(frame, [frame])
+    // Two halves meeting edge to edge hide it whole; leave a one-point gap and it shows.
+    assert covered(frame, [rect(100, 100, 200, 300), rect(300, 100, 200, 300)])
+    assert !covered(frame, [rect(100, 100, 200, 300), rect(301, 100, 199, 300)])
+    // Overlapping covers, and ones that only touch or miss it.
+    assert covered(frame, [rect(50, 50, 300, 400), rect(250, 90, 300, 320)])
+    assert !covered(frame, [rect(500, 100, 300, 300), rect(0, 0, 450, 399)])
+    assert covered(rect(0, 0, 0, 300), [])
+}
+
+test "a window overflowing the display edge still shows" {
+    let display = rect(0, 0, 1000, 800)
+    let overflowing = rect(700, 20, 700, 300)
+    let parked = spaceman.Rect { x: 999, ..overflowing }
+    assert !display.contains_center(overflowing)
+    assert shows_on(overflowing, [display])
+    assert !shows_on(parked, [display])
+}
+
+test "frames on a disconnected display move onto the fallback" {
+    let main = rect(0, 0, 1000, 800)
+    let on_main = rect(50, 20, 400, 300)
+    let on_unplugged = spaceman.Rect { x: 1050, ..on_main }
+    assert onto_displays(on_main, [main], main) == on_main
+    assert onto_displays(on_unplugged, [main], main).x == 600
+    assert onto_displays(on_unplugged, [main], main).y == 20
+    // A 2-px sliver overlaps `main` (`shows_on` is true), but its center
+    // sits off every display: `onto_displays` must clamp it squarely onto
+    // `fallback` instead of confirming a 99%-off-screen restore.
+    let two_px_sliver = spaceman.Rect { x: 998, ..on_main }
+    assert shows_on(two_px_sliver, [main])
+    assert !main.contains_center(two_px_sliver)
+    let clamped = onto_displays(two_px_sliver, [main], main)
+    assert clamped.x == 600
+    assert clamped.y == 20
+    assert main.contains_center(clamped)
+}
+
+test "parks beyond outer edges without requesting a clamped position" {
+    let left = rect(0, 0, 1000, 800)
+    let right = rect(1000, 0, 1000, 800)
+    let window = rect(0, 0, 400, 300)
+    assert parked_frame(left, [left, right], window).x == -399
+    assert parked_frame(right, [left, right], window).x == 1999
+    assert parked_frame(left, [left, right], window).y == 799
+}
+
+test "parking leaves a single corner pixel on screen" {
+    let display = rect(0, 40, 1920, 1000)
+    for size in [(400i32, 300i32), (1920, 1000), (3000, 1500)] {
+        let parked = parked_frame(display, [display], rect(0, 0, size.0, size.1))
+        assert overlap(parked, display) == (1, 1)
+    }
+}
+
+test "a window held up by its title bar stays off a shorter neighbor" {
+    // A shorter neighbor, and a neighbor whose Dock shortens its visible frame.
+    let pairs: Vec<(spaceman.Rect, spaceman.Rect)> = [
+        (rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1050)),
+        (rect(0, 25, 1920, 1055), rect(1920, 25, 1920, 985)),
+    ]
+    for pair in pairs {
+        let (left, right) = pair
+        let parked = parked_frame(left, [left, right], rect(0, 0, 600, 400))
+        assert parked.x == -599
+        for held in [0i32, 65, 399] {
+            assert !shows_on(spaceman.Rect { y: parked.y - held, ..parked }, [left, right])
+        }
+    }
+}
+
+test "a window held up stays off a neighbors menu bar" {
+    let screens = [rect(0, 0, 1920, 1080), rect(0, 1080, 1920, 1080), rect(1920, 1443, 1920, 1080)]
+    let displays = [rect(0, 25, 1920, 1055), rect(0, 1105, 1920, 1055), rect(1920, 1480, 1920, 1043)]
+    let parked = parked_frame_clear_of(displays[0], displays, screens, rect(0, 0, 600, 400))
+    for held in [0i32, 31, 65, 399] {
+        assert !shows_on(spaceman.Rect { y: parked.y - held, ..parked }, screens)
+    }
+}
+
+test "a side dock moves parking to the other corner" {
+    let screen = rect(0, 0, 1920, 1080)
+    // The Dock on the right ends above the bottom: a window parked under it
+    // would show a Dock-wide block below its end.
+    let display = rect(0, 25, 1850, 1055)
+    let parked = parked_frame_clear_of(display, [display], [screen], rect(0, 0, 600, 400))
+    assert parked.x == -599
+    assert !shows_on(parked, [screen])
+}
+
+test "a display below falls back to the edge strip not its corner" {
+    // Both bottom corners of the narrower top display run into the wider
+    // display below; parking there would be a cross-display park.
+    let top = rect(200, 0, 1000, 800)
+    let bottom = rect(0, 800, 1600, 900)
+    let window = rect(0, 0, 400, 300)
+    let parked = parked_frame(top, [top, bottom], window)
+    assert (parked.x, parked.y) == (1199, 500)
+    assert !shows_on(parked, [top, bottom])
+    assert parked_frame(bottom, [top, bottom], window).y == 1699
+}
+
+test "a window held above its parking corner is still parked" {
+    let target = rect(1919, 1079, 600, 400)
+    assert parked_at(target, target, 1)
+    assert parked_at(spaceman.Rect { y: 1014, ..target }, target, 1)
+    assert !parked_at(spaceman.Rect { y: 1081, ..target }, target, 1)
+    assert !parked_at(spaceman.Rect { x: 1900, ..target }, target, 1)
+}
+
+test "parking avoids neighbors in middle and staggered display topologies" {
+    for offsets in [[0i32, 0, 0], [-400, 0, 300], [0, 900, 0]] {
+        let displays: Vec<spaceman.Rect> = [rect(-1000, offsets[0], 1000, 800), rect(0, offsets[1], 1000, 800), rect(1000, offsets[2], 1000, 800)]
+        for output in displays {
+            for width in [100i32, 400, 1200, 3000] {
+                for height in [100i32, 800, 1500] {
+                    let parked = parked_frame(output, displays, rect(0, 0, width, height))
+                    for display in displays {
+                        let (overlap_width, overlap_height) = overlap(parked, display)
+                        assert overlap_width <= 1 || overlap_height <= 0
+                        assert !display.contains_center(parked)
+                    }
+                    // macOS may hold it up to keep its title bar on screen.
+                    for held in [65i32, std.num.min(height - 1, 799)] {
+                        assert !shows_on(spaceman.Rect { y: parked.y - held, ..parked }, displays)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "union rect bounds both rectangles including negative coordinates" {
+    assert union_rect(rect(-1440, 100, 1440, 900), rect(0, 0, 2560, 1440)) == rect(-1440, 0, 4000, 1440)
+}
+
+test "display for frame prefers center and honors min overlap width" {
+    let left = rect(0, 0, 1000, 800)
+    let right = rect(1000, 0, 1000, 800)
+    // Center lies in `left`, even if a large portion spans into `right`.
+    assert display_for_frame(rect(200, 100, 1400, 600), [left, right], 1) == .Some(left)
+    // 1-pixel off-screen parking sliver on `right`'s right edge: ignored when min_overlap_width = 1,
+    // matched when min_overlap_width = 0.
+    let parked_sliver = rect(1999, 700, 600, 400)
+    assert display_for_frame(parked_sliver, [left, right], 1).is_none()
+    assert display_for_frame(parked_sliver, [left, right], 0) == .Some(right)
+    // Off-center frame spanning vertically above both displays picks the larger overlap area.
+    assert display_for_frame(rect(900, -500, 500, 700), [left, right], 1) == .Some(right)
+}
+
+test "center on centers normally on offset displays and clamps oversized frames" {
+    let main = rect(0, 25, 1440, 875)
+    let dialog = rect(2999, 2039, 400, 200)
+    assert center_on(dialog, main) == rect(520, 362, 400, 200)
+    assert center_on(dialog, rect(-1440, 0, 1440, 900)) == rect(-920, 350, 400, 200)
+    assert center_on(rect(4000, 3000, 3000, 2000), main) == rect(0, 25, 3000, 2000)
+}
+
+test "rect predicates and parked at handle extreme i32 bounds and negative tolerance" {
+    let lo = std.i32.MIN
+    let hi = std.i32.MAX
+    let min = rect(lo, lo, lo, lo)
+    let max = rect(hi, hi, hi, hi)
+    assert !min.approximately_equals(max, 4)
+    assert !min.position_approximately_equals(max, 4)
+    assert !min.size_approximately_equals(max, 4)
+    assert !max.approximately_equals(max, -1)
+    assert !max.size_approximately_equals(max, -1)
+    assert max.approximately_equals(rect(hi - 2, hi - 2, hi - 2, hi - 2), 2)
+    assert max.contains(hi, hi)
+    assert !min.contains(lo, lo)
+    assert max.contains_within(hi - 10, hi - 10, 10)
+    assert !min.contains_within(lo, lo, 10)
+    assert max.contains_center(max)
+    assert !min.contains_center(min)
+    assert rect(hi - 5, hi - 5, 10, 10).contains_center(rect(hi - 2, hi - 2, 4, 4))
+    assert parked_at(max, max, 2)
+    assert !parked_at(min, max, 2)
+    assert !parked_at(max, max, -1)
+    assert union_rect(rect(hi - 10, hi - 10, 100, 50), rect(hi - 20, hi - 20, 20, 20)) == rect(hi - 20, hi - 20, 110, 60)
+    let span = union_rect(rect(lo, lo, 10, 10), rect(hi - 10, hi - 10, 10, 10))
+    assert span == rect(lo, lo, hi, hi)
+}
