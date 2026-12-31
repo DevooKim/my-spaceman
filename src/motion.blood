@@ -12,12 +12,12 @@ pub struct SpringParams {
     pub stiffness: f64
 }
 
-pub fn SpringParams.initial() -> SpringParams { spaceman.motion.SpringParams.initial() }
+pub fn SpringParams.initial() -> SpringParams { SpringParams { mass: 1.0, damping_ratio: 1.0, stiffness: 800.0 } }
 
 impl Default for SpringParams { fn default() -> SpringParams { SpringParams.initial() } }
 
 /// Natural angular frequency `ω = √(k / m)`, in radians per second.
-pub fn SpringParams.angular_frequency(me: SpringParams) -> f64 { me.angular_frequency() }
+pub fn SpringParams.angular_frequency(me: SpringParams) -> f64 { (me.stiffness / me.mass).sqrt() }
 
 /// Position and velocity of a spring at one instant, in the caller's units (points, points/s).
 @derive(Copy, Eq, Show)
@@ -43,11 +43,9 @@ pub struct CameraSpring {
 }
 
 /// A spring resting at `position`.
-pub fn CameraSpring.at_rest(
-    params: SpringParams,
-    position: f64,
-    now: u64
-) -> CameraSpring { spaceman.motion.CameraSpring.at_rest(params, position, now) }
+pub fn CameraSpring.at_rest(params: SpringParams, position: f64, now: u64) -> CameraSpring {
+    CameraSpring.with_state(params, position, 0.0, position, now)
+}
 
 /// A spring at `position` moving at `velocity`, heading for `target`: the hand-off from a
 /// released gesture to its settling animation.
@@ -57,38 +55,72 @@ pub fn CameraSpring.with_state(
     velocity: f64,
     target: f64,
     now: u64
-) -> CameraSpring { spaceman.motion.CameraSpring.with_state(params, position, velocity, target, now) }
+) -> CameraSpring { CameraSpring { params, target, displacement: position - target, velocity, start: now } }
 
-pub fn CameraSpring.params(me: CameraSpring) -> SpringParams { me.params() }
+pub fn CameraSpring.params(me: CameraSpring) -> SpringParams { me.params }
 
-pub fn CameraSpring.target(me: CameraSpring) -> f64 { me.target() }
+pub fn CameraSpring.target(me: CameraSpring) -> f64 { me.target }
 
 /// Aims the spring at `target` from wherever it is at `now`, keeping its exact position and
 /// velocity so the motion stays continuous.
-pub fn CameraSpring.retarget(mut me: CameraSpring, target: f64, now: u64) { me.retarget(target, now) }
+pub fn CameraSpring.retarget(mut me: CameraSpring, target: f64, now: u64) {
+    let current = me.sample(now)
+    me = CameraSpring.with_state(me.params, current.position, current.velocity, target, now)
+}
 
 /// Stops the spring at `position`.
-pub fn CameraSpring.snap_to(mut me: CameraSpring, position: f64, now: u64) { me.snap_to(position, now) }
+pub fn CameraSpring.snap_to(mut me: CameraSpring, position: f64, now: u64) {
+    me = CameraSpring.at_rest(me.params, position, now)
+}
 
-pub fn CameraSpring.position(me: CameraSpring, now: u64) -> f64 { me.position(now) }
+pub fn CameraSpring.position(me: CameraSpring, now: u64) -> f64 { me.sample(now).position }
 
-pub fn CameraSpring.velocity(me: CameraSpring, now: u64) -> f64 { me.velocity(now) }
+pub fn CameraSpring.velocity(me: CameraSpring, now: u64) -> f64 { me.sample(now).velocity }
 
 /// The spring's state at `now`. Times before the spring was last aimed read as that moment.
-pub fn CameraSpring.sample(me: CameraSpring, now: u64) -> SpringSample { me.sample(now) }
+pub fn CameraSpring.sample(me: CameraSpring, now: u64) -> SpringSample {
+    let t = now.saturating_sub(me.start).to_f64() / 1e9
+    let (displacement, velocity) = evaluate(me.params, me.displacement, me.velocity, t)
+    SpringSample { position: me.target + displacement, velocity }
+}
 
 /// Whether the spring has visibly arrived: within a quarter of a device pixel of its target
 /// and moving slowly enough that it would cover less than that in `1/ω` seconds. Checking
 /// velocity too means a fast pass through the target never counts as settled.
-pub fn CameraSpring.is_settled(me: CameraSpring, now: u64, scale: f64) -> bool { me.is_settled(now, scale) }
+pub fn CameraSpring.is_settled(me: CameraSpring, now: u64, scale: f64) -> bool {
+    let tolerance = 0.25 / std.num.max(scale, std.f64.EPSILON)
+    let sample = me.sample(now)
+    (sample.position - me.target).abs() <= tolerance
+        && sample.velocity.abs() / me.params.angular_frequency() <= tolerance
+}
 
 /// Displacement and velocity `t` seconds after starting at `(x0, v0)` relative to the target.
-pub fn evaluate(
-    params: SpringParams,
-    x0: f64,
-    v0: f64,
-    t: f64
-) -> (f64, f64) { spaceman.motion.evaluate(params, x0, v0, t) }
+pub fn evaluate(params: SpringParams, x0: f64, v0: f64, t: f64) -> (f64, f64) {
+    let omega = params.angular_frequency()
+    let zeta = params.damping_ratio
+    if !(omega.is_finite() && omega > 0.0) { return (0.0, 0.0) }
+    if (zeta - 1.0).abs() < 1e-9 {
+        // Critically damped: x(t) = e^(-ωt) (x0 + (ωx0 + v0) t).
+        let decay = (-omega * t).exp()
+        let b = omega * x0 + v0
+        (decay * (x0 + b * t), decay * (v0 - omega * b * t))
+    } else if zeta < 1.0 {
+        let damped = omega * (1.0 - zeta * zeta).sqrt()
+        let a = zeta * omega
+        let decay = (-a * t).exp()
+        let b = (v0 + a * x0) / damped
+        let (sin, cos) = (damped * t).sin_cos()
+        (decay * (x0 * cos + b * sin), decay * (v0 * cos - (a * b + damped * x0) * sin))
+    } else {
+        let root = omega * (zeta * zeta - 1.0).sqrt()
+        let r1 = -zeta * omega + root
+        let r2 = -zeta * omega - root
+        let c2 = (v0 - r1 * x0) / (r2 - r1)
+        let c1 = x0 - c2
+        let (e1, e2) = ((r1 * t).exp(), (r2 * t).exp())
+        (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+    }
+}
 
 /// How far back gesture velocity is measured.
 pub const VELOCITY_WINDOW: u64 = spaceman.millis(150)
@@ -113,25 +145,47 @@ pub struct MotionHistory {
     pub position: f64 = 0.0
 }
 
-pub fn MotionHistory.new() -> MotionHistory { spaceman.motion.MotionHistory.new() }
+pub fn MotionHistory.new() -> MotionHistory { MotionHistory.default() }
 
-pub fn MotionHistory.reset(mut me: MotionHistory) { me.reset() }
+pub fn MotionHistory.reset(mut me: MotionHistory) {
+    me.samples.clear()
+    me.position = 0.0
+}
 
 /// Records a gesture delta that arrived at `time`.
-pub fn MotionHistory.push(mut me: MotionHistory, delta: f64, time: u64) { me.push(delta, time) }
+pub fn MotionHistory.push(mut me: MotionHistory, delta: f64, time: u64) {
+    me.position += delta
+    let last = me.samples.len()
+    if delta == 0.0 && last > 0 && me.samples[last - 1].delta == 0.0 {
+        me.samples[last - 1].time = std.num.max(me.samples[last - 1].time, time)
+    } else { me.samples.push(HistorySample { delta, time }) }
+    let newest = me.samples[me.samples.len() - 1].time
+    let old: u64 = 0
+    while newest.saturating_sub(me.samples[old].time) > VELOCITY_WINDOW { old += 1 }
+    me.samples.drop_front(old)
+}
 
 /// The sum of every delta since the last reset.
-pub fn MotionHistory.position(me: MotionHistory) -> f64 { me.position() }
+pub fn MotionHistory.position(me: MotionHistory) -> f64 { me.position }
 
 /// Average velocity across the window in units per second; zero until two instants are known.
-pub fn MotionHistory.velocity(me: MotionHistory) -> f64 { me.velocity() }
+pub fn MotionHistory.velocity(me: MotionHistory) -> f64 {
+    let .Some(last) = spaceman.last(me.samples) else { return 0.0 }
+    let elapsed = last.time.saturating_sub(me.samples[0].time).to_f64() / 1e9
+    if elapsed <= 0.0 { return 0.0 }
+    let total: f64 = 0.0
+    for sample in me.samples { total += sample.delta }
+    total / elapsed
+}
 
 /// Where a released fling would come to rest under touchpad deceleration.
-pub fn MotionHistory.projected_end(me: MotionHistory) -> f64 { me.projected_end() }
+pub fn MotionHistory.projected_end(me: MotionHistory) -> f64 { project_end(me.position, me.velocity()) }
 
 /// Where motion starting at `position` with `velocity` (units per second) coasts to under
 /// [`TOUCHPAD_DECELERATION`].
-pub fn project_end(position: f64, velocity: f64) -> f64 { spaceman.motion.project_end(position, velocity) }
+pub fn project_end(position: f64, velocity: f64) -> f64 {
+    position - velocity / (1000.0 * TOUCHPAD_DECELERATION.ln())
+}
 
 /// Edge slack for deciding whether a neighbouring display sits beside this one, so a Dock or
 /// rounding gap between visible frames still counts as a shared seam.
@@ -148,26 +202,39 @@ pub struct ScrollingDisplayBounds {
 }
 
 /// Bounds for `frame` given every other display's frame.
-pub fn ScrollingDisplayBounds.new(
-    frame: spaceman.Rect,
-    move others: Vec<spaceman.Rect>
-) -> ScrollingDisplayBounds { spaceman.motion.ScrollingDisplayBounds.new(frame, move others) }
+pub fn ScrollingDisplayBounds.new(frame: spaceman.Rect, others: [spaceman.Rect]) -> ScrollingDisplayBounds {
+    let bounds = ScrollingDisplayBounds { frame, adjacent_left: false, adjacent_right: false }
+    let (left, right) = (frame.x, frame.x + frame.width)
+    for other in others {
+        if other == frame || !overlaps_vertically(frame, other) { continue }
+        if other.x + other.width <= left + SEAM_TOLERANCE && other.x < left { bounds.adjacent_left = true }
+        if other.x >= right - SEAM_TOLERANCE && other.x + other.width > right { bounds.adjacent_right = true }
+    }
+    bounds
+}
 
 /// Bounds for the display with `display_id` among `displays` (each display's ID and frame),
 /// or `None` when it isn't connected.
 pub fn ScrollingDisplayBounds.for_display(
-    move displays: Vec<(str, spaceman.Rect)>,
+    displays: [(str, spaceman.Rect)],
     display_id: str
-) -> Option<ScrollingDisplayBounds> { spaceman.motion.ScrollingDisplayBounds.for_display(move displays, display_id) }
+) -> Option<ScrollingDisplayBounds> {
+    let .Some(display) = spaceman.find_view(displays, { display => display.0 == display_id }) else { return .None }
+    .Some(ScrollingDisplayBounds.new(display.1, [other.1 for other in displays if other.0 != display_id]))
+}
 
 /// The lowest and highest left edge a column `width` wide may take, keeping `peek_px`
 /// (at least 1) visible past a free edge. When the column can't fit between two shared
 /// edges, both limits are the display's left edge.
-pub fn ScrollingDisplayBounds.column_x_range(
-    me: ScrollingDisplayBounds,
-    width: i32,
-    peek_px: i32
-) -> (i32, i32) { me.column_x_range(width, peek_px) }
+pub fn ScrollingDisplayBounds.column_x_range(me: ScrollingDisplayBounds, width: i32, peek_px: i32) -> (i32, i32) {
+    let width = std.num.max(width, 1)
+    let peek = std.num.clamp(peek_px, 1, width)
+    let left = me.frame.x
+    let right = me.frame.x + me.frame.width
+    let min = if me.adjacent_left { left } else { left - width + peek }
+    let max = if me.adjacent_right { right - width } else { right - peek }
+    (min, std.num.max(max, min))
+}
 
 /// `desired_x` clamped into [`Self::column_x_range`].
 pub fn ScrollingDisplayBounds.clamp_column_x(
@@ -175,9 +242,12 @@ pub fn ScrollingDisplayBounds.clamp_column_x(
     desired_x: i32,
     width: i32,
     peek_px: i32
-) -> i32 { me.clamp_column_x(desired_x, width, peek_px) }
+) -> i32 {
+    let (min, max) = me.column_x_range(width, peek_px)
+    std.num.clamp(desired_x, min, max)
+}
 
-pub fn overlaps_vertically(
-    left: spaceman.Rect,
-    right: spaceman.Rect
-) -> bool { spaceman.motion.overlaps_vertically(left, right) }
+pub fn overlaps_vertically(left: spaceman.Rect, right: spaceman.Rect) -> bool {
+    left.y < right.y + right.height
+        && right.y < left.y + left.height
+}

@@ -1,0 +1,215 @@
+namespace spaceman.motion
+
+/// The moment each test starts at.
+const START: u64 = spaceman.seconds(1000)
+
+fn ms(value: u64) -> u64 { spaceman.millis(value) }
+
+fn rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect { spaceman.Rect { x, y, width, height } }
+
+fn first_settled(spring: CameraSpring, start: u64, scale: f64) -> u64 {
+    for elapsed in 0..2_000 { if spring.is_settled(start + ms(elapsed), scale) { return ms(elapsed) } }
+    spaceman.unreachable()
+}
+
+test "default spring is critically damped at omega root 800" {
+    let params = SpringParams.default()
+    assert params.damping_ratio == 1.0
+    assert (params.angular_frequency() - 800.0f64.sqrt()).abs() < 1e-12
+}
+
+test "critically damped spring matches the closed form" {
+    let start = START
+    let (x0, v0, target) = (-640.0f64, 1200.0f64, 900.0f64)
+    let spring = CameraSpring.with_state(SpringParams.default(), target + x0, v0, target, start)
+    let w = 800.0f64.sqrt()
+    let items: Vec<u64> = [0, 8, 16, 50, 120, 300]
+    for elapsed in items {
+        let t = ms(elapsed).to_f64() / 1e9
+        let decay = (-w * t).exp()
+        let expected_x = target + decay * (x0 + (w * x0 + v0) * t)
+        let expected_v = decay * (v0 - w * (w * x0 + v0) * t)
+        let sample = spring.sample(start + ms(elapsed))
+        assert (sample.position - expected_x).abs() < 1e-9
+        assert (sample.velocity - expected_v).abs() < 1e-9
+    }
+}
+
+test "velocity is the derivative of position in every damping regime" {
+    let start = START
+    let items: Vec<f64> = [0.5, 1.0, 1.8]
+    for damping_ratio in items {
+        let params = SpringParams { damping_ratio, ..SpringParams.default() }
+        let spring = CameraSpring.with_state(params, 0.0, -300.0, 1000.0, start)
+        assert (spring.position(start) - 0.0).abs() < 1e-9
+        assert (spring.velocity(start) + 300.0).abs() < 1e-9
+        let items: Vec<u64> = [5, 40, 90, 200]
+        for elapsed in items {
+            let now = start + ms(elapsed)
+            let step = spaceman.micros(10)
+            let numeric = (spring.position(now + step) - spring.position(now - step)) / (2.0 * (step.to_f64() / 1e9))
+            let analytic = spring.velocity(now)
+            assert (numeric - analytic).abs() < 1e-3 * std.num.max(analytic.abs(), 1.0)
+        }
+    }
+}
+
+test "a column width move settles in about a quarter second without overshoot" {
+    let start = START
+    let spring = CameraSpring.at_rest(SpringParams.default(), 0.0, start)
+    spring.retarget(100.0, start)
+    let settled = first_settled(spring, start, 2.0)
+    assert settled > ms(200) && settled < ms(350)
+    for elapsed in 0..400 { assert spring.position(start + ms(elapsed)) <= 100.0 + 1e-9 }
+}
+
+test "retarget keeps position and velocity continuous" {
+    let start = START
+    let spring = CameraSpring.at_rest(SpringParams.default(), 0.0, start)
+    spring.retarget(800.0, start)
+    let mid = start + ms(60)
+    let before = spring.sample(mid)
+    spring.retarget(1600.0, mid)
+    let after = spring.sample(mid)
+    assert (before.position - after.position).abs() < 1e-9
+    assert (before.velocity - after.velocity).abs() < 1e-9
+    assert after.velocity > 0.0
+}
+
+test "rapid retargets glide in one accelerating arc" {
+    let start = START
+    let spring = CameraSpring.at_rest(SpringParams.default(), 0.0, start)
+    let previous: f64 = 0.0
+    for tap in 1..=4u32 {
+        let now = start + ms((tap - 1).to_u64() * 60)
+        spring.retarget(tap.to_f64() * 500.0, now)
+        for frame in 0..60 {
+            let position = spring.position(now + ms(frame))
+            assert position >= previous - 1e-9
+            previous = position
+        }
+    }
+    let end = start + ms(180)
+    let settled = first_settled(spring, end, 2.0)
+    assert (spring.position(end + settled) - 2000.0).abs() <= 0.125
+}
+
+test "a fast pass through the target is not settled" {
+    let start = START
+    let spring = CameraSpring.with_state(SpringParams.default(), 500.0, 4000.0, 500.0, start)
+    assert !spring.is_settled(start, 2.0)
+    let resting = CameraSpring.at_rest(SpringParams.default(), 500.0, start)
+    assert resting.is_settled(start, 2.0)
+}
+
+test "sampling before the spring was aimed reads its start" {
+    let start = START + ms(100)
+    let spring = CameraSpring.with_state(SpringParams.default(), 10.0, 0.0, 20.0, start)
+    assert (spring.position(start - ms(50)) - 10.0).abs() < 1e-9
+}
+
+test "history measures steady velocity" {
+    let start = START
+    let history = MotionHistory.new()
+    for frame in 0..30 {
+        history.push(8.0, start + ms(frame * 8))
+    }
+    assert (history.position() - 240.0).abs() < 1e-9
+    assert (history.velocity() - 1000.0).abs() < 80.0
+}
+
+test "history forgets samples older than the window" {
+    let start = START
+    let history = MotionHistory.new()
+    for frame in 0..20 {
+        history.push(40.0, start + ms(frame * 10))
+    }
+    for frame in 20..60 {
+        history.push(2.0, start + ms(frame * 10))
+    }
+    assert history.samples.len() <= 16
+    assert (history.velocity() - 200.0).abs() < 30.0
+}
+
+test "resting zero deltas collapse into one anchor and decay velocity" {
+    let start = START
+    let history = MotionHistory.new()
+    for frame in 0..10 {
+        history.push(10.0, start + ms(frame * 10))
+    }
+    for frame in 10..40 {
+        history.push(0.0, start + ms(frame * 10))
+    }
+    let zeros = history.samples.count({ sample => sample.delta == 0.0 })
+    assert zeros == 1
+    assert history.velocity() == 0.0
+    assert history.projected_end() == history.position()
+}
+
+test "projection coasts by velocity over deceleration" {
+    let projected = project_end(100.0, 1000.0)
+    let expected = 100.0 + 1000.0 / (1000.0 * -(0.997f64.ln()))
+    assert (projected - expected).abs() < 1e-9
+    assert projected > 400.0 && projected < 450.0
+    assert project_end(100.0, -1000.0) < 100.0
+}
+
+test "reset clears position and velocity" {
+    let start = START
+    let history = MotionHistory.new()
+    history.push(5.0, start)
+    history.push(5.0, start + ms(10))
+    history.reset()
+    assert history.position() == 0.0
+    assert history.velocity() == 0.0
+}
+
+fn side_by_side() -> [(str, spaceman.Rect); 2] {
+    [("left", rect(0, 25, 1512, 957)), ("right", rect(1512, 0, 2560, 1415))]
+}
+
+test "neighbouring displays share their seam" {
+    let left = spaceman.unwrap(ScrollingDisplayBounds.for_display(side_by_side(), "left"))
+    let right = spaceman.unwrap(ScrollingDisplayBounds.for_display(side_by_side(), "right"))
+    assert !left.adjacent_left && left.adjacent_right
+    assert right.adjacent_left && !right.adjacent_right
+}
+
+test "a shared edge keeps columns inside the seam" {
+    let left = spaceman.unwrap(ScrollingDisplayBounds.for_display(side_by_side(), "left"))
+    assert left.clamp_column_x(1_400, 800, 12) == 1512 - 800
+    let right = spaceman.unwrap(ScrollingDisplayBounds.for_display(side_by_side(), "right"))
+    assert right.clamp_column_x(900, 800, 12) == 1512
+}
+
+test "a free edge lets columns slide off leaving a peek" {
+    let left = spaceman.unwrap(ScrollingDisplayBounds.for_display(side_by_side(), "left"))
+    assert left.clamp_column_x(-2_000, 800, 12) == -788
+    assert left.clamp_column_x(-300, 800, 12) == -300
+    let right = spaceman.unwrap(ScrollingDisplayBounds.for_display(side_by_side(), "right"))
+    assert right.clamp_column_x(9_000, 800, 24) == 1512 + 2560 - 24
+    assert right.column_x_range(800, 0).1 == 1512 + 2560 - 1
+}
+
+test "a dock gap still counts as a shared seam" {
+    let display = rect(1_600, 0, 1_500, 1_000)
+    let bounds = ScrollingDisplayBounds.new(display, [rect(0, 0, 1_520, 1_000)])
+    assert bounds.adjacent_left
+}
+
+test "displays above or below leave both side edges free" {
+    let display = rect(0, 0, 1_500, 1_000)
+    let bounds = ScrollingDisplayBounds.new(display, [rect(-200, -1_200, 1_900, 1_200)])
+    assert !bounds.adjacent_left && !bounds.adjacent_right
+}
+
+test "a column wider than a display between two seams pins to the left edge" {
+    let display = rect(1_000, 0, 1_000, 800)
+    let bounds = ScrollingDisplayBounds.new(display, [rect(0, 0, 1_000, 800), rect(2_000, 0, 1_000, 800)])
+    assert bounds.column_x_range(1_400, 12) == (1_000, 1_000)
+    assert bounds.clamp_column_x(400, 1_400, 12) == 1_000
+}
+
+test "an unknown display has no bounds" {
+    assert ScrollingDisplayBounds.for_display(side_by_side(), "gone").is_none()
+}

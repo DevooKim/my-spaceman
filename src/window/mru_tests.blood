@@ -1,0 +1,114 @@
+namespace spaceman.window_mru
+
+/// Where a quick `⌘Tab` goes: the most recent window other than `current`.
+fn WindowMru.previous_target(me: WindowMru, current: Option<WindowIdentity>) -> Option<MruEntry> {
+    spaceman.find(me.entries, { item => Option.Some(item.identity) != current })
+}
+
+fn WindowMru.len(me: WindowMru) -> u64 { me.entries.len() }
+
+fn WindowMru.is_empty(me: WindowMru) -> bool { me.entries.is_empty() }
+
+fn window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: id }
+}
+
+fn tile(workspace: u8, slot: u64, window_id: u32) -> MruEntry {
+    let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(workspace))
+    MruEntry {
+        identity: WindowIdentity.Tile { workspace, slot: spaceman.SlotId { raw: slot } },
+        workspace,
+        window: window(window_id)
+    }
+}
+
+fn float(workspace: u8, window_id: u32) -> MruEntry {
+    MruEntry {
+        identity: .Float(window(window_id)),
+        workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.new(workspace)),
+        window: window(window_id)
+    }
+}
+
+fn window_of(entry: Option<MruEntry>) -> Option<u32> { entry.map({ move entry => entry.window.window_id }) }
+
+fn order(mru: WindowMru) -> Vec<u32> { [entry.window.window_id for entry in mru.entries()] }
+
+test "touching moves a window to the front once" {
+    let mru = WindowMru.default()
+    assert mru.touch(tile(1, 1, 10))
+    assert mru.touch(tile(2, 2, 20))
+    assert mru.touch(float(1, 30))
+    assert !mru.touch(float(1, 30))
+    assert mru.touch(tile(1, 1, 10))
+    assert order(mru) == [10, 30, 20]
+    assert mru.rank(tile(2, 2, 20).identity) == .Some(2)
+}
+
+test "a rebound slot replaces its old entry" {
+    let mru = WindowMru.default()
+    let _ = mru.touch(tile(1, 1, 10))
+    let _ = mru.touch(tile(1, 2, 20))
+    // A native tab took slot 1's place: the same slot, a new window.
+    let _ = mru.touch(tile(1, 1, 11))
+    assert order(mru) == [11, 20]
+}
+
+test "previous target skips the current window" {
+    let mru = WindowMru.default()
+    assert mru.previous_target(.None) == .None
+    let _ = mru.touch(tile(1, 1, 10))
+    let current = tile(1, 1, 10).identity
+    assert mru.previous_target(.Some(current)) == .None
+    let _ = mru.touch(tile(2, 2, 20))
+    let current = tile(2, 2, 20).identity
+    assert window_of(mru.previous_target(.Some(current))) == .Some(10)
+    // Focus on a window the history does not know: the most recent one.
+    let unknown = float(3, 99).identity
+    assert window_of(mru.previous_target(.Some(unknown))) == .Some(20)
+}
+
+test "in workspace keeps recency order" {
+    let mru = WindowMru.default()
+    let _ = mru.touch(tile(1, 1, 10))
+    let _ = mru.touch(tile(2, 2, 20))
+    let _ = mru.touch(float(1, 30))
+    let one = spaceman.WorkspaceId.ONE
+    let ids = [entry.window.window_id for entry in mru.in_workspace(one)]
+    assert ids == [30, 10]
+}
+
+test "resolving follows moves drops gone windows and dedupes" {
+    let mru = WindowMru.default()
+    let _ = mru.touch(tile(1, 1, 10))
+    let _ = mru.touch(tile(2, 2, 20))
+    let _ = mru.touch(float(1, 30))
+    let _ = mru.touch(tile(3, 4, 40))
+    // 40 moved to workspace 1 as slot 7, 30 closed, and 20 floated on workspace 2.
+    let changed = mru.retain_resolved(
+        { entry =>
+            match entry.window.window_id {
+                40 => Option.Some(tile(1, 7, 40))
+                30 => Option<MruEntry>.None
+                20 => Option.Some(float(2, 20))
+                _ => Option.Some(entry)
+            }
+        }
+    )
+    assert changed
+    assert order(mru) == [40, 20, 10]
+    assert mru.rank(tile(1, 7, 40).identity) == .Some(0)
+    assert !mru.retain_resolved({ entry => Option.Some(entry) })
+    // Two entries resolving to one window keep the more recent.
+    let _ = mru.retain_resolved({ _ => Option.Some(tile(1, 1, 10)) })
+    assert order(mru) == [10]
+}
+
+test "the history is capped" {
+    let mru = WindowMru.default()
+    for id in 0..(MRU_CAPACITY.to_u32() + 5) {
+        let _ = mru.touch(float(1, id))
+    }
+    assert mru.len() == MRU_CAPACITY
+    assert window_of(mru.front()) == .Some(MRU_CAPACITY.to_u32() + 4)
+}

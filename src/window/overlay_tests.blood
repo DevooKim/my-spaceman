@@ -1,0 +1,150 @@
+namespace spaceman.window_overlay
+
+/// The moment each test starts at.
+const START: u64 = spaceman.seconds(1000)
+
+const OPTION_SHIFT: spaceman.shortcuts.Modifiers = spaceman.shortcuts.Modifiers { option: true, shift: true }
+
+const NONE: spaceman.shortcuts.Modifiers = spaceman.shortcuts.Modifiers {}
+
+const DELAY: u64 = HOLD_DELAY / 1_000_000
+
+const WARM: u64 = WARM_DELAY / 1_000_000
+
+const SLOW: u64 = HOLD_DELAY_AFTER_SHORTCUT / 1_000_000
+
+/// Samples `held` at `millis` after `start`, with the Lab on and no button down.
+fn at(mut hold: OverlayHold, start: u64, millis: u64, held: spaceman.shortcuts.Modifiers) -> Option<HoldChange> {
+    hold.sample(start + spaceman.millis(millis), true, OPTION_SHIFT, held, false)
+}
+
+test "holding the chord alone warms then shows and letting go hides" {
+    let start = START
+    let hold = OverlayHold.default()
+    assert at(mut hold, start, 0, OPTION_SHIFT) == .None
+    assert at(mut hold, start, WARM - 1, OPTION_SHIFT) == .None
+    assert at(mut hold, start, WARM, OPTION_SHIFT) == .Some(.Warm)
+    assert hold.is_armed()
+    assert at(mut hold, start, DELAY - 1, OPTION_SHIFT) == .None
+    assert at(mut hold, start, DELAY, OPTION_SHIFT) == .Some(.Show)
+    assert !hold.is_armed()
+    // Clicking a card holds a button: still up.
+    let later = start + spaceman.millis(300)
+    assert hold.sample(later, true, OPTION_SHIFT, OPTION_SHIFT, true) == .None
+    assert hold.is_shown()
+    // Lifting Shift alone is letting go.
+    assert at(mut hold, start, 400, spaceman.shortcuts.Modifiers.OPTION) == .Some(.Hide)
+    assert hold.is_idle()
+    // Pressed again, it waits the whole delay again.
+    assert at(mut hold, start, 500, OPTION_SHIFT) == .None
+    assert at(mut hold, start, 500 + WARM, OPTION_SHIFT) == .Some(.Warm)
+    assert at(mut hold, start, 500 + DELAY - 1, OPTION_SHIFT) == .None
+    assert at(mut hold, start, 500 + DELAY, OPTION_SHIFT) == .Some(.Show)
+}
+
+test "a sample that skips past the delay shows without warming" {
+    // A stalled main thread: the first sample after the press is already past the delay.
+    let start = START
+    let hold = OverlayHold.default()
+    let _ = at(mut hold, start, 0, OPTION_SHIFT)
+    assert at(mut hold, start, 400, OPTION_SHIFT) == .Some(.Show)
+}
+
+test "a shortcut inside the delay never shows the overlay" {
+    let start = START
+    let hold = OverlayHold.default()
+    let _ = at(mut hold, start, 0, OPTION_SHIFT)
+    // ⌥⇧1 fires.
+    assert hold.interrupt(start + spaceman.millis(90)) == .None
+    let items: Vec<u64> = [200, 400, 1000]
+    for millis in items {
+        assert at(mut hold, start, millis, OPTION_SHIFT) == .None
+    }
+    let _ = at(mut hold, start, 1100, NONE)
+    let _ = at(mut hold, start, 1200, OPTION_SHIFT)
+    assert at(mut hold, start, 1200 + SLOW, OPTION_SHIFT) == .Some(.Show)
+}
+
+test "a hold just after a shortcut waits longer and a later one does not" {
+    let start = START
+    let hold = OverlayHold.default()
+    let _ = at(mut hold, start, 0, OPTION_SHIFT)
+    let _ = hold.interrupt(start + spaceman.millis(80))
+    let _ = at(mut hold, start, 200, NONE)
+    // The next chord, 220 ms after the shortcut: the usual delay passes with nothing shown.
+    let _ = at(mut hold, start, 300, OPTION_SHIFT)
+    assert at(mut hold, start, 300 + WARM, OPTION_SHIFT) == .Some(.Warm)
+    assert at(mut hold, start, 300 + DELAY, OPTION_SHIFT) == .None
+    assert at(mut hold, start, 300 + SLOW - 1, OPTION_SHIFT) == .None
+    assert at(mut hold, start, 300 + SLOW, OPTION_SHIFT) == .Some(.Show)
+    // Once the shortcut is two seconds old, a hold is quick again.
+    let _ = at(mut hold, start, 1000, NONE)
+    let fresh = 80 + SHORTCUT_MEMORY / 1_000_000
+    let _ = at(mut hold, start, fresh, OPTION_SHIFT)
+    assert at(mut hold, start, fresh + DELAY, OPTION_SHIFT) == .Some(.Show)
+}
+
+test "a shortcut reported before the chord is sampled still spends it" {
+    // ⌥⇧1 pressed and its hotkey delivered within one tick, before the first sample.
+    let start = START
+    let hold = OverlayHold.default()
+    assert hold.interrupt(start) == .None
+    let _ = at(mut hold, start, 0, OPTION_SHIFT)
+    assert at(mut hold, start, 500, OPTION_SHIFT) == .None
+}
+
+test "a key while shown hides until let go" {
+    let start = START
+    let hold = OverlayHold.default()
+    let _ = at(mut hold, start, 0, OPTION_SHIFT)
+    let _ = at(mut hold, start, 200, OPTION_SHIFT)
+    assert hold.interrupt(start + spaceman.millis(300)) == .Some(.Hide)
+    assert !hold.is_shown()
+    assert at(mut hold, start, 600, OPTION_SHIFT) == .None
+}
+
+test "other modifiers or a held button spend the hold" {
+    let start = START
+    let command = spaceman.shortcuts.Modifiers { command: true, ..OPTION_SHIFT }
+    let control = spaceman.shortcuts.Modifiers { control: true, ..OPTION_SHIFT }
+    let items: Vec<spaceman.shortcuts.Modifiers> = [command, control]
+    for extra in items {
+        let hold = OverlayHold.default()
+        let _ = at(mut hold, start, 0, extra)
+        assert at(mut hold, start, 300, extra) == .None
+        let hold = OverlayHold.default()
+        let _ = at(mut hold, start, 0, OPTION_SHIFT)
+        let _ = at(mut hold, start, 50, extra)
+        assert at(mut hold, start, 300, OPTION_SHIFT) == .None
+    }
+    // A drag started with the chord held is not a hold.
+    let hold = OverlayHold.default()
+    let _ = hold.sample(start, true, OPTION_SHIFT, OPTION_SHIFT, true)
+    assert at(mut hold, start, 300, OPTION_SHIFT) == .None
+    // Option alone is not the chord.
+    let hold = OverlayHold.default()
+    let _ = at(mut hold, start, 0, spaceman.shortcuts.Modifiers.OPTION)
+    assert at(mut hold, start, 300, spaceman.shortcuts.Modifiers.OPTION) == .None
+}
+
+test "the lab off or tiling paused never shows and hides a shown overlay" {
+    let start = START
+    let hold = OverlayHold.default()
+    let _ = hold.sample(start, false, OPTION_SHIFT, OPTION_SHIFT, false)
+    assert hold.sample(later(500, start), false, OPTION_SHIFT, OPTION_SHIFT, false) == .None
+    let _ = at(mut hold, start, 600, OPTION_SHIFT)
+    let _ = at(mut hold, start, 800, OPTION_SHIFT)
+    assert hold.is_shown()
+    assert hold.sample(later(900, start), false, OPTION_SHIFT, OPTION_SHIFT, false) == .Some(.Hide)
+}
+
+priv fn later(millis: u64, start: u64) -> u64 { start + spaceman.millis(millis) }
+
+test "any base modifier with shift is a chord" {
+    let chord = spaceman.shortcuts.Modifiers { control: true, ..NONE }.with_shift()
+    let start = START
+    let hold = OverlayHold.default()
+    let _ = hold.sample(start, true, chord, chord, false)
+    let later = start + HOLD_DELAY
+    assert hold.sample(later, true, chord, chord, false) == .Some(.Show)
+}

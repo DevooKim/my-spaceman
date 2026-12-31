@@ -1,0 +1,417 @@
+namespace spaceman.window_memory
+
+fn frame(x: i32) -> spaceman.Rect { spaceman.Rect { x, y: 0, width: 400, height: 300 } }
+
+fn placed(workspace: u8, x: i32) -> RememberedWindow {
+    RememberedWindow {
+        workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.new(workspace)),
+        frame: frame(x),
+        floating: false,
+        tile: .None,
+        document: .None,
+        title: .None
+    }
+}
+
+fn placed_with(workspace: u8, x: i32, document: Option<view str>, title: Option<view str>) -> RememberedWindow {
+    RememberedWindow {
+        workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.new(workspace)),
+        frame: frame(x),
+        floating: false,
+        tile: .None,
+        document: document.cloned(),
+        title: title.cloned()
+    }
+}
+
+fn decoded(json: str) -> WindowMemory { spaceman.unwrap_ok(spaceman.decode<WindowMemory>(json)) }
+
+fn cand(id: u32, frame: spaceman.Rect, document: Option<view str>, title: Option<view str>) -> WindowCandidate<u32> {
+    WindowCandidate { id, frame, document, title }
+}
+
+fn help_frame(x: i32, y: i32) -> spaceman.Rect { spaceman.Rect { x, y, width: 560, height: 400 } }
+
+fn help_window(workspace: u8, frame: spaceman.Rect, title: str) -> RememberedWindow {
+    RememberedWindow { frame, floating: true, title: .Some(title.clone()), ..placed(workspace, 0) }
+}
+
+fn sized(width: i32, height: i32) -> spaceman.Rect { spaceman.Rect { x: 0, y: 0, width, height } }
+
+fn note(workspace: u8, width: i32, height: i32) -> RememberedWindow {
+    let frame = spaceman.Rect { x: 40 * workspace.to_i32(), y: 60, width, height }
+    RememberedWindow { frame, floating: true, ..placed(workspace, 0) }
+}
+
+test "generic tokens table is sorted" {
+    for at in 1..GENERIC_TOKENS.len() { assert GENERIC_TOKENS[at - 1] < GENERIC_TOKENS[at] }
+}
+
+test "exact document wins over same size windows in reverse order" {
+    let same = frame(0)
+    let remembered = [
+        placed_with(1, 0, .Some("file:///Users/example/code/spaceman"), .Some("spaceman — Cargo.toml")),
+        placed_with(3, 0, .Some("file:///Users/example/code/opencode"), .Some("opencode — package.json"))
+    ]
+    // Reopened in reverse creation order with different active file tabs (titles changed),
+    // identical frames, and matching AXDocument URLs.
+    let assignments = assign(
+        remembered,
+        [
+            cand(10, same, .Some("file:///Users/example/code/opencode"), .Some("opencode — README.md")),
+            cand(20, same, .Some("file:///Users/example/code/spaceman"), .Some("spaceman — src/main.rs"))
+        ]
+    )
+    assert assignments == [(10, 1), (20, 0)]
+}
+
+test "exact normalized title wins over same size windows in reverse order" {
+    let same = frame(0)
+    let remembered = [
+        placed_with(1, 0, .None, .Some("Spaceman Docs")),
+        placed_with(4, 0, .None, .Some("Linear — Roadmap"))
+    ]
+    let assignments = assign(
+        remembered,
+        [cand(10, same, .None, .Some("  linear — roadmap  ")), cand(20, same, .None, .Some("SPACEMAN DOCS"))]
+    )
+    assert assignments == [(10, 1), (20, 0)]
+}
+
+test "fuzzy title matches unread counters and project segments without false positives" {
+    assert fuzzy_title_score("Inbox (4) - Gmail", "Inbox (3) - Gmail") == .Some(1000)
+    assert fuzzy_title_score("spaceman — Cargo.toml", "spaceman — main.rs").is_some()
+    assert fuzzy_title_score("Cargo.toml — spaceman", "main.rs — spaceman").is_some()
+    // Unrelated titles and generic placeholders must not match.
+    assert fuzzy_title_score("Slack — #general", "Figma — Dashboard") == .None
+    assert fuzzy_title_score("Untitled (1)", "Untitled (2)") == .None
+    assert fuzzy_title_score("Untitled 1", "Untitled 2") == .None
+    assert fuzzy_title_score("Settings - Linear", "Settings - Figma") == .None
+    assert fuzzy_title_score("Window 1", "Window 2") == .None
+    // 4-digit years are not unread counters and must not collapse distinct windows.
+    assert fuzzy_title_score("Report (2024)", "Report (2023)") == .None
+    assert fuzzy_title_score("Notes 2024", "Draft 2024") == .None
+    // Unread counters up to 3 digits (plus optional '+') still match.
+    assert fuzzy_title_score("Inbox (999+) - Gmail", "Inbox (12) - Gmail") == .Some(1000)
+    // Sharing only 1 of 2 tokens (e.g. a shared org prefix) must not pair unrelated windows.
+    assert fuzzy_title_score("anomalyco/spaceman", "anomalyco/other") == .None
+    // End-to-end assign with identical frames reopened in reverse order.
+    let same = frame(0)
+    let remembered = [
+        placed_with(2, 0, .None, .Some("Inbox (3) - Gmail")),
+        placed_with(5, 0, .None, .Some("spaceman — Cargo.toml"))
+    ]
+    let assignments = assign(
+        remembered,
+        [cand(10, same, .None, .Some("spaceman — main.rs")), cand(20, same, .None, .Some("Inbox (4) - Gmail"))]
+    )
+    assert assignments == [(10, 1), (20, 0)]
+}
+
+test "common browser suffix does not cause false fuzzy match" {
+    // Two Chrome windows whose titles share only "- Google Chrome".
+    // Distinct frames should decide the unmatched one instead of a bogus fuzzy hit.
+    let remembered = [
+        placed_with(1, 0, .None, .Some("Inbox (3) - Gmail - Google Chrome")),
+        placed_with(2, 600, .None, .Some("Dashboard - Figma - Google Chrome")),
+        placed_with(3, 1200, .None, .Some("PRs - GitHub - Google Chrome"))
+    ]
+    let assignments = assign(
+        remembered,
+        [
+            cand(10, frame(1200), .None, .Some("Notes - Notion - Google Chrome")),
+            cand(20, frame(0), .None, .Some("Inbox (9) - Gmail - Google Chrome")),
+            cand(30, frame(600), .None, .Some("Tasks - Linear - Google Chrome"))
+        ]
+    )
+    // Window 10 navigated to an unrelated site, but kept workspace 3's frame.
+    // Window 20 is still on Gmail with a different unread count.
+    // Window 30 kept workspace 2's frame with a new site.
+    assert assignments == [(10, 2), (20, 0), (30, 1)]
+}
+
+test "single segment utility title does not keep shared suffix as identity" {
+    // #623: a bare "Workspace Help" kept " — Project Browser" from being
+    // stripped, so the suffix alone paired Tasks with Ledger and swapped two
+    // windows that each reopened at their exact saved frame.
+    let items: Vec<str> = ["", " — Project Browser"]
+    for suffix in items {
+        let workspace_help = "Workspace Help$suffix"
+        let quick_help = "Quick Help$suffix"
+        let remembered = [
+            help_window(2, help_frame(300, 320), "Ledger — Project Browser"),
+            help_window(6, help_frame(-1150, 100), workspace_help),
+            help_window(8, help_frame(2820, 100), "Issue Roadmap — GitHub — Project Browser")
+        ]
+        let assignments = assign(
+            remembered,
+            [
+                cand(1, help_frame(2820, 100), .None, .Some("Tasks — Project Browser")),
+                cand(2, help_frame(300, 320), .None, .Some("Calendar — Local Office — Project Browser")),
+                cand(3, help_frame(-1150, 100), .None, .Some(quick_help))
+            ]
+        )
+        assert assignments == [(1, 2), (2, 0), (3, 1)]
+    }
+}
+
+test "frame matches win before creation order" {
+    let remembered = [placed(1, 0), placed(3, 500), placed(5, 900)]
+    // Windows were recreated in a different order: 20 at the second
+    // frame, 30 at the first, 10 somewhere new.
+    let assignments = assign(
+        remembered,
+        [cand(20, frame(502), .None, .None), cand(30, frame(0), .None, .None), cand(10, frame(1500), .None, .None)]
+    )
+    assert assignments == [(10, 2), (20, 1), (30, 0)]
+}
+
+test "sizes match before creation order" {
+    // Three notes of different sizes on workspaces 1, 2 and 3, reopened at one rescued
+    // position, in a different creation order.
+    let remembered = [note(1, 220, 180), note(2, 300, 240), note(3, 180, 400)]
+    let assignments = assign(
+        remembered,
+        [
+            cand(7, sized(180, 400), .None, .None),
+            cand(8, sized(222, 178), .None, .None),
+            cand(9, sized(300, 240), .None, .None)
+        ]
+    )
+    assert assignments == [(7, 2), (8, 0), (9, 1)]
+}
+
+test "identical frames fall back to creation order" {
+    let remembered = [placed(1, 0), placed(2, 0)]
+    let assignments = assign(remembered, [cand(9, frame(0), .None, .None), cand(4, frame(0), .None, .None)])
+    assert assignments == [(4, 0), (9, 1)]
+}
+
+test "surplus windows are left unassigned" {
+    let remembered = [placed(4, 0)]
+    let assignments = assign(remembered, [cand(1, frame(700), .None, .None), cand(2, frame(0), .None, .None)])
+    assert assignments == [(2, 0)]
+}
+
+test "recording ignores empty and unchanged placements" {
+    let memory = WindowMemory.default()
+    assert !memory.record("com.example.App", [], 1)
+    assert memory.record("com.example.App", [placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Alpha"))], 1)
+    // Case, outer whitespace, and unread-counter differences on title do not mark dirty.
+    assert !memory.record(
+        "com.example.App",
+        [placed_with(2, 0, .Some("file:///Users/example/a"), .Some("  alpha (12)  "))],
+        2
+    )
+    assert !memory.record(
+        "com.example.App",
+        [placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Alpha (99+)"))],
+        2
+    )
+    assert spaceman.unwrap(memory.get("com.example.App")).updated_at == 1
+    // Changing the title or document marks dirty.
+    assert memory.record("com.example.App", [placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Beta"))], 3)
+    assert spaceman.unwrap(memory.get("com.example.App")).updated_at == 3
+    // 4-digit years are preserved as distinct titles, not unread counters.
+    assert memory.record(
+        "com.example.App",
+        [placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Report (2024)"))],
+        4
+    )
+    assert memory.record(
+        "com.example.App",
+        [placed_with(2, 0, .Some("file:///Users/example/a"), .Some("Report (2023)"))],
+        5
+    )
+    assert spaceman.unwrap(memory.get("com.example.App")).updated_at == 5
+    assert !memory.record("com.example.App", [], 4)
+    assert spaceman.unwrap(memory.get("com.example.App")).windows.len() == 1
+}
+
+test "recording evicts the least recently changed application" {
+    let memory = WindowMemory.default()
+    for index in 0..MAX_APPS {
+        let _ = memory.record("com.example.$index", [placed(1, 0)], index + 10)
+    }
+    let _ = memory.record("com.example.0", [placed(2, 0)], 1_000)
+    let _ = memory.record("com.example.new", [placed(3, 0)], 1_001)
+    assert memory.len() == MAX_APPS
+    assert memory.get("com.example.0").is_some()
+    assert memory.get("com.example.1").is_none()
+    assert memory.get("com.example.new").is_some()
+    spaceman.unwrap_ok(memory.validate())
+}
+
+test "returning marks persist and older files still load" {
+    let memory = WindowMemory.default()
+    let _ = memory.record("com.example.App", [placed(3, 0)], 1)
+    assert !memory.returns("com.example.App")
+    assert memory.mark_returning("com.example.App")
+    assert !memory.mark_returning("com.example.App")
+    assert !memory.mark_returning("")
+    let json = spaceman.encode(memory)
+    assert json.ends_with(r#""returning":["com.example.App"]}"#)
+    let restored = decoded(json)
+    spaceman.unwrap_ok(restored.validate())
+    assert restored.returns("com.example.App")
+    // Files written before returning marks, tile layouts, titles, or documents existed load unchanged.
+    let older = decoded(r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[{"workspace":3,"frame":{"x":0,"y":0,"width":400,"height":300}}]}}}"#)
+    spaceman.unwrap_ok(older.validate())
+    assert !older.returns("com.example.App")
+    let window = spaceman.unwrap(older.get("com.example.App")).windows[0]
+    assert window.tile.is_none()
+    assert window.document.is_none()
+    assert window.title.is_none()
+}
+
+test "tile placement round trips validates and legacy files without tile migrate cleanly" {
+    let legacy_json = r#"{"apps":{"com.example.Main":{"updated_at":42,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":1792,"height":1440}},{"workspace":2,"frame":{"x":100,"y":100,"width":600,"height":420},"floating":true,"title":"Scratchpad Note"}]},"com.example.Sidebar":{"updated_at":42,"windows":[{"workspace":1,"frame":{"x":1792,"y":0,"width":768,"height":1440}}]}}}"#
+    let legacy = decoded(legacy_json)
+    spaceman.unwrap_ok(legacy.validate())
+    assert spaceman.unwrap(legacy.get("com.example.Main")).windows[0].tile.is_none()
+    assert spaceman.unwrap(legacy.get("com.example.Main")).windows[1].floating
+    let tile = RememberedTile {
+        splits: [
+            RememberedSplit {
+                axis: .Horizontal,
+                share_bps: 7_000,
+                before: [],
+                after: [RememberedBranch { share_bps: 3_000, bundles: ["com.example.Sidebar"] }],
+                auto_axis: false
+            }
+        ],
+        column_width: .None,
+        column_pin: .None
+    }
+    let memory = WindowMemory.default()
+    assert memory.record(
+        "com.example.Main",
+        [
+            RememberedWindow {
+                workspace: spaceman.WorkspaceId.ONE,
+                frame: frame(0),
+                floating: false,
+                tile: .Some(tile.clone()),
+                document: .None,
+                title: .None
+            }
+        ],
+        99
+    )
+    let json = spaceman.encode(memory)
+    let restored = decoded(json)
+    spaceman.unwrap_ok(restored.validate())
+    assert restored == memory
+    assert spaceman.unwrap(restored.get("com.example.Main")).windows[0].tile == .Some(tile)
+    // Out-of-range share_bps or tile metadata on a floating window is rejected by validate().
+    let bad_bps = decoded(r#"{"apps":{"com.example.Main":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"tile":{"splits":[{"axis":"horizontal","share_bps":10000,"after":[{"share_bps":3000,"bundles":["com.example.Sidebar"]}]}]}}]}}}"#)
+    assert bad_bps.validate().is_err()
+    let float_with_tile = decoded(r#"{"apps":{"com.example.Main":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"floating":true,"tile":{"splits":[{"axis":"horizontal","share_bps":5000,"after":[{"share_bps":5000,"bundles":["com.example.Sidebar"]}]}]}}]}}}"#)
+    assert float_with_tile.validate().is_err()
+}
+
+test "persisted form round trips validates and never debugs title or document" {
+    let memory = WindowMemory.default()
+    let secret_doc = "file:///Users/example/private/secret.rs"
+    let secret_title = "Quarterly Secret Plan"
+    let _ = memory.record(
+        "com.example.App",
+        [
+            placed(1, 0),
+            RememberedWindow {
+                workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.named('K')),
+                frame: frame(10),
+                floating: true,
+                tile: .None,
+                document: .Some("  $secret_doc  "),
+                title: .Some("  $secret_title  ")
+            }
+        ],
+        7
+    )
+    let json = spaceman.encode(memory)
+    assert json == r#"{"apps":{"com.example.App":{"updated_at":7,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300}},{"workspace":"K","frame":{"x":10,"y":0,"width":400,"height":300},"floating":true,"document":"file:///Users/example/private/secret.rs","title":"Quarterly Secret Plan"}]}}}"#
+    let restored = decoded(json)
+    spaceman.unwrap_ok(restored.validate())
+    assert restored == memory
+    // Debug formatting must never leak title or document strings.
+    let candidate = cand(1, frame(0), .Some(secret_doc), .Some(secret_title))
+    for debug in ["$memory", "$candidate"] {
+        assert !debug.contains(secret_doc)
+        assert !debug.contains(secret_title)
+    }
+    // Validation rejects empty windows, empty/blank title or document, and over-long strings.
+    let invalid = decoded(r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[]}}}"#)
+    assert invalid.validate().is_err()
+    let too_long_doc = "x".repeat(MAX_DOCUMENT_LEN + 1)
+    let overlong_doc = decoded("{\"apps\":{\"com.example.App\":{\"updated_at\":1,\"windows\":[{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300},\"document\":\"$too_long_doc\"}]}}}")
+    assert overlong_doc.validate().is_err()
+    let too_long_title = "y".repeat(MAX_TITLE_LEN + 1)
+    let overlong_title = decoded("{\"apps\":{\"com.example.App\":{\"updated_at\":1,\"windows\":[{\"workspace\":1,\"frame\":{\"x\":0,\"y\":0,\"width\":400,\"height\":300},\"title\":\"$too_long_title\"}]}}}")
+    assert overlong_title.validate().is_err()
+    let blank_title = decoded(r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"title":"   "}]}}}"#)
+    assert blank_title.validate().is_err()
+    // Normalization truncates safely on UTF-8 char boundaries.
+    let emoji = "😀".repeat(MAX_TITLE_LEN + 10)
+    let normalized = spaceman.unwrap(normalize_title(emoji))
+    assert normalized.char_count() == MAX_TITLE_LEN
+}
+
+test "size only matching handles extreme dimensions without overflow" {
+    let remembered = [
+        RememberedWindow {
+            workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.new(1)),
+            frame: spaceman.Rect { x: 0, y: 0, width: std.i32.MAX, height: std.i32.MAX },
+            floating: false,
+            tile: .None,
+            document: .None,
+            title: .None
+        },
+        RememberedWindow {
+            workspace: spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)),
+            frame: spaceman.Rect { x: 0, y: 0, width: std.i32.MIN, height: std.i32.MIN },
+            floating: false,
+            tile: .None,
+            document: .None,
+            title: .None
+        }
+    ]
+    // Distinct x avoids Tier 4 (`Rect::approximately_equals`) and exercises Tier 5 directly.
+    let candidates = [
+        cand(10, spaceman.Rect { x: 100, y: 0, width: std.i32.MIN + 4, height: std.i32.MIN + 4 }, .None, .None),
+        cand(20, spaceman.Rect { x: 100, y: 0, width: std.i32.MAX - 4, height: std.i32.MAX - 4 }, .None, .None)
+    ]
+    let matched = assign(remembered, candidates)
+    assert matched == [(10, 1), (20, 0)]
+    // Identical (x, y) exercises Tier 4 (`Rect::approximately_equals`) against i32::MAX vs i32::MIN widths.
+    let same_origin = [
+        cand(30, spaceman.Rect { x: 0, y: 0, width: std.i32.MIN + 4, height: std.i32.MIN + 4 }, .None, .None),
+        cand(40, spaceman.Rect { x: 0, y: 0, width: std.i32.MAX - 4, height: std.i32.MAX - 4 }, .None, .None)
+    ]
+    assert assign(remembered, same_origin) == [(30, 1), (40, 0)]
+}
+
+test "mark returning evicts oldest updated at when full and all recorded" {
+    let memory = WindowMemory.default()
+    let placement = RememberedWindow {
+        workspace: spaceman.WorkspaceId.ONE,
+        frame: spaceman.Rect { x: 10, y: 20, width: 400, height: 300 },
+        floating: false,
+        tile: .None,
+        document: .None,
+        title: .None
+    }
+    for i in 0..MAX_APPS {
+        let bundle = "com.example.app${if i < 10 { "00" } else if i < 100 { "0" } else { "" }}$i"
+        // Give app007 the smallest timestamp so eviction proves updated_at order, not lexical.
+        let ts = if i == 7 { 1 } else { i + 100 }
+        assert memory.record(bundle, [placement.clone()], ts)
+        assert memory.mark_returning(bundle)
+    }
+    assert memory.returns("com.example.app007")
+    assert memory.mark_returning("com.example.fresh")
+    assert memory.returns("com.example.fresh")
+    assert !memory.returns("com.example.app007")
+    assert memory.returning.len() == MAX_APPS
+    spaceman.unwrap_ok(memory.validate())
+}

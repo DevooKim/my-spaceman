@@ -80,18 +80,89 @@ pub struct RememberedSplit {
     pub auto_axis: bool
 }
 
+/// [[RememberedSplit]] as it is read back.
+@derive(std.Json)
+priv struct StoredSplit {
+    axis: spaceman.Axis
+    share_bps: u16
+    before: Vec<RememberedBranch> = []
+    after: Vec<RememberedBranch> = []
+    auto_axis: bool = false
+}
+
+impl std.Json for RememberedSplit {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"axis\":")
+        std.Json.to_json(x.axis, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"share_bps\":")
+        std.Json.to_json(x.share_bps, mut out, mut at)
+        if !x.before.is_empty() {
+            std.json.put(mut out, mut at, ",\"before\":")
+            std.Json.to_json(x.before, mut out, mut at)
+        }
+        if !x.after.is_empty() {
+            std.json.put(mut out, mut at, ",\"after\":")
+            std.Json.to_json(x.after, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, if x.auto_axis { ",\"auto_axis\":true}" } else { "}" })
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RememberedSplit fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RememberedSplit fails { std.json.Bad } {
+        let StoredSplit { axis, share_bps, before, after, auto_axis } = std.Json.from_json_at<StoredSplit>(bytes, mut at, depth)?
+        RememberedSplit { axis, share_bps, before, after, auto_axis }
+    }
+    fn absent() -> RememberedSplit fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "RememberedSplit", found: .Missing }
+    }
+}
+
 /// Where a tiled window sat relative to its neighbors in its workspace's layout tree.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct RememberedTile {
     pub splits: Vec<RememberedSplit>
     /// My Spaceman: its Scroll column's own width, in strip units (MY-146).
+    @std.Json(omit_empty: true)
     pub column_width: Option<u32>
     /// My Spaceman: the side its Scroll column was pinned to (MY-147).
+    @std.Json(omit_empty: true)
     pub column_pin: Option<spaceman.column_command.Side>
 }
 
-pub fn RememberedTile.validate(me: RememberedTile, bundle_id: str) -> Result<(), str> { me.validate(bundle_id) }
+pub fn RememberedTile.validate(me: RememberedTile, bundle_id: str) -> Result<(), str> {
+    if me.splits.is_empty() || me.splits.len() > MAX_SPLIT_DEPTH {
+        return .Err("window memory for $bundle_id has an invalid tile split depth")
+    }
+    for split in me.splits {
+        if split.share_bps < 1 || split.share_bps >= SHARE_BPS_TOTAL {
+            return .Err("window memory for $bundle_id has an out-of-range tile share")
+        }
+        if (split.before.is_empty() && split.after.is_empty())
+            || split.before.len() > MAX_SPLIT_SIBLINGS
+            || split.after.len() > MAX_SPLIT_SIBLINGS {
+            return .Err("window memory for $bundle_id has invalid tile siblings")
+        }
+        for branch in split.before { branch.validate(bundle_id)? }
+        for branch in split.after { branch.validate(bundle_id)? }
+    }
+    .Ok(())
+}
 
+priv fn RememberedBranch.validate(me: RememberedBranch, bundle_id: str) -> Result<(), str> {
+    if me.share_bps < 1 || me.share_bps >= SHARE_BPS_TOTAL {
+        return .Err("window memory for $bundle_id has an out-of-range sibling share")
+    }
+    if me.bundles.is_empty() || me.bundles.len() > MAX_BRANCH_BUNDLES {
+        return .Err("window memory for $bundle_id has invalid sibling bundles")
+    }
+    if me.bundles.any({ bundle => !is_bundle_length(bundle) || bundle == "unknown" }) {
+        return .Err("window memory for $bundle_id has an invalid sibling bundle identifier")
+    }
+    .Ok(())
+}
+
+priv fn is_bundle_length(bundle_id: str) -> bool { !bundle_id.is_empty() && bundle_id.len() <= MAX_BUNDLE_ID_LEN }
+
+/// `document` and `title` are saved, but `Show` leaves them out.
 @derive(Eq)
 pub struct RememberedWindow {
     pub workspace: spaceman.WorkspaceId
@@ -102,21 +173,72 @@ pub struct RememberedWindow {
     pub title: Option<str>
 }
 
+impl Show for RememberedWindow {
+    fn show(x: Self, mut s: str) {
+        s.push("RememberedWindow { workspace: ${x.workspace}, frame: ${x.frame}, floating: ${x.floating}, tile: ${x.tile} }")
+    }
+}
+
+/// [[RememberedWindow]] as it is read back.
+@derive(std.Json)
+priv struct StoredWindow {
+    workspace: spaceman.WorkspaceId
+    frame: spaceman.Rect
+    floating: bool = false
+    tile: Option<RememberedTile>
+    document: Option<str>
+    title: Option<str>
+}
+
+impl std.Json for RememberedWindow {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"workspace\":")
+        std.Json.to_json(x.workspace, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"frame\":")
+        std.Json.to_json(x.frame, mut out, mut at)
+        if x.floating { std.json.put(mut out, mut at, ",\"floating\":true") }
+        put_present(",\"tile\":", x.tile, mut out, mut at)
+        put_present(",\"document\":", x.document, mut out, mut at)
+        put_present(",\"title\":", x.title, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RememberedWindow fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RememberedWindow fails { std.json.Bad } {
+        let StoredWindow { workspace, frame, floating, tile, document, title } = std.Json.from_json_at<StoredWindow>(bytes, mut at, depth)?
+        RememberedWindow { workspace, frame, floating, tile, document, title }
+    }
+    fn absent() -> RememberedWindow fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "RememberedWindow", found: .Missing }
+    }
+}
+
+/// Writes `key` and `value` when there is one.
+priv fn put_present<T: std.Json>(key: str, value: Option<T>, mut out: [u8], mut at: u64) {
+    if value is .Some(value) {
+        std.json.put(mut out, mut at, key)
+        std.Json.to_json(value, mut out, mut at)
+    }
+}
+
 /// Whether two remembered placements occupy the same workspace, frame,
 /// floating state, and layout tile placement, ignoring document and title
 /// enrichment.
-pub fn RememberedWindow.same_placement(
-    me: RememberedWindow,
-    other: RememberedWindow
-) -> bool { me.same_placement(other) }
+pub fn RememberedWindow.same_placement(me: RememberedWindow, other: RememberedWindow) -> bool {
+    me.workspace == other.workspace
+        && me.frame == other.frame
+        && me.floating == other.floating
+        && me.tile == other.tile
+}
 
 /// Whether two remembered placements represent the same settled state for
 /// dirty-checking: placement, document, and counter-stripped normalized
 /// title all agree.
-pub fn RememberedWindow.same_identity(
-    me: RememberedWindow,
-    other: RememberedWindow
-) -> bool { me.same_identity(other) }
+pub fn RememberedWindow.same_identity(me: RememberedWindow, other: RememberedWindow) -> bool {
+    me.same_placement(other)
+        && me.document == other.document
+        && normalized_identity_title(spaceman.borrowed(me.title))
+            == normalized_identity_title(spaceman.borrowed(other.title))
+}
 
 /// Borrowed equivalent of [`Self::same_identity`] so steady-state cycles
 /// can verify unchanged windows before allocating owned `String` fields.
@@ -128,70 +250,185 @@ pub fn RememberedWindow.matches_borrowed(
     tile: Option<view RememberedTile>,
     document: Option<view str>,
     title: Option<view str>
-) -> bool { me.matches_borrowed(workspace, frame, floating, tile, document, title) }
+) -> bool {
+    me.workspace == workspace
+        && me.frame == frame
+        && me.floating == floating
+        && spaceman.borrowed(me.tile) == tile
+        && spaceman.borrowed(me.document) == document
+        && normalized_identity_title(spaceman.borrowed(me.title)) == normalized_identity_title(title)
+}
 
-pub fn RememberedWindow.normalize(mut me: RememberedWindow) { me.normalize() }
+pub fn RememberedWindow.normalize(mut me: RememberedWindow) {
+    if me.floating || (me.tile is .Some(tile) && tile.validate("normalized").is_err()) { me.tile = .None }
+    me.document = normalized(me.document, MAX_DOCUMENT_LEN)
+    me.title = normalized(me.title, MAX_TITLE_LEN)
+}
+
+priv fn normalized(raw: Option<str>, max_chars: u64) -> Option<str> {
+    if raw is .Some(text) { normalize_bounded(text, max_chars) } else { .None }
+}
 
 /// Trim and bound an observed `AXDocument` value to [`MAX_DOCUMENT_LEN`] chars,
 /// returning `None` when empty.
-pub fn normalize_document(raw: str) -> Option<str> { spaceman.window_memory.normalize_document(raw) }
+pub fn normalize_document(raw: str) -> Option<str> { normalize_bounded(raw, MAX_DOCUMENT_LEN) }
 
 /// Trim and bound an observed window title to [`MAX_TITLE_LEN`] chars, returning
 /// `None` when empty.
-pub fn normalize_title(raw: str) -> Option<str> { spaceman.window_memory.normalize_title(raw) }
+pub fn normalize_title(raw: str) -> Option<str> { normalize_bounded(raw, MAX_TITLE_LEN) }
 
-pub fn normalize_bounded(
-    raw: str,
-    max_chars: u64
-) -> Option<str> { spaceman.window_memory.normalize_bounded(raw, max_chars) }
+pub fn normalize_bounded(raw: str, max_chars: u64) -> Option<str> {
+    let trimmed = trimmed(raw)
+    let count: u64 = 0
+    for (at, _) in trimmed.char_indices() {
+        if count == max_chars { return .Some(spaceman.window_memory.trimmed(trimmed[..at]).to_owned()) }
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(trimmed.to_owned()) }
+}
 
-pub fn normalized_exact_title(
-    raw: Option<view str>
-) -> Option<str> { spaceman.window_memory.normalized_exact_title(raw) }
+/// `text` without the white space around it: all of Unicode's, where `str.trim` knows ASCII's.
+pub fn trimmed(text: str) -> view str {
+    let from = text.len()
+    let to: u64 = 0
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        if to == 0 { from = at }
+        to = at + std.text.from_scalar(c).len()
+    }
+    text[std.num.min(from, to)..to]
+}
+
+pub fn normalized_exact_title(raw: Option<view str>) -> Option<str> {
+    let title = trimmed(raw?)
+    if title.is_empty() { .None } else { .Some(title.lower()) }
+}
 
 /// Whether two slices of remembered windows share the same placements
 /// (workspace, frame, floating state, and tile placement), ignoring document
 /// and title churn.
-pub fn same_placement_list(
-    left: [RememberedWindow],
-    right: [RememberedWindow]
-) -> bool { spaceman.window_memory.same_placement_list(left, right) }
+pub fn same_placement_list(left: [RememberedWindow], right: [RememberedWindow]) -> bool {
+    if left.len() != right.len() { return false }
+    for at in 0..left.len() { if !left[at].same_placement(right[at]) { return false } }
+    true
+}
 
 /// Whether two slices of remembered windows are unchanged under
 /// [`RememberedWindow::same_identity`].
-pub fn same_window_list(
-    left: [RememberedWindow],
-    right: [RememberedWindow]
-) -> bool { spaceman.window_memory.same_window_list(left, right) }
-
-@derive(Eq, Default)
-pub struct RememberedApp {
-    /// Unix seconds when these placements last changed; drives eviction.
-    pub updated_at: u64 = 0
-    /// Ordered by window creation (window-server ID) when recorded.
-    pub windows: Vec<RememberedWindow> = []
+pub fn same_window_list(left: [RememberedWindow], right: [RememberedWindow]) -> bool {
+    if left.len() != right.len() { return false }
+    for at in 0..left.len() { if !left[at].same_identity(right[at]) { return false } }
+    true
 }
 
-@derive(Default)
+@derive(Eq, Show, Default, std.Json)
+pub struct RememberedApp {
+    /// Unix seconds when these placements last changed; drives eviction.
+    pub updated_at: u64
+    /// Ordered by window creation (window-server ID) when recorded.
+    pub windows: Vec<RememberedWindow>
+}
+
+@derive(Eq, Show, Default)
 pub struct WindowMemory {
     pub apps: std.BTreeMap<str, RememberedApp> = std.BTreeMap.new()
     /// Bundles whose new instances always recall their placements.
     pub returning: std.BTreeSet<str> = std.BTreeSet.new()
 }
 
-pub fn WindowMemory.validate(me: WindowMemory) -> Result<(), str> { me.validate() }
+/// [[WindowMemory]] as it is read back.
+@derive(std.Json)
+priv struct StoredMemory {
+    apps: Map<str, RememberedApp> = Map.new()
+    returning: Vec<str> = []
+}
+
+impl std.Json for WindowMemory {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"apps\":{")
+        let first = true
+        x.apps.for_each({ bundle_id, app =>
+            if !first { std.json.put(mut out, mut at, ",") }
+            first = false
+            std.Json.to_json(bundle_id, mut out, mut at)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json(app, mut out, mut at)
+        })
+        std.json.put(mut out, mut at, "}")
+        if !x.returning.is_empty() {
+            std.json.put(mut out, mut at, ",\"returning\":")
+            std.Json.to_json(x.returning.to_vec_cloned(), mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> WindowMemory fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> WindowMemory fails { std.json.Bad } {
+        let StoredMemory { apps, returning } = std.Json.from_json_at<StoredMemory>(bytes, mut at, depth)?
+        WindowMemory { apps: spaceman.sorted_map_of(apps.into_entries()), returning: spaceman.sorted_set_of(returning) }
+    }
+    fn absent() -> WindowMemory fails { std.json.Bad } { WindowMemory {} }
+}
+
+pub fn WindowMemory.validate(me: WindowMemory) -> Result<(), str> {
+    if me.apps.len() > MAX_APPS { return .Err("window memory holds more than $MAX_APPS applications") }
+    let checked: Result<(), str> = .Ok(())
+    me.apps.for_each({ bundle_id, app => if checked.is_ok() { checked = app.validate(bundle_id) } })
+    checked?
+    if me.returning.len() > MAX_APPS {
+        return .Err("window memory marks more than $MAX_APPS applications as returning")
+    }
+    let valid = true
+    me.returning.for_each({ bundle_id => if !is_bundle_length(bundle_id) { valid = false } })
+    if valid { .Ok(()) } else { .Err("window memory has an invalid returning bundle identifier") }
+}
+
+priv fn RememberedApp.validate(me: RememberedApp, bundle_id: str) -> Result<(), str> {
+    if !is_bundle_length(bundle_id) { return .Err("window memory has an invalid bundle identifier") }
+    if me.windows.is_empty() || me.windows.len() > MAX_WINDOWS_PER_APP {
+        return .Err("window memory for $bundle_id must hold 1 through $MAX_WINDOWS_PER_APP windows")
+    }
+    for window in me.windows {
+        if window.floating && window.tile.is_some() {
+            return .Err("window memory for $bundle_id has tile metadata on a floating window")
+        }
+        if window.tile is .Some(tile) { tile.validate(bundle_id)? }
+        if window.document is .Some(document) && !is_entry(document, MAX_DOCUMENT_LEN) {
+            return .Err("window memory for $bundle_id has an invalid document entry")
+        }
+        if window.title is .Some(title) && !is_entry(title, MAX_TITLE_LEN) {
+            return .Err("window memory for $bundle_id has an invalid title entry")
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_entry(text: str, max_chars: u64) -> bool { !trimmed(text).is_empty() && text.char_count() <= max_chars }
 
 /// Whether every new instance of `bundle_id` recalls its placements.
-pub fn WindowMemory.returns(me: WindowMemory, bundle_id: str) -> bool { me.returns(bundle_id) }
+pub fn WindowMemory.returns(me: WindowMemory, bundle_id: str) -> bool { me.returning.contains(bundle_id) }
 
 /// Mark `bundle_id` as returning. Returns whether the memory changed.
-pub fn WindowMemory.mark_returning(mut me: WindowMemory, bundle_id: str) -> bool { me.mark_returning(bundle_id) }
+pub fn WindowMemory.mark_returning(mut me: WindowMemory, bundle_id: str) -> bool {
+    if !is_bundle_length(bundle_id) || me.returning.contains(bundle_id) { return false }
+    if me.returning.len() >= MAX_APPS {
+        // The first with nothing remembered goes, else the least recently changed.
+        let stale: Option<(u64, str)> = .None
+        me.returning.for_each({ candidate =>
+            let changed = if me.apps.get_view(candidate) is .Some(app) { app.updated_at.saturating_add(1) } else { 0 }
+            if !(stale is .Some(found) && found.0 <= changed) { stale = .Some((changed, candidate.clone())) }
+        })
+        if stale is .Some(found) { let _ = me.returning.remove(found.1) }
+    }
+    me.returning.insert(bundle_id.clone())
+}
 
-pub fn WindowMemory.get(me: WindowMemory, bundle_id: str) -> Option<view RememberedApp> { me.get(bundle_id) }
+pub fn WindowMemory.get(me: WindowMemory, bundle_id: str) -> Option<view RememberedApp> from { me } {
+    me.apps.get_view(bundle_id)
+}
 
-pub fn WindowMemory.len(me: WindowMemory) -> u64 { me.len() }
+pub fn WindowMemory.len(me: WindowMemory) -> u64 { me.apps.len() }
 
-pub fn WindowMemory.is_empty(me: WindowMemory) -> bool { me.is_empty() }
+pub fn WindowMemory.is_empty(me: WindowMemory) -> bool { me.apps.is_empty() }
 
 /// Replace an application's remembered placements. Returns whether the
 /// memory changed. Empty placements are ignored: an application with no
@@ -201,15 +438,38 @@ pub fn WindowMemory.record(
     bundle_id: str,
     move windows: Vec<RememberedWindow>,
     now_secs: u64
-) -> bool { me.record(bundle_id, move windows, now_secs) }
+) -> bool {
+    if !is_bundle_length(bundle_id) || windows.is_empty() { return false }
+    windows.truncate(MAX_WINDOWS_PER_APP)
+    for window in mut windows { window.normalize() }
+    if me.apps.get_view(bundle_id) is .Some(app) && same_window_list(app.windows, windows) { return false }
+    me.apps.insert(bundle_id.clone(), RememberedApp { updated_at: now_secs, windows })
+    while me.apps.len() > MAX_APPS {
+        let oldest: Option<(u64, str)> = .None
+        me.apps.for_each({ candidate, app =>
+            if candidate != bundle_id && !(oldest is .Some(found) && found.0 <= app.updated_at) {
+                oldest = .Some((app.updated_at, candidate.clone()))
+            }
+        })
+        let .Some(found) = oldest else { break }
+        let _ = me.apps.remove(found.1)
+        let _ = me.returning.remove(found.1)
+    }
+    true
+}
 
-/// An observed window competing to claim a remembered placement.
-@derive(Eq)
+/// An observed window competing to claim a remembered placement. `Show` leaves out its
+/// `document` and `title`.
+@derive(Copy, Eq)
 pub struct WindowCandidate<K> {
     pub id: K
     pub frame: spaceman.Rect
     pub document: Option<view str>
     pub title: Option<view str>
+}
+
+impl<K: Show> Show for WindowCandidate<K> {
+    fn show(x: Self, mut s: str) { s.push("WindowCandidate { id: ${x.id}, frame: ${x.frame} }") }
 }
 
 /// Assign remembered placements to newly observed windows.
@@ -226,10 +486,9 @@ pub struct WindowCandidate<K> {
 ///
 /// Returns `(window, index into remembered)` pairs sorted by `id`; windows
 /// beyond the remembered count receive nothing.
-pub fn assign<K: Ord + std.Clone>(
-    remembered: [RememberedWindow],
-    windows: [WindowCandidate<K>]
-) -> Vec<(K, u64)> { spaceman.window_memory.assign(remembered, windows) }
+pub fn assign<K: Ord + std.Clone>(remembered: [RememberedWindow], windows: [WindowCandidate<K>]) -> Vec<(K, u64)> {
+    assign_with(remembered, windows, { _, _ => true })
+}
 
 /// Like [`assign`], restricting each candidate to remembered placements that
 /// `allows` accepts (for example, keeping a `route` rule's chosen workspace
@@ -238,18 +497,132 @@ pub fn assign_with<K: Ord + std.Clone>(
     remembered: [RememberedWindow],
     windows: [WindowCandidate<K>],
     allows: (WindowCandidate<K>, RememberedWindow) -> bool
-) -> Vec<(K, u64)> { spaceman.window_memory.assign_with(remembered, windows, allows) }
+) -> Vec<(K, u64)> {
+    // Windows by position, in creation order, still without a placement.
+    let pending = [at for at in 0..windows.len()]
+    pending.sort_by({ left, right => windows[left].id.cmp(windows[right].id) })
+    let claimed = Vec.filled(remembered.len(), false)
+    let assignments: Vec<(u64, u64)> = []
+    let rem_docs = [normalized(entry.document, MAX_DOCUMENT_LEN) for entry in remembered]
+    let rem_exact_titles = [normalized_exact_title(spaceman.borrowed(entry.title)) for entry in remembered]
+    // Tier 1: exact AXDocument match.
+    let cand_docs = [(if windows[at].document is .Some(raw) { normalize_document(raw) } else { Option<str>.None }) for at in pending]
+    claim_best_pairs(
+        mut pending,
+        windows,
+        remembered,
+        mut claimed,
+        mut assignments,
+        allows,
+        { cand_idx, _, rem_idx, _ => exact(cand_docs[cand_idx], rem_docs[rem_idx]) }
+    )
+    // Tier 2: exact normalized title match (case-insensitive trimmed equality).
+    let cand_exact_titles = [normalized_exact_title(windows[at].title) for at in pending]
+    claim_best_pairs(
+        mut pending,
+        windows,
+        remembered,
+        mut claimed,
+        mut assignments,
+        allows,
+        { cand_idx, _, rem_idx, _ => exact(cand_exact_titles[cand_idx], rem_exact_titles[rem_idx]) }
+    )
+    // Tier 3: fuzzy title similarity match.
+    if !pending.is_empty() && claimed.contains(false) {
+        // The candidates' segments, then the remembered windows'.
+        let segments = [title_segments(windows[at].title) for at in pending]
+        let first_remembered = segments.len()
+        for at in 0..remembered.len() {
+            segments.push(if claimed[at] { [] } else { title_segments(spaceman.borrowed(remembered[at].title)) })
+        }
+        strip_common_chrome_segments(mut segments)
+        claim_best_pairs(
+            mut pending,
+            windows,
+            remembered,
+            mut claimed,
+            mut assignments,
+            allows,
+            { cand_idx, _, rem_idx, _ => fuzzy_segments_score(segments[cand_idx], segments[first_remembered + rem_idx]) }
+        )
+    }
+    // Tier 4: exact frame match (±FRAME_MATCH_TOLERANCE).
+    claim_best_pairs(
+        mut pending,
+        windows,
+        remembered,
+        mut claimed,
+        mut assignments,
+        allows,
+        { _, cand, _, entry => certain(entry.frame.approximately_equals(cand.frame, FRAME_MATCH_TOLERANCE)) }
+    )
+    // Tier 5: size-only match (±FRAME_MATCH_TOLERANCE).
+    claim_best_pairs(
+        mut pending,
+        windows,
+        remembered,
+        mut claimed,
+        mut assignments,
+        allows,
+        { _, cand, _, entry => certain(entry.frame.size_approximately_equals(cand.frame, FRAME_MATCH_TOLERANCE)) }
+    )
+    // Tier 6: creation order fallback.
+    for window in pending {
+        for at in 0..remembered.len() {
+            if !claimed[at] && allows(windows[window], remembered[at]) {
+                claimed[at] = true
+                assignments.push((window, at))
+                break
+            }
+        }
+    }
+    assignments.sort_by({ left, right => windows[left.0].id.cmp(windows[right.0].id) })
+    [(windows[window].id.clone(), at) for (window, at) in assignments]
+}
 
-pub fn claim_best_pairs<K: std.Clone>(
-    move pending: Vec<WindowCandidate<K>>,
+/// The score of a pair that either matches or does not.
+priv fn certain(matches: bool) -> Option<u32> { if matches { .Some(1) } else { .None } }
+
+priv fn exact(left: Option<str>, right: Option<str>) -> Option<u32> { certain(left.is_some() && left == right) }
+
+/// Gives the best-scoring pairs of `pending` windows and unclaimed placements to each other.
+/// `score_pair` gets the window's place in `pending`.
+pub fn claim_best_pairs<K>(
+    mut pending: Vec<u64>,
+    windows: [WindowCandidate<K>],
     remembered: [RememberedWindow],
     mut claimed: [bool],
-    mut assignments: Vec<(K, u64)>,
+    mut assignments: Vec<(u64, u64)>,
     allows: (WindowCandidate<K>, RememberedWindow) -> bool,
     score_pair: (u64, WindowCandidate<K>, u64, RememberedWindow) -> Option<u32>
-) -> Vec<WindowCandidate<K>> { spaceman.window_memory.claim_best_pairs(move pending, remembered, mut claimed, mut assignments, allows, score_pair) }
+) {
+    let matched = Vec.filled(pending.len(), false)
+    // How far each pair is from the best score, the distance between its frames, then its place.
+    let pairs: Vec<(u32, u64, u64, u64)> = []
+    for cand_idx in 0..pending.len() {
+        let cand = windows[pending[cand_idx]]
+        for rem_idx in 0..remembered.len() {
+            let entry = remembered[rem_idx]
+            if claimed[rem_idx] || !allows(cand, entry) { continue }
+            if score_pair(cand_idx, cand, rem_idx, entry) is .Some(score) {
+                pairs.push((std.u32.MAX - score, frame_distance(entry.frame, cand.frame), cand_idx, rem_idx))
+            }
+        }
+    }
+    pairs.sort()
+    for (_, _, cand_idx, rem_idx) in pairs {
+        if matched[cand_idx] || claimed[rem_idx] { continue }
+        matched[cand_idx] = true
+        claimed[rem_idx] = true
+        assignments.push((pending[cand_idx], rem_idx))
+    }
+    let at: u64 = 0
+    pending.retain({ _ => at += 1; !matched[at - 1] })
+}
 
-pub fn frame_distance(
-    left: spaceman.Rect,
-    right: spaceman.Rect
-) -> u64 { spaceman.window_memory.frame_distance(left, right) }
+pub fn frame_distance(left: spaceman.Rect, right: spaceman.Rect) -> u64 {
+    spaceman.abs_diff_i32(left.x, right.x).to_u64()
+        + spaceman.abs_diff_i32(left.y, right.y).to_u64()
+        + spaceman.abs_diff_i32(left.width, right.width).to_u64()
+        + spaceman.abs_diff_i32(left.height, right.height).to_u64()
+}

@@ -56,19 +56,24 @@ pub struct OverlayHold {
     pub shortcut: Option<u64> = .None
 }
 
-pub fn OverlayHold.new() -> OverlayHold { spaceman.window_overlay.OverlayHold.new() }
+pub fn OverlayHold.new() -> OverlayHold { OverlayHold { phase: .Idle, shortcut: .None } }
 
 /// Whether the overlay is up.
-pub fn OverlayHold.is_shown(me: OverlayHold) -> bool { me.is_shown() }
+pub fn OverlayHold.is_shown(me: OverlayHold) -> bool { me.phase is .Shown }
 
 /// Whether the chord is held alone and the overlay has yet to show.
-pub fn OverlayHold.is_armed(me: OverlayHold) -> bool { me.is_armed() }
+pub fn OverlayHold.is_armed(me: OverlayHold) -> bool { me.phase is .Armed { .. } }
 
 /// Whether a sample can change anything: the chord is held, or something is.
-pub fn OverlayHold.is_idle(me: OverlayHold) -> bool { me.is_idle() }
+pub fn OverlayHold.is_idle(me: OverlayHold) -> bool { me.phase is .Idle }
 
 /// How long a hold that began at `since` waits: longer just after a shortcut.
-pub fn OverlayHold.delay(me: OverlayHold, since: u64) -> u64 { me.delay(since) }
+pub fn OverlayHold.delay(me: OverlayHold, since: u64) -> u64 {
+    match me.shortcut {
+        .Some(shortcut) if since.saturating_sub(shortcut) < SHORTCUT_MEMORY => HOLD_DELAY_AFTER_SHORTCUT
+        _ => HOLD_DELAY
+    }
+}
 
 /// One tick's reading: whether the overlay may show now (`enabled`: tiling and the Lab are
 /// on), the chord, the modifiers held, and whether a mouse button is down.
@@ -79,14 +84,40 @@ pub fn OverlayHold.sample(
     chord: spaceman.shortcuts.Modifiers,
     held: spaceman.shortcuts.Modifiers,
     mouse_down: bool
-) -> Option<HoldChange> { me.sample(now, enabled, chord, held, mouse_down) }
+) -> Option<HoldChange> {
+    let was = me.phase
+    me.phase = match was {
+        _ if !enabled || !contains(held, chord) => .Idle
+        .Idle if held == chord && !mouse_down => Phase.Armed { since: now, warmed: false }
+        .Idle => .Spent
+        .Armed { .. } if held != chord || mouse_down => .Spent
+        .Armed { since, .. } if now.saturating_sub(since) >= me.delay(since) => .Shown
+        .Armed { since, .. } => Phase.Armed { since, warmed: now.saturating_sub(since) >= WARM_DELAY }
+        // A click on a card holds a button: the overlay stays up.
+        .Shown | .Spent => was
+    }
+    match (was, me.phase) {
+        (.Shown, .Shown) => .None
+        (_, .Shown) => .Some(.Show)
+        (.Shown, _) => .Some(.Hide)
+        (.Armed { warmed: false, .. }, .Armed { warmed: true, .. }) => .Some(.Warm)
+        _ => .None
+    }
+}
 
 /// A key was pressed or a hotkey fired: this hold was a shortcut, so the overlay hides, or
 /// never shows, until the chord is pressed again, and the next hold waits a little longer.
-pub fn OverlayHold.interrupt(mut me: OverlayHold, now: u64) -> Option<HoldChange> { me.interrupt(now) }
+pub fn OverlayHold.interrupt(mut me: OverlayHold, now: u64) -> Option<HoldChange> {
+    let was_shown = me.is_shown()
+    me.phase = .Spent
+    me.shortcut = .Some(now)
+    if was_shown { .Some(.Hide) } else { .None }
+}
 
 /// Whether every modifier in `chord` is held.
-pub fn contains(
-    held: spaceman.shortcuts.Modifiers,
-    chord: spaceman.shortcuts.Modifiers
-) -> bool { spaceman.window_overlay.contains(held, chord) }
+pub fn contains(held: spaceman.shortcuts.Modifiers, chord: spaceman.shortcuts.Modifiers) -> bool {
+    (!chord.command || held.command)
+        && (!chord.control || held.control)
+        && (!chord.option || held.option)
+        && (!chord.shift || held.shift)
+}
