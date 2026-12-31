@@ -10,10 +10,25 @@ pub enum Direction {
 }
 
 impl Show for Direction {
-    fn show(me: Direction, mut formatter: str) {}
+    fn show(me: Direction, mut out: str) {
+        out.push(match me {
+            .Left => "left"
+            .Down => "down"
+            .Up => "up"
+            .Right => "right"
+        })
+    }
 }
 
-pub fn Direction.from_str(value: str) -> Result<Direction, str> { spaceman.Direction.from_str(value) }
+pub fn Direction.from_str(value: str) -> Result<Direction, str> {
+    match value {
+        "left" => .Ok(.Left)
+        "down" => .Ok(.Down)
+        "up" => .Ok(.Up)
+        "right" => .Ok(.Right)
+        _ => .Err("invalid direction ${quoted(value)}")
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub struct NavigationTile {
@@ -26,8 +41,30 @@ pub struct NavigationTile {
     pub display: Option<Rect>
 }
 
+/// A tile as `spaceman ctl` reports it.
+@derive(std.Json)
+priv struct ReportedTile {
+    workspace: WorkspaceId
+    window: PhysicalWindowId
+    frame: Rect
+}
+
+impl std.Json for NavigationTile {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(ReportedTile { workspace: x.workspace, window: x.window, frame: x.frame }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NavigationTile fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> NavigationTile fails { std.json.Bad } {
+        let ReportedTile { workspace, window, frame } = std.Json.from_json_at<ReportedTile>(bytes, mut at, depth)?
+        NavigationTile { workspace, window, frame, display: .None }
+    }
+    fn absent() -> NavigationTile fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a tile", found: .Str }
+    }
+}
+
 /// The area that stands for this tile's workspace across displays.
-pub fn NavigationTile.workspace_area(me: NavigationTile) -> Rect { me.workspace_area() }
+pub fn NavigationTile.workspace_area(me: NavigationTile) -> Rect { me.display ?? me.frame }
 
 namespace spaceman.navigation
 
@@ -53,7 +90,7 @@ pub fn target(
     tiles: [spaceman.NavigationTile],
     focused: spaceman.PhysicalWindowId,
     direction: spaceman.Direction
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.target(tiles, focused, direction) }
+) -> Option<spaceman.NavigationTile> { target_by_recency(tiles, focused, direction, { _ => Option<u64>.None }) }
 
 /// Like [`target`], but when several tiles on the focused tile's workspace
 /// border it on the side pressed (they share part of its row or column and
@@ -66,7 +103,18 @@ pub fn target_by_recency(
     focused: spaceman.PhysicalWindowId,
     direction: spaceman.Direction,
     recency: (spaceman.PhysicalWindowId) -> Option<u64>
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.target_by_recency(tiles, focused, direction, recency) }
+) -> Option<spaceman.NavigationTile> {
+    let current = spaceman.find(tiles, { tile => tile.window == focused })?
+    let local = [tile for tile in tiles if (tile.workspace == current.workspace && tile.window != focused)]
+    let ranked: Vec<(u64, spaceman.NavigationTile)> = []
+    for tile in bordering(local, current.frame, direction) {
+        if recency(tile.window) is .Some(rank) { ranked.push((rank, tile)) }
+    }
+    if spaceman.min_by_key(ranked, { entry => Option.Some(entry.0) }) is .Some(latest) { return .Some(latest.1) }
+    if neighbor(local, current.frame, direction) is .Some(beside) { return .Some(beside) }
+    let current_bounds = workspace_bounds(tiles, current.workspace)?
+    cross_workspace_neighbor(tiles, current.frame, current_bounds, .Some(current.workspace), direction)
+}
 
 /// The windows of `tiles` that border `focused`'s on the side pressed, the
 /// way [`target_by_recency`] picks its candidates, judged by the part of the
@@ -81,21 +129,46 @@ pub fn bordering_accepted(
     focused: spaceman.PhysicalWindowId,
     direction: spaceman.Direction,
     accepted: (spaceman.PhysicalWindowId) -> Option<spaceman.Rect>
-) -> Vec<spaceman.PhysicalWindowId> { spaceman.navigation.bordering_accepted(tiles, focused, direction, accepted) }
+) -> Vec<spaceman.PhysicalWindowId> {
+    let .Some(current) = spaceman.find(tiles, { tile => tile.window == focused }) else { return [] }
+    let local = [spaceman.NavigationTile { frame: covered_frame(tile, accepted(tile.window), direction), ..tile }
+        for tile in tiles if tile.workspace == current.workspace && tile.window != focused]
+    let from = covered_frame(current, accepted(focused), direction)
+    [tile.window for tile in bordering(local, from, direction)]
+}
+
+/// The tile's frame trimmed across `direction` to what its window covers of it.
+priv fn covered_frame(
+    tile: spaceman.NavigationTile,
+    accepted: Option<spaceman.Rect>,
+    direction: spaceman.Direction
+) -> spaceman.Rect {
+    if accepted is .Some(frame) && intersection(tile.frame, frame) is .Some(covered) {
+        across(tile.frame, covered, direction)
+    } else { tile.frame }
+}
 
 /// The area two frames share, if any.
-pub fn intersection(
-    a: spaceman.Rect,
-    b: spaceman.Rect
-) -> Option<spaceman.Rect> { spaceman.navigation.intersection(a, b) }
+pub fn intersection(a: spaceman.Rect, b: spaceman.Rect) -> Option<spaceman.Rect> {
+    let (width, height) = spaceman.geometry.overlap(a, b)
+    if width <= 0 || height <= 0 { return .None }
+    let longest = std.i32.MAX.to_i64()
+    .Some(spaceman.Rect {
+        x: std.num.max(a.x, b.x),
+        y: std.num.max(a.y, b.y),
+        width: std.num.min(width, longest).to_i32(),
+        height: std.num.min(height, longest).to_i32()
+    })
+}
 
 /// `planned` with its span across `direction` taken from `covered` and its
 /// span along it kept.
-pub fn across(
-    planned: spaceman.Rect,
-    covered: spaceman.Rect,
-    direction: spaceman.Direction
-) -> spaceman.Rect { spaceman.navigation.across(planned, covered, direction) }
+pub fn across(planned: spaceman.Rect, covered: spaceman.Rect, direction: spaceman.Direction) -> spaceman.Rect {
+    match direction {
+        .Left | .Right => spaceman.Rect { y: covered.y, height: covered.height, ..planned }
+        .Up | .Down => spaceman.Rect { x: covered.x, width: covered.width, ..planned }
+    }
+}
 
 /// The tile a directional key moves to when focus is on a window that isn't a
 /// tile (a floating window, dialog or popup) at `from`: its neighbor in that
@@ -105,7 +178,7 @@ pub fn rescue(
     tiles: [spaceman.NavigationTile],
     from: spaceman.Rect,
     direction: spaceman.Direction
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.rescue(tiles, from, direction) }
+) -> Option<spaceman.NavigationTile> { rescue_from_display(tiles, from, .None, direction) }
 
 /// Like [`rescue`], when the caller knows the visible frame of the display
 /// `from` lives on (such as an empty workspace or a floating window near the
@@ -115,7 +188,19 @@ pub fn rescue_from_display(
     from: spaceman.Rect,
     from_display: Option<spaceman.Rect>,
     direction: spaceman.Direction
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.rescue_from_display(tiles, from, from_display, direction) }
+) -> Option<spaceman.NavigationTile> {
+    let home_workspace = workspace_containing_center(tiles, from)
+    if home_workspace is .Some(workspace)
+        && neighbor(tiles_on(tiles, workspace), from, direction) is .Some(beside) { return .Some(beside) }
+    let origin = origin_bounds(tiles, from, from_display, home_workspace)
+    let crossed = cross_workspace_neighbor(tiles, from, origin, home_workspace, direction)
+    if crossed.is_some() { return crossed }
+    let ahead = spaceman.min_by_key(tiles, { tile =>
+        let reach = Reach.new(from, tile.frame, direction)
+        if reach.travel > 0 { Option.Some((reach.band_gap(), reach.travel, reach.offset)) } else { .None }
+    })
+    if ahead.is_some() { ahead } else { nearest(tiles, from) }
+}
 
 /// Like [`rescue_from_display`], but strictly in `direction` without wrapping or
 /// rescuing backward when nothing lies ahead (used so empty-display candidates
@@ -126,7 +211,36 @@ pub fn directional_from_display(
     from_display: Option<spaceman.Rect>,
     exclude_workspace: Option<spaceman.WorkspaceId>,
     direction: spaceman.Direction
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.directional_from_display(tiles, from, from_display, exclude_workspace, direction) }
+) -> Option<spaceman.NavigationTile> {
+    let home_workspace = if exclude_workspace.is_some() { exclude_workspace } else {
+        workspace_containing_center(tiles, from)
+    }
+    if exclude_workspace.is_none() && home_workspace is .Some(workspace)
+        && neighbor(tiles_on(tiles, workspace), from, direction) is .Some(beside) { return .Some(beside) }
+    let origin = origin_bounds(tiles, from, from_display, home_workspace)
+    cross_workspace_neighbor(tiles, from, origin, home_workspace, direction)
+}
+
+/// Where a move across displays starts: the display, else the area of the workspace `from` is
+/// on, else `from` itself.
+priv fn origin_bounds(
+    tiles: [spaceman.NavigationTile],
+    from: spaceman.Rect,
+    from_display: Option<spaceman.Rect>,
+    home_workspace: Option<spaceman.WorkspaceId>
+) -> spaceman.Rect {
+    if from_display is .Some(display) { return display }
+    if home_workspace is .Some(workspace) { workspace_bounds(tiles, workspace) ?? from } else { from }
+}
+
+priv fn tiles_on(tiles: [spaceman.NavigationTile], workspace: spaceman.WorkspaceId) -> Vec<spaceman.NavigationTile> {
+    [tile for tile in tiles if tile.workspace == workspace]
+}
+
+/// The tile whose center is closest to `from`'s.
+priv fn nearest(tiles: [spaceman.NavigationTile], from: spaceman.Rect) -> Option<spaceman.NavigationTile> {
+    spaceman.min_by_key(tiles, { tile => Option.Some(center_distance(from, tile.frame)) })
+}
 
 pub fn cross_workspace_neighbor(
     tiles: [spaceman.NavigationTile],
@@ -134,38 +248,96 @@ pub fn cross_workspace_neighbor(
     from_bounds: spaceman.Rect,
     exclude_workspace: Option<spaceman.WorkspaceId>,
     direction: spaceman.Direction
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.cross_workspace_neighbor(tiles, from_tile, from_bounds, exclude_workspace, direction) }
+) -> Option<spaceman.NavigationTile> {
+    let areas = workspace_areas(tiles, exclude_workspace)
+    let target = pick_best_rect(areas, { area => area.1 }, from_bounds, direction)?
+    let target_tiles = tiles_on(tiles, target.0)
+    let beside = neighbor(target_tiles, from_tile, direction)
+    if beside.is_some() { beside } else { nearest(target_tiles, from_tile) }
+}
 
-pub fn workspace_bounds(
+/// Each workspace with tiles and the area it stands for, in tile order.
+priv fn workspace_areas(
     tiles: [spaceman.NavigationTile],
-    workspace: spaceman.WorkspaceId
-) -> Option<spaceman.Rect> { spaceman.navigation.workspace_bounds(tiles, workspace) }
+    excluded: Option<spaceman.WorkspaceId>
+) -> Vec<(spaceman.WorkspaceId, spaceman.Rect)> {
+    let areas: Vec<(spaceman.WorkspaceId, spaceman.Rect)> = []
+    for tile in tiles {
+        if excluded == .Some(tile.workspace) { continue }
+        if areas.find_index({ area => area.0 == tile.workspace }) is .Some(at) {
+            areas[at].1 = spaceman.geometry.union_rect(areas[at].1, tile.workspace_area())
+        } else { areas.push((tile.workspace, tile.workspace_area())) }
+    }
+    areas
+}
+
+pub fn workspace_bounds(tiles: [spaceman.NavigationTile], workspace: spaceman.WorkspaceId) -> Option<spaceman.Rect> {
+    let bounds: Option<spaceman.Rect> = .None
+    for tile in tiles {
+        if tile.workspace != workspace { continue }
+        let area = tile.workspace_area()
+        bounds = .Some(if bounds is .Some(so_far) { spaceman.geometry.union_rect(so_far, area) } else { area })
+    }
+    bounds
+}
 
 pub fn workspace_containing_center(
     tiles: [spaceman.NavigationTile],
     frame: spaceman.Rect
-) -> Option<spaceman.WorkspaceId> { spaceman.navigation.workspace_containing_center(tiles, frame) }
+) -> Option<spaceman.WorkspaceId> {
+    let area = spaceman.find(workspace_areas(tiles, .None), { area => area.1.contains_center(frame) })?
+    .Some(area.0)
+}
 
 pub fn neighbor(
-    move candidates: Vec<spaceman.NavigationTile>,
+    candidates: [spaceman.NavigationTile],
     from: spaceman.Rect,
     direction: spaceman.Direction
-) -> Option<spaceman.NavigationTile> { spaceman.navigation.neighbor(move candidates, from, direction) }
+) -> Option<spaceman.NavigationTile> { pick_best_rect(candidates, { tile => tile.frame }, from, direction) }
 
 /// The tiles sharing part of `from`'s band with the nearest edge: the first
 /// rank [`pick_best_rect`] ties on before its center offset decides, plus
 /// those sharing only a short stretch of it.
 pub fn bordering(
-    move candidates: Vec<spaceman.NavigationTile>,
+    candidates: [spaceman.NavigationTile],
     from: spaceman.Rect,
     direction: spaceman.Direction
-) -> Vec<spaceman.NavigationTile> { spaceman.navigation.bordering(move candidates, from, direction) }
+) -> Vec<spaceman.NavigationTile> {
+    let ahead: Vec<(i64, spaceman.NavigationTile)> = []
+    for tile in candidates {
+        let reach = Reach.new(from, tile.frame, direction)
+        if reach.is_ahead() && reach.overlap > CORNER_TOLERANCE { ahead.push((std.num.max(reach.gap, 0), tile)) }
+    }
+    let .Some(nearest) = spaceman.min_of(ahead, { entry => Option.Some(entry.0) }) else { return [] }
+    [entry.1 for entry in ahead if entry.0 == nearest]
+}
 
+/// The candidate whose `rect` lies closest beyond `from` in `direction`: one sharing its band
+/// first, else the one least out of it.
 pub fn pick_best_rect<T: std.Copy>(
-    move candidates: Vec<(T, spaceman.Rect)>,
+    candidates: [T],
+    rect: T -> spaceman.Rect,
     from: spaceman.Rect,
     direction: spaceman.Direction
-) -> Option<T> { spaceman.navigation.pick_best_rect(move candidates, from, direction) }
+) -> Option<T> {
+    let ahead: Vec<(Reach, T)> = []
+    for item in candidates {
+        let reach = Reach.new(from, rect(item), direction)
+        if reach.is_ahead() { ahead.push((reach, item)) }
+    }
+    let level = spaceman.min_by_key(ahead, { entry =>
+        let reach = entry.0
+        if reach.overlap > EDGE_TOLERANCE {
+            Option.Some((std.num.max(reach.gap, 0), reach.offset, reach.travel))
+        } else { .None }
+    })
+    let best = if level.is_some() { level } else {
+        spaceman.min_by_key(ahead, { entry =>
+            Option.Some((entry.0.band_gap(), std.num.max(entry.0.gap, 0), entry.0.offset))
+        })
+    }
+    .Some(best?.1)
+}
 
 /// Where a candidate lies relative to the current frame, measured as if
 /// travelling right/down along the requested direction. Centers are doubled
@@ -182,19 +354,36 @@ pub struct Reach {
     pub offset: i64
 }
 
-pub fn Reach.new(
-    from: spaceman.Rect,
-    to: spaceman.Rect,
-    direction: spaceman.Direction
-) -> Reach { spaceman.navigation.Reach.new(from, to, direction) }
+pub fn Reach.new(from: spaceman.Rect, to: spaceman.Rect, direction: spaceman.Direction) -> Reach {
+    let (from_along, from_across) = spans(from, direction)
+    let (to_along, to_across) = spans(to, direction)
+    Reach {
+        gap: to_along.0 - from_along.1,
+        travel: (to_along.0 + to_along.1) - (from_along.0 + from_along.1),
+        overlap: std.num.min(to_across.1, from_across.1) - std.num.max(to_across.0, from_across.0),
+        offset: ((to_across.0 + to_across.1) - (from_across.0 + from_across.1)).abs()
+    }
+}
 
-pub fn Reach.band_gap(me: Reach) -> i64 { me.band_gap() }
+pub fn Reach.is_ahead(me: Reach) -> bool { me.gap >= -EDGE_TOLERANCE && me.travel > 0 }
+
+pub fn Reach.band_gap(me: Reach) -> i64 { std.num.max(-me.overlap, 0) }
 
 /// A frame's span along the direction (mirrored for left and up, so travel is
 /// always toward larger values) and across it.
-pub fn spans(
-    rect: spaceman.Rect,
-    direction: spaceman.Direction
-) -> ((i64, i64), (i64, i64)) { spaceman.navigation.spans(rect, direction) }
+pub fn spans(rect: spaceman.Rect, direction: spaceman.Direction) -> ((i64, i64), (i64, i64)) {
+    let x = (rect.x.to_i64(), rect.x.to_i64() + rect.width.to_i64())
+    let y = (rect.y.to_i64(), rect.y.to_i64() + rect.height.to_i64())
+    match direction {
+        .Right => (x, y)
+        .Left => ((-x.1, -x.0), y)
+        .Down => (y, x)
+        .Up => ((-y.1, -y.0), x)
+    }
+}
 
-pub fn center_distance(a: spaceman.Rect, b: spaceman.Rect) -> i64 { spaceman.navigation.center_distance(a, b) }
+pub fn center_distance(a: spaceman.Rect, b: spaceman.Rect) -> i64 {
+    let dx = (a.x.to_i64() * 2 + a.width.to_i64()) - (b.x.to_i64() * 2 + b.width.to_i64())
+    let dy = (a.y.to_i64() * 2 + a.height.to_i64()) - (b.y.to_i64() * 2 + b.height.to_i64())
+    dx * dx + dy * dy
+}

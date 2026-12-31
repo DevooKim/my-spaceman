@@ -14,78 +14,106 @@ namespace spaceman.workspace
 pub struct DisplayMap {
     pub lanes: Map<spaceman.DisplaySelector, spaceman.WorkspaceId> = Map.new()
     pub previous: Map<spaceman.DisplaySelector, spaceman.WorkspaceId> = Map.new()
-    /// Per physical display ID: the lane it shows, and when it was brought forward.
-    pub fronts: std.BTreeMap<str, Front> = std.BTreeMap.new()
+    /// One record per physical display, in display ID order.
+    pub fronts: Vec<Front> = []
     pub clock: u64 = 0
 }
 
+/// The lane a physical display shows, and when it was brought forward.
 @derive(Eq, Show)
 pub struct Front {
+    pub display: str
     pub lane: spaceman.DisplaySelector
     pub at: u64
 }
 
-pub fn DisplayMap.new(
-    move lanes: Vec<(spaceman.DisplaySelector, spaceman.WorkspaceId)>
-) -> DisplayMap { spaceman.workspace.DisplayMap.new(move lanes) }
+pub fn DisplayMap.new(move lanes: Vec<(spaceman.DisplaySelector, spaceman.WorkspaceId)>) -> DisplayMap {
+    DisplayMap { lanes: spaceman.map_of(move lanes) }
+}
 
-pub fn DisplayMap.lane(
+pub fn DisplayMap.lane(me: DisplayMap, lane: spaceman.DisplaySelector) -> Option<spaceman.WorkspaceId> {
+    me.lanes.get_cloned(lane)
+}
+
+/// Every lane and its active workspace.
+pub fn DisplayMap.lanes(me: DisplayMap) -> view Map<spaceman.DisplaySelector, spaceman.WorkspaceId> { me.lanes }
+
+/// The lanes `wanted` accepts.
+pub fn DisplayMap.lanes_where(
     me: DisplayMap,
-    lane: spaceman.DisplaySelector
-) -> Option<spaceman.WorkspaceId> { me.lane(lane) }
-
-pub fn DisplayMap.lanes(me: DisplayMap) -> Vec<(spaceman.DisplaySelector, spaceman.WorkspaceId)> { me.lanes() }
+    wanted: (spaceman.DisplaySelector, spaceman.WorkspaceId) -> bool
+) -> Vec<spaceman.DisplaySelector> {
+    let selectors = me.lanes.keys_view()
+    let workspaces = me.lanes.values_view()
+    [selectors[at].clone() for at in 0..selectors.len() if wanted(selectors[at], workspaces[at])]
+}
 
 /// Makes workspace the lane's active one, returning the one it replaced.
 pub fn DisplayMap.set_lane(
     mut me: DisplayMap,
     move lane: spaceman.DisplaySelector,
     workspace: spaceman.WorkspaceId
-) -> Option<spaceman.WorkspaceId> { me.set_lane(move lane, workspace) }
+) -> Option<spaceman.WorkspaceId> {
+    if me.previous.get_cloned(lane) == .Some(workspace) { let _ = me.previous.remove(lane) }
+    me.lanes.replace(lane, workspace)
+}
 
-pub fn DisplayMap.remove_lane(mut me: DisplayMap, lane: spaceman.DisplaySelector) { me.remove_lane(lane) }
+pub fn DisplayMap.remove_lane(mut me: DisplayMap, lane: spaceman.DisplaySelector) {
+    let _ = me.lanes.remove(lane)
+    let _ = me.previous.remove(lane)
+    me.fronts.retain({ front => front.lane != lane })
+}
 
-pub fn DisplayMap.previous(
-    me: DisplayMap,
-    lane: spaceman.DisplaySelector
-) -> Option<spaceman.WorkspaceId> { me.previous(lane) }
-
-pub fn DisplayMap.previous_lanes(
-    me: DisplayMap
-) -> Vec<(spaceman.DisplaySelector, spaceman.WorkspaceId)> { me.previous_lanes() }
+pub fn DisplayMap.previous(me: DisplayMap, lane: spaceman.DisplaySelector) -> Option<spaceman.WorkspaceId> {
+    me.previous.get_cloned(lane)
+}
 
 pub fn DisplayMap.set_previous(
     mut me: DisplayMap,
     move lane: spaceman.DisplaySelector,
     workspace: spaceman.WorkspaceId
-) { me.set_previous(move lane, workspace) }
+) {
+    if me.lanes.get_cloned(lane) is .Some(active) && active != workspace { me.previous.insert(lane, workspace) }
+}
 
-pub fn DisplayMap.remove_previous(mut me: DisplayMap, lane: spaceman.DisplaySelector) { me.remove_previous(lane) }
+pub fn DisplayMap.remove_previous(mut me: DisplayMap, lane: spaceman.DisplaySelector) {
+    let _ = me.previous.remove(lane)
+}
 
-pub fn DisplayMap.retain_previous(
-    mut me: DisplayMap,
-    keep: (spaceman.DisplaySelector, spaceman.WorkspaceId) -> bool
-) { me.retain_previous(keep) }
+/// Keeps only the previous workspaces `keep` accepts of lanes that show another one.
+pub fn DisplayMap.retain_previous(mut me: DisplayMap, keep: (spaceman.WorkspaceId) -> bool) {
+    me.previous.retain({ lane, workspace =>
+        me.lanes.get_cloned(lane) is .Some(active) && active != workspace && keep(workspace)
+    })
+}
 
 /// The display brought the lane forward just now.
-pub fn DisplayMap.bring_forward(
-    mut me: DisplayMap,
-    display: str,
-    move lane: spaceman.DisplaySelector
-) { me.bring_forward(display, move lane) }
+pub fn DisplayMap.bring_forward(mut me: DisplayMap, display: str, move lane: spaceman.DisplaySelector) {
+    me.clock += 1
+    let front = Front { display: display.clone(), lane, at: me.clock }
+    let at = me.fronts.find_index({ front => !(front.display.cmp(display) is .Less) }) ?? me.fronts.len()
+    if at < me.fronts.len() && me.fronts[at].display == display { me.fronts[at] = front } else {
+        spaceman.insert_at(mut me.fronts, at, front)
+    }
+}
 
 /// Records what a display shows when it has no record yet (first seen).
-pub fn DisplayMap.seed_front(
-    mut me: DisplayMap,
-    display: str,
-    lane: spaceman.DisplaySelector
-) { me.seed_front(display, lane) }
+pub fn DisplayMap.seed_front(mut me: DisplayMap, display: str, lane: spaceman.DisplaySelector) {
+    if !me.fronts.any({ front => front.display == display }) { me.bring_forward(display, lane.clone()) }
+}
 
 /// The display no longer shows any lane of its own.
-pub fn DisplayMap.forget_front(mut me: DisplayMap, display: str) { me.forget_front(display) }
+pub fn DisplayMap.forget_front(mut me: DisplayMap, display: str) {
+    me.fronts.retain({ front => front.display != display })
+}
 
 /// Every display's record: its ID, its lane and when it came forward.
-pub fn DisplayMap.fronts(me: DisplayMap) -> Vec<(str, spaceman.DisplaySelector, u64)> { me.fronts() }
+pub fn DisplayMap.fronts(me: DisplayMap) -> [Front] { me.fronts }
+
+/// Whether some display shows the lane.
+pub fn DisplayMap.is_front(me: DisplayMap, lane: spaceman.DisplaySelector) -> bool {
+    me.fronts.any({ front => front.lane == lane })
+}
 
 /// A lane renamed in place (its workspace now assigned by another selector
 /// naming the same display): displays showing it keep showing it.
@@ -93,13 +121,20 @@ pub fn DisplayMap.rename_front_lanes(
     mut me: DisplayMap,
     from: spaceman.DisplaySelector,
     to: spaceman.DisplaySelector
-) { me.rename_front_lanes(from, to) }
+) {
+    for front in mut me.fronts { if front.lane == from { front.lane = to.clone() } }
+}
 
 /// The records oldest first: the persisted order is the recency.
-pub fn DisplayMap.fronts_in_order(me: DisplayMap) -> Vec<(str, spaceman.DisplaySelector)> { me.fronts_in_order() }
+pub fn DisplayMap.fronts_in_order(me: DisplayMap) -> Vec<spaceman.Pair<str, spaceman.DisplaySelector>> {
+    let order: Vec<u64> = [at for at in 0..me.fronts.len()]
+    order.sort_by_key({ at => me.fronts[at].at })
+    [spaceman.Pair { first: me.fronts[at].display.clone(), second: me.fronts[at].lane.clone() } for at in order]
+}
 
 /// Restores records saved oldest first.
-pub fn DisplayMap.restore_fronts(
-    mut me: DisplayMap,
-    move fronts: Vec<(str, spaceman.DisplaySelector)>
-) { me.restore_fronts(move fronts) }
+pub fn DisplayMap.restore_fronts(mut me: DisplayMap, move fronts: Vec<spaceman.Pair<str, spaceman.DisplaySelector>>) {
+    for front in move fronts {
+        if me.lanes.contains(front.second) { me.bring_forward(front.first, move front.second) }
+    }
+}

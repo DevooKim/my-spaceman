@@ -1,0 +1,517 @@
+/// Every transition of the `⌘Tab` session, and the edge cases AltTab's test suite pins down:
+/// quick taps, holds, lost and early `⌘` releases, auto-repeat, the same press reported twice,
+/// and cancels.
+namespace spaceman.switcher
+
+fn workspace(number: u8) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(number)) }
+
+fn tile(on: u8, slot: u64) -> Choice {
+    Choice {
+        workspace: workspace(on),
+        target: .Slot(spaceman.SlotId { raw: slot }),
+        bundle: .Some("app.$slot"),
+        window: spaceman.unwrap(spaceman.fits_u32(slot.to_i64()))
+    }
+}
+
+/// `tile` belonging to `bundle`.
+fn of(bundle: str, move choice: Choice) -> Choice { Choice { bundle: .Some(bundle.clone()), ..choice } }
+
+/// Windows most recent first: 10 (focused, on 1), 20 (on 2), 30 (on 1), 40 (on 3). Workspace 4
+/// is empty.
+fn choices() -> Choices {
+    Choices {
+        windows: [tile(1, 10), tile(2, 20), tile(1, 30), tile(3, 40)],
+        active: .Some(0),
+        workspaces: [workspace(1), workspace(2), workspace(3), workspace(4)],
+        current: .Some(workspace(1)),
+        shown: [workspace(1), workspace(2)]
+    }
+}
+
+fn switch(on: u8, slot: u64) -> Option<SwitcherCommand> {
+    .Some(SwitcherCommand.Switch { workspace: workspace(on), target: .Some(.Slot(spaceman.SlotId { raw: slot })) })
+}
+
+fn ms(start: u64, millis: u64) -> u64 { start + spaceman.millis(millis) }
+
+/// A session opened by holding `⌘` past [`HOLD_TO_OPEN`].
+fn opened(start: u64) -> Switcher {
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, false, true, { => choices() })
+    assert switcher.tick(ms(start, 130), true).changed
+    assert switcher.is_open()
+    switcher
+}
+
+fn selected_slot(switcher: Switcher) -> Option<u64> {
+    match switcher.selected()? {
+        (_, .Some(.Slot(slot))) => .Some(slot.raw)
+        _ => .None
+    }
+}
+
+test "a quick tap switches to the previous window without ever showing" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = Switcher.default()
+        let pressed = switcher.press(start, false, true, { => choices() })
+        assert pressed == Outcome {}
+        assert switcher.is_active() && !switcher.is_open()
+        // Released 60 ms later, before the hold opens it.
+        assert switcher.tick(ms(start, 25), true) == Outcome {}
+        let released = switcher.command_up()
+        assert released.command == switch(2, 20)
+        assert !released.changed
+        assert !switcher.is_active()
+    }
+}
+
+test "a quick backward tap goes to the oldest window" {
+    provide { std.sys.Host } {
+        let switcher = Switcher.default()
+        let _ = switcher.press(std.sys.Clock.now(), true, true, { => choices() })
+        assert switcher.command_up().command == switch(3, 40)
+    }
+}
+
+test "holding past the threshold opens and letting go commits" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = Switcher.default()
+        let _ = switcher.press(start, false, true, { => choices() })
+        assert switcher.tick(ms(start, 119), true) == Outcome {}
+        assert !switcher.is_open()
+        assert switcher.tick(ms(start, 120), true) == Outcome.changed()
+        assert switcher.is_open()
+        assert selected_slot(switcher) == .Some(20)
+        let released = switcher.command_up()
+        assert released.command == switch(2, 20)
+        assert released.changed
+    }
+}
+
+test "a second tab before the threshold opens and steps" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = Switcher.default()
+        let _ = switcher.press(start, false, true, { => choices() })
+        let second = switcher.press(ms(start, 40), false, true, { => choices() })
+        assert second == Outcome.changed()
+        assert switcher.is_open()
+        assert selected_slot(switcher) == .Some(30)
+    }
+}
+
+test "tab and shift tab wrap through every window" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        let seen: Vec<u64> = [spaceman.unwrap(selected_slot(switcher))]
+        for _ in 0..4 {
+            let _ = switcher.key(ms(start, 200), SwitcherKey.Tab { backward: false })
+            seen.push(spaceman.unwrap(selected_slot(switcher)))
+        }
+        assert seen == [20, 30, 40, 10, 20]
+        let _ = switcher.key(ms(start, 300), SwitcherKey.Tab { backward: true })
+        let _ = switcher.key(ms(start, 330), SwitcherKey.Tab { backward: true })
+        assert selected_slot(switcher) == .Some(40)
+    }
+}
+
+test "auto repeated tabs from the tap keep stepping while open" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        // The tap reports every repeat of a held Tab as its own press.
+        let items: Vec<u64> = [200, 233, 266]
+        for at in items {
+            assert switcher.key(ms(start, at), SwitcherKey.Tab { backward: false }).changed
+        }
+        assert selected_slot(switcher) == .Some(10)
+    }
+}
+
+test "keys do nothing until the switcher shows" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = Switcher.default()
+        assert switcher.key(start, .Escape) == Outcome {}
+        let _ = switcher.press(start, false, true, { => choices() })
+        // Armed: the scoped tap is off, so a stray key report changes nothing.
+        assert switcher.key(ms(start, 10), SwitcherKey.Tab { backward: false }) == Outcome {}
+        assert selected_slot(switcher) == .Some(20)
+    }
+}
+
+test "carbon s report of the tap s own tab is dropped" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        let _ = switcher.key(ms(start, 200), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(30)
+        // The same press, seen again through Carbon: no second step.
+        assert switcher.press(ms(start, 205), false, true, { => choices() }) == Outcome {}
+        assert selected_slot(switcher) == .Some(30)
+        // Under Secure Input the tap hears nothing and Carbon's presses step on their own.
+        assert switcher.press(ms(start, 400), false, true, { => choices() }).changed
+        assert switcher.press(ms(start, 500), false, true, { => choices() }).changed
+        assert selected_slot(switcher) == .Some(10)
+    }
+}
+
+test "a command release heard before the press is a quick tap" {
+    provide { std.sys.Host } {
+        // Out-of-order delivery: the key tap's ⌘ up is handled before Carbon's ⌘Tab.
+        let switcher = Switcher.default()
+        assert switcher.command_up() == Outcome {}
+        let pressed = switcher.press(std.sys.Clock.now(), false, false, { => choices() })
+        assert pressed.command == switch(2, 20)
+        assert !pressed.changed
+        assert !switcher.is_active()
+    }
+}
+
+test "a lost command release is caught by the tick s reading" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let armed = Switcher.default()
+        let _ = armed.press(start, false, true, { => choices() })
+        assert armed.tick(ms(start, 50), false).command == switch(2, 20)
+        assert !armed.is_active()
+        let open = opened(start)
+        let _ = open.key(ms(start, 200), SwitcherKey.Tab { backward: false })
+        let caught = open.tick(ms(start, 1_000), false)
+        assert caught.command == switch(1, 30)
+        assert caught.changed
+    }
+}
+
+test "escape and holds cancel without switching" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        let escaped = switcher.key(ms(start, 200), .Escape)
+        assert escaped == Outcome.changed()
+        assert !switcher.is_active()
+        assert switcher.command_up() == Outcome {}
+        // Settings starts recording a shortcut, or a tap times out, mid-session.
+        let armed = Switcher.default()
+        let _ = armed.press(start, false, true, { => choices() })
+        assert armed.cancel() == Outcome {}
+        assert !armed.is_active()
+        let open = opened(start)
+        assert open.cancel() == Outcome.changed()
+        assert open.tick(ms(start, 500), false) == Outcome {}
+    }
+}
+
+test "d keeps only the current workspace and toggles back" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        assert selected_slot(switcher) == .Some(20)
+        let _ = switcher.key(ms(start, 200), .ThisDesk)
+        assert switcher.current_only()
+        // Window 20 is on workspace 2: the selection moves to workspace 1's other window.
+        assert selected_slot(switcher) == .Some(30)
+        let _ = switcher.key(ms(start, 230), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(10)
+        let _ = switcher.key(ms(start, 260), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(30)
+        let _ = switcher.key(ms(start, 290), .ThisDesk)
+        assert !switcher.current_only()
+        assert selected_slot(switcher) == .Some(30)
+    }
+}
+
+test "left and right walk workspaces including empty ones" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        assert spaceman.unwrap(switcher.selected()).0 == workspace(2)
+        let _ = switcher.key(ms(start, 200), .Right)
+        assert selected_slot(switcher) == .Some(40)
+        let _ = switcher.key(ms(start, 230), .Right)
+        assert switcher.selection() == .Some(.Workspace(workspace(4)))
+        // Committing an empty workspace switches to it with no window to focus.
+        let empty = opened(start)
+        let _ = empty.key(ms(start, 200), .Left)
+        assert selected_slot(empty) == .Some(10)
+        let _ = empty.key(ms(start, 230), .Left)
+        assert empty.selection() == .Some(.Workspace(workspace(4)))
+        assert empty.command_up().command == .Some(SwitcherCommand.Switch { workspace: workspace(4), target: .None })
+    }
+}
+
+test "down enters the desk tray then steps one workspace and up goes back" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        assert switcher.zone() == .Apps
+        assert switcher.key(ms(start, 190), .Up) == Outcome {}
+        let _ = switcher.key(ms(start, 200), .Left)
+        assert switcher.zone() == .Desks
+        assert selected_slot(switcher) == .Some(10)
+        let _ = switcher.key(ms(start, 230), .Down)
+        assert selected_slot(switcher) == .Some(30)
+        let _ = switcher.key(ms(start, 260), .Down)
+        assert selected_slot(switcher) == .Some(10)
+        assert switcher.key(ms(start, 290), .Up).changed
+        assert switcher.zone() == .Apps
+        assert selected_slot(switcher) == .Some(10)
+        let _ = switcher.key(ms(start, 320), .Down)
+        assert switcher.zone() == .Desks
+        assert selected_slot(switcher) == .Some(10)
+        let _ = switcher.key(ms(start, 350), SwitcherKey.Tab { backward: false })
+        assert switcher.zone() == .Apps
+    }
+}
+
+test "digits jump to a listed workspace only" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        assert switcher.key(ms(start, 200), .Workspace(3)).changed
+        assert selected_slot(switcher) == .Some(40)
+        assert switcher.key(ms(start, 230), .Workspace(9)) == Outcome {}
+        assert selected_slot(switcher) == .Some(40)
+        assert switcher.command_up().command == switch(3, 40)
+    }
+}
+
+test "m brings the window to the current workspace" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        let brought = switcher.key(ms(start, 200), .Bring)
+        assert brought.command == .Some(SwitcherCommand.Bring {
+            workspace: workspace(2),
+            target: .Slot(spaceman.SlotId { raw: 20 }),
+            to: workspace(1)
+        })
+        assert brought.changed && !switcher.is_active()
+        // A window already on the current workspace is only focused.
+        let here = opened(start)
+        let _ = here.key(ms(start, 200), SwitcherKey.Tab { backward: false })
+        assert here.key(ms(start, 230), .Bring).command == switch(1, 30)
+    }
+}
+
+test "q and shift h act on the selected app and stay open" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        assert switcher.key(ms(start, 200), .Quit).command == .Some(.Quit("app.20"))
+        assert switcher.key(ms(start, 230), .Hide).command == .Some(.Hide("app.20"))
+        assert switcher.is_open()
+    }
+}
+
+test "a newer snapshot keeps the same window selected" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        let _ = switcher.key(ms(start, 200), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(30)
+        let newer = choices()
+        spaceman.insert_at(mut newer.windows, 0, tile(2, 50))
+        newer.active = .Some(1)
+        assert switcher.refresh(newer).changed
+        // The session keeps its order: the new window joins at the end, and nothing shifts.
+        assert switcher.selection() == .Some(.Window(2))
+        assert selected_slot(switcher) == .Some(30)
+        assert switcher.choices().windows[4].window == 50
+        assert switcher.choices().active == .Some(0)
+        // A selected window that closed hands the selection to the most recent other one.
+        let gone = choices()
+        let _ = spaceman.remove_at(mut gone.windows, 2)
+        let _ = switcher.refresh(gone)
+        assert selected_slot(switcher) == .Some(20)
+    }
+}
+
+fn one() -> Choices {
+    Choices {
+        windows: [tile(1, 10)],
+        active: .Some(0),
+        workspaces: [workspace(1)],
+        current: .Some(workspace(1)),
+        shown: [workspace(1)]
+    }
+}
+
+fn two() -> Choices {
+    Choices {
+        windows: [of("terminal", tile(1, 10)), of("terminal", tile(1, 30))],
+        active: .Some(0),
+        workspaces: [workspace(1)],
+        current: .Some(workspace(1)),
+        shown: [workspace(1)]
+    }
+}
+
+/// A focused window on a hidden workspace is not "active".
+fn offscreen() -> Choices { Choices { active: .None, ..choices() } }
+
+test "nothing to switch to commits nothing" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let lone = Switcher.default()
+        let _ = lone.press(start, false, true, { => one() })
+        assert lone.command_up().command == .None
+        let empty = Switcher.default()
+        assert empty.press(start, false, false, { => Choices {} }).command == .None
+        // A focused window on a hidden workspace is not "active": a quick tap goes back to it.
+        let hidden = Switcher.default()
+        let _ = hidden.press(start, false, true, { => offscreen() })
+        assert hidden.command_up().command == switch(1, 10)
+    }
+}
+
+test "hovering moves selection and clicking commits immediately" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        // Closed or armed sessions ignore hover and click.
+        let closed = Switcher.default()
+        assert closed.hover(workspace(3), .Some(.Slot(spaceman.SlotId { raw: 40 }))) == Outcome {}
+        assert closed.click(workspace(3), .Some(.Slot(spaceman.SlotId { raw: 40 }))) == Outcome {}
+        let switcher = opened(start)
+        assert selected_slot(switcher) == .Some(20)
+        let hovered = switcher.hover(workspace(3), .Some(.Slot(spaceman.SlotId { raw: 40 })))
+        assert hovered.changed && hovered.command.is_none()
+        assert selected_slot(switcher) == .Some(40)
+        // Re-hovering the same target is a no-op.
+        assert switcher.hover(workspace(3), .Some(.Slot(spaceman.SlotId { raw: 40 }))) == Outcome {}
+        // Hovering an empty workspace selects it.
+        assert switcher.hover(workspace(4), .None).changed
+        assert switcher.selected() == .Some((workspace(4), .None))
+        // Clicking a target closes the switcher and commits immediately.
+        let clicked = switcher.click(workspace(1), .Some(.Slot(spaceman.SlotId { raw: 30 })))
+        assert clicked.changed
+        assert clicked.command == switch(1, 30)
+        assert !switcher.is_active()
+    }
+}
+
+/// Terminal has two windows (10 focused on 1, 30 on 1) and a third (50 on 3); Mail has 20 on 2.
+fn grouped() -> Choices {
+    Choices {
+        windows: [
+            of("terminal", tile(1, 10)),
+            of("mail", tile(2, 20)),
+            of("terminal", tile(1, 30)),
+            tile(3, 40),
+            of("terminal", tile(3, 50))
+        ],
+        ..choices()
+    }
+}
+
+fn opened_with(start: u64, choices: () -> Choices) -> Switcher {
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, false, true, choices)
+    let _ = switcher.tick(ms(start, 130), true)
+    switcher
+}
+
+test "apps group windows by bundle in order of their most recent window" {
+    provide { std.sys.Host } {
+        let switcher = opened_with(std.sys.Clock.now(), { => grouped() })
+        let apps = switcher.apps()
+        assert apps.map({ app => app.bundle.clone() }) == [.Some("terminal"), .Some("mail"), .Some("app.40")]
+        assert apps[0].windows == [0, 2, 4]
+    }
+}
+
+test "tab steps apps and grave steps the selected app s windows" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened_with(start, { => grouped() })
+        assert selected_slot(switcher) == .Some(20)
+        let _ = switcher.key(ms(start, 200), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(40)
+        let _ = switcher.key(ms(start, 230), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(10)
+        let _ = switcher.key(ms(start, 260), SwitcherKey.Grave { backward: false })
+        assert selected_slot(switcher) == .Some(30)
+        let _ = switcher.key(ms(start, 290), SwitcherKey.Grave { backward: false })
+        assert selected_slot(switcher) == .Some(50)
+        let _ = switcher.key(ms(start, 320), SwitcherKey.Grave { backward: true })
+        assert selected_slot(switcher) == .Some(30)
+        let _ = switcher.key(ms(start, 350), SwitcherKey.Tab { backward: true })
+        assert selected_slot(switcher) == .Some(40)
+    }
+}
+
+test "a quick tap ping pongs between two windows of one app" {
+    provide { std.sys.Host } {
+        let switcher = Switcher.default()
+        let _ = switcher.press(std.sys.Clock.now(), false, false, { => two() })
+        assert switcher.command_up() == Outcome {}
+        let tapped = Switcher.default()
+        assert tapped.press(std.sys.Clock.now(), false, false, { => two() }).command == switch(1, 30)
+    }
+}
+
+test "f floats or tiles the selection in place and stays open" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let switcher = opened(start)
+        let floated = switcher.key(ms(start, 200), .Float)
+        assert floated.command == .Some(SwitcherCommand.Place {
+            workspace: workspace(2),
+            target: .Slot(spaceman.SlotId { raw: 20 }),
+            to: workspace(2),
+            float: .Some(true)
+        })
+        assert switcher.is_open()
+        // The worker floats it: its target becomes the window, and the selection follows it.
+        let after = choices()
+        after.windows[1].target = .Window(20)
+        assert switcher.refresh(after).changed
+        assert switcher.selected() == .Some((workspace(2), .Some(.Window(20))))
+        assert switcher.key(ms(start, 260), .Float).command == .Some(SwitcherCommand.Place {
+            workspace: workspace(2),
+            target: .Window(20),
+            to: workspace(2),
+            float: .Some(false)
+        })
+        // Workspace 3 is not on screen: its windows cannot float from here.
+        let _ = switcher.key(ms(start, 280), SwitcherKey.Tab { backward: false })
+        let _ = switcher.key(ms(start, 290), SwitcherKey.Tab { backward: false })
+        assert selected_slot(switcher) == .Some(40)
+        assert switcher.key(ms(start, 320), .Float).command == .None
+    }
+}
+
+test "a drop moves a window keeps the switcher open and follows it" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let closed = Switcher.default()
+        let target = spaceman.window_mru.SwitchWindowTarget.Slot(spaceman.SlotId { raw: 40 })
+        assert closed.place(workspace(3), target, workspace(4), .Some(false)) == Outcome {}
+        let switcher = opened(start)
+        let dropped = switcher.place(workspace(3), target, workspace(4), .Some(false))
+        assert dropped.command == .Some(SwitcherCommand.Place {
+            workspace: workspace(3),
+            target,
+            to: workspace(4),
+            float: .Some(false)
+        })
+        assert dropped.changed && switcher.is_open()
+        assert selected_slot(switcher) == .Some(40)
+        // Moved, it is a new slot on workspace 4 and the most recent window: the row keeps its
+        // order and the selection stays on it.
+        let after = choices()
+        let moved = spaceman.remove_at(mut after.windows, 3)
+        moved.workspace = workspace(4)
+        moved.target = .Slot(spaceman.SlotId { raw: 41 })
+        spaceman.insert_at(mut after.windows, 0, moved)
+        after.active = .Some(0)
+        let _ = switcher.refresh(after)
+        assert switcher.choices().windows[3].window == 40
+        assert switcher.selected() == .Some((workspace(4), .Some(.Slot(spaceman.SlotId { raw: 41 }))))
+        assert switcher.zone() == .Desks
+    }
+}

@@ -2,35 +2,39 @@
 /// how assignments, switches and moves change that.
 namespace spaceman
 
-pub fn Workspaces.active_for(
-    me: Workspaces,
-    display: DisplaySelector
-) -> Option<WorkspaceId> { me.active_for(display) }
+pub fn Workspaces.active_for(me: Workspaces, display: DisplaySelector) -> Option<WorkspaceId> {
+    me.displays.lane(display)
+}
 
-pub fn Workspaces.active_lanes(me: Workspaces) -> Vec<(DisplaySelector, WorkspaceId)> { me.active_lanes() }
+/// Every lane and the workspace it shows.
+pub fn Workspaces.active_lanes(me: Workspaces) -> view Map<DisplaySelector, WorkspaceId> { me.displays.lanes() }
 
 /// Every physical display's record of the lane it brought forward last.
-pub fn Workspaces.display_fronts(me: Workspaces) -> Vec<(str, DisplaySelector, u64)> { me.display_fronts() }
+pub fn Workspaces.display_fronts(me: Workspaces) -> [spaceman.workspace.Front] { me.displays.fronts() }
 
 /// Records the lane a display shows when it has none yet.
-pub fn Workspaces.seed_display_front(
-    mut me: Workspaces,
-    display: str,
-    lane: DisplaySelector
-) { me.seed_display_front(display, lane) }
+pub fn Workspaces.seed_display_front(mut me: Workspaces, display: str, lane: DisplaySelector) {
+    me.displays.seed_front(display, lane)
+}
 
 /// Shows workspace on the display: it becomes its lane's active workspace
 /// and that lane the display's front, together.
-pub fn Workspaces.show_on(mut me: Workspaces, display: str, workspace: WorkspaceId) { me.show_on(display, workspace) }
+pub fn Workspaces.show_on(mut me: Workspaces, display: str, workspace: WorkspaceId) {
+    let lane = me.assignment(workspace).to_owned()
+    let _ = me.displays.set_lane(lane.clone(), workspace)
+    me.displays.bring_forward(display, lane)
+    me.prune_unfronted_per_display_named_lanes()
+}
 
 /// The display no longer shows a workspace of its own.
-pub fn Workspaces.forget_display_front(mut me: Workspaces, display: str) { me.forget_display_front(display) }
+pub fn Workspaces.forget_display_front(mut me: Workspaces, display: str) {
+    me.prune_unfronted_per_display_named_lanes()
+    me.displays.forget_front(display)
+}
 
-pub fn Workspaces.set_assignment(
-    mut me: Workspaces,
-    workspace: WorkspaceId,
-    move display: DisplaySelector
-) { me.set_assignment(workspace, move display) }
+pub fn Workspaces.set_assignment(mut me: Workspaces, workspace: WorkspaceId, move display: DisplaySelector) {
+    me.set_assignment_with(workspace, display, { _, _, _ => false })
+}
 
 /// Assigns workspace to display. When keeps_front says the workspace is
 /// shown and the old and new selectors name one physical display, it keeps
@@ -41,7 +45,41 @@ pub fn Workspaces.set_assignment_with(
     workspace: WorkspaceId,
     move display: DisplaySelector,
     keeps_front: (WorkspaceId, DisplaySelector, DisplaySelector) -> bool
-) { me.set_assignment_with(workspace, move display, keeps_front) }
+) {
+    me.enable(workspace)
+    let previous = me.assignments[workspace.index()].clone()
+    let seeds_lane = !(me.per_display && display != .Main && workspace.letter().is_some())
+    if previous == display {
+        if seeds_lane { me.seed_lane(move display, workspace) }
+        return
+    }
+    me.assignments[workspace.index()] = display.clone()
+    let was_active = me.displays.lane(previous) == .Some(workspace)
+    if was_active && keeps_front(workspace, previous, display) {
+        // The display's history moves with the lane: what it showed before
+        // workspace, not the hidden workspace the new selector covered (#544).
+        let shown_before = me.displays.previous(previous)
+        let covered = me.displays.set_lane(display.clone(), workspace)
+        me.displays.rename_front_lanes(previous, display)
+        if shown_before is .Some(prior) && prior != workspace {
+            me.displays.set_previous(move display, prior)
+        } else if covered is .Some(prior) && prior != workspace { me.displays.set_previous(move display, prior) }
+    } else if seeds_lane { me.seed_lane(move display, workspace) }
+    if was_active {
+        if me.fallback_lane_replacement(previous, workspace) is .Some(replacement) {
+            let _ = me.displays.set_lane(previous.clone(), replacement)
+        } else { me.displays.remove_lane(previous) }
+    }
+    if me.displays.previous(previous) is .Some(candidate)
+        && (candidate == workspace || me.displays.lane(previous) == .Some(candidate)) {
+        me.displays.remove_previous(previous)
+    }
+}
+
+/// Shows workspace on a lane that shows nothing yet.
+priv fn Workspaces.seed_lane(mut me: Workspaces, move display: DisplaySelector, workspace: WorkspaceId) {
+    if me.displays.lane(display).is_none() { let _ = me.displays.set_lane(move display, workspace) }
+}
 
 /// Moves workspace to target, making it active there (recording any
 /// displaced active workspace on target as that display's previous
@@ -51,42 +89,94 @@ pub fn Workspaces.move_to_display(
     workspace: WorkspaceId,
     move target: DisplaySelector,
     source_replacement: Option<WorkspaceId>
-) { me.move_to_display(workspace, move target, source_replacement) }
+) {
+    me.enable(workspace)
+    let source = me.assignments[workspace.index()].clone()
+    if source == target { return }
+    me.assignments[workspace.index()] = target.clone()
+    if me.displays.set_lane(target.clone(), workspace) is .Some(displaced) && displaced != workspace {
+        me.displays.set_previous(move target, displaced)
+    }
+    if me.displays.lane(source) == .Some(workspace) {
+        let replacement = if source_replacement is .Some(chosen) && me.can_replace(chosen, workspace, source) {
+            Option.Some(chosen)
+        } else if me.displays.previous(source) is .Some(shown) && me.can_replace(shown, workspace, source) {
+            Option.Some(shown)
+        } else { me.fallback_lane_replacement(source, workspace) }
+        if replacement is .Some(workspace) { let _ = me.displays.set_lane(source.clone(), workspace) } else {
+            me.displays.remove_lane(source)
+        }
+    }
+    if me.displays.previous(source) is .Some(candidate)
+        && (candidate == workspace || source_replacement == .Some(candidate)
+            || me.displays.lane(source) == .Some(candidate)) { me.displays.remove_previous(source) }
+}
+
+/// Whether `candidate` may show on `source` once `moved` left it.
+priv fn Workspaces.can_replace(
+    me: Workspaces,
+    candidate: WorkspaceId,
+    moved: WorkspaceId,
+    source: DisplaySelector
+) -> bool { candidate != moved && me.is_enabled(candidate) && me.assignment(candidate) == source }
 
 pub fn Workspaces.fallback_lane_replacement(
     me: Workspaces,
     selector: DisplaySelector,
     excluding: WorkspaceId
-) -> Option<WorkspaceId> { me.fallback_lane_replacement(selector, excluding) }
+) -> Option<WorkspaceId> {
+    if me.per_display && selector != .Main {
+        let pool = me.pool_for_selector(selector)?
+        if me.displays.previous(selector) is .Some(shown) && shown != excluding && shown.pool() == .Some(pool)
+            && me.is_enabled(shown) { return .Some(shown) }
+        let first = WorkspaceId.for_pool(pool, 1)?
+        return if first != excluding && me.is_enabled(first) { .Some(first) } else { .None }
+    }
+    for index in 0..WorkspaceId.TOTAL_SLOTS {
+        let candidate = WorkspaceId.from_index(index)
+        if me.can_replace(candidate, excluding, selector) { return .Some(candidate) }
+    }
+    .None
+}
 
-pub fn Workspaces.switch(mut me: Workspaces, workspace: WorkspaceId) -> WorkspaceId { me.switch(workspace) }
+pub fn Workspaces.switch(mut me: Workspaces, workspace: WorkspaceId) -> WorkspaceId {
+    let display = me.assignment(workspace).to_owned()
+    match me.active_for(display) {
+        .Some(active) if active != workspace => {
+            let _ = me.displays.set_lane(display.clone(), workspace)
+            me.displays.set_previous(display, active)
+            active
+        }
+        .Some(active) => active
+        .None => {
+            let _ = me.displays.set_lane(display, workspace)
+            workspace
+        }
+    }
+}
 
 /// Switches the physical display to workspace. Its previous workspace is
 /// what the display showed (shown), even when another selector naming the
 /// same display assigns that one (#400).
-pub fn Workspaces.switch_on(
-    mut me: Workspaces,
-    display: str,
-    workspace: WorkspaceId,
-    shown: Option<WorkspaceId>
-) { me.switch_on(display, workspace, shown) }
+pub fn Workspaces.switch_on(mut me: Workspaces, display: str, workspace: WorkspaceId, shown: Option<WorkspaceId>) {
+    let lane = me.assignment(workspace).to_owned()
+    let _ = me.switch(workspace)
+    if shown is .Some(shown) && shown != workspace { me.displays.set_previous(lane.clone(), shown) }
+    me.displays.bring_forward(display, lane)
+    me.prune_unfronted_per_display_named_lanes()
+}
 
 /// Records shown as display's previous workspace: a move covered it
 /// there though another selector naming the same display assigns it.
-pub fn Workspaces.set_previous(
-    mut me: Workspaces,
-    move display: DisplaySelector,
-    shown: WorkspaceId
-) { me.set_previous(move display, shown) }
+pub fn Workspaces.set_previous(mut me: Workspaces, move display: DisplaySelector, shown: WorkspaceId) {
+    me.displays.set_previous(display, shown)
+}
 
-pub fn Workspaces.previous_for(
-    me: Workspaces,
-    display: DisplaySelector
-) -> Option<WorkspaceId> { me.previous_for(display) }
+pub fn Workspaces.previous_for(me: Workspaces, display: DisplaySelector) -> Option<WorkspaceId> {
+    me.displays.previous(display)
+}
 
 /// Brings the lane forward on the physical display.
-pub fn Workspaces.bring_forward(
-    mut me: Workspaces,
-    display: str,
-    move lane: DisplaySelector
-) { me.bring_forward(display, move lane) }
+pub fn Workspaces.bring_forward(mut me: Workspaces, display: str, move lane: DisplaySelector) {
+    me.displays.bring_forward(display, lane)
+}

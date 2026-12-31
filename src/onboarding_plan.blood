@@ -25,7 +25,7 @@ pub struct OpenWindow {
     pub height: i32
 }
 
-pub fn OpenWindow.small(me: OpenWindow) -> bool { me.small() }
+pub fn OpenWindow.small(me: OpenWindow) -> bool { me.width < SMALL_SIDE && me.height < SMALL_SIDE }
 
 @derive(Eq, Show)
 pub struct OpenApp {
@@ -43,7 +43,7 @@ pub struct Lane {
 }
 
 /// The most tiles a workspace on this display gets.
-pub fn Lane.cap(me: Lane) -> u64 { me.cap() }
+pub fn Lane.cap(me: Lane) -> u64 { if me.width <= LAPTOP_WIDTH { 2 } else { 3 } }
 
 @derive(Eq, Show, Default)
 pub struct Inventory {
@@ -58,17 +58,31 @@ pub fn Inventory.from_observation(
     observation: spaceman.NativeObservation,
     move main: Lane,
     move secondary: Option<Lane>
-) -> Inventory { spaceman.onboarding_plan.Inventory.from_observation(observation, move main, move secondary) }
+) -> Inventory {
+    let inventory = Inventory { apps: [], main, secondary }
+    for application in observation.applications {
+        let .Complete { app, windows, .. } = application else { continue }
+        for window in windows {
+            inventory.add_window(
+                app.bundle_id,
+                OpenWindow { resizable: window.resizable, width: window.frame.width, height: window.frame.height }
+            )
+        }
+    }
+    inventory
+}
 
 /// Adds one open window of `bundle_id`, such as one parked on a hidden workspace that an
 /// observation of the screen leaves out.
-pub fn Inventory.add_window(
-    mut me: Inventory,
-    bundle_id: str,
-    window: OpenWindow
-) { me.add_window(bundle_id, window) }
+pub fn Inventory.add_window(mut me: Inventory, bundle_id: str, window: OpenWindow) {
+    if me.apps.find_index({ app => app.bundle_id == bundle_id }) is .Some(at) { me.apps[at].windows.push(window) } else {
+        me.apps.push(OpenApp { bundle_id: bundle_id.clone(), category: .None, windows: [window] })
+    }
+}
 
-pub fn Inventory.app(me: Inventory, bundle_id: str) -> Option<view OpenApp> { me.app(bundle_id) }
+pub fn Inventory.app(me: Inventory, bundle_id: str) -> Option<view OpenApp> {
+    spaceman.find_view(me.apps, { app => app.bundle_id == bundle_id })
+}
 
 /// What an app is for, which decides the workspace it starts on.
 @derive(Copy, Eq, Show)
@@ -124,7 +138,7 @@ pub const CODE: [str; 18] = [
     "com.docker.docker"
 ]
 
-pub const CODE_PREFIXES: [str; 1] = ["com.jetbrains."]
+pub const CODE_PREFIX: str = "com.jetbrains."
 
 pub const CHAT: [str; 14] = [
     "com.tinyspeck.slackmacgap",
@@ -176,23 +190,47 @@ pub const MEDIA: [str; 8] = [
     "com.colliderli.iina"
 ]
 
-pub fn listed(list: [view str], bundle_id: str) -> bool { spaceman.onboarding_plan.listed(list, bundle_id) }
+pub fn listed(list: [str], bundle_id: str) -> bool {
+    list.any({ known => std.text.eq_ignore_ascii_case(known, bundle_id) })
+}
 
-pub fn known_role(bundle_id: str) -> Option<Role> { spaceman.onboarding_plan.known_role(bundle_id) }
+pub fn known_role(bundle_id: str) -> Option<Role> {
+    if listed(WEB, bundle_id) { .Some(.Web) } else if listed(CODE, bundle_id) { .Some(.Code) }
+    else if listed(CHAT, bundle_id) { .Some(.Chat) } else if listed(DOCS, bundle_id) { .Some(.Docs) }
+    else if listed(MEDIA, bundle_id) { .Some(.Media) }
+    else if std.text.ascii_lower_str(bundle_id).starts_with(CODE_PREFIX) { .Some(.Code) } else { .None }
+}
 
 /// The role a Launch Services category implies, for an app the table doesn't name.
-pub fn category_role(category: str) -> Role { spaceman.onboarding_plan.category_role(category) }
+pub fn category_role(category: str) -> Role {
+    let kind = spaceman.strip_prefix(category, "public.app-category.") ?? category
+    match kind {
+        "developer-tools" => .Code
+        "social-networking" | "business" => .Chat
+        "productivity" | "graphics-design" | "photography" | "reference" | "education" | "finance" | "news" | "medical"
+        | "lifestyle" => .Docs
+        "music" | "video" | "entertainment" | "sports" => .Media
+        _ => if kind.ends_with("games") { .Media } else { .Other }
+    }
+}
 
 /// An app's role: the table of well-known bundle IDs first, then its category.
-pub fn role(bundle_id: str, category: Option<view str>) -> Role { spaceman.onboarding_plan.role(bundle_id, category) }
+pub fn role(bundle_id: str, category: Option<view str>) -> Role {
+    if known_role(bundle_id) is .Some(known) { return known }
+    if category is .Some(category) { category_role(category) } else { .Other }
+}
 
 /// Whether the plan starts `app` floating: a utility Spaceman floats by default
-/// ([`crate::defaults`]; a Stickies note tiled to half a display is nobody's intent), an app
+/// ([`spaceman.defaults`]; a Stickies note tiled to half a display is nobody's intent), an app
 /// with no resizable window, or an app the role table doesn't know whose windows are all small.
-pub fn floats(app: OpenApp) -> bool { spaceman.onboarding_plan.floats(app) }
+pub fn floats(app: OpenApp) -> bool {
+    spaceman.defaults.floats_by_default(app.bundle_id)
+        || app.windows.all({ window => !window.resizable })
+        || (known_role(app.bundle_id).is_none() && app.windows.all({ window => window.small() }))
+}
 
 /// How many tiles `app` takes: its resizable windows, and at least one.
-pub fn tile_count(app: OpenApp) -> u64 { spaceman.onboarding_plan.tile_count(app) }
+pub fn tile_count(app: OpenApp) -> u64 { std.num.max(app.windows.count({ window => window.resizable }), 1) }
 
 /// Which display a planned workspace shows on.
 @derive(Copy, Eq, Show)
@@ -240,66 +278,204 @@ pub struct Arrangement {
     pub apps: Vec<ArrangedApp> = []
 }
 
-pub struct Fill {
-    pub screen: Screen
-    pub cap: u64
-    pub workspaces: Vec<(spaceman.WorkspaceId, Vec<str>)>
+/// A display's workspaces while [`plan`] fills them.
+priv struct Fill {
+    cap: u64
+    workspaces: Vec<PlannedWorkspace>
 }
 
-pub fn Fill.new(screen: Screen, lane: Lane) -> Fill { spaceman.onboarding_plan.Fill.new(screen, lane) }
+priv fn Fill.new(screen: Screen, lane: Lane) -> Fill {
+    Fill { cap: lane.cap(), workspaces: [PlannedWorkspace { workspace, screen, tiles: [] } for workspace in lane.workspaces] }
+}
 
-pub fn Fill.empty(me: Fill) -> Option<u64> { me.empty() }
+priv fn Fill.empty(me: Fill) -> Option<u64> { me.workspaces.find_index({ planned => planned.tiles.is_empty() }) }
 
 /// Splits `count` tiles into the fewest workspaces of at most `cap`, as evenly as they go:
 /// four tiles under a cap of three are two and two, not three and one.
-pub fn chunk_sizes(count: u64, cap: u64) -> Vec<u64> { spaceman.onboarding_plan.chunk_sizes(count, cap) }
+pub fn chunk_sizes(count: u64, cap: u64) -> Vec<u64> {
+    if count == 0 { return [] }
+    let chunks = (count + cap - 1) / cap
+    let (base, extra) = (count / chunks, count % chunks)
+    [base + (if index < extra { 1 } else { 0 }) for index in 0..chunks]
+}
 
 /// The lane and the place in it where `role` starts.
-pub fn home(role: Role, dual: bool) -> (u64, u64) { spaceman.onboarding_plan.home(role, dual) }
+pub fn home(role: Role, dual: bool) -> (u64, u64) {
+    match (dual, role) {
+        (_, .Web) => (0, 0)
+        (_, .Code) => (0, 1)
+        (false, .Chat) => (0, 2)
+        (false, .Docs | .Other) => (0, 3)
+        (false, .Media) => (0, 4)
+        (true, .Chat) => (1, 0)
+        (true, .Docs | .Other) => (1, 1)
+        (true, .Media) => (1, 2)
+    }
+}
 
 /// Suggests where the open windows go.
-pub fn plan(inventory: Inventory) -> Plan { spaceman.onboarding_plan.plan(inventory) }
+pub fn plan(inventory: Inventory) -> Plan {
+    let fills: Vec<Fill> = [Fill.new(.Main, inventory.main)]
+    if inventory.secondary is .Some(lane) && !lane.workspaces.is_empty() { fills.push(Fill.new(.Secondary, lane)) }
+    let dual = fills.len() == 2
+    let floating: Vec<str> = [app.bundle_id.clone() for app in inventory.apps if floats(app)]
+    if fills[0].workspaces.is_empty() { return Plan { workspaces: [], floating } }
+    // Each role's tiles go to its home first; what doesn't fit waits for an empty workspace.
+    let spill: Vec<(u64, Vec<str>)> = []
+    for kind in Role.ORDER {
+        let tiles: Vec<str> = []
+        for app in inventory.apps {
+            if floats(app) || role(app.bundle_id, spaceman.borrowed(app.category)) != kind { continue }
+            push_tiles(mut tiles, app.bundle_id, tile_count(app))
+        }
+        if tiles.is_empty() { continue }
+        let (lane, wanted) = home(kind, dual)
+        let cap = fills[lane].cap
+        let place = std.num.min(wanted, fills[lane].workspaces.len() - 1)
+        let room = cap.saturating_sub(fills[lane].workspaces[place].tiles.len())
+        let at = std.num.min(chunk_sizes(tiles.len(), cap)[0], room)
+        spaceman.extend_from(mut fills[lane].workspaces[place].tiles, tiles[..at])
+        for size in chunk_sizes(tiles.len() - at, cap) {
+            spill.push((lane, tiles[at..at + size].to_vec()))
+            at += size
+        }
+    }
+    for chunk in move spill {
+        let (lane, tiles) = chunk
+        let (at, place) = room_for(fills, lane)
+        spaceman.extend(mut fills[at].workspaces[place].tiles, move tiles)
+    }
+    let shown: u64 = if dual { 2 } else { 4 }
+    let workspaces: Vec<PlannedWorkspace> = []
+    for fill in move fills {
+        let Fill { workspaces: planned, .. } = fill
+        let used = spaceman.workspace.kept_length(planned, { planned => !planned.tiles.is_empty() })
+        planned.truncate(std.num.max(used, shown))
+        spaceman.extend(mut workspaces, move planned)
+    }
+    Plan { workspaces, floating }
+}
+
+/// The display and place a chunk of `lane`'s tiles goes to: its first empty workspace, else
+/// the other display's.
+priv fn room_for(fills: [Fill], lane: u64) -> (u64, u64) {
+    if fills[lane].empty() is .Some(place) { return (lane, place) }
+    for other in 0..fills.len() {
+        if fills[other].empty() is .Some(place) { return (other, place) }
+    }
+    // Every workspace holds something: the emptiest of this display's takes it.
+    (lane, spaceman.min_index(fills[lane].workspaces, { planned => Option.Some(planned.tiles.len()) }) ?? 0)
+}
+
+priv fn push_tiles(mut tiles: Vec<str>, bundle_id: str, count: u64) {
+    for _ in 0..count { tiles.push(bundle_id.clone()) }
+}
 
 /// How many tiles the plan places.
-pub fn Plan.tile_count(me: Plan) -> u64 { me.tile_count() }
+pub fn Plan.tile_count(me: Plan) -> u64 {
+    let total: u64 = 0
+    for workspace in me.workspaces { total += workspace.tiles.len() }
+    total
+}
 
 /// Nothing to arrange: at most one window would move.
-pub fn Plan.is_trivial(me: Plan) -> bool { me.is_trivial() }
+pub fn Plan.is_trivial(me: Plan) -> bool { me.tile_count() <= 1 }
 
 /// The workspace after `workspace` among those shown, wrapping: where a click sends a tile.
-pub fn Plan.next_workspace(
-    me: Plan,
-    workspace: spaceman.WorkspaceId
-) -> Option<spaceman.WorkspaceId> { me.next_workspace(workspace) }
+pub fn Plan.next_workspace(me: Plan, workspace: spaceman.WorkspaceId) -> Option<spaceman.WorkspaceId> {
+    let index = me.position(workspace)?
+    let next = me.workspaces[(index + 1) % me.workspaces.len()].workspace
+    if next != workspace { .Some(next) } else { .None }
+}
+
+priv fn Plan.position(me: Plan, workspace: spaceman.WorkspaceId) -> Option<u64> {
+    me.workspaces.find_index({ planned => planned.workspace == workspace })
+}
 
 /// Moves tile `index` of `from` to the end of `to`. Returns whether anything moved.
-pub fn Plan.move_tile(
-    mut me: Plan,
-    from: spaceman.WorkspaceId,
-    index: u64,
-    to: spaceman.WorkspaceId
-) -> bool { me.move_tile(from, index, to) }
+pub fn Plan.move_tile(mut me: Plan, from: spaceman.WorkspaceId, index: u64, to: spaceman.WorkspaceId) -> bool {
+    if from == to { return false }
+    let .Some(target) = me.position(to) else { return false }
+    let .Some(source) = me.position(from) else { return false }
+    if index >= me.workspaces[source].tiles.len() { return false }
+    let tile = spaceman.remove_at(mut me.workspaces[source].tiles, index)
+    me.workspaces[target].tiles.push(move tile)
+    true
+}
 
 /// Floats `bundle_id`'s windows, or tiles them again on the workspace its role starts on.
-pub fn Plan.set_floating(
-    mut me: Plan,
-    bundle_id: str,
-    floating: bool,
-    inventory: Inventory
-) { me.set_floating(bundle_id, floating, inventory) }
+pub fn Plan.set_floating(mut me: Plan, bundle_id: str, floating: bool, inventory: Inventory) {
+    if floating == me.floating.contains(bundle_id) { return }
+    if floating {
+        for workspace in mut me.workspaces { workspace.tiles.retain({ tile => tile != bundle_id }) }
+        me.floating.push(bundle_id.clone())
+        return
+    }
+    let .Some(app) = inventory.app(bundle_id) else { return }
+    let dual = me.workspaces.any({ planned => planned.screen == .Secondary })
+    let (lane, place) = home(role(bundle_id, spaceman.borrowed(app.category)), dual)
+    let screen: Screen = if lane == 0 { .Main } else { .Secondary }
+    let on_screen = [at for at in 0..me.workspaces.len() if me.workspaces[at].screen == screen]
+    if on_screen.is_empty() { return }
+    let target = on_screen[std.num.min(place, on_screen.len() - 1)]
+    push_tiles(mut me.workspaces[target].tiles, bundle_id, tile_count(app))
+    me.floating.retain({ known => known != bundle_id })
+}
 
 /// The plan for the worker: each app's windows in order, tiles by workspace then position.
-pub fn Plan.arrangement(me: Plan) -> Arrangement { me.arrangement() }
+pub fn Plan.arrangement(me: Plan) -> Arrangement {
+    let apps: Vec<ArrangedApp> = []
+    for workspace in me.workspaces {
+        for tile in workspace.tiles {
+            let slot = ArrangedSlot.Tile(workspace.workspace)
+            if apps.find_index({ app => app.bundle_id == tile }) is .Some(at) { apps[at].slots.push(slot) } else {
+                apps.push(ArrangedApp { bundle_id: tile.clone(), slots: [slot] })
+            }
+        }
+    }
+    for bundle_id in me.floating {
+        if !apps.any({ app => app.bundle_id == bundle_id }) {
+            apps.push(ArrangedApp { bundle_id: bundle_id.clone(), slots: [.Float] })
+        }
+    }
+    Arrangement { apps }
+}
 
 /// The floating apps that need a `float` rule to stay floating: those with a resizable
 /// window, which Spaceman would otherwise tile. A utility that floats by default
-/// ([`crate::defaults`]) needs none.
-pub fn Plan.float_rules(me: Plan, inventory: Inventory) -> Vec<str> { me.float_rules(inventory) }
+/// ([`spaceman.defaults`]) needs none.
+pub fn Plan.float_rules(me: Plan, inventory: Inventory) -> Vec<str> {
+    [bundle_id.clone() for bundle_id in me.floating if !spaceman.defaults.floats_by_default(bundle_id)
+        && inventory.app(bundle_id) is .Some(app) && app.windows.any({ window => window.resizable })]
+}
 
 /// The open utilities that float by default but this plan tiles: each needs a `tile` rule,
-/// or Spaceman floats it again. With [`Self::float_rules`], the only rules a plan asks for.
-pub fn Plan.tile_rules(me: Plan, inventory: Inventory) -> Vec<str> { me.tile_rules(inventory) }
+/// or Spaceman floats it again. With [`Plan.float_rules`], the only rules a plan asks for.
+pub fn Plan.tile_rules(me: Plan, inventory: Inventory) -> Vec<str> {
+    [app.bundle_id.clone() for app in inventory.apps
+        if spaceman.defaults.floats_by_default(app.bundle_id) && !me.floating.contains(app.bundle_id)]
+}
+
+/// A display's width over its height, near enough for a miniature.
+priv const ASPECT: f32 = 1.6
 
 /// Dwindle's frames for `count` tiles in a landscape workspace, in the unit square
 /// (`[x, y, width, height]`): each new tile halves the last one's space, across its longer side.
-pub fn dwindle(count: u64) -> Vec<[f32; 4]> { spaceman.onboarding_plan.dwindle(count) }
+pub fn dwindle(count: u64) -> Vec<[f32; 4]> {
+    let frames: Vec<[f32; 4]> = Vec.with_capacity(count)
+    if count == 0 { return frames }
+    let (x, y, w, h): (f32, f32, f32, f32) = (0.0, 0.0, 1.0, 1.0)
+    for _ in 1..count {
+        if w * ASPECT >= h {
+            w /= 2.0
+            frames.push([x, y, w, h])
+            x += w
+        } else {
+            h /= 2.0
+            frames.push([x, y, w, h])
+            y += h
+        }
+    }
+    frames.push([x, y, w, h])
+    frames
+}

@@ -1,5 +1,5 @@
 /// `[labs] command_tab`: one `⌘Tab` switcher session, pure and platform-neutral like
-/// [`crate::window_overlay`]. The agent feeds it Carbon's `⌘Tab` and `⌘⇧Tab` presses, the
+/// [`spaceman.window_overlay`]. The agent feeds it Carbon's `⌘Tab` and `⌘⇧Tab` presses, the
 /// passive key tap's `⌘` releases, the scoped HID tap's keys, a `⌘` reading each tick, and the
 /// time; it answers with what to switch to and whether what the switcher shows changed.
 ///
@@ -113,8 +113,8 @@ pub enum SwitcherCommand {
         target: spaceman.window_mru.SwitchWindowTarget,
         to: spaceman.WorkspaceId
     }
-    /// Put `target` on `to` (its own workspace too), floating (`Some(true)`), tiled
-    /// (`Some(false)`) or as it is, without switching: the switcher stays open on it.
+    /// Put `target` on `to` (its own workspace too), floating (`.Some(true)`), tiled
+    /// (`.Some(false)`) or as it is, without switching: the switcher stays open on it.
     Place {
         workspace: spaceman.WorkspaceId,
         target: spaceman.window_mru.SwitchWindowTarget,
@@ -135,7 +135,7 @@ pub struct Outcome {
     pub changed: bool = false
 }
 
-pub fn Outcome.changed() -> Outcome { spaceman.switcher.Outcome.changed() }
+pub fn Outcome.changed() -> Outcome { Outcome { command: .None, changed: true } }
 
 @derive(Copy, Eq, Show)
 pub enum Phase {
@@ -157,32 +157,59 @@ pub struct Switcher {
     pub tap_tab_at: Option<u64>
 }
 
-pub fn Switcher.initial() -> Switcher { spaceman.switcher.Switcher.initial() }
+pub fn Switcher.initial() -> Switcher {
+    Switcher {
+        phase: .Closed,
+        choices: Choices {},
+        selection: .None,
+        current_only: false,
+        zone: .Apps,
+        tap_tab_at: .None
+    }
+}
 
 impl Default for Switcher { fn default() -> Switcher { Switcher.initial() } }
 
 /// The switcher shows, and the scoped key tap must be on.
-pub fn Switcher.is_open(me: Switcher) -> bool { me.is_open() }
+pub fn Switcher.is_open(me: Switcher) -> bool { me.phase is .Open }
 
 /// A session is under way, shown or not.
-pub fn Switcher.is_active(me: Switcher) -> bool { me.is_active() }
+pub fn Switcher.is_active(me: Switcher) -> bool { !(me.phase is .Closed) }
 
-pub fn Switcher.selection(me: Switcher) -> Option<Selection> { me.selection() }
+pub fn Switcher.selection(me: Switcher) -> Option<Selection> { me.selection }
 
-pub fn Switcher.choices(me: Switcher) -> view Choices { me.choices() }
+pub fn Switcher.choices(me: Switcher) -> view Choices { me.choices }
 
-pub fn Switcher.current_only(me: Switcher) -> bool { me.current_only() }
+pub fn Switcher.current_only(me: Switcher) -> bool { me.current_only }
 
-pub fn Switcher.zone(me: Switcher) -> Zone { me.zone() }
+pub fn Switcher.zone(me: Switcher) -> Zone { me.zone }
 
 /// The apps on show, in the order their most recent window was focused, each with its
 /// windows most recent first.
-pub fn Switcher.apps(me: Switcher) -> Vec<AppGroup> { me.apps() }
+pub fn Switcher.apps(me: Switcher) -> Vec<AppGroup> {
+    let apps: Vec<AppGroup> = []
+    for index in me.visible() {
+        let bundle = me.choices.windows[index].bundle
+        let known: Option<u64> = if bundle.is_some() { apps.find_index({ app => app.bundle == bundle }) } else { .None }
+        if known is .Some(at) { apps[at].windows.push(index) } else {
+            apps.push(AppGroup { bundle: bundle.clone(), windows: [index] })
+        }
+    }
+    apps
+}
 
 /// Where the selection goes: its workspace and window.
 pub fn Switcher.selected(
     me: Switcher
-) -> Option<(spaceman.WorkspaceId, Option<spaceman.window_mru.SwitchWindowTarget>)> { me.selected() }
+) -> Option<(spaceman.WorkspaceId, Option<spaceman.window_mru.SwitchWindowTarget>)> {
+    match me.selection? {
+        .Window(index) => {
+            let choice = me.choices.windows.get_view(index)?
+            .Some((choice.workspace, .Some(choice.target)))
+        }
+        .Workspace(workspace) => .Some((workspace, .None))
+    }
+}
 
 /// Carbon delivered `⌘Tab` (`backward`: `⌘⇧Tab`). `command_held` is `⌘` as read now: up
 /// already means its release arrived first, so the press was a quick tap. `choices` is read
@@ -193,17 +220,115 @@ pub fn Switcher.press(
     backward: bool,
     command_held: bool,
     choices: () -> Choices
-) -> Outcome { me.press(now, backward, command_held, choices) }
+) -> Outcome {
+    match me.phase {
+        .Closed => {
+            me.choices = choices()
+            me.current_only = false
+            me.tap_tab_at = .None
+            me.selection = me.first(backward)
+            if !command_held { return me.commit() }
+            me.phase = .Armed { since: now }
+            Outcome {}
+        }
+        .Armed { .. } => {
+            me.phase = .Open
+            me.step(backward)
+            Outcome.changed()
+        }
+        .Open => {
+            let same_press = me.tap_tab_at is .Some(at) && std.u64.saturating_sub(now, at) < SAME_PRESS
+            if same_press { return Outcome {} }
+            me.step(backward)
+            Outcome.changed()
+        }
+    }
+}
 
 /// A key the scoped tap swallowed. Only an open switcher has keys.
-pub fn Switcher.key(mut me: Switcher, now: u64, key: SwitcherKey) -> Outcome { me.key(now, key) }
+pub fn Switcher.key(mut me: Switcher, now: u64, key: SwitcherKey) -> Outcome {
+    if !me.is_open() { return Outcome {} }
+    match key {
+        .Tab { backward } => {
+            me.tap_tab_at = .Some(now)
+            me.step(backward)
+        }
+        .Escape => return me.cancel()
+        .Grave { backward } => {
+            me.zone = .Apps
+            me.step_app_window(backward)
+        }
+        .ThisDesk => {
+            me.current_only = !me.current_only
+                && me.choices.current.is_some()
+            let kept = match me.selection {
+                .Some(.Window(index)) => me.visible().contains(index)
+                _ => false
+            }
+            if !kept { me.selection = me.first(false) }
+        }
+        .Float => {
+            let choice = me.selected_window()
+            let command: Option<SwitcherCommand> = if choice is .Some(choice) && me.choices.shown.contains(choice.workspace) {
+                .Some(.Place {
+                    workspace: choice.workspace,
+                    target: choice.target,
+                    to: choice.workspace,
+                    float: .Some(!(choice.target is .Window(_)))
+                })
+            } else { .None }
+            return Outcome { command, changed: false }
+        }
+        .Left => me.step_workspace(true)
+        .Right => me.step_workspace(false)
+        .Up if me.zone == .Desks => me.zone = .Apps
+        .Up => return Outcome {}
+        .Down if me.zone == .Apps => me.zone = .Desks
+        .Down => me.step_in_workspace(false)
+        .Workspace(number) => {
+            let order = me.order()
+            let nearby: Option<spaceman.WorkspaceId> = if me.selected_workspace() is .Some(anchor) { anchor.with_number(number) } else { .None }
+            let preferred = if nearby is .Some(workspace) && order.contains(workspace) { nearby } else {
+                spaceman.find(order, { workspace => workspace.number() == .Some(number) })
+            }
+            let .Some(workspace) = preferred else { return Outcome {} }
+            me.select_workspace(workspace)
+        }
+        .Bring => {
+            let command = me.bring_command()
+            let closed = me.close()
+            return Outcome { command, ..closed }
+        }
+        .Quit | .Hide => {
+            let bundle = if me.selected_window() is .Some(choice) { choice.bundle.clone() } else { Option<str>.None }
+            let command: Option<SwitcherCommand> = match move bundle {
+                .Some(bundle) => .Some(if key == .Quit { .Quit(bundle) } else { .Hide(bundle) })
+                .None => .None
+            }
+            return Outcome { command, changed: false }
+        }
+    }
+    Outcome.changed()
+}
 
 /// `⌘` came up (the key tap's report, or the tick's reading): go where the selection is.
-pub fn Switcher.command_up(mut me: Switcher) -> Outcome { me.command_up() }
+pub fn Switcher.command_up(mut me: Switcher) -> Outcome {
+    if me.is_active() { me.commit() } else { Outcome {} }
+}
 
 /// One main-thread tick: opens a held session once [`HOLD_TO_OPEN`] passes, and commits one
 /// whose `⌘` release the key tap missed.
-pub fn Switcher.tick(mut me: Switcher, now: u64, command_held: bool) -> Outcome { me.tick(now, command_held) }
+pub fn Switcher.tick(mut me: Switcher, now: u64, command_held: bool) -> Outcome {
+    match me.phase {
+        .Closed => Outcome {}
+        _ if !command_held => me.commit()
+        .Armed { since } if std.u64.saturating_sub(now, since) >= HOLD_TO_OPEN => {
+            me.phase = .Open
+            Outcome.changed()
+        }
+        .Armed { .. } | .Open => Outcome {}
+    }
+}
 
 /// Pointer hovered a tile, floating chip or workspace card while open: updates selection
 /// so releasing `⌘` commits the hovered item and subsequent `Tab` steps from it.
@@ -211,7 +336,19 @@ pub fn Switcher.hover(
     mut me: Switcher,
     workspace: spaceman.WorkspaceId,
     target: Option<spaceman.window_mru.SwitchWindowTarget>
-) -> Outcome { me.hover(workspace, target) }
+) -> Outcome {
+    if !me.is_open() { return Outcome {} }
+    let next = match target {
+        .Some(target) => {
+            let .Some(index) = me.choices.position(workspace, target) else { return Outcome {} }
+            Selection.Window(index)
+        }
+        .None => Selection.Workspace(workspace)
+    }
+    if me.selection == .Some(next) { return Outcome {} }
+    me.selection = .Some(next)
+    Outcome.changed()
+}
 
 /// Pointer clicked a tile, floating chip or workspace card while open: closes the switcher
 /// and switches directly to that target.
@@ -219,7 +356,11 @@ pub fn Switcher.click(
     mut me: Switcher,
     workspace: spaceman.WorkspaceId,
     target: Option<spaceman.window_mru.SwitchWindowTarget>
-) -> Outcome { me.click(workspace, target) }
+) -> Outcome {
+    if !me.is_open() { return Outcome {} }
+    let closed = me.close()
+    Outcome { command: .Some(.Switch { workspace, target }), ..closed }
+}
 
 /// A pointer drop while open: `target` goes to `to`, floating, tiled or as it is, and stays
 /// selected there. The switcher stays open.
@@ -229,55 +370,205 @@ pub fn Switcher.place(
     target: spaceman.window_mru.SwitchWindowTarget,
     to: spaceman.WorkspaceId,
     float: Option<bool>
-) -> Outcome { me.place(workspace, target, to, float) }
+) -> Outcome {
+    if !me.is_open() { return Outcome {} }
+    if me.choices.position(workspace, target) is .Some(index) { me.selection = .Some(.Window(index)) }
+    me.zone = .Desks
+    Outcome { command: .Some(.Place { workspace, target, to, float }), changed: true }
+}
 
 /// Ends the session without switching: `Esc`, a hold on the hotkeys, tiling stopping, or
 /// macOS turning a tap off.
-pub fn Switcher.cancel(mut me: Switcher) -> Outcome { me.cancel() }
+pub fn Switcher.cancel(mut me: Switcher) -> Outcome { if me.is_active() { me.close() } else { Outcome {} } }
 
 /// The worker's newer snapshot while a session runs: the same window stays selected.
-pub fn Switcher.refresh(mut me: Switcher, move choices: Choices) -> Outcome { me.refresh(move choices) }
+pub fn Switcher.refresh(mut me: Switcher, move choices: Choices) -> Outcome {
+    if !me.is_active() { return Outcome {} }
+    let choices = in_session_order(me.choices.windows, move choices)
+    if choices == me.choices { return Outcome {} }
+    let selected = me.selected()
+    let followed = if me.selected_window() is .Some(choice) { choice.window } else { 0 }
+    me.choices = move choices
+    let by_number = if followed == 0 { Option<u64>.None } else {
+        me.choices.windows.find_index({ choice => choice.window == followed })
+    }
+    me.selection = if by_number is .Some(index) { .Some(.Window(index)) } else { me.reselected(selected) }
+    if me.selection.is_none() { me.selection = me.first(false) }
+    Outcome { command: .None, changed: me.is_open() }
+}
 
-pub fn Switcher.commit(mut me: Switcher) -> Outcome { me.commit() }
+/// What was selected, in the current choices.
+priv fn Switcher.reselected(
+    me: Switcher,
+    selected: Option<(spaceman.WorkspaceId, Option<spaceman.window_mru.SwitchWindowTarget>)>
+) -> Option<Selection> {
+    match selected? {
+        (workspace, .Some(target)) => .Some(.Window(me.choices.position(workspace, target)?))
+        (workspace, .None) => .Some(.Workspace(workspace))
+    }
+}
 
-pub fn Switcher.close(mut me: Switcher) -> Outcome { me.close() }
+/// Where the window behind `target` on `workspace` is.
+priv fn Choices.position(
+    me: Choices,
+    workspace: spaceman.WorkspaceId,
+    target: spaceman.window_mru.SwitchWindowTarget
+) -> Option<u64> { me.windows.find_index({ choice => choice.workspace == workspace && choice.target == target }) }
+
+pub fn Switcher.commit(mut me: Switcher) -> Outcome {
+    let command: Option<SwitcherCommand> = match me.selected() {
+        .Some((workspace, target)) => .Some(.Switch { workspace, target })
+        .None => .None
+    }
+    let closed = me.close()
+    Outcome { command, ..closed }
+}
+
+pub fn Switcher.close(mut me: Switcher) -> Outcome {
+    let was_open = me.is_open()
+    me = Switcher.initial()
+    Outcome { command: .None, changed: was_open }
+}
 
 /// The windows on show, most recent first.
-pub fn Switcher.visible(me: Switcher) -> Vec<u64> { me.visible() }
+pub fn Switcher.visible(me: Switcher) -> Vec<u64> {
+    let windows = me.choices.windows
+    [index for index in 0..windows.len() if !me.current_only || me.choices.current == .Some(windows[index].workspace)]
+}
 
 /// Where a session starts: the most recent window other than the focused one (so a quick
 /// tap goes back and forth between the last two), or going backward the least recent app's
 /// most recent window.
-pub fn Switcher.first(me: Switcher, backward: bool) -> Option<Selection> { me.first(backward) }
+pub fn Switcher.first(me: Switcher, backward: bool) -> Option<Selection> {
+    if !backward { return me.first_unfocused(me.visible()) }
+    let apps = me.apps()
+    for back in 1..=apps.len() {
+        let found = me.first_unfocused(apps[apps.len() - back].windows)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// The first of `windows` that is not the focused one.
+priv fn Switcher.first_unfocused(me: Switcher, windows: [u64]) -> Option<Selection> {
+    let index = spaceman.find(windows, { index => me.choices.active != .Some(index) })?
+    .Some(.Window(index))
+}
+
+/// The place after `at` among `len`, or before it going backward, wrapping; without `at`, the
+/// first, or the last going backward.
+priv fn stepped(at: Option<u64>, len: u64, backward: bool) -> u64 {
+    match (at, backward) {
+        (.Some(at), false) => (at + 1) % len
+        (.Some(at), true) => (at + len - 1) % len
+        (.None, false) => 0
+        (.None, true) => len - 1
+    }
+}
 
 /// `Tab` / `⇧Tab`: the next (or previous) app, at its most recent window.
-pub fn Switcher.step(mut me: Switcher, backward: bool) { me.step(backward) }
+pub fn Switcher.step(mut me: Switcher, backward: bool) {
+    me.zone = .Apps
+    let apps = me.apps()
+    if apps.is_empty() { return }
+    let at = match me.selection {
+        .Some(.Window(index)) => apps.find_index({ app => app.windows.contains(index) })
+        _ => Option<u64>.None
+    }
+    let next = stepped(at, apps.len(), backward)
+    me.selection = .Some(.Window(apps[next].windows[0]))
+}
 
 /// `\`` / `⇧\``: the selected app's next (or previous) window, most recent first.
-pub fn Switcher.step_app_window(mut me: Switcher, backward: bool) { me.step_app_window(backward) }
+pub fn Switcher.step_app_window(mut me: Switcher, backward: bool) {
+    let .Some(.Window(index)) = me.selection else {
+        me.selection = me.first(backward)
+        return
+    }
+    let apps = me.apps()
+    let .Some(at) = apps.find_index({ app => app.windows.contains(index) }) else { return }
+    me.step_among(apps[at].windows, backward)
+}
 
-pub fn Switcher.selected_window(me: Switcher) -> Option<view Choice> { me.selected_window() }
+pub fn Switcher.selected_window(me: Switcher) -> Option<view Choice> {
+    match me.selection? {
+        .Window(index) => me.choices.windows.get_view(index)
+        .Workspace(_) => .None
+    }
+}
 
-pub fn Switcher.step_among(mut me: Switcher, among: [u64], backward: bool) { me.step_among(among, backward) }
+pub fn Switcher.step_among(mut me: Switcher, among: [u64], backward: bool) {
+    if among.is_empty() { return }
+    let at = match me.selection {
+        .Some(.Window(index)) => among.find_index({ known => known == index })
+        _ => Option<u64>.None
+    }
+    let next = stepped(at, among.len(), backward)
+    me.selection = .Some(.Window(among[next]))
+}
 
 /// Every workspace in order, with any a window names but the layout did not list after.
-pub fn Switcher.order(me: Switcher) -> Vec<spaceman.WorkspaceId> { me.order() }
+pub fn Switcher.order(me: Switcher) -> Vec<spaceman.WorkspaceId> {
+    let order = me.choices.workspaces.clone()
+    for choice in me.choices.windows {
+        if !order.contains(choice.workspace) { order.push(choice.workspace) }
+    }
+    order
+}
 
-pub fn Switcher.selected_workspace(me: Switcher) -> Option<spaceman.WorkspaceId> { me.selected_workspace() }
+pub fn Switcher.selected_workspace(me: Switcher) -> Option<spaceman.WorkspaceId> {
+    if me.selected() is .Some(selected) { .Some(selected.0) } else { me.choices.current }
+}
 
-pub fn Switcher.step_workspace(mut me: Switcher, backward: bool) { me.step_workspace(backward) }
+pub fn Switcher.step_workspace(mut me: Switcher, backward: bool) {
+    me.zone = .Desks
+    let order = me.order()
+    if order.is_empty() { return }
+    let at = if me.selected_workspace() is .Some(workspace) {
+        order.find_index({ known => known == workspace })
+    } else { Option<u64>.None }
+    let next = stepped(at, order.len(), backward)
+    me.select_workspace(order[next])
+}
 
 /// Selects `workspace`'s most recent window, or the workspace itself when it has none.
-pub fn Switcher.select_workspace(mut me: Switcher, workspace: spaceman.WorkspaceId) { me.select_workspace(workspace) }
+pub fn Switcher.select_workspace(mut me: Switcher, workspace: spaceman.WorkspaceId) {
+    me.zone = .Desks
+    if me.choices.current != .Some(workspace) { me.current_only = false }
+    let first = spaceman.find(me.visible(), { index => me.choices.windows[index].workspace == workspace })
+    me.selection = .Some(if first is .Some(index) { Selection.Window(index) } else { .Workspace(workspace) })
+}
 
-pub fn Switcher.step_in_workspace(mut me: Switcher, backward: bool) { me.step_in_workspace(backward) }
+pub fn Switcher.step_in_workspace(mut me: Switcher, backward: bool) {
+    let .Some(workspace) = me.selected_workspace() else { return }
+    let among: Vec<u64> = [index for index in me.visible() if me.choices.windows[index].workspace == workspace]
+    me.step_among(among, backward)
+}
 
-pub fn Switcher.bring_command(me: Switcher) -> Option<SwitcherCommand> { me.bring_command() }
+pub fn Switcher.bring_command(me: Switcher) -> Option<SwitcherCommand> {
+    let choice = me.selected_window()?
+    let to = me.choices.current?
+    if choice.workspace == to { return .Some(.Switch { workspace: to, target: .Some(choice.target) }) }
+    .Some(.Bring { workspace: choice.workspace, target: choice.target, to })
+}
 
 /// `fresh` with its windows in the order `before` had them (new ones after, as they come), so
 /// the app row never reshuffles under the pointer while a session runs; its focused window
 /// follows.
-pub fn in_session_order(
-    before: [Choice],
-    move fresh: Choices
-) -> Choices { spaceman.switcher.in_session_order(before, move fresh) }
+pub fn in_session_order(before: [Choice], move fresh: Choices) -> Choices {
+    let active: Option<(spaceman.WorkspaceId, spaceman.window_mru.SwitchWindowTarget)> = if fresh.active is .Some(index) && index < fresh.windows.len() {
+        let choice = fresh.windows[index]
+        .Some((choice.workspace, choice.target))
+    } else { .None }
+    fresh.windows.sort_by_key({ choice =>
+        let known = if choice.window == 0 { Option<u64>.None } else {
+            before.find_index({ known => known.window == choice.window })
+        }
+        known ?? std.u64.MAX
+    })
+    fresh.active = match active {
+        .Some((workspace, target)) => fresh.position(workspace, target)
+        .None => .None
+    }
+    fresh
+}

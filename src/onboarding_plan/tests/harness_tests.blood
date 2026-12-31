@@ -1,0 +1,383 @@
+namespace spaceman.onboarding_plan
+
+pub const LAPTOP: i32 = 1512
+
+pub const WIDE: i32 = 2560
+
+/// A display showing the numbered workspaces `first` through `last`.
+fn lane(width: i32, first: u8, last: u8) -> Lane { Lane { width, workspaces: [ws(number) for number in first..=last] } }
+
+fn window() -> OpenWindow { OpenWindow { resizable: true, width: 1200, height: 800 } }
+
+fn fixed(width: i32, height: i32) -> OpenWindow { OpenWindow { resizable: false, width, height } }
+
+fn app(bundle_id: str, windows: u64) -> OpenApp {
+    OpenApp { bundle_id: bundle_id.clone(), category: .None, windows: Vec.filled(windows, window()) }
+}
+
+fn single(width: i32, move apps: Vec<OpenApp>) -> Inventory {
+    Inventory { apps, main: lane(width, 1, 10), secondary: .None }
+}
+
+fn dual(move apps: Vec<OpenApp>) -> Inventory {
+    Inventory { apps, main: lane(LAPTOP, 1, 5), secondary: .Some(lane(WIDE, 6, 10)) }
+}
+
+fn ws(number: u8) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(number)) }
+
+/// Each shown workspace's tiles, by number.
+fn tiles(plan: Plan) -> Vec<(u8, Vec<str>)> {
+    [(spaceman.unwrap(entry.workspace.number()), entry.tiles.clone()) for entry in plan.workspaces]
+}
+
+test "well known apps have roles whatever their case" {
+    assert role("com.apple.Safari", .None) == .Web
+    assert role("COM.GOOGLE.CHROME", .None) == .Web
+    assert role("com.mitchellh.ghostty", .None) == .Code
+    assert role("com.jetbrains.intellij", .None) == .Code
+    assert role("com.tinyspeck.slackmacgap", .None) == .Chat
+    assert role("com.apple.mail", .None) == .Chat
+    assert role("com.figma.Desktop", .None) == .Docs
+    assert role("com.spotify.client", .None) == .Media
+    assert role("org.example.unknown", .None) == .Other
+    // A prefix is a prefix, not a substring.
+    assert role("org.com.jetbrains.fake", .None) == .Other
+}
+
+/// An unknown app's role in a Launch Services category.
+fn category(kind: str) -> Role { category_role("public.app-category.$kind") }
+
+test "an unknown app falls back to its launch services category" {
+    assert category("developer-tools") == .Code
+    assert category("social-networking") == .Chat
+    assert category("business") == .Chat
+    assert category("productivity") == .Docs
+    assert category("graphics-design") == .Docs
+    assert category("music") == .Media
+    assert category("video") == .Media
+    assert category("action-games") == .Media
+    assert category("utilities") == .Other
+    assert role("org.example.unknown", .Some("nonsense")) == .Other
+    // The table wins over a category that disagrees with it.
+    assert role("com.apple.Safari", .Some("public.app-category.productivity")) == .Web
+    // The category decides the workspace: an unknown developer tool joins the terminal.
+    let tool = app("org.example.profiler", 1)
+    tool.category = .Some("public.app-category.developer-tools")
+    let plan = plan(single(WIDE, [app("com.apple.Terminal", 1), tool]))
+    assert tiles(plan)[1] == (2, ["com.apple.Terminal", "org.example.profiler"])
+}
+
+test "one display gives each role its own workspace" {
+    let plan = plan(
+        single(
+            LAPTOP,
+            [
+                app("com.spotify.client", 1),
+                app("com.apple.Notes", 1),
+                app("com.tinyspeck.slackmacgap", 1),
+                app("com.apple.Terminal", 1),
+                app("com.apple.Safari", 1),
+                app("org.example.unknown", 1)
+            ]
+        )
+    )
+    assert tiles(plan) == [
+        (1, ["com.apple.Safari"]),
+        (2, ["com.apple.Terminal"]),
+        (3, ["com.tinyspeck.slackmacgap"]),
+        (4, ["com.apple.Notes", "org.example.unknown"]),
+        (5, ["com.spotify.client"])
+    ]
+    // An app nobody knows shares the Docs workspace.
+    assert plan.floating.is_empty()
+    assert plan.workspaces.all({ item => item.screen == .Main })
+}
+
+test "four browser windows on a laptop spread over two workspaces" {
+    // A first-run report: four Chrome windows must not all be crammed onto workspace 1.
+    let alone = plan(single(LAPTOP, [app("com.google.Chrome", 4)]))
+    assert tiles(alone) == [
+        (1, Vec.filled(2, "com.google.Chrome")),
+        (2, Vec.filled(2, "com.google.Chrome")),
+        (3, []),
+        (4, [])
+    ]
+    // With other roles at home, the rest takes the first workspace still empty.
+    let busy = plan(
+        single(
+            LAPTOP,
+            [app("com.google.Chrome", 4), app("com.apple.Terminal", 1), app("com.tinyspeck.slackmacgap", 1)]
+        )
+    )
+    assert tiles(busy) == [
+        (1, Vec.filled(2, "com.google.Chrome")),
+        (2, ["com.apple.Terminal"]),
+        (3, ["com.tinyspeck.slackmacgap"]),
+        (4, Vec.filled(2, "com.google.Chrome"))
+    ]
+    for entry in busy.workspaces {
+        assert entry.tiles.len() <= 2
+    }
+}
+
+test "a wide display takes three tiles and splits four evenly" {
+    let three = plan(single(WIDE, [app("com.google.Chrome", 3)]))
+    assert tiles(three)[0] == (1, Vec.filled(3, "com.google.Chrome"))
+    let four = plan(single(WIDE, [app("com.google.Chrome", 4)]))
+    assert tiles(four)[0] == (1, Vec.filled(2, "com.google.Chrome"))
+    assert tiles(four)[1] == (2, Vec.filled(2, "com.google.Chrome"))
+    assert lane(1728, 1, 5).cap() == 2
+    assert lane(1729, 1, 5).cap() == 3
+    assert chunk_sizes(7, 2) == [2, 2, 2, 1]
+    assert chunk_sizes(5, 3) == [3, 2]
+    assert chunk_sizes(0, 3) == []
+}
+
+test "utilities and fixed size windows float beside the tiles" {
+    // A first-run report: tiled apps and floating utilities open together.
+    let inventory = single(
+        LAPTOP,
+        [
+            app("com.google.Chrome", 1),
+            OpenApp { bundle_id: "com.apple.calculator", category: .None, windows: [fixed(230, 408)] },
+            app("com.1password.1password", 1),
+            app("com.apple.Stickies", 3),
+            app("anomaly.hex", 1),
+            OpenApp {
+                // Resizable, and still a utility.
+                // One real window and one fixed-size panel: only the window is a tile.
+                bundle_id: "com.apple.Terminal",
+                category: .None,
+                windows: [window(), fixed(600, 400)]
+            },
+            OpenApp {
+                // An unknown app whose only window can't be resized.
+                bundle_id: "org.example.panel",
+                category: .None,
+                windows: [fixed(900, 700)]
+            }
+        ]
+    )
+    let plan = plan(inventory)
+    assert plan.floating == [
+        "com.apple.calculator",
+        "com.1password.1password",
+        "com.apple.Stickies",
+        "anomaly.hex",
+        "org.example.panel"
+    ]
+    assert tiles(plan)[0] == (1, ["com.google.Chrome"])
+    assert tiles(plan)[1] == (2, ["com.apple.Terminal"])
+    assert plan.tile_count() == 2
+    // Only a floating app Spaceman would otherwise tile needs a rule: these utilities float by
+    // default, and the panel can't be resized.
+    assert plan.float_rules(inventory).is_empty()
+    assert plan.tile_rules(inventory).is_empty()
+}
+
+test "a small window floats only for an app nobody knows" {
+    let small = OpenWindow { resizable: true, width: 320, height: 240 }
+    let unknown = OpenApp {
+        bundle_id: "org.example.widget",
+        category: .Some("public.app-category.utilities"),
+        windows: [small]
+    }
+    let terminal = OpenApp { bundle_id: "com.apple.Terminal", category: .None, windows: [small] }
+    assert floats(unknown)
+    assert !floats(terminal)
+    // One side small is a narrow window, not a utility.
+    let narrow = OpenApp {
+        bundle_id: "org.example.sidebar",
+        category: .None,
+        windows: [OpenWindow { resizable: true, width: 320, height: 900 }]
+    }
+    assert !floats(narrow)
+}
+
+test "two displays keep web and code on main and the rest on secondary" {
+    let busy = plan(
+        dual(
+            [
+                app("com.apple.Safari", 1),
+                app("com.apple.Terminal", 1),
+                app("com.tinyspeck.slackmacgap", 1),
+                app("com.apple.mail", 1),
+                app("com.apple.Notes", 1),
+                app("com.spotify.client", 1)
+            ]
+        )
+    )
+    assert tiles(busy) == [
+        (1, ["com.apple.Safari"]),
+        (2, ["com.apple.Terminal"]),
+        (6, ["com.tinyspeck.slackmacgap", "com.apple.mail"]),
+        (7, ["com.apple.Notes"]),
+        (8, ["com.spotify.client"])
+    ]
+    let screens = [entry.screen for entry in busy.workspaces]
+    assert screens == [.Main, .Main, .Secondary, .Secondary, .Secondary]
+    // With little open, each display still shows its first two workspaces.
+    let quiet = plan(dual([app("com.apple.Safari", 2)]))
+    assert [item.0 for item in tiles(quiet)] == [1, 2, 6, 7]
+    // A browser's overflow stays on its own display while there is room.
+    let many = plan(dual([app("com.google.Chrome", 4), app("com.tinyspeck.slackmacgap", 1)]))
+    assert tiles(many)[0] == (1, Vec.filled(2, "com.google.Chrome"))
+    assert tiles(many)[1] == (2, Vec.filled(2, "com.google.Chrome"))
+}
+
+test "every tile is placed even when every workspace is taken" {
+    let inventory = Inventory {
+        apps: [app("com.google.Chrome", 9), app("com.apple.Terminal", 2), app("com.tinyspeck.slackmacgap", 1)],
+        main: lane(LAPTOP, 1, 3),
+        secondary: .None
+    }
+    let plan = plan(inventory)
+    assert plan.tile_count() == 12
+    assert plan.workspaces.len() == 3
+}
+
+test "a display without workspaces plans nothing to tile" {
+    let inventory = Inventory {
+        apps: [app("com.apple.Safari", 2), app("com.apple.Stickies", 1)],
+        main: Lane.default(),
+        secondary: .None
+    }
+    let plan = plan(inventory)
+    assert plan.workspaces.is_empty()
+    assert plan.floating == ["com.apple.Stickies"]
+    assert plan.is_trivial()
+}
+
+test "one window or none is nothing to arrange" {
+    assert plan(single(LAPTOP, [])).is_trivial()
+    assert plan(single(LAPTOP, [app("com.apple.Safari", 1)])).is_trivial()
+    // Floating utilities alone don't make an arrangement.
+    assert plan(single(LAPTOP, [app("com.apple.Safari", 1), app("com.apple.Stickies", 4)])).is_trivial()
+    assert !plan(single(LAPTOP, [app("com.apple.Safari", 2)])).is_trivial()
+}
+
+test "a tile moves to another workspace by drag or click" {
+    let inventory = single(LAPTOP, [app("com.apple.Safari", 2), app("com.apple.Terminal", 1)])
+    let plan = plan(inventory)
+    assert plan.move_tile(ws(1), 1, ws(2))
+    assert tiles(plan)[0] == (1, ["com.apple.Safari"])
+    assert tiles(plan)[1] == (2, ["com.apple.Terminal", "com.apple.Safari"])
+    // Nothing moves onto the same workspace, from an empty place or to one not shown.
+    assert !plan.move_tile(ws(1), 0, ws(1))
+    assert !plan.move_tile(ws(3), 0, ws(1))
+    assert !plan.move_tile(ws(1), 0, ws(9))
+    assert plan.tile_count() == 3
+    // A click sends a tile to the next workspace shown, and wraps.
+    assert plan.next_workspace(ws(1)) == .Some(ws(2))
+    assert plan.next_workspace(ws(4)) == .Some(ws(1))
+    assert plan.next_workspace(ws(9)) == .None
+}
+
+test "floating toggles both ways and tiling returns to the roles workspace" {
+    let inventory = single(
+        LAPTOP,
+        [app("com.apple.Safari", 1), app("com.apple.Notes", 2), app("com.apple.Stickies", 2)]
+    )
+    let plan = plan(inventory)
+    assert plan.floating == ["com.apple.Stickies"]
+    plan.set_floating("com.apple.Notes", true, inventory)
+    assert plan.floating == ["com.apple.Stickies", "com.apple.Notes"]
+    assert tiles(plan)[3] == (4, [])
+    // Stickies floats by default; only Notes needs a rule.
+    assert plan.float_rules(inventory) == ["com.apple.Notes"]
+    plan.set_floating("com.apple.Notes", false, inventory)
+    assert plan.floating == ["com.apple.Stickies"]
+    assert tiles(plan)[3] == (4, Vec.filled(2, "com.apple.Notes"))
+    // A utility can be tiled if that is what someone wants: it joins the Docs workspace.
+    plan.set_floating("com.apple.Stickies", false, inventory)
+    assert plan.floating.is_empty()
+    assert plan.float_rules(inventory).is_empty()
+    // It floats by default, so tiling it takes a tile rule.
+    assert plan.tile_rules(inventory) == ["com.apple.Stickies"]
+    assert plan.workspaces[3].tiles.len() == 4
+    // Asking for what is already so, or for an app that isn't open, changes nothing.
+    let before = plan.clone()
+    plan.set_floating("com.apple.Safari", false, inventory)
+    plan.set_floating("org.example.closed", false, inventory)
+    assert plan == before
+}
+
+test "the arrangement lists each apps windows in plan order and never a route rule" {
+    let inventory = single(
+        LAPTOP,
+        [app("com.google.Chrome", 4), app("com.apple.Terminal", 1), app("com.apple.Stickies", 2)]
+    )
+    let plan = plan(inventory)
+    let arrangement = plan.arrangement()
+    assert arrangement.apps == [
+        ArrangedApp {
+            bundle_id: "com.google.Chrome",
+            slots: [.Tile(ws(1)), .Tile(ws(1)), .Tile(ws(3)), .Tile(ws(3))]
+        },
+        ArrangedApp { bundle_id: "com.apple.Terminal", slots: [.Tile(ws(2))] },
+        ArrangedApp { bundle_id: "com.apple.Stickies", slots: [.Float] }
+    ]
+    // The plan moves open windows and asks for no rule here: Stickies floats by default, and a
+    // browser or a terminal is never pinned to a workspace.
+    assert plan.float_rules(inventory).is_empty()
+    assert plan.tile_rules(inventory).is_empty()
+}
+
+test "nothing built from an observation carries a window title" {
+    let TITLE: view str = "Quarterly numbers, do not share"
+    let observation = spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            observed(10, "com.google.Chrome", 2, TITLE),
+            observed(11, "com.google.Chrome", 1, TITLE),
+            observed(12, "com.apple.Stickies", 1, TITLE),
+            observed(13, "com.apple.Notes", 0, TITLE),
+            spaceman.AppObservation.Unavailable {
+                // A second instance of the same app merges into the first.
+                // An app with no windows isn't open as far as a plan goes.
+                app: spaceman.AppInstanceId { pid: 14, launched_at: 1 },
+                error: "busy"
+            }
+        ]
+    }
+    let inventory = Inventory.from_observation(observation, lane(LAPTOP, 1, 10), .None)
+    assert inventory.apps.len() == 2
+    assert inventory.apps[0].windows.len() == 3
+    assert inventory.apps[0].windows[0] == OpenWindow { resizable: true, width: 1100, height: 700 }
+    let plan = plan(inventory)
+    let arrangement = plan.arrangement()
+    let items: Vec<str> = ["$inventory", "$inventory", "$plan", "$arrangement", "${plan.float_rules(inventory)}"]
+    for text in items {
+        assert !text.contains(TITLE)
+        assert !text.contains("title")
+        assert !text.contains("Quarterly")
+    }
+}
+
+priv fn observed(pid: i32, bundle_id: str, windows: u32, TITLE: str) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication {
+            id: spaceman.AppInstanceId { pid, launched_at: 1 },
+            bundle_id: bundle_id.clone()
+        },
+        focused: .None,
+        windows: [spaceman.ObservedWindow { id: spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id: index + 1 }, frame: spaceman.Rect { x: 10, y: 20, width: 1100, height: 700 }, resizable: true, title: .Some(TITLE.clone()), document: .None } for index in 0..windows]
+    }
+}
+
+test "dwindle halves the last tiles space across its longer side" {
+    assert dwindle(0).is_empty()
+    assert dwindle(1) == [[0.0, 0.0, 1.0, 1.0]]
+    assert dwindle(2) == [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]]
+    assert dwindle(3) == [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]]
+    let four = dwindle(4)
+    assert four[2] == [0.5, 0.5, 0.25, 0.5]
+    assert four[3] == [0.75, 0.5, 0.25, 0.5]
+    // The tiles cover the workspace exactly.
+    for count in 1..=6 {
+        let area: f32 = 0.0
+        for frame in dwindle(count) { area += frame[2] * frame[3] }
+        assert (area - 1.0).abs() < 1e-5
+    }
+}

@@ -13,64 +13,212 @@ pub struct SavedSlot {
     pub binding: spaceman.BindingState
 }
 
-pub fn SavedSlot.new(
-    slot: spaceman.Slot,
-    layout: spaceman.layout_tree.LayoutTree
-) -> SavedSlot { spaceman.workspace.SavedSlot.new(slot, layout) }
+pub fn SavedSlot.new(slot: spaceman.Slot, layout: spaceman.layout_tree.LayoutTree) -> SavedSlot {
+    SavedSlot { id: slot.id, weight: layout.weight(slot.id) ?? 1, binding: slot.binding.clone() }
+}
 
-pub fn SavedSlot.slot(me: SavedSlot) -> spaceman.Slot { me.slot() }
+pub fn SavedSlot.slot(me: SavedSlot) -> spaceman.Slot { spaceman.Slot { id: me.id, binding: me.binding.clone() } }
 
-pub fn SavedSlot.identity_window(me: SavedSlot) -> spaceman.PhysicalWindowId { me.identity_window() }
+/// The slot to start from. Reconciliation cycles are process-local, so an unresolved one
+/// restarts its bounded settling window.
+pub fn SavedSlot.restored_slot(me: SavedSlot) -> spaceman.Slot {
+    let binding: spaceman.BindingState = match me.binding {
+        .Bound(window) => .Bound(window)
+        .Unresolved { previous, candidates, .. } => .Unresolved { previous, candidates: candidates.clone(), since: 0 }
+    }
+    spaceman.Slot { id: me.id, binding }
+}
+
+priv fn SavedSlot.identity_window(me: SavedSlot) -> spaceman.PhysicalWindowId {
+    match me.binding {
+        .Bound(window) => window
+        .Unresolved { previous, .. } => previous
+    }
+}
 
 /// Saved workspaces `1–10` for one non-main display when `settings.per_display_workspaces` is on.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct SavedDisplayPool {
     pub selector: spaceman.DisplaySelector
     pub active: spaceman.WorkspaceId
+    @std.Json(default: true, omit_empty: true)
     pub previous: Option<spaceman.WorkspaceId>
+    @std.Json(default: true, omit_empty: true)
     pub layouts: Vec<spaceman.layout_tree.LayoutTree>
     pub slots: Vec<Vec<SavedSlot>>
-    pub floating: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)>
+    @std.Json(default: true, omit_empty: true)
+    pub floating: Vec<spaceman.Pair<spaceman.PhysicalWindowId, spaceman.WorkspaceId>>
+    @std.Json(default: true, omit_empty: true)
     pub last_focused: Vec<Option<spaceman.SlotId>>
+    @std.Json(default: true, omit_empty: true)
     pub fullscreen_layout: Vec<bool>
     /// My Spaceman: each workspace's Scroll columns with a width of their own (MY-146).
+    @std.Json(default: true, omit_empty: true)
     pub scroll_columns: Vec<Vec<spaceman.runtime.StripColumn>>
 }
 
-@derive(Eq, Show, Default)
+@derive(Eq, Show, Default, std.Json)
 pub struct WorkspaceState {
-    pub active: Vec<(spaceman.DisplaySelector, spaceman.WorkspaceId)> = []
-    pub previous: Vec<(spaceman.DisplaySelector, spaceman.WorkspaceId)> = []
+    pub active: Vec<spaceman.Pair<spaceman.DisplaySelector, spaceman.WorkspaceId>>
+    @std.Json(default: true, omit_empty: true)
+    pub previous: Vec<spaceman.Pair<spaceman.DisplaySelector, spaceman.WorkspaceId>>
     /// Per physical display ID, the lane it showed last, oldest first: which of
     /// two selectors naming one display is in front, across restarts (#386).
-    pub fronts: Vec<(str, spaceman.DisplaySelector)> = []
-    pub axes: Vec<spaceman.Axis> = []
-    pub layouts: Vec<spaceman.layout_tree.LayoutTree> = []
-    pub slots: Vec<Vec<SavedSlot>> = []
-    pub floating: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    @std.Json(default: true, omit_empty: true)
+    pub fronts: Vec<spaceman.Pair<str, spaceman.DisplaySelector>>
+    @std.Json(default: true, omit_empty: true)
+    pub axes: Vec<spaceman.Axis>
+    @std.Json(default: true, omit_empty: true)
+    pub layouts: Vec<spaceman.layout_tree.LayoutTree>
+    pub slots: Vec<Vec<SavedSlot>>
+    @std.Json(default: true, omit_empty: true)
+    pub floating: Vec<spaceman.Pair<spaceman.PhysicalWindowId, spaceman.WorkspaceId>>
     /// Floating windows pinned by hand (`spaceman ctl pin`) to show on every workspace.
-    pub pinned: Vec<spaceman.PhysicalWindowId> = []
-    pub last_focused: Vec<Option<spaceman.SlotId>> = []
-    pub fullscreen_layout: Vec<bool> = []
+    @std.Json(default: true, omit_empty: true)
+    pub pinned: Vec<spaceman.PhysicalWindowId>
+    @std.Json(default: true, omit_empty: true)
+    pub last_focused: Vec<Option<spaceman.SlotId>>
+    @std.Json(default: true, omit_empty: true)
+    pub fullscreen_layout: Vec<bool>
     /// Legacy per-window maximize intent. A populated entry migrates the
     /// workspace into fullscreen layout mode.
-    pub maximized: Vec<Option<spaceman.SlotId>> = []
+    @std.Json(default: true, omit_empty: true)
+    pub maximized: Vec<Option<spaceman.SlotId>>
     /// Extra per-display workspace sets `1–10` when `settings.per_display_workspaces` is on.
-    pub display_pools: Vec<SavedDisplayPool> = []
+    @std.Json(default: true, omit_empty: true)
+    pub display_pools: Vec<SavedDisplayPool>
     /// My Spaceman: each workspace's Scroll columns with a width of their own (MY-146). They
     /// only size columns, so an entry for a tile that is gone is ignored, not an error.
-    pub scroll_columns: Vec<Vec<spaceman.runtime.StripColumn>> = []
+    @std.Json(default: true, omit_empty: true)
+    pub scroll_columns: Vec<Vec<spaceman.runtime.StripColumn>>
 }
 
-pub fn WorkspaceState.validate(me: WorkspaceState) -> Result<(), str> { me.validate() }
+pub fn WorkspaceState.validate(me: WorkspaceState) -> Result<(), str> {
+    let most = spaceman.WorkspaceId.COUNT
+    if me.slots.len() > most || me.layouts.len() > most || me.axes.len() > most || me.last_focused.len() > most
+        || me.fullscreen_layout.len() > most || me.maximized.len() > most {
+        return .Err("workspace state contains more than 36 workspaces")
+    }
+    validate_workspace_lists("workspace", me.slots, me.layouts)?
+    validate_intents("workspace", "last-focused", me.last_focused, me.slots)?
+    validate_intents("workspace", "maximized", me.maximized, me.slots)?
+    if me.display_pools.len() > spaceman.WorkspaceId.EXTRA_DISPLAY_POOLS {
+        return .Err("workspace state contains too many display workspace pools")
+    }
+    let selectors: Set<spaceman.DisplaySelector> = Set.new()
+    for pool in me.display_pools {
+        if pool.selector == .Main { return .Err("main display cannot use an extra workspace pool") }
+        if !selectors.insert(pool.selector.clone()) { return .Err("duplicate display workspace pool selector") }
+        pool.validate()?
+    }
+    me.validate_owners()
+}
 
-pub fn WorkspaceState.named_workspaces_in_use(
-    me: WorkspaceState
-) -> Set<spaceman.WorkspaceId> { me.named_workspaces_in_use() }
+priv fn SavedDisplayPool.validate(me: SavedDisplayPool) -> Result<(), str> {
+    if me.active.number().is_none() { return .Err("display pool active workspace must be 1 through 10") }
+    if me.previous is .Some(previous) && previous.number().is_none() {
+        return .Err("display pool previous workspace must be 1 through 10")
+    }
+    let most = spaceman.WorkspaceId.NUMBERED_COUNT
+    if me.slots.len() > most || me.layouts.len() > most || me.last_focused.len() > most
+        || me.fullscreen_layout.len() > most {
+        return .Err("display pool contains more than 10 workspaces")
+    }
+    validate_workspace_lists("display pool workspace", me.slots, me.layouts)?
+    validate_intents("display pool workspace", "last-focused", me.last_focused, me.slots)?
+    if me.floating.any({ float => float.second.number().is_none() }) {
+        return .Err("display pool floating workspace must be 1 through 10")
+    }
+    .Ok(())
+}
 
-pub fn validate_workspace_lists(
+/// Every window has one home, and only floats are pinned.
+priv fn WorkspaceState.validate_owners(me: WorkspaceState) -> Result<(), str> {
+    let tiled: Set<spaceman.PhysicalWindowId> = Set.new()
+    own_tiles(me.slots, mut tiled)?
+    for pool in me.display_pools { own_tiles(pool.slots, mut tiled)? }
+    let floating: Set<spaceman.PhysicalWindowId> = Set.new()
+    own_floats(me.floating, tiled, mut floating)?
+    for pool in me.display_pools { own_floats(pool.floating, tiled, mut floating)? }
+    let pinned: Set<spaceman.PhysicalWindowId> = Set.new()
+    for window in me.pinned {
+        if !floating.contains(window) { return .Err("pinned window is not floating") }
+        if !pinned.insert(window) { return .Err("pinned window is listed more than once") }
+    }
+    .Ok(())
+}
+
+priv fn own_tiles(lists: [Vec<SavedSlot>], mut tiled: Set<spaceman.PhysicalWindowId>) -> Result<(), str> {
+    for slots in lists {
+        for slot in slots {
+            if !tiled.insert(slot.identity_window()) { return .Err("tiled window is owned by multiple workspaces") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn own_floats(
+    floats: [spaceman.Pair<spaceman.PhysicalWindowId, spaceman.WorkspaceId>],
+    tiled: Set<spaceman.PhysicalWindowId>,
+    mut floating: Set<spaceman.PhysicalWindowId>
+) -> Result<(), str> {
+    for float in floats {
+        if tiled.contains(float.first) { return .Err("window is both tiled and floating") }
+        if !floating.insert(float.first) { return .Err("floating window is owned by multiple workspaces") }
+    }
+    .Ok(())
+}
+
+pub fn WorkspaceState.named_workspaces_in_use(me: WorkspaceState) -> Set<spaceman.WorkspaceId> {
+    let used: Set<spaceman.WorkspaceId> = Set.new()
+    for lane in me.active { if lane.second.letter().is_some() { let _ = used.insert(lane.second) } }
+    for lane in me.previous { if lane.second.letter().is_some() { let _ = used.insert(lane.second) } }
+    for float in me.floating { if float.second.letter().is_some() { let _ = used.insert(float.second) } }
+    for index in 0..me.slots.len() {
+        let workspace = spaceman.WorkspaceId.from_index(index)
+        if workspace.letter().is_some() && !me.slots[index].is_empty() { let _ = used.insert(workspace) }
+    }
+    used
+}
+
+priv fn validate_workspace_lists(
     label: str,
     slots_list: [Vec<SavedSlot>],
-    layouts: [spaceman.layout_tree.LayoutTree],
-    intents: [(view str, [Option<spaceman.SlotId>])]
-) -> Result<(), str> { spaceman.workspace.validate_workspace_lists(label, slots_list, layouts, intents) }
+    layouts: [spaceman.layout_tree.LayoutTree]
+) -> Result<(), str> {
+    for index in 0..slots_list.len() {
+        let saved = slots_list[index]
+        let highest = spaceman.max_of(saved, { slot => Option.Some(slot.id.raw) }) ?? 0
+        if highest == std.u64.MAX { return .Err("workspace slot ID cannot be incremented") }
+        if spaceman.find_view(saved, { slot => slot.weight == 0 }) is .Some(slot) {
+            return .Err("$label ${index + 1}: slot ${slot.id.raw} has zero weight")
+        }
+        let model = spaceman.Model {
+            workspace: spaceman.model.Workspace { slots: [slot.slot() for slot in saved] },
+            continuity: Map.new(),
+            next_slot_id: highest + 1
+        }
+        if model.validate() is .Err(error) { return .Err("$label ${index + 1}: $error") }
+        if index < layouts.len() && layouts[index].validate(model.workspace.slots) is .Err(error) {
+            return .Err("$label ${index + 1}: $error")
+        }
+    }
+    if layouts.len() > slots_list.len() { return .Err("workspace layouts have no matching slot state") }
+    .Ok(())
+}
+
+/// Every slot `intents` names is on the workspace it is listed for.
+priv fn validate_intents(
+    label: str,
+    name: str,
+    intents: [Option<spaceman.SlotId>],
+    slots_list: [Vec<SavedSlot>]
+) -> Result<(), str> {
+    for index in 0..intents.len() {
+        let .Some(wanted) = intents[index] else { continue }
+        if index >= slots_list.len() || !slots_list[index].any({ slot => slot.id == wanted }) {
+            return .Err("$label ${index + 1} $name slot ${wanted.raw} does not exist")
+        }
+    }
+    .Ok(())
+}

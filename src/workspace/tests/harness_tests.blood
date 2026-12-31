@@ -1,0 +1,653 @@
+namespace spaceman.workspace
+
+fn window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: id }
+}
+
+test "unresolved affinity reserves candidates without owning them" {
+    let old = window(10)
+    let replacement = window(11)
+    let other = window(20)
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+        spaceman.Slot {
+            id: spaceman.SlotId { raw: 1 },
+            binding: spaceman.BindingState.Unresolved { previous: old, candidates: [replacement], since: 1 }
+        }
+    )
+    assert workspaces.workspace_for_app(old.app) == .Some(spaceman.WorkspaceId.ONE)
+    assert workspaces.workspace_of(replacement) == .None
+    assert workspaces.replacement_workspaces(replacement) == [spaceman.WorkspaceId.ONE]
+    workspaces.engines[spaceman.WorkspaceId.SIX.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(other) }
+    )
+    assert workspaces.workspace_for_app(old.app) == .None
+    assert workspaces.state().validate().is_ok()
+}
+
+test "workspace range and default assignment match aerospace" {
+    assert spaceman.WorkspaceId.new(0).is_err()
+    assert spaceman.WorkspaceId.new(11).is_err()
+    assert spaceman.unwrap_ok(spaceman.WorkspaceId.parse("d")) == spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+    let workspaces = spaceman.Workspaces.default()
+    assert workspaces.assignment(spaceman.unwrap_ok(spaceman.WorkspaceId.new(5))) == .Main
+    assert workspaces.assignment(spaceman.unwrap_ok(spaceman.WorkspaceId.new(6))) == .Secondary
+    assert !spaceman.Workspaces.default().is_enabled(spaceman.unwrap_ok(spaceman.WorkspaceId.named('D')))
+    assert spaceman.Workspaces.default().state().slots.len() == spaceman.WorkspaceId.NUMBERED_COUNT
+}
+
+test "workspace identity serializes numbers compatibly and names as letters" {
+    let named = spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+    assert spaceman.encode(spaceman.WorkspaceId.ONE) == "1"
+    assert spaceman.encode(named) == "\"D\""
+    assert spaceman.unwrap_ok(spaceman.decode<spaceman.WorkspaceId>("\"D\"")) == named
+}
+
+test "switching one display preserves the other" {
+    let workspaces = spaceman.Workspaces.default()
+    let _ = workspaces.switch(spaceman.unwrap_ok(spaceman.WorkspaceId.new(3)))
+    assert workspaces.active_for(.Main) == spaceman.WorkspaceId.new(3).ok()
+    assert workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+}
+
+test "switching to a named workspace preserves the other display" {
+    let workspaces = spaceman.Workspaces.default()
+    let named = spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+    workspaces.enable(named)
+    let _ = workspaces.switch(named)
+    assert workspaces.active_for(.Main) == .Some(named)
+    assert workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+}
+
+test "unconfigured named workspaces are not display fallbacks" {
+    let workspaces = spaceman.Workspaces.default()
+    let items = spaceman.WorkspaceId.numbered()
+    for index in 0..std.num.min(items.len(), 5) {
+        workspaces.set_assignment(items[index], .Secondary)
+    }
+    assert workspaces.active_for(.Main) == .None
+}
+
+/// Each display keeps its own previous workspace for moving a workspace off
+/// it and for the HUD; Option+Tab uses the runtime's global focus history.
+test "per display previous history is independent for moves" {
+    let workspaces = spaceman.Workspaces.default()
+    let main_target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    let secondary_target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+    let _ = workspaces.switch(main_target)
+    let _ = workspaces.switch(secondary_target)
+    assert workspaces.previous_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+    assert workspaces.previous_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+    let _ = workspaces.switch(spaceman.WorkspaceId.ONE)
+    assert workspaces.previous_for(.Main) == .Some(main_target)
+    assert workspaces.previous_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+}
+
+test "switching to the active workspace preserves history" {
+    let workspaces = spaceman.Workspaces.default()
+    let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    let _ = workspaces.switch(target)
+    let _ = workspaces.switch(target)
+    assert workspaces.previous_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+}
+
+test "persisted state restores active workspaces and tile order" {
+    let first = window(10)
+    let second = window(20)
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(first) }
+    )
+    workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 2 }, binding: .Bound(second) }
+    )
+    workspaces.engines[spaceman.WorkspaceId.ONE.index()].toggle_axis()
+    let third = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    let _ = workspaces.switch(third)
+    let encoded = spaceman.encode(workspaces.state())
+    let state: WorkspaceState = spaceman.unwrap_ok(spaceman.decode(encoded))
+    let restored = spaceman.Workspaces.default()
+    restored.restore(state)
+    assert restored.active_for(.Main) == .Some(third)
+    assert restored.previous_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+    assert restored.engine(spaceman.WorkspaceId.ONE).layout().root_axis() == .Vertical
+    assert restored.engine(spaceman.WorkspaceId.ONE).bound_windows() == [first, second]
+    assert restored.workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+}
+
+test "persisted state restores focus and fullscreen layout" {
+    let first = window(10)
+    let second = window(20)
+    let workspaces = spaceman.Workspaces.default()
+    let items: Vec<(u64, spaceman.PhysicalWindowId)> = [(1, first), (2, second)]
+    for item in items {
+        workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+            spaceman.Slot { id: spaceman.SlotId { raw: item.0 }, binding: .Bound(item.1) }
+        )
+    }
+    workspaces.remember_focus(spaceman.WorkspaceId.ONE, second)
+    workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+    let encoded = spaceman.encode(workspaces.state())
+    assert encoded.contains("\"fullscreen_layout\":[true]")
+    assert !encoded.contains("\"maximized\"")
+    let state: WorkspaceState = spaceman.unwrap_ok(spaceman.decode(encoded))
+    spaceman.unwrap_ok(state.validate())
+    let restored = spaceman.Workspaces.default()
+    restored.restore(state)
+    assert restored.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(second)
+    assert restored.deck(spaceman.WorkspaceId.ONE).is_monocle()
+}
+
+test "persisted empty workspace cannot restore fullscreen layout" {
+    let state = spaceman.Workspaces.default().state()
+    state.fullscreen_layout = [true]
+    let restored = spaceman.Workspaces.default()
+    restored.restore(state)
+    assert !restored.deck(spaceman.WorkspaceId.ONE).is_monocle()
+}
+
+test "fullscreen layout survives until the final slot is removed" {
+    let first = window(10)
+    let second = window(20)
+    let workspaces = spaceman.Workspaces.default()
+    let items: Vec<(u64, spaceman.PhysicalWindowId)> = [(1, first), (2, second)]
+    for item in items {
+        workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+            spaceman.Slot { id: spaceman.SlotId { raw: item.0 }, binding: .Bound(item.1) }
+        )
+    }
+    workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+    workspaces.forget_window(spaceman.WorkspaceId.ONE, first)
+    assert workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    workspaces.forget_window(spaceman.WorkspaceId.ONE, second)
+    assert !workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+}
+
+test "legacy maximize intent migrates to fullscreen layout" {
+    let first = window(10)
+    let state = r#"{"active": [], "slots": [[
+        {"id": 7, "weight": 1, "binding": {"state": "bound", "app": {"pid": 1, "launched_at": 1}, "window_id": 10}},
+        {"id": 8, "weight": 1, "binding": {"state": "bound", "app": {"pid": 1, "launched_at": 1}, "window_id": 20}}
+    ]], "last_focused": [8], "maximized": [7]}"#
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.restore(spaceman.unwrap_ok(spaceman.decode(state)))
+    assert workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    assert workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(first)
+}
+
+test "persisted state round trips a named workspace" {
+    let named = spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+    let owned = window(40)
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.enable(named)
+    workspaces.engines[named.index()].insert_slot(spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(owned) })
+    let _ = workspaces.switch(named)
+    let encoded = spaceman.encode(workspaces.state())
+    let state: WorkspaceState = spaceman.unwrap_ok(spaceman.decode(encoded))
+    spaceman.unwrap_ok(state.validate())
+    let restored = spaceman.Workspaces.default()
+    restored.restore(state)
+    assert restored.active_for(.Main) == .Some(named)
+    assert restored.workspace_of(owned) == .Some(named)
+    assert restored.is_enabled(named)
+}
+
+test "persisted state restores floating window ownership" {
+    let floating = window(30)
+    let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.own_floating(floating, workspace)
+    let encoded = spaceman.encode(workspaces.state())
+    let state: WorkspaceState = spaceman.unwrap_ok(spaceman.decode(encoded))
+    spaceman.unwrap_ok(state.validate())
+    let restored = spaceman.Workspaces.default()
+    restored.restore(state)
+    assert restored.floating_workspace_of(floating) == .Some(workspace)
+    assert restored.workspace_of(floating) == .None
+}
+
+test "nested layout round trips without flattening" {
+    let first = window(10)
+    let second = window(20)
+    let third = window(30)
+    let workspaces = spaceman.Workspaces.default()
+    let items: Vec<(u64, spaceman.PhysicalWindowId)> = [(1, first), (2, second), (3, third)]
+    for item in items {
+        workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+            spaceman.Slot { id: spaceman.SlotId { raw: item.0 }, binding: .Bound(item.1) }
+        )
+    }
+    assert workspaces.engines[spaceman.WorkspaceId.ONE.index()].create_implicit_split(second, .Up)
+    let expected = workspaces.engine(spaceman.WorkspaceId.ONE).preview(
+        spaceman.Rect { x: 0, y: 0, width: 1200, height: 800 }
+    )
+    let encoded = spaceman.encode(workspaces.state())
+    assert encoded.contains("\"layouts\"")
+    assert !encoded.contains("\"axes\"")
+    let restored = spaceman.Workspaces.default()
+    restored.restore(spaceman.unwrap_ok(spaceman.decode(encoded)))
+    assert restored.engine(spaceman.WorkspaceId.ONE).preview(
+        spaceman.Rect { x: 0, y: 0, width: 1200, height: 800 }
+    ) == expected
+}
+
+test "persisted state rejects layout with wrong slot membership" {
+    let state = spaceman.Workspaces.default().state()
+    state.slots[0].push(SavedSlot { id: spaceman.SlotId { raw: 1 }, weight: 1, binding: .Bound(window(10)) })
+    assert state.validate().is_err()
+}
+
+test "persisted state rejects zero weight slots" {
+    let state = spaceman.Workspaces.default().state()
+    state.slots[0].push(SavedSlot { id: spaceman.SlotId { raw: 1 }, weight: 0, binding: .Bound(window(10)) })
+    state.layouts[0] = spaceman.layout_tree.LayoutTree.flat(.Horizontal, [spaceman.SlotId { raw: 1 }])
+    assert state.validate().is_err()
+}
+
+test "persisted state rejects a window owned by multiple workspaces" {
+    let state = spaceman.Workspaces.default().state()
+    state.slots[0].push(SavedSlot { id: spaceman.SlotId { raw: 1 }, weight: 1, binding: .Bound(window(10)) })
+    state.slots[1].push(SavedSlot {
+        id: spaceman.SlotId { raw: 1 },
+        weight: 1,
+        binding: spaceman.BindingState.Unresolved { previous: window(10), candidates: [window(20)], since: 1 }
+    })
+    let items: Vec<u64> = [0, 1]
+    for index in items {
+        state.layouts[index] = spaceman.layout_tree.LayoutTree.flat(.Horizontal, [spaceman.SlotId { raw: 1 }])
+    }
+    assert spaceman.unwrap_err(state.validate()) == "tiled window is owned by multiple workspaces"
+}
+
+test "restoring unresolved state restarts its settling window" {
+    let state = spaceman.Workspaces.default().state()
+    state.slots[0].push(SavedSlot {
+        id: spaceman.SlotId { raw: 1 },
+        weight: 1,
+        binding: spaceman.BindingState.Unresolved { previous: window(10), candidates: [window(20)], since: 10_000 }
+    })
+    state.layouts[0] = spaceman.layout_tree.LayoutTree.flat(.Horizontal, [spaceman.SlotId { raw: 1 }])
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.restore(state)
+    assert workspaces.engine(spaceman.WorkspaceId.ONE).model().workspace.slots[0].binding is .Unresolved {
+        since: 0,
+        ..
+    }
+}
+
+test "persisted state rejects intent for a missing slot" {
+    let state = spaceman.Workspaces.default().state()
+    state.maximized = [.Some(spaceman.SlotId { raw: 99 })]
+    assert state.validate().is_err()
+}
+
+test "legacy flat state migrates to a root split" {
+    let first = window(10)
+    let state = r#"{"active": [], "axes": ["vertical"], "slots": [[
+        {"id": 7, "weight": 3, "binding": {"state": "bound", "app": {"pid": 1, "launched_at": 1}, "window_id": 10}}
+    ]]}"#
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.restore(spaceman.unwrap_ok(spaceman.decode(state)))
+    assert workspaces.engine(spaceman.WorkspaceId.ONE).root_axis() == .Vertical
+    assert workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [first]
+}
+
+test "preferred monitor creates an independent active lane" {
+    let workspaces = spaceman.Workspaces.default()
+    let ninth = spaceman.unwrap_ok(spaceman.WorkspaceId.new(9))
+    workspaces.set_assignment(ninth, .Preferred("third-id"))
+    assert workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+    assert workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+    assert workspaces.active_for(.Preferred("third-id")) == .Some(ninth)
+}
+
+test "moving preserves the logical slot" {
+    let workspaces = spaceman.Workspaces.default()
+    let window = window(10)
+    let slot = spaceman.Slot { id: spaceman.SlotId { raw: 7 }, binding: .Bound(window) }
+    workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(slot)
+    workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+    assert workspaces.move_window(
+        window,
+        spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+    ) == .Some(spaceman.WorkspaceId.ONE)
+    assert workspaces.engine(spaceman.WorkspaceId.ONE).model().workspace.slots.is_empty()
+    assert !workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    let moved = workspaces.engine(spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))).model().workspace.slots[0]
+    assert moved.id == spaceman.SlotId { raw: 7 }
+    assert moved.bound_window() == .Some(window)
+}
+
+test "move to display activates on target and promotes source previous" {
+    let workspaces = spaceman.Workspaces.default()
+    let _ = workspaces.switch(spaceman.WorkspaceId.THREE)
+    let _ = workspaces.switch(spaceman.WorkspaceId.ONE)
+    workspaces.move_to_display(spaceman.WorkspaceId.ONE, .Secondary, .Some(spaceman.WorkspaceId.THREE))
+    assert workspaces.assignment(spaceman.WorkspaceId.ONE) == .Secondary
+    assert workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.ONE)
+    assert workspaces.previous_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+    assert workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.THREE)
+    assert workspaces.previous_for(.Main) == .None
+    assert workspaces.state().validate().is_ok()
+}
+
+test "moving into a populated workspace avoids slot id collisions" {
+    let workspaces = spaceman.Workspaces.default()
+    let source = window(10)
+    let existing = window(20)
+    workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(source) }
+    )
+    let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+    workspaces.engines[target.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(existing) }
+    )
+    let _ = spaceman.unwrap(workspaces.move_window(source, target))
+    let ids = spaceman.set_of([slot.id for slot in workspaces.engine(target).model().workspace.slots])
+    assert ids.len() == 2
+    spaceman.unwrap_ok(workspaces.engine(target).model().validate())
+}
+
+test "hand pins persist for floating windows and rule pins do not" {
+    let note = window(30)
+    let ruled = window(31)
+    let workspaces = spaceman.Workspaces.default()
+    assert !workspaces.pin(note)
+    workspaces.own_floating(note, spaceman.WorkspaceId.TWO)
+    workspaces.own_floating(ruled, spaceman.WorkspaceId.ONE)
+    assert workspaces.pin(note)
+    workspaces.set_rule_pinned(ruled, true)
+    assert workspaces.is_pinned(ruled)
+    let state = workspaces.state()
+    spaceman.unwrap_ok(state.validate())
+    assert state.pinned == [note]
+    let json = spaceman.encode(state)
+    let restored = spaceman.Workspaces.default()
+    restored.restore(spaceman.unwrap_ok(spaceman.decode(json)))
+    assert restored.is_pinned_by_hand(note)
+    assert !restored.is_pinned(ruled)
+    // Tiling or forgetting the float drops its pin.
+    restored.forget_floating(note)
+    assert !restored.is_pinned(note)
+    assert restored.state().pinned.is_empty()
+    let orphaned = state
+    orphaned.floating.clear()
+    assert orphaned.validate().err() == .Some("pinned window is not floating")
+    // State with no pins (as written before pins existed) has no `pinned` key and still loads.
+    let older = spaceman.encode(spaceman.Workspaces.default().state())
+    assert !older.contains("pinned")
+    let older: WorkspaceState = spaceman.unwrap_ok(spaceman.decode(older))
+    spaceman.unwrap_ok(older.validate())
+}
+
+fn id(number: u8) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(number)) }
+
+test "workspace steps stop at either end of the list" {
+    let listed: Vec<spaceman.WorkspaceId> = [id(1), id(3), id(5)]
+    assert spaceman.WorkspaceStep.Next.target(listed, id(1)) == .Some(id(3))
+    assert spaceman.WorkspaceStep.Next.target(listed, id(3)) == .Some(id(5))
+    assert spaceman.WorkspaceStep.Next.target(listed, id(5)) == .None
+    assert spaceman.WorkspaceStep.Prev.target(listed, id(5)) == .Some(id(3))
+    assert spaceman.WorkspaceStep.Prev.target(listed, id(1)) == .None
+    assert spaceman.WorkspaceStep.Next.target(listed, id(2)) == .None
+    assert spaceman.WorkspaceStep.parse("next") == .Some(.Next)
+    assert spaceman.WorkspaceStep.parse("prev") == .Some(.Prev)
+    assert spaceman.WorkspaceStep.parse("previous") == .None
+}
+
+test "pinned floats do not place their app on a workspace" {
+    let pinned = window(40)
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.own_floating(pinned, spaceman.WorkspaceId.TWO)
+    assert workspaces.workspace_for_app(pinned.app) == .Some(spaceman.WorkspaceId.TWO)
+    // A pinned window shows on every workspace, so activating its app never
+    // follows it to its home workspace (#465).
+    workspaces.set_rule_pinned(pinned, true)
+    assert workspaces.workspace_for_app(pinned.app) == .None
+    // The app's other, unpinned windows still place it.
+    let tiled = spaceman.PhysicalWindowId { window_id: 41, ..pinned }
+    workspaces.engines[spaceman.WorkspaceId.SIX.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(tiled) }
+    )
+    assert workspaces.workspace_for_app(pinned.app) == .Some(spaceman.WorkspaceId.SIX)
+}
+
+test "per display workspace pools format and persist cleanly" {
+    for pool in 0..=spaceman.WorkspaceId.EXTRA_DISPLAY_POOLS {
+        for n in 1..=10u8 {
+            let ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(pool, n))
+            assert ws.pool() == .Some(pool)
+            assert ws.number() == .Some(n)
+            assert ws.letter() == .None
+            assert ws.canonical() == spaceman.unwrap_ok(spaceman.WorkspaceId.new(n))
+            assert "${ws}" == "${n}"
+        }
+    }
+    let named = spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+    assert named.pool() == .None
+    assert named.canonical() == named
+    // Default mode emits no display_pools key (100% byte-for-byte compatible).
+    let default_json = spaceman.encode(spaceman.Workspaces.default().state())
+    assert !default_json.contains("display_pools")
+    // Per-display mode persists extra display pools and validates cleanly.
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.set_per_display(true)
+    let ext = spaceman.DisplaySelector.Preferred("ext-uuid")
+    workspaces.upgrade_pool_selector(1, .Secondary, ext.clone())
+    let main_win = window(101)
+    let ext_win = window(202)
+    let ext_float = window(203)
+    workspaces.engines[spaceman.WorkspaceId.TWO.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(main_win) }
+    )
+    let ext_ws2 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 2))
+    let ext_ws4 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 4))
+    workspaces.engines[ext_ws2.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(ext_win) }
+    )
+    workspaces.own_floating(ext_float, ext_ws4)
+    let _ = workspaces.switch(ext_ws2)
+    // My Spaceman: a Scroll column's own width (MY-146).
+    let columns = r#"[{"slots":[1],"width":1200}]"#
+    workspaces.engines[ext_ws2.index()].restore_columns(spaceman.unwrap_ok(spaceman.decode(columns)))
+    let state = workspaces.state()
+    spaceman.unwrap_ok(state.validate())
+    let json = spaceman.encode(state)
+    assert json.contains("display_pools")
+    let restored = spaceman.Workspaces.default()
+    restored.set_per_display(true)
+    restored.restore(spaceman.unwrap_ok(spaceman.decode(json)))
+    assert restored.workspace_of(main_win) == .Some(spaceman.WorkspaceId.TWO)
+    assert restored.workspace_of(ext_win) == .Some(ext_ws2)
+    assert restored.floating_workspace_of(ext_float) == .Some(ext_ws4)
+    assert restored.active_for(ext) == .Some(ext_ws2)
+    let restored_columns = restored.engine(ext_ws2).saved_columns()
+    assert spaceman.encode(restored_columns) == columns
+    // If per_display_workspaces was turned off while stopped, saved pool windows merge into
+    // Main's 1..=10 so no parked window is left unowned.
+    let merged = spaceman.Workspaces.default()
+    merged.restore(spaceman.unwrap_ok(spaceman.decode(json)))
+    assert merged.workspace_of(main_win) == .Some(spaceman.WorkspaceId.TWO)
+    assert merged.workspace_of(ext_win) == .Some(spaceman.WorkspaceId.TWO)
+    assert merged.floating_workspace_of(ext_float) == .Some(spaceman.WorkspaceId.FOUR)
+    spaceman.unwrap_ok(merged.state().validate())
+}
+
+test "per display named workspace lane survives restart" {
+    let ext = spaceman.DisplaySelector.Preferred("ext-display")
+    let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.set_per_display(true)
+    workspaces.bind_pool_selector(1, ext.clone())
+    workspaces.enable(named_a)
+    workspaces.set_assignment(named_a, ext.clone())
+    let _ = workspaces.switch(named_a)
+    assert workspaces.active_for(ext) == .Some(named_a)
+    let state = workspaces.state()
+    spaceman.unwrap_ok(state.validate())
+    let json = spaceman.encode(state)
+    let restored = spaceman.Workspaces.default()
+    restored.set_per_display(true)
+    restored.enable(named_a)
+    restored.set_assignment(named_a, ext.clone())
+    restored.restore(spaceman.unwrap_ok(spaceman.decode(json)))
+    assert restored.active_for(ext) == .Some(named_a)
+    assert restored.previous_for(ext) == .Some(spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1)))
+}
+
+test "retain named clears layout deck and assignment when disabling empty workspace" {
+    let ext = spaceman.DisplaySelector.Preferred("ext-display")
+    let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.set_assignment(spaceman.WorkspaceId.TWO, ext.clone())
+    workspaces.set_assignment(spaceman.WorkspaceId.THREE, ext.clone())
+    let _ = workspaces.switch(spaceman.WorkspaceId.TWO)
+    let _ = workspaces.switch(spaceman.WorkspaceId.THREE)
+    workspaces.enable(named_a)
+    workspaces.set_assignment(named_a, ext)
+    let tile = window(90)
+    workspaces.engines[named_a.index()].insert_slot(
+        spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(tile) }
+    )
+    workspaces.set_deck(named_a, .Monocle)
+    assert workspaces.deck(named_a).is_monocle()
+    workspaces.forget_window(named_a, tile)
+    // Simulate a persisted/pre-existing monocle deck on an emptied named workspace.
+    workspaces.set_deck(named_a, .Monocle)
+    workspaces.retain_named({ _ => false })
+    assert !workspaces.is_enabled(named_a)
+    assert !workspaces.deck(named_a).is_monocle()
+    assert workspaces.assignment(named_a) == spaceman.Workspaces.default_assignment(named_a)
+}
+
+test "per display named previous survives restart and disable pool resets empty layout" {
+    let ext = spaceman.DisplaySelector.Preferred("ext-display")
+    let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+    let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+    let workspaces = spaceman.Workspaces.default()
+    workspaces.set_per_display(true)
+    workspaces.bind_pool_selector(1, ext.clone())
+    workspaces.enable(named_a)
+    workspaces.set_assignment(named_a, ext.clone())
+    let _ = workspaces.switch(named_a)
+    let _ = workspaces.switch(pool1_ws3)
+    assert workspaces.active_for(ext) == .Some(pool1_ws3)
+    assert workspaces.previous_for(ext) == .Some(named_a)
+    let state = workspaces.state()
+    spaceman.unwrap_ok(state.validate())
+    let restored = spaceman.Workspaces.default()
+    restored.set_per_display(true)
+    restored.enable(named_a)
+    restored.set_assignment(named_a, ext.clone())
+    restored.restore(state)
+    assert restored.active_for(ext) == .Some(pool1_ws3)
+    assert restored.previous_for(ext) == .Some(named_a)
+    // Empty pool workspace with non-default layout resets to default when disabled.
+    restored.engines[pool1_ws3.index()].restore_layout(spaceman.layout_tree.LayoutTree.flat(.Vertical, []))
+    restored.disable_pool(1)
+    assert restored.engine(pool1_ws3).layout() == spaceman.layout_tree.LayoutTree.default()
+    assert restored.previous_for(ext) != .Some(named_a)
+}
+
+test "display map invariants drop absent lane and self referential previous" {
+    let ext = spaceman.DisplaySelector.Preferred("ext-display")
+    let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+    let named_b = spaceman.unwrap_ok(spaceman.WorkspaceId.named('B'))
+    let pool1_ws1 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+    let pool1_ws2 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 2))
+    // (a) Restoring a state with per_display=false drops previous on absent pool lane and lets retain_named disable A.
+    let per_disp = spaceman.Workspaces.default()
+    per_disp.set_per_display(true)
+    per_disp.bind_pool_selector(1, ext.clone())
+    per_disp.enable(named_a)
+    per_disp.set_previous(ext.clone(), named_a)
+    assert per_disp.previous_for(ext) == .Some(named_a)
+    let saved = per_disp.state()
+    let plain = spaceman.Workspaces.default()
+    plain.restore(saved)
+    plain.retain_named({ _ => false })
+    assert plain.previous_for(ext) == .None
+    assert !plain.is_enabled(named_a)
+    // (b) Removing the last workspace on a lane via set_assignment / move_to_display clears cross-selector previous.
+    let moved = spaceman.Workspaces.default()
+    moved.enable(named_a)
+    moved.enable(named_b)
+    moved.set_assignment(named_a, ext.clone())
+    moved.set_previous(ext.clone(), named_b)
+    assert moved.previous_for(ext) == .Some(named_b)
+    moved.move_to_display(named_a, .Main, .None)
+    assert moved.active_for(ext) == .None
+    assert moved.previous_for(ext) == .None
+    // (c) upgrade_pool_selector preserves front recency order (renaming before remove_lane)
+    //     and never orphans non-pool previous(from) or sets previous[to] == lanes[to].
+    let upgraded = spaceman.Workspaces.default()
+    upgraded.set_per_display(true)
+    upgraded.enable(named_a)
+    upgraded.set_previous(.Secondary, named_a)
+    upgraded.seed_display_front("ext-id", .Secondary)
+    upgraded.seed_display_front("main-id", .Main)
+    upgraded.upgrade_pool_selector(1, .Secondary, ext.clone())
+    assert upgraded.previous_for(.Secondary) == .None
+    assert upgraded.previous_for(ext) != upgraded.active_for(ext)
+    assert upgraded.state().fronts == [
+        spaceman.Pair { first: "ext-id", second: ext.clone() },
+        spaceman.Pair { first: "main-id", second: .Main }
+    ]
+    let self_ref = spaceman.Workspaces.default()
+    self_ref.set_per_display(true)
+    let _ = self_ref.switch(pool1_ws2)
+    let _ = self_ref.switch(pool1_ws1)
+    let _ = self_ref.switch(pool1_ws2)
+    assert self_ref.previous_for(.Secondary) == .Some(pool1_ws1)
+    // Put named_a on Secondary so upgrade takes the !moved_pool_lane branch (setting to = pool1_ws1).
+    self_ref.enable(named_a)
+    self_ref.set_assignment(named_a, .Secondary)
+    let _ = self_ref.switch(named_a)
+    self_ref.set_previous(.Secondary, pool1_ws1)
+    self_ref.upgrade_pool_selector(1, .Secondary, ext.clone())
+    assert self_ref.active_for(ext) == .Some(pool1_ws1)
+    assert self_ref.previous_for(ext) == .None
+    // (d) Ordinary per_display=false state round-trip preserves Secondary named workspace even when Main is fronted.
+    let single = spaceman.Workspaces.default()
+    single.enable(named_a)
+    single.set_assignment(named_a, .Secondary)
+    single.switch_on("main-id", named_a, .Some(spaceman.WorkspaceId.ONE))
+    single.switch_on("main-id", spaceman.WorkspaceId.ONE, .Some(named_a))
+    let saved_single = single.state()
+    let restored_single = spaceman.Workspaces.default()
+    restored_single.enable(named_a)
+    restored_single.set_assignment(named_a, .Secondary)
+    restored_single.restore(saved_single.clone())
+    assert restored_single.active_for(.Secondary) == .Some(named_a)
+    assert restored_single.state() == saved_single
+    // (e) retain_named in per_display mode cleans disabled named lanes and previous entries
+    //     (restoring pool_ws1 on pool lanes and removing non-pool lanes).
+    let named_c = spaceman.unwrap_ok(spaceman.WorkspaceId.named('C'))
+    let rt_clean = spaceman.Workspaces.default()
+    rt_clean.set_per_display(true)
+    rt_clean.bind_pool_selector(1, ext.clone())
+    rt_clean.enable(named_a)
+    rt_clean.enable(named_b)
+    rt_clean.enable(named_c)
+    rt_clean.set_assignment(named_a, .Secondary)
+    rt_clean.set_assignment(named_b, .Secondary)
+    rt_clean.set_assignment(named_c, ext.clone())
+    rt_clean.switch_on("ext-id", named_b, .None)
+    rt_clean.switch_on("ext-id", named_a, .Some(named_b))
+    rt_clean.switch_on("ext-id", pool1_ws2, .Some(named_a))
+    rt_clean.switch_on("ext-id", pool1_ws1, .Some(pool1_ws2))
+    // Now lanes[Secondary] = A, previous[Secondary] = B, fronts[ext-id] = ext.
+    rt_clean.retain_named({ ws => ws == named_c })
+    assert rt_clean.active_for(.Secondary) == .None
+    assert rt_clean.previous_for(.Secondary) == .None
+    // Pool lane holding a now-disabled named workspace falls back to pool1_ws1.
+    rt_clean.switch_on("ext-id", named_c, .None)
+    rt_clean.enable(named_a)
+    rt_clean.enable(named_b)
+    rt_clean.set_assignment(named_a, .Secondary)
+    rt_clean.set_assignment(named_b, .Secondary)
+    rt_clean.switch_on("ext-id", named_b, .Some(named_c))
+    rt_clean.switch_on("ext-id", named_a, .Some(named_b))
+    rt_clean.retain_named({ ws => ws == named_a || ws == named_b })
+    assert rt_clean.active_for(ext) == .Some(pool1_ws1)
+}

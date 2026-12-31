@@ -49,7 +49,13 @@ pub enum Residency {
 }
 
 /// The workspace a float or a summoned scratchpad window floats on.
-pub fn Residency.floating_workspace(me: Residency) -> Option<spaceman.WorkspaceId> { me.floating_workspace() }
+pub fn Residency.floating_workspace(me: Residency) -> Option<spaceman.WorkspaceId> {
+    match me {
+        .Floating { workspace, .. } => .Some(workspace)
+        .Scratchpad { shown_on, .. } => shown_on
+        .Tiled { .. } => .None
+    }
+}
 
 /// Every window that is managed but not tiled: its one [`Residency`].
 @derive(Default)
@@ -61,45 +67,61 @@ pub struct WindowTable {
     pub next_order: u64 = 0
 }
 
-pub fn WindowTable.get(me: WindowTable, window: spaceman.PhysicalWindowId) -> Option<Residency> { me.get(window) }
+pub fn WindowTable.get(me: WindowTable, window: spaceman.PhysicalWindowId) -> Option<Residency> {
+    me.records.get_cloned(window)
+}
 
-pub fn WindowTable.set(
-    mut me: WindowTable,
-    window: spaceman.PhysicalWindowId,
-    residency: Residency
-) { me.set(window, residency) }
+pub fn WindowTable.set(mut me: WindowTable, window: spaceman.PhysicalWindowId, residency: Residency) {
+    assert !(residency is .Tiled { .. })
+    me.records.insert(window, residency)
+}
 
-pub fn WindowTable.remove(
-    mut me: WindowTable,
-    window: spaceman.PhysicalWindowId
-) -> Option<Residency> { me.remove(window) }
+pub fn WindowTable.remove(mut me: WindowTable, window: spaceman.PhysicalWindowId) -> Option<Residency> {
+    let _ = me.former_tiles.remove(window)
+    me.records.remove(window)
+}
 
 /// The next place at the back of the scratchpad's toggle order.
-pub fn WindowTable.back(mut me: WindowTable) -> u64 { me.back() }
+pub fn WindowTable.back(mut me: WindowTable) -> u64 {
+    me.next_order += 1
+    me.next_order
+}
 
-pub fn WindowTable.floats(me: WindowTable) -> Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> { me.floats() }
+/// Each window that floats and where, in window order.
+pub fn WindowTable.floats(me: WindowTable) -> Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> {
+    let floats: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    me.records.for_each({ window, residency =>
+        if residency.floating_workspace() is .Some(workspace) { floats.push((window, workspace)) }
+    })
+    floats
+}
 
-pub fn WindowTable.hand_pinned(me: WindowTable) -> Vec<spaceman.PhysicalWindowId> { me.hand_pinned() }
+/// The floats pinned by hand, in window order.
+pub fn WindowTable.hand_pinned(me: WindowTable) -> Vec<spaceman.PhysicalWindowId> {
+    let pinned: Vec<spaceman.PhysicalWindowId> = []
+    me.records.for_each({ window, residency =>
+        if residency is .Floating { pin, .. } && pin.by_hand { pinned.push(window) }
+    })
+    pinned
+}
 
 namespace spaceman
 
 /// Where `window` lives, if Spaceman manages it.
-pub fn Workspaces.residency(
-    me: Workspaces,
-    window: PhysicalWindowId
-) -> Option<spaceman.workspace.Residency> { me.residency(window) }
+pub fn Workspaces.residency(me: Workspaces, window: PhysicalWindowId) -> Option<spaceman.workspace.Residency> {
+    if me.workspace_of(window) is .Some(workspace) { return .Some(.Tiled { workspace }) }
+    me.residency.get(window)
+}
 
-pub fn Workspaces.floating_workspace_of(
-    me: Workspaces,
-    window: PhysicalWindowId
-) -> Option<WorkspaceId> { me.floating_workspace_of(window) }
+pub fn Workspaces.floating_workspace_of(me: Workspaces, window: PhysicalWindowId) -> Option<WorkspaceId> {
+    me.residency.get(window)?.floating_workspace()
+}
 
-pub fn Workspaces.floating_entries(me: Workspaces) -> Vec<(PhysicalWindowId, WorkspaceId)> { me.floating_entries() }
+pub fn Workspaces.floating_entries(me: Workspaces) -> Vec<(PhysicalWindowId, WorkspaceId)> { me.residency.floats() }
 
-pub fn Workspaces.floating_windows_for_app(
-    me: Workspaces,
-    app: AppInstanceId
-) -> Vec<PhysicalWindowId> { me.floating_windows_for_app(app) }
+pub fn Workspaces.floating_windows_for_app(me: Workspaces, app: AppInstanceId) -> Vec<PhysicalWindowId> {
+    [item.0 for item in me.floating_entries() if item.0.app == app]
+}
 
 /// Floats `window` on `workspace` for `cause`, keeping any pin it already had there.
 /// The window must hold no tile.
@@ -108,39 +130,65 @@ pub fn Workspaces.float(
     window: PhysicalWindowId,
     workspace: WorkspaceId,
     cause: spaceman.workspace.FloatCause
-) { me.float(window, workspace, cause) }
+) {
+    if me.workspace_of(window).is_some() { return }
+    let pin = match me.residency.get(window) {
+        .Some(.Floating { pin, .. }) => pin
+        _ => spaceman.workspace.Pin.default()
+    }
+    me.clear_float_focus(window, .Some(workspace))
+    me.residency.set(window, .Floating { workspace, cause, pin })
+}
 
 /// Gives a float (or a window that holds no tile) to `workspace`, keeping why it floats.
 /// A summoned scratchpad window moved to another workspace leaves the scratchpad and
 /// floats there by hand.
-pub fn Workspaces.own_floating(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    workspace: WorkspaceId
-) { me.own_floating(window, workspace) }
+pub fn Workspaces.own_floating(mut me: Workspaces, window: PhysicalWindowId, workspace: WorkspaceId) {
+    if me.workspace_of(window).is_some() { return }
+    let cause = match me.residency.get(window) {
+        .Some(.Floating { cause, .. }) => cause
+        .Some(.Scratchpad { shown_on: .Some(shown), .. }) if shown == workspace => return
+        .Some(.Scratchpad { .. }) => spaceman.workspace.FloatCause.Manual
+        .Some(.Tiled { .. }) => return
+        .None => spaceman.workspace.FloatCause.Automatic
+    }
+    me.float(window, workspace, cause)
+}
 
 /// Drops `window`'s float, and its pins, if it has one. A summoned scratchpad window
 /// leaves the scratchpad; a hidden one stays (no workspace owns it).
-pub fn Workspaces.forget_floating(mut me: Workspaces, window: PhysicalWindowId) { me.forget_floating(window) }
+pub fn Workspaces.forget_floating(mut me: Workspaces, window: PhysicalWindowId) {
+    if me.floating_workspace_of(window).is_none() { return }
+    me.clear_float_focus(window, .None)
+    let _ = me.residency.remove(window)
+}
 
 /// Forgets `window` as the focused float of the workspace it floats on, unless that is
 /// `keep`. Called before its residency changes.
-pub fn Workspaces.clear_float_focus(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    keep: Option<WorkspaceId>
-) { me.clear_float_focus(window, keep) }
+pub fn Workspaces.clear_float_focus(mut me: Workspaces, window: PhysicalWindowId, keep: Option<WorkspaceId>) {
+    if me.floating_workspace_of(window) is .Some(previous)
+        && keep != .Some(previous)
+        && me.last_focused_float[previous.index()] == .Some(window) {
+        me.last_focused_float[previous.index()] = .None
+    }
+}
 
 /// Whether `window` floats by hand: Toggle Float, the setup tour, a restored or recalled
 /// float, or a scratchpad window. Rules and traits never tile it.
-pub fn Workspaces.is_manual_float(me: Workspaces, window: PhysicalWindowId) -> bool { me.is_manual_float(window) }
+pub fn Workspaces.is_manual_float(me: Workspaces, window: PhysicalWindowId) -> bool {
+    me.residency.get(window) is .Some(.Floating { cause: .Manual | .Restored, .. } | .Scratchpad { .. })
+}
 
 /// Whether `window` held a tile before its current float residency.
-pub fn Workspaces.is_former_tile(me: Workspaces, window: PhysicalWindowId) -> bool { me.is_former_tile(window) }
+pub fn Workspaces.is_former_tile(me: Workspaces, window: PhysicalWindowId) -> bool {
+    me.residency.former_tiles.contains(window)
+}
 
 /// Marks an already-floating `window` as having previously held a tile (for example a
 /// minimized or Space-returning tile that briefly arrived non-resizable or rule-floated).
-pub fn Workspaces.mark_former_tile(mut me: Workspaces, window: PhysicalWindowId) { me.mark_former_tile(window) }
+pub fn Workspaces.mark_former_tile(mut me: Workspaces, window: PhysicalWindowId) {
+    let _ = me.residency.former_tiles.insert(window)
+}
 
 /// Floats `window`, which held a tile on `workspace` until now, for `cause`, remembering
 /// that it already took its app's first-window route. The window must hold no tile.
@@ -149,31 +197,51 @@ pub fn Workspaces.float_former_tile(
     window: PhysicalWindowId,
     workspace: WorkspaceId,
     cause: spaceman.workspace.FloatCause
-) { me.float_former_tile(window, workspace, cause) }
+) {
+    if me.workspace_of(window).is_some() { return }
+    me.float(window, workspace, cause)
+    let _ = me.residency.former_tiles.insert(window)
+}
 
 /// Whether `app` already took its first-window route: it holds a tile, a window it
 /// floated or stashed by hand, or a float a rule made out of one of its tiles. A window
 /// that floated from the start (a startup splash) does not count, so it cannot use up
 /// the route for the app's main window (#252, #551, #664).
-pub fn Workspaces.app_holds_route(me: Workspaces, app: AppInstanceId) -> bool { me.app_holds_route(app) }
+pub fn Workspaces.app_holds_route(me: Workspaces, app: AppInstanceId) -> bool {
+    if me.app_owns_tiled_windows(app) { return true }
+    let holds = false
+    me.residency.records.for_each({ window, residency =>
+        if window.app == app && (me.residency.former_tiles.contains(window)
+            || residency is .Floating { cause: .Manual, .. } | .Scratchpad { .. }) { holds = true }
+    })
+    holds
+}
 
 /// Settles why a restored float floats on its first observation: a matching float rule
 /// takes it, so removing the rule later tiles it again (#160); otherwise it floats by hand.
 /// A float the user set this session stays manual whatever its rules say (#493).
-pub fn Workspaces.settle_restored_float(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    rule_floats: bool
-) { me.settle_restored_float(window, rule_floats) }
+pub fn Workspaces.settle_restored_float(mut me: Workspaces, window: PhysicalWindowId, rule_floats: bool) {
+    if me.residency.get(window) is .Some(.Floating { workspace, cause: .Restored, pin }) {
+        me.residency.set(window, .Floating { workspace, cause: if rule_floats { .Automatic } else { .Manual }, pin })
+    }
+}
 
 /// Hands `from`'s float to `to` (a native tab took its place). Returns whether it had one.
 /// A shown scratchpad window hands over its scratchpad entry, toggle order and size
 /// included, so the group stays in the scratchpad (#754).
-pub fn Workspaces.hand_float_to(
-    mut me: Workspaces,
-    from: PhysicalWindowId,
-    to: PhysicalWindowId
-) -> bool { me.hand_float_to(from, to) }
+pub fn Workspaces.hand_float_to(mut me: Workspaces, from: PhysicalWindowId, to: PhysicalWindowId) -> bool {
+    if me.workspace_of(to).is_some() { return false }
+    match me.residency.get(from) {
+        .Some(residency) if residency.floating_workspace().is_some() => {
+            let former_tile = me.residency.former_tiles.contains(from)
+            me.forget_floating(from)
+            me.residency.set(to, residency)
+            if former_tile { let _ = me.residency.former_tiles.insert(to) }
+            true
+        }
+        _ => false
+    }
+}
 
 /// Tiles a window that holds no tile on `workspace`, dropping any float or scratchpad
 /// record it had: the one transition from floating to tiled.
@@ -184,7 +252,7 @@ pub fn Workspaces.adopt_tile(
     mode: spaceman.config.LayoutMode,
     output: Rect,
     anchor: Option<SlotId>
-) { me.adopt_tile(window, workspace, mode, output, anchor) }
+) { me.adopt_recalled_tile(window, workspace, mode, output, anchor, .None, Map.new()) }
 
 pub fn Workspaces.adopt_recalled_tile(
     mut me: Workspaces,
@@ -195,66 +263,108 @@ pub fn Workspaces.adopt_recalled_tile(
     anchor: Option<SlotId>,
     recalled: Option<view spaceman.window_memory.RememberedTile>,
     slot_bundles: Map<SlotId, str>
-) { me.adopt_recalled_tile(window, workspace, mode, output, anchor, recalled, slot_bundles) }
+) {
+    if me.workspace_of(window).is_some() { return }
+    me.forget_floating(window)
+    let _ = me.residency.remove(window)
+    let index = workspace.index()
+    let slot = Slot { id: SlotId { raw: me.engines[index].model().next_slot_id }, binding: .Bound(window) }
+    me.engines[index].insert_recalled_slot_with(slot, mode, output, anchor, recalled, slot_bundles)
+}
 
 /// Whether `window` shows on every workspace, by hand or by a `pin` rule.
-pub fn Workspaces.is_pinned(me: Workspaces, window: PhysicalWindowId) -> bool { me.is_pinned(window) }
+pub fn Workspaces.is_pinned(me: Workspaces, window: PhysicalWindowId) -> bool {
+    me.residency.get(window) is .Some(.Floating { pin, .. }) && (pin.by_hand || pin.by_rule)
+}
 
 /// Whether `window` was pinned by hand, as opposed to by a `pin` rule.
-pub fn Workspaces.is_pinned_by_hand(me: Workspaces, window: PhysicalWindowId) -> bool { me.is_pinned_by_hand(window) }
+pub fn Workspaces.is_pinned_by_hand(me: Workspaces, window: PhysicalWindowId) -> bool {
+    me.residency.get(window) is .Some(.Floating { pin, .. }) && pin.by_hand
+}
 
 /// Pin a floating window by hand. A summoned scratchpad window leaves the scratchpad and
 /// stays where it is. Returns whether it is pinned (a tiled or unowned window cannot be).
-pub fn Workspaces.pin(mut me: Workspaces, window: PhysicalWindowId) -> bool { me.pin(window) }
+pub fn Workspaces.pin(mut me: Workspaces, window: PhysicalWindowId) -> bool {
+    let .Some(workspace) = me.floating_workspace_of(window) else { return false }
+    if me.residency.get(window) is .Some(.Scratchpad { .. }) { me.float(window, workspace, .Manual) }
+    me.edit_pin(window, { mut pin => pin.by_hand = true })
+}
 
 /// Drop a hand pin. Returns whether one was dropped.
-pub fn Workspaces.unpin(mut me: Workspaces, window: PhysicalWindowId) -> bool { me.unpin(window) }
+pub fn Workspaces.unpin(mut me: Workspaces, window: PhysicalWindowId) -> bool {
+    let pinned = me.is_pinned_by_hand(window)
+    let _ = me.edit_pin(window, { mut pin => pin.by_hand = false })
+    pinned
+}
 
 /// Record whether a `pin` rule matches `window` on this observation.
-pub fn Workspaces.set_rule_pinned(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    pinned: bool
-) { me.set_rule_pinned(window, pinned) }
+pub fn Workspaces.set_rule_pinned(mut me: Workspaces, window: PhysicalWindowId, pinned: bool) {
+    let _ = me.edit_pin(window, { mut pin => pin.by_rule = pinned })
+}
 
-pub fn Workspaces.edit_pin(
+priv fn Workspaces.edit_pin(
     mut me: Workspaces,
     window: PhysicalWindowId,
     edit: (mut spaceman.workspace.Pin) -> ()
-) -> bool { me.edit_pin(window, edit) }
+) -> bool {
+    let .Some(.Floating { workspace, cause, pin }) = me.residency.get(window) else { return false }
+    let edited = pin
+    edit(mut edited)
+    me.residency.set(window, .Floating { workspace, cause, pin: edited })
+    true
+}
 
 /// The Scratchpad, in toggle order.
-pub fn Workspaces.scratchpad(me: Workspaces) -> spaceman.scratchpad.Scratchpad { me.scratchpad() }
+pub fn Workspaces.scratchpad(me: Workspaces) -> spaceman.scratchpad.Scratchpad {
+    let entries: Vec<(u64, spaceman.scratchpad.ScratchpadEntry)> = []
+    me.residency.records.for_each({ window, residency =>
+        if residency is .Scratchpad { order, size, shown_on } {
+            entries.push((order, spaceman.scratchpad.ScratchpadEntry { window, size, shown_on }))
+        }
+    })
+    entries.sort_by_key({ entry => entry.0 })
+    spaceman.scratchpad.Scratchpad.new([entry.1 for entry in entries])
+}
 
 /// Hides a window that holds no tile in the scratchpad, at the back of the toggle order.
 /// Returns false if it was already there.
-pub fn Workspaces.stash(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    size: Option<(i32, i32)>
-) -> bool { me.stash(window, size) }
+pub fn Workspaces.stash(mut me: Workspaces, window: PhysicalWindowId, size: Option<(i32, i32)>) -> bool {
+    if me.workspace_of(window).is_some() || me.residency.get(window) is .Some(.Scratchpad { .. }) { return false }
+    me.forget_floating(window)
+    let order = me.residency.back()
+    me.residency.set(window, .Scratchpad { order, size, shown_on: .None })
+    true
+}
 
 /// A scratchpad window was summoned onto `workspace`.
-pub fn Workspaces.show_scratchpad(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    workspace: WorkspaceId
-) { me.show_scratchpad(window, workspace) }
+pub fn Workspaces.show_scratchpad(mut me: Workspaces, window: PhysicalWindowId, workspace: WorkspaceId) {
+    if me.residency.get(window) is .Some(.Scratchpad { order, size, .. }) {
+        me.residency.set(window, .Scratchpad { order, size, shown_on: .Some(workspace) })
+    }
+}
 
 /// Hides a scratchpad window and sends it to the back of the order, so the next toggle
 /// summons the window after it. `size` replaces the remembered size when known.
-pub fn Workspaces.hide_scratchpad(
-    mut me: Workspaces,
-    window: PhysicalWindowId,
-    size: Option<(i32, i32)>
-) { me.hide_scratchpad(window, size) }
+pub fn Workspaces.hide_scratchpad(mut me: Workspaces, window: PhysicalWindowId, size: Option<(i32, i32)>) {
+    let .Some(.Scratchpad { size: kept, .. }) = me.residency.get(window) else { return }
+    me.clear_float_focus(window, .None)
+    let order = me.residency.back()
+    me.residency.set(
+        window,
+        .Scratchpad { order, size: if size.is_some() { size } else { kept }, shown_on: .None }
+    )
+}
 
 /// Takes `window` out of the scratchpad: a hidden one is owned by no workspace, a shown one
 /// floats by hand where it is shown. Returns whether it was there.
-pub fn Workspaces.leave_scratchpad(
-    mut me: Workspaces,
-    window: PhysicalWindowId
-) -> bool { me.leave_scratchpad(window) }
+pub fn Workspaces.leave_scratchpad(mut me: Workspaces, window: PhysicalWindowId) -> bool {
+    let .Some(.Scratchpad { shown_on, .. }) = me.residency.get(window) else { return false }
+    match shown_on {
+        .Some(workspace) => me.float(window, workspace, .Manual)
+        .None => { let _ = me.residency.remove(window) }
+    }
+    true
+}
 
 /// Moves every float (preserving its cause and pins) and summoned scratchpad entry on
 /// `source` onto `target`, returning the windows that moved.
@@ -262,7 +372,32 @@ pub fn Workspaces.rehome_residency(
     mut me: Workspaces,
     source: WorkspaceId,
     target: WorkspaceId
-) -> Vec<PhysicalWindowId> { me.rehome_residency(source, target) }
+) -> Vec<PhysicalWindowId> {
+    if source == target { return [] }
+    let floats: Vec<(PhysicalWindowId, spaceman.workspace.FloatCause)> = []
+    let summoned: Vec<PhysicalWindowId> = []
+    me.residency.records.for_each({ window, residency =>
+        match residency {
+            .Floating { workspace, cause, .. } if workspace == source => floats.push((window, cause))
+            .Scratchpad { shown_on, .. } if shown_on == .Some(source) => summoned.push(window)
+            _ => ()
+        }
+    })
+    let moved: Vec<PhysicalWindowId> = Vec.with_capacity(floats.len() + summoned.len())
+    for float in floats {
+        me.float(float.0, target, float.1)
+        moved.push(float.0)
+    }
+    for window in summoned {
+        me.show_scratchpad(window, target)
+        moved.push(window)
+    }
+    moved
+}
 
 /// Empties the scratchpad, returning the windows it held.
-pub fn Workspaces.clear_scratchpad(mut me: Workspaces) -> Vec<PhysicalWindowId> { me.clear_scratchpad() }
+pub fn Workspaces.clear_scratchpad(mut me: Workspaces) -> Vec<PhysicalWindowId> {
+    let windows = [entry.window for entry in me.scratchpad().entries()]
+    for window in windows { let _ = me.leave_scratchpad(window) }
+    windows
+}

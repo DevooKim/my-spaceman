@@ -2,7 +2,7 @@
 /// believed about every window compared with what the window server showed.
 ///
 /// The agent writes a full [`Arrangement`] snapshot at startup and
-/// periodically, a [`JournalEvent::Diff`] whenever the arrangement changes,
+/// periodically, a [`JournalEvent.Diff`] whenever the arrangement changes,
 /// and begin/end events for debounced [`Anomaly`] disagreements between the
 /// model and the screen. `spaceman doctor` summarizes the result.
 namespace spaceman.journal
@@ -21,6 +21,7 @@ pub const ANOMALY_SETTLE: u64 = spaceman.seconds(3)
 /// Frame changes within this tolerance are not journaled as diffs.
 pub const FRAME_DIFF_TOLERANCE: i32 = 4
 
+/// One event, whose JSON object starts with when it happened.
 @derive(Eq, Show)
 pub struct JournalLine {
     /// Unix milliseconds.
@@ -28,16 +29,45 @@ pub struct JournalLine {
     pub event: JournalEvent
 }
 
-@derive(Eq, Show)
+@derive(std.Json)
+priv struct LineTime { t: u64 }
+
+impl std.Json for JournalLine {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"t\":")
+        std.Json.to_json(x.t, mut out, mut at)
+        // The event is an object with at least its `kind`: a comma in place of its brace joins the two.
+        let brace = at
+        std.Json.to_json(x.event, mut out, mut at)
+        if brace < out.len() { out[brace] = ',' }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> JournalLine fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JournalLine fails { std.json.Bad } {
+        let start = at
+        let time = std.Json.from_json_at<LineTime>(bytes, mut start, depth)?
+        let event = std.Json.from_json_at<JournalEvent>(bytes, mut at, depth)?
+        JournalLine { t: time.t, event }
+    }
+    fn absent() -> JournalLine fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a journal line", found: .Str }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
 pub enum JournalEvent {
     Start { version: str, pid: u32, restored_state: bool, slots: u64, parked: u64, remembered_apps: u64 }
     Snapshot { arrangement: Arrangement }
     Diff {
-        active: Option<Vec<spaceman.WorkspaceId>>,
-        displays: Option<Vec<spaceman.Rect>>,
-        changes: Vec<WindowChange>
+        @std.Json(default: true, omit_empty: true) active: Option<Vec<spaceman.WorkspaceId>>,
+        @std.Json(default: true, omit_empty: true) displays: Option<Vec<spaceman.Rect>>,
+        @std.Json(default: true, omit_empty: true) changes: Vec<WindowChange>
     }
-    Anomaly { state: AnomalyState, anomaly: Anomaly, duration_ms: Option<u64> }
+    Anomaly {
+        state: AnomalyState,
+        anomaly: Anomaly,
+        @std.Json(default: true, omit_empty: true) duration_ms: Option<u64>
+    }
     /// A relaunched application's window claimed a remembered placement.
     Recall { bundle_id: str, window: u32, workspace: spaceman.WorkspaceId, floating: bool }
     /// A relaunch's recall window closed with placements left unclaimed.
@@ -61,7 +91,12 @@ pub enum JournalEvent {
     /// Secure Event Input paused every shortcut without ⌘ or ⌃: it was held for
     /// [`SECURE_INPUT_LONG`] (`begin`, then `end` with how long), or it swallowed a ⌥ press
     /// (`blocked`, once per episode). Names the process macOS reports holding it, never a window.
-    SecureInput { state: SecureInputState, pid: Option<i32>, app: Option<str>, duration_ms: Option<u64> }
+    SecureInput {
+        state: SecureInputState,
+        @std.Json(default: true, omit_empty: true) pid: Option<i32>,
+        @std.Json(default: true, omit_empty: true) app: Option<str>,
+        @std.Json(default: true, omit_empty: true) duration_ms: Option<u64>
+    }
     /// macOS turned Spaceman's keyboard tap off, and Spaceman turned it back on.
     EventTapDisabled { reason: TapDisabledReason }
     Stop
@@ -87,7 +122,12 @@ pub enum TapDisabledReason {
     UserInput
 }
 
-pub fn TapDisabledReason.label(me: TapDisabledReason) -> str { me.label() }
+pub fn TapDisabledReason.label(me: TapDisabledReason) -> str {
+    match me {
+        .Timeout => "event_tap_timeout"
+        .UserInput => "event_tap_disabled_by_input"
+    }
+}
 
 /// A hand move this soon after Spaceman placed a window corrects that placement.
 pub const CORRECTION_WINDOW: u64 = spaceman.seconds(120)
@@ -104,7 +144,13 @@ pub enum PlacementSource {
     Rule
 }
 
-pub fn PlacementSource.label(me: PlacementSource) -> str { me.label() }
+pub fn PlacementSource.label(me: PlacementSource) -> str {
+    match me {
+        .Active => "opened on the active workspace"
+        .Recall => "recalled from memory"
+        .Rule => "routed by a rule"
+    }
+}
 
 @derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
@@ -113,12 +159,12 @@ pub enum AnomalyState {
     End
 }
 
-@derive(Eq, Show, Default)
+@derive(Eq, Show, Default, std.Json)
 pub struct Arrangement {
-    pub displays: Vec<spaceman.Rect> = []
-    pub active: Vec<spaceman.WorkspaceId> = []
+    pub displays: Vec<spaceman.Rect>
+    pub active: Vec<spaceman.WorkspaceId>
     /// Sorted by window-server ID.
-    pub windows: Vec<ArrangedWindow> = []
+    pub windows: Vec<ArrangedWindow>
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -144,17 +190,107 @@ pub struct ArrangedWindow {
     pub parked: bool
 }
 
-pub fn ArrangedWindow.differs(me: ArrangedWindow, other: ArrangedWindow) -> bool { me.differs(other) }
+@derive(std.Json)
+priv struct StoredWindow {
+    window: u32
+    pid: i32
+    bundle_id: str
+    @std.Json(default: true) frame: Option<spaceman.Rect>
+    @std.Json(default: true) owner: Option<spaceman.WorkspaceId>
+    role: WindowRole
+    @std.Json(default: true) parked: bool
+}
 
-@derive(Eq, Show)
+/// Leaves out `parked` unless it is true, which a derived impl cannot.
+impl std.Json for ArrangedWindow {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"window\":")
+        std.Json.to_json(x.window, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"pid\":")
+        std.Json.to_json(x.pid, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"bundle_id\":")
+        std.Json.to_json(x.bundle_id, mut out, mut at)
+        if x.frame is .Some(frame) {
+            std.json.put(mut out, mut at, ",\"frame\":")
+            std.Json.to_json(frame, mut out, mut at)
+        }
+        if x.owner is .Some(owner) {
+            std.json.put(mut out, mut at, ",\"owner\":")
+            std.Json.to_json(owner, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"role\":")
+        std.Json.to_json(x.role, mut out, mut at)
+        if x.parked { std.json.put(mut out, mut at, ",\"parked\":true") }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ArrangedWindow fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ArrangedWindow fails { std.json.Bad } {
+        let StoredWindow { window, pid, bundle_id, frame, owner, role, parked } =
+            std.Json.from_json_at<StoredWindow>(bytes, mut at, depth)?
+        ArrangedWindow { window, pid, bundle_id, frame, owner, role, parked }
+    }
+    fn absent() -> ArrangedWindow fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a window", found: .Str }
+    }
+}
+
+priv fn ArrangedWindow.differs(me: ArrangedWindow, other: ArrangedWindow) -> bool {
+    me.pid != other.pid
+        || me.bundle_id != other.bundle_id
+        || me.owner != other.owner
+        || me.role != other.role
+        || me.parked != other.parked
+        || (match (me.frame, other.frame) {
+            (.Some(before), .Some(after)) => !before.approximately_equals(after, FRAME_DIFF_TOLERANCE)
+            (.None, .None) => false
+            _ => true
+        })
+}
+
+@derive(Eq, Show, std.Json)
 pub struct WindowChange {
     pub window: u32
+    @std.Json(default: true, omit_empty: true)
     pub before: Option<ArrangedWindow>
+    @std.Json(default: true, omit_empty: true)
     pub after: Option<ArrangedWindow>
 }
 
 /// The diff from `before` to `after`, or `None` when nothing material changed.
-pub fn diff(before: Arrangement, after: Arrangement) -> Option<JournalEvent> { spaceman.journal.diff(before, after) }
+pub fn diff(before: Arrangement, after: Arrangement) -> Option<JournalEvent> {
+    let old = positions(before.windows)
+    let new = positions(after.windows)
+    let changes: Vec<WindowChange> = []
+    old.for_each({ window, at =>
+        let previous = before.windows[at]
+        match new.get_cloned(window) {
+            .None => changes.push(WindowChange { window, before: .Some(previous.clone()), after: .None })
+            .Some(now_at) => {
+                let current = after.windows[now_at]
+                if previous.differs(current) {
+                    changes.push(WindowChange { window, before: .Some(previous.clone()), after: .Some(current.clone()) })
+                }
+            }
+        }
+    })
+    new.for_each({ window, at =>
+        if !old.contains(window) {
+            changes.push(WindowChange { window, before: .None, after: .Some(after.windows[at].clone()) })
+        }
+    })
+    changes.sort_by_key({ change => change.window })
+    let active: Option<Vec<spaceman.WorkspaceId>> = if before.active != after.active { .Some(after.active.clone()) } else { .None }
+    let displays: Option<Vec<spaceman.Rect>> = if before.displays != after.displays { .Some(after.displays.clone()) } else { .None }
+    if active.is_none() && displays.is_none() && changes.is_empty() { return .None }
+    .Some(.Diff { active, displays, changes })
+}
+
+/// Where each window is in `windows`, by its ID.
+priv fn positions(windows: [ArrangedWindow]) -> std.BTreeMap<u32, u64> {
+    let at: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    for i in 0..windows.len() { at.insert(windows[i].window, i) }
+    at
+}
 
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
@@ -177,12 +313,45 @@ pub enum AnomalyKind {
     ParkingExempt
 }
 
-pub fn AnomalyKind.label(me: AnomalyKind) -> str { me.label() }
+pub fn AnomalyKind.label(me: AnomalyKind) -> str {
+    match me {
+        .Leaked => "leaked"
+        .Stranded => "stranded"
+        .ParkedVisible => "parked_visible"
+        .Unadopted => "unadopted"
+        .ConstrainedOverlap => "constrained_overlap"
+        .Misplaced => "misplaced"
+        .Missing => "missing"
+        .ParkingExempt => "parking_exempt"
+    }
+}
 
 /// The label shown in Settings: `parked_visible` → `Parked but visible`.
-pub fn AnomalyKind.display_label(me: AnomalyKind) -> str { me.display_label() }
+pub fn AnomalyKind.display_label(me: AnomalyKind) -> str {
+    match me {
+        .Leaked => "Leaked"
+        .Stranded => "Stranded"
+        .ParkedVisible => "Parked but visible"
+        .Unadopted => "Unadopted"
+        .ConstrainedOverlap => "Constrained overlap"
+        .Misplaced => "Misplaced"
+        .Missing => "Missing"
+        .ParkingExempt => "Parking exempt"
+    }
+}
 
-pub fn AnomalyKind.meaning(me: AnomalyKind) -> str { me.meaning() }
+pub fn AnomalyKind.meaning(me: AnomalyKind) -> str {
+    match me {
+        .Leaked => "visible although its workspace is hidden"
+        .Stranded => "off screen although its workspace is visible"
+        .ParkedVisible => "marked hidden but on screen"
+        .Unadopted => "on screen but owned by no workspace"
+        .ConstrainedOverlap => "a tile that resisted resizing overlaps another visible tile on its workspace"
+        .Misplaced => "not where its layout puts it"
+        .Missing => "owned but gone from the window server"
+        .ParkingExempt => "stopped hiding after repeatedly un-parking itself"
+    }
+}
 
 @derive(Eq, Show, std.Json)
 pub struct Anomaly {
@@ -207,41 +376,151 @@ pub struct AnomalyTracker {
 
 /// Drops unsettled pending anomalies so a brief transient before display sleep
 /// or screen lock cannot bridge the lock period and fire immediately on unlock.
-pub fn AnomalyTracker.clear_pending(mut me: AnomalyTracker) { me.clear_pending() }
+pub fn AnomalyTracker.clear_pending(mut me: AnomalyTracker) { me.pending.clear() }
 
-pub fn AnomalyTracker.update(
-    mut me: AnomalyTracker,
-    now: u64,
-    move current: Vec<Anomaly>
-) -> Vec<JournalEvent> { me.update(now, move current) }
+pub fn AnomalyTracker.update(mut me: AnomalyTracker, now: u64, move current: Vec<Anomaly>) -> Vec<JournalEvent> {
+    let events: Vec<JournalEvent> = []
+    let present: std.BTreeMap<(AnomalyKind, u32), Anomaly> = std.BTreeMap.new()
+    for anomaly in move current { present.insert((anomaly.kind, anomaly.window), move anomaly) }
+    for key in me.active.keys_cloned() {
+        if present.contains(key) { continue }
+        let (anomaly, began) = spaceman.unwrap(me.active.remove(key))
+        events.push(.Anomaly {
+            state: .End, anomaly, duration_ms: .Some(duration_ms(std.u64.saturating_sub(now, began)))
+        })
+    }
+    me.pending.retain({ key, _ => present.contains(key) })
+    while present.pop_first() is .Some(next) {
+        let (key, anomaly) = next
+        if me.active.contains(key) { continue }
+        let at = me.pending.ensure(key, now)
+        let first_seen = me.pending.values_view()[at]
+        if std.u64.saturating_sub(now, first_seen) < ANOMALY_SETTLE { continue }
+        let _ = me.pending.remove(key)
+        events.push(.Anomaly {
+            state: .Begin,
+            anomaly: anomaly.clone(),
+            // How long the disagreement had already persisted before it was journaled,
+            // so a still-open anomaly reports the same duration as a finished one.
+            duration_ms: .Some(duration_ms(std.u64.saturating_sub(now, first_seen)))
+        })
+        me.active.insert(key, (move anomaly, first_seen))
+    }
+    events
+}
 
-pub fn duration_ms(duration: u64) -> u64 { spaceman.journal.duration_ms(duration) }
+priv fn duration_ms(duration: u64) -> u64 { duration / 1_000_000 }
 
-pub fn unix_millis() -> u64 needs { std.sys.Clock } { spaceman.journal.unix_millis() }
+pub fn unix_millis() -> u64 needs { std.sys.Clock } { duration_ms(spaceman.config.now()) }
 
 /// Append one line to the journal at `path`, rotating it to `rotated` first
 /// when it has outgrown [`MAX_JOURNAL_BYTES`]. Files are owner-only.
 ///
 /// The worker and the main thread both append; one at a time, so a rotation never renames a
 /// file another append just created.
-pub fn append(
-    path: str,
-    rotated: str,
-    line: JournalLine
-) -> Result<(), str> needs { std.sys.Fs } { spaceman.journal.append(path, rotated, line) }
+pub fn append(path: str, rotated: str, line: JournalLine) -> Result<(), str> needs { std.sys.Fs } {
+    let folder = std.path.parent(path) ?? "."
+    if spaceman.files.make_dir_all(folder) is .Err(error) {
+        return .Err("failed to create journal directory: ${spaceman.files.reason(error)}")
+    }
+    let bytes = std.bytes.of_str(spaceman.encode(line))
+    bytes.push('\n')
+    // Locking the folder needs no file of its own, and holds between threads too.
+    let lock = std.sys.Fs.open(folder, .Read) catch { error => return .Err(write_error(error)) }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .Exclusive)) is .Err(error) { return .Err(write_error(error)) }
+    rotate(path, rotated)?
+    if (try append_bytes(path, bytes)) is .Err(error) { return .Err(write_error(error)) }
+    .Ok(())
+}
 
-pub fn default_paths() -> Option<(str, str)> needs { std.sys.Env } { spaceman.journal.default_paths() }
+priv fn write_error(error: std.sys.IoError) -> str { "failed to write journal: ${spaceman.files.reason(error)}" }
+
+priv fn rotate(path: str, rotated: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !(spaceman.files.stat(path) is .Ok(found) && found.len > MAX_JOURNAL_BYTES) { return .Ok(()) }
+    if spaceman.files.rename(path, rotated) is .Err(error) {
+        return .Err("failed to rotate journal: ${spaceman.files.reason(error)}")
+    }
+    if spaceman.files.set_mode(rotated, 0o600) is .Err(error) {
+        return .Err("failed to secure rotated journal: ${spaceman.files.reason(error)}")
+    }
+    .Ok(())
+}
+
+priv fn append_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o600)?
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+pub fn default_paths() -> Option<(str, str)> needs { std.sys.Env } {
+    .Some((
+        spaceman.config.application_support_path(JOURNAL_FILE)?,
+        spaceman.config.application_support_path(ROTATED_JOURNAL_FILE)?
+    ))
+}
 
 /// Read the rotated generation followed by the live journal, skipping lines
 /// that do not parse (a crash may truncate the final line).
-pub fn read(
-    paths: [str]
-) -> Result<(Vec<JournalLine>, u64), str> needs { std.sys.Fs } { spaceman.journal.read(paths) }
+pub fn read(paths: [str]) -> Result<(Vec<JournalLine>, u64), str> needs { std.sys.Fs } {
+    let lines: Vec<JournalLine> = []
+    let skipped = 0u64
+    for path in paths {
+        let bytes = match spaceman.files.read(path) {
+            .Ok(bytes) => bytes
+            .Err(error) => {
+                if error.kind is .NotFound { continue }
+                return .Err("failed to read $path: ${spaceman.files.reason(error)}")
+            }
+        }
+        if !std.bytes.is_valid_utf8(bytes) { return .Err("failed to read journal: stream did not contain valid UTF-8") }
+        parse_lines(bytes, mut lines, mut skipped)
+    }
+    .Ok((lines, skipped))
+}
 
 /// Reads complete `\n`-terminated journal lines from `path` starting at byte
 /// `offset`, returning parsed lines, skipped malformed lines, and the updated
 /// byte offset (leaving any trailing incomplete line for the next read).
-pub fn read_from(
-    path: str,
-    offset: u64
-) -> Result<(Vec<JournalLine>, u64, u64), str> needs { std.sys.Fs } { spaceman.journal.read_from(path, offset) }
+pub fn read_from(path: str, offset: u64) -> Result<(Vec<JournalLine>, u64, u64), str> needs { std.sys.Fs } {
+    let bytes = match try read_tail(path, offset) {
+        .Ok(bytes) => bytes
+        .Err(error) => {
+            if error.kind is .NotFound { return .Ok(([], 0, 0)) }
+            return .Err("failed to read $path: ${spaceman.files.reason(error)}")
+        }
+    }
+    let tail = bytes.view_of()
+    // An incomplete line is still being written; retry from its start next poll.
+    let end = tail.len()
+    while end > 0 && tail[end - 1] != '\n' { end -= 1 }
+    let lines: Vec<JournalLine> = []
+    let skipped = 0u64
+    parse_lines(tail[..end], mut lines, mut skipped)
+    .Ok((lines, skipped, offset + end))
+}
+
+/// The file's bytes from `offset` on.
+priv fn read_tail(path: str, offset: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let tail = std.bytes.Bytes.new()
+    while offset + tail.len() < size {
+        if std.sys.Fs.read_at(file, offset + tail.len(), size - offset - tail.len(), mut tail)? == 0 { break }
+    }
+    tail
+}
+
+/// Adds the journal line on each line of `bytes`, counting the ones that do not parse.
+priv fn parse_lines(bytes: [u8], mut lines: Vec<JournalLine>, mut skipped: u64) {
+    let start = 0u64
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let line = bytes[start..end]
+        start = end + 1
+        if std.json.skip_ws(line, 0) == line.len() { continue }
+        if (try std.json.decode_bytes<JournalLine>(line)) is .Ok(parsed) { lines.push(parsed.clone()) } else { skipped += 1 }
+    }
+}
