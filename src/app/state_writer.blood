@@ -135,7 +135,7 @@ priv fn StateWriter.enqueue(
     })
     match me.thread {
         .Some(running) => { let _ = running.changed.try_send(()) }
-        .None => while write_next(me.queue) {}
+        .None => while write_next(me.queue).is_some() {}
     }
 }
 
@@ -152,7 +152,7 @@ pub fn StateWriter.flush(me: StateWriter, timeout: u64) -> bool needs { spaceman
         })
         if idle { return clean }
         let .Some(running) = me.thread else {
-            while write_next(me.queue) {}
+            while write_next(me.queue).is_some() {}
             continue
         }
         if requeued { let _ = running.changed.try_send(()) }
@@ -169,21 +169,22 @@ priv fn Worker.close(move me: Worker) {
     queue.release_mutex()
 }
 
-/// Writes the first waiting file, on the calling thread. Returns `false` when none waits.
-priv fn write_next(queue: Shared<Mutex<Queue>>) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+/// Writes the first waiting file, on the calling thread, and tells whether that worked; None when
+/// none waits.
+priv fn write_next(queue: Shared<Mutex<Queue>>) -> Option<bool> needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
     let next = queue.with_mutex({ mut queue =>
         let next = queue.pending.pop_first()
         if next.is_some() { queue.attempts += 1; queue.writing = true }
         (next, queue.attempts)
     })
-    let (.Some(waiting), attempt) = move next else { return false }
+    let (.Some(waiting), attempt) = move next else { return .None }
     let (path, write) = move waiting
     let ok = write_file(path, write)
     queue.with_mutex({ mut queue =>
         queue.writing = false
         if !ok && !queue.pending.contains(path) { queue.failed.insert(path, FailedWrite { write, attempt }) }
     })
-    true
+    .Some(ok)
 }
 
 /// Writes files as they come, and those that failed again after a while, longer each time.
@@ -191,7 +192,8 @@ priv fn run(move worker: Worker) needs { spaceman.Log, std.sys.Clock, std.sys.Fs
     let retry_delay = RETRY_BASE
     let next_retry: Option<u64> = .None
     loop {
-        if write_next(worker.queue) {
+        if write_next(worker.queue) is .Some(ok) {
+            if ok { retry_delay = RETRY_BASE; next_retry = .None }
             let _ = worker.written.try_send(())
             continue
         }
