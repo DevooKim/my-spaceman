@@ -1,12 +1,91 @@
-/// The sidebar foot's update line.
+/// The sidebar foot's update line, and General's Updates section.
 namespace spaceman.agent.updates
 
 @derive(Eq)
-pub enum Msg { Nothing }
-
-pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+pub enum Msg {
+    /// The foot's one action.
+    Press(SidebarPress)
+    /// Something only the agent does.
+    Ask(spaceman.app.UiAction)
+    /// A channel of `CHANNELS`, by its place there.
+    Channel(u64)
 }
 
-/// What the sidebar's foot shows under the version.
-pub fn foot(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
+    match move msg {
+        .Press(press) => {
+            if press.opens_general() { app.select_pane(.General) }
+            if press.action() is .Some(action) { app.send(action.clone()) }
+        }
+        .Ask(action) => app.send(move action)
+        .Channel(at) => {
+            app.edit({ mut doc => { doc.set_update_channel(CHANNELS[at].1); .Ok(()) } })
+            // The new channel is checked at once.
+            if app.error.is_none() { app.send(.CheckForUpdates) }
+        }
+    }
+}
+
+/// What the sidebar's foot shows under the version: the update to act on, or a manual check and
+/// what the updater is doing.
+pub fn foot(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let update = status(app.agent)
+    let failure = install_failure(app.agent)
+    let press = sidebar_press(update, failure)
+    match press {
+        .Some(.Install) => offer(p, "update-ready", "Install & restart", .Install, mut v)
+        .Some(.Download) => offer(p, "update-download", "Download update", .Download, mut v)
+        .Some(.ReviewSwitch) => offer(p, "update-switch", "Review switch", .ReviewSwitch, mut v)
+        _ => {
+            let msg: Option<spaceman.agent.Msg> = if press is .Some(press) { .Some(.Updates(.Press(press))) } else { .None }
+            spaceman.agent.foot_link(mut v, p, "check-for-updates", sidebar_label(update, failure), move msg)
+        }
+    }
+}
+
+/// An update that wants a decision: a status dot and the button that opens it.
+priv fn offer(p: spaceman.agent.controls.Paint, key: str, label: str, press: SidebarPress, mut v: ui.View<spaceman.agent.Msg>) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 2.0 } }) { mut v =>
+        spaceman.agent.controls.status_dot(mut v, p.ink(.Accent))
+        spaceman.agent.controls.button(mut v, p, "act", label, .Secondary, .Updates(.Press(press)))
+    }
+}
+
+/// General's Updates section: the update to act on, while there is one, then the channel. The
+/// running version and a manual check live in the sidebar's foot, on every pane.
+pub fn section(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let update = status(app.agent)
+    let error: Option<view str> = match update {
+        .NeedsReopen { .. } => reopen_notice(app.agent)
+        .Failed => install_failure(app.agent)
+        _ => .None
+    }
+    spaceman.agent.controls.section(mut v, p, "updates", "Updates") { mut v =>
+        if notice(update, error) is .Some(notice) {
+            let ink: spaceman.agent.controls.Ink = if update is .Failed | .NeedsReopen { .. } { .Warning } else { .Muted }
+            spaceman.agent.controls.setting_row(mut v, p, key: "update", title: notice.title, description: notice.detail, ink: ink) { mut v =>
+                if action(update) is .Some((label, kind, ask)) {
+                    spaceman.agent.controls.button(mut v, p, "act", label, kind, .Updates(.Ask(ask.clone())))
+                }
+            }
+        }
+        let channel = app.doc.update_channel()
+        let copy = match channel { .Stable => "Tested releases", .Dev => "Every change merged to dev" }
+        spaceman.agent.controls.setting_row(mut v, p, key: "channel", title: "Update channel", description: copy) { mut v =>
+            let chosen = CHANNELS.find_index({ item => item.1 == channel }) ?? CHANNELS.len()
+            spaceman.agent.controls.choices(mut v, p, "channels", "Update channel", [item.0.clone() for item in CHANNELS], chosen) { at => .Updates(.Channel(at)) }
+        }
+    }
+}
+
+/// The one button an update's row carries: its label, its weight and what it asks for.
+pub fn action(update: spaceman.app.UiUpdateStatus) -> Option<(str, spaceman.agent.controls.ButtonKind, spaceman.app.UiAction)> {
+    match update {
+        .Ready { .. } => .Some(("Install & restart", .Primary, .InstallUpdate))
+        .Switch { channel, .. } => .Some(("Switch to ${channel_label(channel)}", .Primary, .ConfirmUpdateSwitch))
+        .Download { .. } => .Some(("Download", .Primary, .DownloadUpdate))
+        .NeedsReopen { .. } => .Some(("Quit Spaceman", .Primary, .Quit))
+        _ if update.can_check() => .Some(("Check again", .Secondary, .CheckForUpdates))
+        _ => .None
+    }
+}

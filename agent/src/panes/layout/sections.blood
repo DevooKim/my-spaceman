@@ -1,0 +1,162 @@
+/// My Spaceman: Layout's Floating windows and Per workspace sections.
+namespace spaceman.agent.panes.layout
+
+/// The card a window lifts into the first time it floats, its cap, whether it stays within its
+/// tile, and apps' own sizes.
+pub fn floating_windows(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let doc = app.doc
+    spaceman.agent.controls.section_with(mut v, p, "floating", "Floating windows", { mut v =>
+        spaceman.agent.controls.caption(mut v, p, "Option-Shift-Space and new floats")
+    }, { mut v =>
+        let share = doc.float_size_percent()
+        spaceman.agent.controls.setting_row(mut v, p, key: "share", title: "First float size", description: "${share.0} × ${share.1}% of the screen") { mut v =>
+            let (options, at) = pair_options(SHARES, share, { pair => percent(pair) })
+            spaceman.agent.controls.choices(mut v, p, "shares", "First float size", [option.0.clone() for option in options], at) { at => .Layout(.FloatShare(options[at].1)) }
+        }
+        spaceman.agent.controls.setting_row(mut v, p, key: "cap", title: "Largest first float") { mut v =>
+            let (options, at) = pair_options([(points(pair), pair) for pair in CAPS], doc.float_max_size(), { pair => points(pair) })
+            spaceman.agent.controls.choices(mut v, p, "caps", "Largest first float", [option.0.clone() for option in options], at) { at => .Layout(.FloatMax(options[at].1)) }
+        }
+        spaceman.agent.controls.toggle_row(mut v, p, doc.float_clamp_to_tile(), .Layout(.ClampToTile), key: "clamp", title: "Stay within the tile", description: "No larger than the tile it leaves")
+        for entry in doc.float_sizes() {
+            let copy = if entry.title_filter is .Some(filter) { "Windows titled “$filter”" } else { "" }
+            spaceman.agent.controls.setting_row(mut v, p, key: "app${entry.index}", title: app.apps.app(entry.bundle_id).name, description: copy) { mut v =>
+                let label = if entry.size is .Some(size) { spaceman.agent.rules.size_label(size) } else { "Custom" }
+                spaceman.agent.controls.menu_button(mut v, p, "size", label, .FloatSize(entry.index))
+            }
+        }
+        spaceman.agent.controls.setting_row(mut v, p, key: "add", title: "App sizes", description: "An app's own first-float size") { mut v =>
+            spaceman.agent.controls.menu_button(mut v, p, "add", "Add app", .AddFloatSize)
+        }
+    })
+}
+
+/// The Per workspace section, then one section for each workspace with its own settings, each
+/// falling back to the values above.
+pub fn per_workspace(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    spaceman.agent.controls.section_with(mut v, p, "per-workspace", "Per workspace", { mut v =>
+        spaceman.agent.controls.caption(mut v, p, "Overrides the settings above")
+    }, { mut v =>
+        spaceman.agent.controls.setting_row(mut v, p, key: "add", title: "Workspace settings", description: "A workspace's own layout and lone-window size") { mut v =>
+            spaceman.agent.controls.menu_button(mut v, p, "add", "Add workspace", .AddWorkspaceOverride)
+        }
+    })
+    let spacing = app.doc.spacing()
+    for entry in app.doc.workspace_overrides() {
+        let workspace = entry.workspace
+        spaceman.agent.controls.section_with(mut v, p, "workspace-$workspace", "Workspace $workspace", { mut v =>
+            spaceman.agent.controls.button(mut v, p, "remove", "Remove", .Quiet, .Layout(.RemoveOverride(workspace)))
+        }, { mut v =>
+            layout_row(entry, app.doc.layout(), p, mut v)
+            cap_row(entry, .Width, "Single-window width", WIDTHS, spacing.single_window_max_width, p, mut v)
+            cap_row(entry, .Height, "Single-window height", HEIGHTS, spacing.single_window_max_height, p, mut v)
+            tile_only_rows(app, entry, p, mut v)
+        })
+    }
+}
+
+priv fn layout_row(
+    entry: spaceman.agent.rules.WorkspaceOverride,
+    global: spaceman.config.LayoutMode,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let copy = if entry.layout.is_none() { "Follows New windows (${mode_label(global)})" } else { "" }
+    spaceman.agent.controls.setting_row(mut v, p, key: "layout", title: "New windows", description: copy) { mut v =>
+        let choices: Vec<Option<spaceman.config.LayoutMode>> = [.None]
+        for item in LAYOUT_MODES { choices.push(.Some(item.1)) }
+        let labels = [if choice is .Some(mode) { mode_label(mode) } else { "Default" } for choice in choices]
+        let at = choices.find_index({ choice => choice == entry.layout }) ?? 0
+        spaceman.agent.controls.choices(mut v, p, "modes", "New windows", labels, at) { at => .Layout(.OverrideLayout(entry.workspace, choices[at])) }
+    }
+}
+
+priv fn cap_row(
+    entry: spaceman.agent.rules.WorkspaceOverride,
+    cap: spaceman.agent.rules.Cap,
+    title: str,
+    presets: [i32],
+    global: i32,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let current = entry.cap(cap)
+    let copy = if current.is_none() { "Follows Wide displays (${cap_label(global)})" } else { "" }
+    spaceman.agent.controls.setting_row(mut v, p, key: cap.key(), title: title.clone(), description: copy) { mut v =>
+        let choices = cap_choices(presets, current)
+        let labels = [if choice is .Some(size) { cap_label(size) } else { "Default" } for choice in choices]
+        let at = choices.find_index({ choice => choice == current }) ?? 0
+        spaceman.agent.controls.choices(mut v, p, "sizes", title, labels, at) { at => .Layout(.OverrideCap(entry.workspace, cap, choices[at])) }
+    }
+}
+
+/// `tile_only`: the switch, then the apps that tile and the menu that adds a running one.
+priv fn tile_only_rows(
+    app: spaceman.agent.Ui,
+    entry: spaceman.agent.rules.WorkspaceOverride,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let workspace = entry.workspace
+    spaceman.agent.controls.toggle_row(mut v, p, entry.tile_only.is_some(), .Layout(.TileOnly(workspace)), key: "tile-only", title: "Tile only chosen apps", description: "Every other app's new windows open floating here")
+    let .Some(tiled) = entry.tile_only else { return }
+    for i in 0..tiled.len() {
+        spaceman.agent.controls.setting_row(mut v, p, key: "tile-app$i", title: app.apps.app(tiled[i]).name) { mut v =>
+            spaceman.agent.controls.button(mut v, p, "remove", "Remove", .Quiet, .Layout(.RemoveTileApp(workspace, tiled[i].clone())))
+        }
+    }
+    spaceman.agent.controls.setting_row(mut v, p, key: "tile-app-add", title: "Tiled apps", description: if tiled.is_empty() { "No app tiles here yet" } else { "" }) { mut v =>
+        spaceman.agent.controls.menu_button(mut v, p, "add", "Add app", .AddTileApp(workspace))
+    }
+}
+
+/// Running apps as a menu's entries.
+priv fn app_entries(
+    app: spaceman.agent.Ui,
+    running: [spaceman.agent.apps.Running],
+    pick: (move str) -> spaceman.agent.Msg
+) -> Vec<spaceman.agent.controls.MenuItem> {
+    if running.is_empty() { return [.Header("No other apps are running")] }
+    [.Entry { label: item.name.clone(), msg: pick(item.bundle_id.clone()), path: app.apps.app(item.bundle_id).path, icon: true } for item in running]
+}
+
+/// The sizes an app can be given, the one it has checked, then Remove.
+priv fn size_entries(doc: spaceman.agent.rules.Doc, index: u64) -> Vec<spaceman.agent.controls.MenuItem> {
+    let items: Vec<spaceman.agent.controls.MenuItem> = []
+    let sizes = doc.float_sizes()
+    for i in 0..APP_SIZES.len() {
+        let checked = sizes.any({ entry => entry.index == index && entry.size == .Some(APP_SIZES[i]) })
+        items.push(.Entry { label: spaceman.agent.rules.size_label(APP_SIZES[i]), msg: .Layout(.AppSize(index, i)), checked })
+    }
+    items.push(.Line)
+    items.push(.Entry { label: "Remove", msg: .Layout(.RemoveAppSize(index)) })
+    items
+}
+
+pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
+    out.push(.{ name: "layout", set: { mut app => spaceman.agent.playground.reset(mut app, .Layout) } })
+    // Gaps, uneven edges for a custom bar, and a width cap that brings in the ultrawide.
+    out.push(.{ name: "layout-spaced", set: { mut app =>
+        spaceman.agent.playground.reset(mut app, .Layout)
+        app.doc.set_spacing(.{ inner: 10, top: 32, bottom: 8, left: 8, right: 8, single_window_max_width: 1680 })
+    } })
+    // My Spaceman: Scroll with columns keeping their own widths.
+    out.push(.{ name: "layout-scroll-widths", set: { mut app =>
+        spaceman.agent.playground.reset(mut app, .Layout)
+        app.doc.set_layout(.Scroll)
+        app.doc.set_scroll_column_width(1200)
+        app.doc.set_scroll_center_focused_column(.OnOverflow)
+    } })
+    // My Spaceman: the Scroll layout, an app's own float size and a workspace with its own
+    // layout and width.
+    out.push(.{ name: "layout-my-spaceman", set: { mut app =>
+        spaceman.agent.playground.reset(mut app, .Layout)
+        app.doc.set_layout(.Scroll)
+        app.doc.set_scroll_visible_columns(.Some(3))
+        app.doc.set_float_size_percent((85, 90))
+        app.doc.add_float_size("com.mitchellh.ghostty", NEW_APP_SIZE)
+        app.doc.add_workspace_override(spaceman.WorkspaceId.THREE, .Columns)
+        app.doc.set_workspace_cap(spaceman.WorkspaceId.THREE, .Width, .Some(1680))
+        app.doc.add_workspace_tile_app(spaceman.WorkspaceId.THREE, "com.mitchellh.ghostty")
+    } })
+}

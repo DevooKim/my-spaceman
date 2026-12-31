@@ -1,24 +1,242 @@
-/// Settings › Layout.
+/// Settings › Layout: one gap for everything by default, or the space between tiled windows and each
+/// screen edge on its own, and the width and height a lone window keeps on a wide display,
+/// under a live miniature of the result.
 namespace spaceman.agent.panes.layout
 
 /// What this pane keeps between frames. Every field needs a default.
-pub struct State {}
+pub struct State {
+    /// The spacing a slider's drag shows before it is saved.
+    pub draft: Option<spaceman.spacing.Spacing> = .None
+    /// Whether the separate gap controls show, once the user chose.
+    pub separately: Option<bool> = .None
+}
 
 @derive(Eq)
-pub enum Msg { Nothing }
+pub enum Msg {
+    /// A choice of `LAYOUT_MODES`, by its place there.
+    Mode(u64)
+    /// A choice of `SCROLL_COLUMNS`.
+    ScrollColumns(u64)
+    /// A choice of `SCROLL_WIDTHS`.
+    ScrollWidth(u64)
+    /// A choice of `SCROLL_CENTERS`.
+    ScrollCenter(u64)
+    AnimateScroll
+    Slid(Gap, spaceman.agent.controls.Slid)
+    /// Shows or hides the separate gap controls.
+    Separately(bool)
+    /// A lone window's width or height everywhere; 0 is off.
+    Cap(spaceman.agent.rules.Cap, i32)
+    FloatShare((i64, i64))
+    FloatMax((i64, i64))
+    ClampToTile
+    AddAppSize(str)
+    /// The entry at this place in the file takes a size of `APP_SIZES`.
+    AppSize(u64, u64)
+    RemoveAppSize(u64)
+    AddOverride(spaceman.WorkspaceId)
+    RemoveOverride(spaceman.WorkspaceId)
+    OverrideLayout(spaceman.WorkspaceId, Option<spaceman.config.LayoutMode>)
+    OverrideCap(spaceman.WorkspaceId, spaceman.agent.rules.Cap, Option<i32>)
+    TileOnly(spaceman.WorkspaceId)
+    AddTileApp(spaceman.WorkspaceId, str)
+    RemoveTileApp(spaceman.WorkspaceId, str)
+}
 
 pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+    app.menu = .None
+    match move msg {
+        .Slid(gap, slid) => slide(mut app, gap, slid)
+        .Separately(open) => app.layout.separately = .Some(open)
+        .Cap(cap, size) => {
+            let spacing = app.doc.spacing()
+            match cap { .Width => spacing.single_window_max_width = size, .Height => spacing.single_window_max_height = size }
+            set_spacing(mut app, spacing)
+        }
+        edit => app.edit({ mut doc => { apply(mut doc, edit); .Ok(()) } })
+    }
+}
+
+/// Makes one change to the document. The other messages are `on`'s.
+priv fn apply(mut doc: spaceman.agent.rules.Doc, msg: Msg) {
+    match msg {
+        .Mode(at) => doc.set_layout(LAYOUT_MODES[at].1)
+        .ScrollColumns(at) => doc.set_scroll_visible_columns(SCROLL_COLUMNS[at])
+        .ScrollWidth(at) => doc.set_scroll_column_width(SCROLL_WIDTHS[at].1)
+        .ScrollCenter(at) => doc.set_scroll_center_focused_column(SCROLL_CENTERS[at].1)
+        .AnimateScroll => { let on = !doc.scroll_animation(); doc.set_scroll_animation(on) }
+        .FloatShare(pair) => doc.set_float_size_percent(pair)
+        .FloatMax(pair) => doc.set_float_max_size(pair)
+        .ClampToTile => { let on = !doc.float_clamp_to_tile(); doc.set_float_clamp_to_tile(on) }
+        .AddAppSize(bundle_id) => doc.add_float_size(bundle_id, NEW_APP_SIZE)
+        .AppSize(index, size) => doc.set_float_size(index, APP_SIZES[size])
+        .RemoveAppSize(index) => doc.remove_float_size(index)
+        .AddOverride(workspace) => { let layout = doc.layout(); doc.add_workspace_override(workspace, layout) }
+        .RemoveOverride(workspace) => doc.remove_workspace_override(workspace)
+        .OverrideLayout(workspace, layout) => doc.set_workspace_layout(workspace, layout)
+        .OverrideCap(workspace, cap, size) => doc.set_workspace_cap(workspace, cap, size)
+        .TileOnly(workspace) => {
+            let on = doc.workspace_overrides().any({ entry => entry.workspace == workspace && entry.tile_only.is_some() })
+            doc.set_workspace_tile_only(workspace, if on { .None } else { .Some([]) })
+        }
+        .AddTileApp(workspace, bundle_id) => doc.add_workspace_tile_app(workspace, bundle_id)
+        .RemoveTileApp(workspace, bundle_id) => doc.remove_workspace_tile_app(workspace, bundle_id)
+        .Slid(_, _) | .Separately(_) | .Cap(_, _) => ()
+    }
+}
+
+/// The spacing on screen: a drag in progress, else what the file holds.
+pub fn shown(app: spaceman.agent.Ui) -> spaceman.spacing.Spacing { app.layout.draft ?? app.doc.spacing() }
+
+priv fn slide(mut app: spaceman.agent.Ui, gap: Gap, slid: spaceman.agent.controls.Slid) needs { spaceman.agent.World } {
+    match slid {
+        .Moved(value) => app.layout.draft = .Some(gap.set(shown(app), value.to_i32()))
+        .Done(value) => set_spacing(mut app, gap.set(shown(app), value.to_i32()))
+        .Cancelled => app.layout.draft = .None
+        .Stepped(steps) => {
+            let spacing = app.doc.spacing()
+            let value = gap.get(spacing)
+            let next = step_value(value, steps, SLIDER_MAX)
+            if next != value { set_spacing(mut app, gap.set(spacing, next)) }
+        }
+    }
+}
+
+/// Saves gaps, edge padding and the single-window size, then retiles so every display takes them
+/// at once.
+pub fn set_spacing(mut app: spaceman.agent.Ui, spacing: spaceman.spacing.Spacing) needs { spaceman.agent.World } {
+    app.layout.draft = .None
+    if app.doc.spacing() == spacing { return }
+    app.edit({ mut doc => { doc.set_spacing(spacing); .Ok(()) } })
+    if app.error.is_none() { app.send(.Retile) }
 }
 
 /// Work due on a clock while this pane shows. Answers whether anything on screen changed.
 pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
 
-pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let spacing = shown(app)
+    let target = highlight_target(app.highlight_feature)
+    spaceman.agent.controls.page(mut v) { mut v =>
+        preview(app.doc.layout(), spacing, p, mut v)
+        new_windows(app.doc, p, mut v)
+        gaps(spacing, customize_open(app.layout.separately, spacing), target == .Some(.Gaps), p, mut v)
+        spaceman.agent.controls.section_with(mut v, p, "wide", "Wide displays", { mut v =>
+            spaceman.agent.controls.caption(mut v, p, "Lone window and Fullscreen Layout")
+        }, { mut v =>
+            let (widths, at) = cap_options(WIDTHS, spacing.single_window_max_width)
+            spaceman.agent.controls.setting_row(mut v, p, key: "single-width", title: "Single-window width", lit: target == .Some(.MaxWidth)) { mut v =>
+                spaceman.agent.controls.choices(mut v, p, "sizes", "Single-window width", [option.0.clone() for option in widths], at) { at => .Layout(.Cap(.Width, widths[at].1)) }
+            }
+            let (heights, at) = cap_options(HEIGHTS, spacing.single_window_max_height)
+            spaceman.agent.controls.setting_row(mut v, p, key: "single-height", title: "Single-window height", lit: target == .Some(.MaxHeight)) { mut v =>
+                spaceman.agent.controls.choices(mut v, p, "sizes", "Single-window height", [option.0.clone() for option in heights], at) { at => .Layout(.Cap(.Height, heights[at].1)) }
+            }
+        })
+        // My Spaceman
+        floating_windows(app, p, mut v)
+        per_workspace(app, p, mut v)
+    }
+}
 
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
-    out.push(.{ name: "layout", set: { mut app => spaceman.agent.playground.reset(mut app, .Layout) } })
+priv fn new_windows(doc: spaceman.agent.rules.Doc, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let mode = layout_mode_index(doc.layout())
+    spaceman.agent.controls.card(mut v, p, "new-windows") { mut v =>
+        spaceman.agent.controls.setting_row(mut v, p, key: "layout", title: "New windows", description: LAYOUT_MODES[mode].2) { mut v =>
+            spaceman.agent.controls.choices(mut v, p, "modes", "New windows", [item.0.clone() for item in LAYOUT_MODES], mode) { at => .Layout(.Mode(at)) }
+        }
+        if doc.layout() == .Scroll { scroll_rows(doc, p, mut v) }
+    }
+}
+
+/// My Spaceman: what the Scroll layout's strip does.
+priv fn scroll_rows(doc: spaceman.agent.rules.Doc, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let columns = doc.scroll_visible_columns()
+    spaceman.agent.controls.setting_row(mut v, p, key: "scroll-columns", title: "Columns in view", description: "More columns wait behind the focused window") { mut v =>
+        let labels = [if count is .Some(n) { "$n" } else { "Off" } for count in SCROLL_COLUMNS]
+        let at = SCROLL_COLUMNS.find_index({ count => count == columns }) ?? SCROLL_COLUMNS.len()
+        spaceman.agent.controls.choices(mut v, p, "counts", "Columns in view", labels, at) { at => .Layout(.ScrollColumns(at)) }
+    }
+    // Columns keep their own widths only while none share the display equally.
+    if columns.is_none() {
+        let width = doc.scroll_column_width()
+        spaceman.agent.controls.setting_row(mut v, p, key: "scroll-width", title: "Column width", description: "Where a new column starts; shortcuts change the focused one") { mut v =>
+            let at = SCROLL_WIDTHS.find_index({ item => item.1 == width }) ?? SCROLL_WIDTHS.len()
+            spaceman.agent.controls.choices(mut v, p, "widths", "Column width", [item.0.clone() for item in SCROLL_WIDTHS], at) { at => .Layout(.ScrollWidth(at)) }
+        }
+    }
+    let center = doc.scroll_center_focused_column()
+    spaceman.agent.controls.setting_row(mut v, p, key: "scroll-center", title: "Center focused column", description: "Otherwise scrolls the least that shows it whole") { mut v =>
+        let at = SCROLL_CENTERS.find_index({ item => item.1 == center }) ?? SCROLL_CENTERS.len()
+        spaceman.agent.controls.choices(mut v, p, "centers", "Center focused column", [item.0.clone() for item in SCROLL_CENTERS], at) { at => .Layout(.ScrollCenter(at)) }
+    }
+    spaceman.agent.controls.toggle_row(mut v, p, doc.scroll_animation(), .Layout(.AnimateScroll), key: "scroll-animation", title: "Animate scrolling", description: "Windows slide to their new places on the strip")
+}
+
+/// One slider for every gap, then the disclosure; opened, the slider sets only the space between
+/// windows and the screen edges follow, together and one by one. A deep link to the gaps lights
+/// every row.
+priv fn gaps(spacing: spaceman.spacing.Spacing, open: bool, lit: bool, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    spaceman.agent.controls.section(mut v, p, "gaps", "Gaps") { mut v =>
+        if open {
+            gap_row("inner", "Between windows", "", .Inner, spacing, lit, p, mut v)
+        } else {
+            gap_row("all", "Window gaps", if uniform(spacing) { "" } else { "Dragging evens out every gap" }, .All, spacing, lit, p, mut v)
+        }
+        disclosure(open, lit, p, mut v)
+        if open {
+            let copy = if spacing.uniform_edges().is_some() { "" } else { "Each edge is set on its own" }
+            gap_row("edges", "Screen edges", copy, .Edges, spacing, lit, p, mut v)
+            for (title, gap) in EDGE_GAPS { gap_row(title, title, "", gap, spacing, lit, p, mut v) }
+        }
+    }
+}
+
+/// The readout beside a slider, wide enough for `128 px`.
+priv const READOUT_W: f32 = 44.0
+
+priv fn gap_row(
+    key: str,
+    title: str,
+    copy: str,
+    gap: Gap,
+    spacing: spaceman.spacing.Spacing,
+    lit: bool,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let value = gap.get(spacing)
+    spaceman.agent.controls.setting_row(mut v, p, key: key.clone(), title: title.clone(), description: copy.clone(), lit: lit) { mut v =>
+        spaceman.agent.controls.slider(mut v, p, "slider", title, value.to_f32(), .{ min: 0.0, max: SLIDER_MAX.to_f32(), step: 1.0 }) { slid => .Layout(.Slid(gap, slid)) }
+        spaceman.agent.controls.text_in(mut v, p, "readout", "$value px", .Meta, .Muted, .Fixed { pt: READOUT_W }, .Right)
+    }
+}
+
+/// The pressable row that shows or hides the separate gap controls: a row like the rest, with
+/// its chevron on the control rail.
+priv fn disclosure(open: bool, lit: bool, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    spaceman.agent.controls.row_frame(mut v, p, "customize", false, lit) { mut v =>
+        v.on_click(.Layout(.Separately(!open)))
+        v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        v.describe_label(p.say("Customize separately"))
+        spaceman.agent.controls.text_in(mut v, p, "label", "Customize separately", .RowTitle, .Muted, .Fill, .Left)
+        spaceman.agent.controls.icon(mut v, p, "chevron", if open { "chevron.down" } else { "chevron.right" }, 12.0, .Muted)
+    }
 }
 
 /// The entries of `menu`, one of this pane's. An entry that acts also closes the menu.
-pub fn menu(app: spaceman.agent.Ui, menu: spaceman.agent.Menu) -> Vec<spaceman.agent.controls.MenuItem> { [] }
+pub fn menu(app: spaceman.agent.Ui, menu: spaceman.agent.Menu) -> Vec<spaceman.agent.controls.MenuItem> {
+    match menu {
+        .AddFloatSize => app_entries(app, unsized_apps(app.doc, app.running), { move id => .Layout(.AddAppSize(id)) })
+        .AddTileApp(workspace) => {
+            let tiled = app.doc.workspace_tile_only(workspace)
+            let left = [running.clone() for running in app.running if !tiled.any({ id => spaceman.config.same_bundle_id(id, running.bundle_id) })]
+            app_entries(app, left, { move id => .Layout(.AddTileApp(workspace, id)) })
+        }
+        .FloatSize(index) => size_entries(app.doc, index)
+        .AddWorkspaceOverride => [
+            .Entry { label: "Workspace $workspace", msg: .Layout(.AddOverride(workspace)) } for workspace in override_candidates(app.doc)
+        ]
+        _ => []
+    }
+}

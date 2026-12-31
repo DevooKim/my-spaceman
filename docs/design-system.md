@@ -121,7 +121,7 @@ The Playground's `controls`, `controls-menu` and `controls-sheet` scenes show ev
 | A line of copy under a card | `caption` |
 | Settings row (title, optional description and glyph, control) | `setting_row`, `toggle_row`; anything else: `row_frame` |
 | A row a deep link points at | the row's `lit` |
-| A few exclusive choices | `segmented` |
+| A few exclusive choices, as wide as their labels need; in a set width | `choices`; `segmented` |
 | A number in a range; a line of text | `slider`; `field` |
 | Main and other actions | `button` with `ButtonKind.{Primary, Secondary, Quiet}`; one with nothing to do yet: `button_enabled`; a glyph alone: `icon_button` |
 | A menu | `menu_button`, or `opens_menu` and `opens_context_menu` on a control of your own |
