@@ -8,14 +8,56 @@ pub fn retain_root(
     fallback_axis: spaceman.Axis,
     output: spaceman.Rect,
     reorient: bool
-) -> Node { spaceman.layout_tree.retain_root(move root, retained, fallback_axis, output, reorient) }
+) -> Node {
+    match move root {
+        .Split { axis, auto_axis, children } => {
+            let old_len = children.len()
+            let surviving = retain_children(move children, retained, output, axis, reorient)
+            let reshaped = reorient && surviving.len() < old_len
+            if surviving.len() == 1 {
+                if surviving[0].node is .Split { axis: child_axis, .. } && (reorient || child_axis == axis) {
+                    let promoted = sole_node(move surviving)
+                    if reshaped { reorient_dwindle(mut promoted, output) }
+                    return promoted
+                }
+                if reshaped && auto_axis { axis = longer_axis(output) }
+            } else if reshaped { reorient_children(mut surviving, output, axis) }
+            .Split { axis, auto_axis, children: surviving }
+        }
+        leaf => retain_node(move leaf, retained, output, reorient) ?? .Split {
+            axis: fallback_axis,
+            auto_axis: false,
+            children: []
+        }
+    }
+}
 
 pub fn retain_node(
     move node: Node,
     retained: Set<spaceman.SlotId>,
     frame: spaceman.Rect,
     reorient: bool
-) -> Option<Node> { spaceman.layout_tree.retain_node(move node, retained, frame, reorient) }
+) -> Option<Node> {
+    match move node {
+        .Leaf(slot) => if retained.contains(slot) { .Some(.Leaf(slot)) } else { .None }
+        .Split { axis, auto_axis, children } => {
+            let old_len = children.len()
+            let surviving = retain_children(move children, retained, frame, axis, reorient)
+            let reshaped = reorient && surviving.len() < old_len
+            if surviving.is_empty() { return .None }
+            // A user-arranged split left holding one tile keeps its
+            // direction for the next tile that joins it (#611).
+            let kept = reorient && !auto_axis && surviving[0].node is .Leaf(_)
+            if surviving.len() == 1 && !kept {
+                let promoted = sole_node(move surviving)
+                if reshaped { reorient_dwindle(mut promoted, frame) }
+                return .Some(promoted)
+            }
+            if reshaped { reorient_children(mut surviving, frame, axis) }
+            .Some(.Split { axis, auto_axis, children: surviving })
+        }
+    }
+}
 
 pub fn retain_children(
     move children: Vec<Child>,
@@ -23,45 +65,85 @@ pub fn retain_children(
     frame: spaceman.Rect,
     axis: spaceman.Axis,
     reorient: bool
-) -> Vec<Child> { spaceman.layout_tree.retain_children(move children, retained, frame, axis, reorient) }
+) -> Vec<Child> {
+    let frames = if reorient { partition_children(frame, axis, children) } else { [] }
+    let surviving: Vec<Child> = Vec.with_capacity(children.len())
+    let index: u64 = 0
+    for child in move children {
+        let Child { weight, node } = child
+        let child_frame = spaceman.nth(frames, index) ?? frame
+        if retain_node(move node, retained, child_frame, reorient) is .Some(node) { surviving.push(Child { weight, node }) }
+        index += 1
+    }
+    surviving
+}
 
-pub fn reorient_children(
-    mut children: [Child],
-    frame: spaceman.Rect,
-    axis: spaceman.Axis
-) { spaceman.layout_tree.reorient_children(mut children, frame, axis) }
+pub fn reorient_children(mut children: [Child], frame: spaceman.Rect, axis: spaceman.Axis) {
+    let frames = partition_children(frame, axis, children)
+    for i in 0..frames.len() { reorient_dwindle(mut children[i].node, frames[i]) }
+}
 
 /// Re-choose the axis of every auto-chosen split in `node`, outermost first,
 /// from its new container `frame`. Splits the user arranged keep their axis,
 /// while auto-chosen splits nested inside them still follow the shape they get.
-pub fn reorient_dwindle(
-    mut node: Node,
-    frame: spaceman.Rect
-) { spaceman.layout_tree.reorient_dwindle(mut node, frame) }
+pub fn reorient_dwindle(mut node: Node, frame: spaceman.Rect) {
+    node.edit_split(()) { mut axis, mut auto_axis, mut children =>
+        if auto_axis { axis = longer_axis(frame) }
+        reorient_children(mut children, frame, axis)
+    }
+}
 
-pub fn collapse(
-    axis: spaceman.Axis,
-    auto_axis: bool,
-    move children: Vec<Child>
-) -> Option<Node> { spaceman.layout_tree.collapse(axis, auto_axis, move children) }
+pub fn collapse(axis: spaceman.Axis, auto_axis: bool, move children: Vec<Child>) -> Option<Node> {
+    match children.len() {
+        0 => .None
+        1 => .Some(sole_node(move children))
+        _ => .Some(.Split { axis, auto_axis, children })
+    }
+}
 
-pub fn extract(
-    move node: Node,
-    slot: spaceman.SlotId
-) -> (Option<Node>, Option<Node>) { spaceman.layout_tree.extract(move node, slot) }
-
-pub fn replace_leaf(
-    mut node: Node,
-    from: spaceman.SlotId,
-    to: spaceman.SlotId
-) -> bool { spaceman.layout_tree.replace_leaf(mut node, from, to) }
+/// Takes the leaf `slot` out of `node`: what is left, if anything, and the leaf, if it was there.
+pub fn extract(move node: Node, slot: spaceman.SlotId) -> (Option<Node>, Option<Node>) {
+    match move node {
+        .Leaf(existing) => if existing == slot { (.None, .Some(.Leaf(existing))) } else { (.Some(.Leaf(existing)), .None) }
+        .Split { axis, auto_axis, children } => {
+            for index in 0..children.len() {
+                let Child { weight, node } = spaceman.remove_at(mut children, index)
+                let (remaining, moved) = extract(move node, slot)
+                if remaining is .Some(node) { spaceman.insert_at(mut children, index, Child { weight, node }) }
+                if moved.is_some() { return (collapse(axis, auto_axis, move children), moved) }
+            }
+            (.Some(.Split { axis, auto_axis, children }), .None)
+        }
+    }
+}
 
 /// Replaces leaf `from` in place with `to`, preserving split axes, weights, and siblings.
-pub fn LayoutTree.replace_slot(
+pub fn LayoutTree.replace_slot(mut me: LayoutTree, from: spaceman.SlotId, to: spaceman.SlotId) -> bool {
+    if from == to || me.root.contains(to) { return false }
+    me.root.replace_leaf(from, { => .Leaf(to) })
+}
+
+/// Drops every leaf outside `retained`, preserving relative order and weights.
+pub fn LayoutTree.retain(
     mut me: LayoutTree,
-    from: spaceman.SlotId,
-    to: spaceman.SlotId
-) -> bool { me.replace_slot(from, to) }
+    retained: Set<spaceman.SlotId>,
+    fallback_axis: spaceman.Axis,
+    output: spaceman.Rect,
+    reorient: bool
+) {
+    me.root = retain_root(move me.root, retained, fallback_axis, output, reorient)
+    if reorient { me.unwrap_single_split_root() }
+}
+
+/// [[LayoutTree.retain]] as `mode` does it: Dwindle re-orients what changed shape on an `output`
+/// it knows.
+pub fn LayoutTree.prune(
+    mut me: LayoutTree,
+    retained: Set<spaceman.SlotId>,
+    fallback_axis: spaceman.Axis,
+    mode: spaceman.config.LayoutMode,
+    output: spaceman.Rect
+) { me.retain(retained, fallback_axis, output, mode == .Dwindle && output.width > 0 && output.height > 0) }
 
 /// Clones this tree pruned down to `retained` leaves, preserving relative order and weights.
 pub fn LayoutTree.retained_for(
@@ -70,7 +152,11 @@ pub fn LayoutTree.retained_for(
     fallback_axis: spaceman.Axis,
     output: spaceman.Rect,
     reorient: bool
-) -> LayoutTree { me.retained_for(retained, fallback_axis, output, reorient) }
+) -> LayoutTree {
+    let tree = me.clone()
+    tree.retain(retained, fallback_axis, output, reorient)
+    tree
+}
 
 /// Syncs leaves to `ordered_ids` (pruning absent IDs and inserting new ones in order).
 pub fn LayoutTree.sync_ids(
@@ -81,4 +167,17 @@ pub fn LayoutTree.sync_ids(
     mode: spaceman.config.LayoutMode,
     output: spaceman.Rect,
     move shown: Option<view LayoutTree>
-) -> bool { me.sync_ids(fallback_axis, ordered_ids, move anchor, mode, output, move shown) }
+) -> bool {
+    let retained: Set<spaceman.SlotId> = Set.with_capacity(ordered_ids.len())
+    for id in ordered_ids { let _ = retained.insert(id) }
+    let existing = me.slot_set()
+    if existing == retained && existing.len() == ordered_ids.len() { return false }
+    if !existing.is_subset(retained) { shown = .None }
+    me.prune(retained, fallback_axis, mode, output)
+    for id in ordered_ids {
+        if existing.contains(id) { continue }
+        me.insert_new(id, mut anchor, fallback_axis, mode, output, shown)
+        shown = .None
+    }
+    true
+}

@@ -20,133 +20,365 @@ pub fn LayoutTree.remember_tile(
     me: LayoutTree,
     slot: spaceman.SlotId,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> Option<spaceman.window_memory.RememberedTile> { me.remember_tile(slot, slot_bundles) }
+) -> Option<spaceman.window_memory.RememberedTile> {
+    let splits: Vec<spaceman.window_memory.RememberedSplit> = []
+    if !collect_splits(me.root, slot, slot_bundles, mut splits) || splits.is_empty() { return .None }
+    splits.truncate(spaceman.window_memory.MAX_SPLIT_DEPTH)
+    .Some(spaceman.window_memory.RememberedTile { splits, column_width: .None, column_pin: .None })
+}
 
-/// Inserts `slot` into `self` at its remembered split position and weight
-/// relative to whichever remembered neighbors are currently in `slot_bundles`.
-/// Returns `false` when `self` is empty or none of the remembered neighbors
+/// Inserts `slot` at its remembered split position and weight relative to
+/// whichever remembered neighbors `slot_bundles` names among the tiles here.
+/// Returns `false` when the tree is empty or none of the remembered neighbors
 /// are present, leaving normal insertion to place the tile.
 pub fn LayoutTree.insert_remembered(
     mut me: LayoutTree,
     slot: spaceman.SlotId,
     tile: spaceman.window_memory.RememberedTile,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> bool { me.insert_remembered(slot, tile, slot_bundles) }
+) -> bool {
+    if me.root.contains(slot) || !place_in_node(mut me.root, slot, tile.splits, slot_bundles) { return false }
+    me.unwrap_single_split_root()
+    true
+}
 
+/// Adds each split on the way down to `slot` that has rememberable neighbors. False when `slot`
+/// is not in `node`.
 pub fn collect_splits(
     node: Node,
     slot: spaceman.SlotId,
     slot_bundles: Map<spaceman.SlotId, str>,
     mut out: Vec<spaceman.window_memory.RememberedSplit>
-) -> bool { spaceman.layout_tree.collect_splits(node, slot, slot_bundles, mut out) }
+) -> bool {
+    match node {
+        .Leaf(existing) => existing == slot
+        .Split { axis, auto_axis, children } => {
+            let .Some(index) = position_holding(children, slot) else { return false }
+            if children.len() >= 2 {
+                let total = floored_weight(children)
+                let before = branches_from(children[..index], total, slot_bundles)
+                let after = branches_from(children[index + 1..], total, slot_bundles)
+                if !before.is_empty() || !after.is_empty() {
+                    let share_bps = bps_of(children[index].weight, total)
+                    out.push(spaceman.window_memory.RememberedSplit { axis, share_bps, before, after, auto_axis })
+                }
+            }
+            collect_splits(children[index].node, slot, slot_bundles, mut out)
+        }
+    }
+}
+
+/// The children's total weight, each counting for at least 1.
+priv fn floored_weight(children: [Child]) -> u64 {
+    let total: u64 = 0
+    for child in children { total += std.num.max(child.weight, 1).to_u64() }
+    total
+}
 
 pub fn branches_from(
     children: [Child],
-    move total_weight: spaceman.Foreign,
+    total_weight: u64,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> Vec<spaceman.window_memory.RememberedBranch> { spaceman.layout_tree.branches_from(children, move total_weight, slot_bundles) }
+) -> Vec<spaceman.window_memory.RememberedBranch> {
+    let branches: Vec<spaceman.window_memory.RememberedBranch> = []
+    for child in children {
+        if branches.len() == spaceman.window_memory.MAX_SPLIT_SIBLINGS { break }
+        let bundles = bundles_in_node(child.node, slot_bundles)
+        if bundles.is_empty() { continue }
+        branches.push(spaceman.window_memory.RememberedBranch { share_bps: bps_of(child.weight, total_weight), bundles })
+    }
+    branches
+}
 
-pub fn bundles_in_node(
-    node: Node,
-    slot_bundles: Map<spaceman.SlotId, str>
-) -> Vec<str> { spaceman.layout_tree.bundles_in_node(node, slot_bundles) }
+pub fn bundles_in_node(node: Node, slot_bundles: Map<spaceman.SlotId, str>) -> Vec<str> {
+    let bundles: Vec<str> = []
+    for leaf in leaves(node) {
+        let .Some(bundle) = slot_bundles.get_view(leaf) else { continue }
+        if bundle.is_empty() || bundle.len() > spaceman.window_memory.MAX_BUNDLE_ID_LEN || bundle == "unknown" {
+            continue
+        }
+        if bundles.contains(bundle) { continue }
+        bundles.push(bundle.to_owned())
+        if bundles.len() >= spaceman.window_memory.MAX_BRANCH_BUNDLES { break }
+    }
+    bundles
+}
 
-pub fn bps_of(weight: u32, move total: spaceman.Foreign) -> u16 { spaceman.layout_tree.bps_of(weight, move total) }
+/// `weight` as a share of `total`, in hundredths of a percent, never nothing or all of it.
+pub fn bps_of(weight: u32, total: u64) -> u16 {
+    let whole = spaceman.window_memory.SHARE_BPS_TOTAL.to_u64()
+    let scaled = (std.num.max(weight, 1).to_u64() * whole + total / 2) / total
+    std.num.clamp(scaled, 1, whole - 1).to_u16()
+}
 
 pub fn place_in_node(
     mut node: Node,
     slot: spaceman.SlotId,
     steps: [spaceman.window_memory.RememberedSplit],
     slot_bundles: Map<spaceman.SlotId, str>
-) -> bool { spaceman.layout_tree.place_in_node(mut node, slot, steps, slot_bundles) }
+) -> bool {
+    let wraps_split = node is .Split { children, .. } && children.len() == 1 && children[0].node is .Split { .. }
+    if wraps_split {
+        return node.edit_split(false) { _, _, mut children =>
+            place_in_node(mut children[0].node, slot, steps, slot_bundles)
+        }
+    }
+    let reached = steps.find_index({ step => node_mentioned(node, step, slot_bundles) })
+    let .Some(first) = reached else { return false }
+    let steps = steps[first..]
+    let step = steps[0]
+    match move node {
+        .Leaf(existing) => node = beside(.Leaf(existing), step, slot, slot_bundles)
+        .Split { axis, auto_axis, children } => {
+            if children.len() == 1 {
+                node = beside(sole_node(move children), step, slot, slot_bundles)
+                return true
+            }
+            if child_to_enter(children, axis, steps, slot_bundles) is .Some((index, from)) {
+                let placed = place_in_node(mut children[index].node, slot, steps[from..], slot_bundles)
+                node = .Split { axis, auto_axis, children }
+                return placed
+            }
+            if axis != step.axis {
+                node = beside(.Split { axis, auto_axis, children }, step, slot, slot_bundles)
+                return true
+            }
+            normalize_split_weights(mut children)
+            let (at, matched_weight, matched_bps) = classify_children(children, step, slot_bundles)
+            spaceman.insert_at(mut children, at, Child.leaf(slot, scaled_weight(matched_weight, step.share_bps, matched_bps)))
+            node = .Split { axis, auto_axis: auto_axis && step.auto_axis, children }
+        }
+    }
+    true
+}
+
+/// `slot` and `existing` in a split of their own, as `step` remembers it.
+priv fn beside(
+    move existing: Node,
+    step: spaceman.window_memory.RememberedSplit,
+    slot: spaceman.SlotId,
+    slot_bundles: Map<spaceman.SlotId, str>
+) -> Node {
+    let (slot_first, existing_bps) = side_for_subtree(existing, step, slot_bundles)
+    let tile = Child.leaf(slot, std.num.max(step.share_bps, 1).to_u32() * 10)
+    let existing = Child { weight: existing_bps * 10, node: existing }
+    .Split {
+        axis: step.axis,
+        auto_axis: step.auto_axis,
+        children: if slot_first { [tile, existing] } else { [existing, tile] }
+    }
+}
+
+/// The child the tile goes into rather than beside, and the first of `steps` to follow there:
+/// the only one with remembered neighbors, unless the tile goes beside it along this split's
+/// axis; else one that holds a deeper step's.
+priv fn child_to_enter(
+    children: [Child],
+    axis: spaceman.Axis,
+    steps: [spaceman.window_memory.RememberedSplit],
+    slot_bundles: Map<spaceman.SlotId, str>
+) -> Option<(u64, u64)> {
+    let step = steps[0]
+    let matched = children.find_index({ child => node_mentioned_by_any(child.node, steps, slot_bundles) })
+    if matched is .Some(only)
+        && !children[only + 1..].any({ child => node_mentioned_by_any(child.node, steps, slot_bundles) }) {
+        let same_axis_inside = children[only].node is .Split { axis: inner, .. } && inner == step.axis
+        if axis != step.axis || same_axis_inside { return .Some((only, 0)) }
+    }
+    if axis != step.axis { return .None }
+    let .Some(inner) = find_inner_child(children, step, steps[1..], slot_bundles) else { return .None }
+    .Some((inner, 1))
+}
 
 pub fn find_inner_child(
     children: [Child],
     step: spaceman.window_memory.RememberedSplit,
     rest: [spaceman.window_memory.RememberedSplit],
     slot_bundles: Map<spaceman.SlotId, str>
-) -> Option<u64> { spaceman.layout_tree.find_inner_child(children, step, rest, slot_bundles) }
+) -> Option<u64> {
+    if rest.is_empty() { return .None }
+    let unambiguous = children.find_index({ child =>
+        node_mentioned_by_any(child.node, rest, slot_bundles) && !node_mentioned(child.node, step, slot_bundles)
+    })
+    if unambiguous.is_some() { return unambiguous }
+    let step_children = [i for i in 0..children.len() if node_mentioned(children[i].node, step, slot_bundles)]
+    if step_children.len() > step.before.len() + step.after.len() {
+        let candidate = step_children[std.num.min(step.before.len(), step_children.len() - 1)]
+        if node_mentioned_by_any(children[candidate].node, rest, slot_bundles) { return .Some(candidate) }
+    }
+    .None
+}
 
+/// Where among `children` the remembered place is, then the weight and the remembered share of
+/// the neighbors found.
 pub fn classify_children(
     children: [Child],
     step: spaceman.window_memory.RememberedSplit,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> (u64, u64, u32) { spaceman.layout_tree.classify_children(children, step, slot_bundles) }
+) -> (u64, u64, u32) {
+    let sides = Vec.filled(children.len(), ChildSide.Unrelated)
+    let matched_before = Vec.filled(step.before.len(), false)
+    let matched_after = Vec.filled(step.after.len(), false)
+    let ambiguous: Vec<u64> = []
+    for i in 0..children.len() {
+        let in_before = node_matches_branches(children[i].node, step.before, slot_bundles)
+        let in_after = node_matches_branches(children[i].node, step.after, slot_bundles)
+        if in_before && in_after { ambiguous.push(i) } else if in_before {
+            sides[i] = .Before
+            mark_matching_branches(children[i].node, step.before, slot_bundles, mut matched_before)
+        } else if in_after {
+            sides[i] = .After
+            mark_matching_branches(children[i].node, step.after, slot_bundles, mut matched_after)
+        }
+    }
+    for i in ambiguous {
+        let seen_after = spaceman.contains(sides[..i], .After)
+        sides[i] = if !seen_after && claim_branch(children[i].node, step.before, slot_bundles, mut matched_before) {
+            .Before
+        } else {
+            let _ = claim_branch(children[i].node, step.after, slot_bundles, mut matched_after)
+            .After
+        }
+    }
+    // After the last neighbor before the first that follows; else right before that one.
+    let end = sides.find_index({ side => side == .After }) ?? sides.len()
+    let insert_at = end
+    while insert_at > 0 && sides[insert_at - 1] != .Before { insert_at -= 1 }
+    if insert_at == 0 { insert_at = end }
 
+    let matched_weight: u64 = 0
+    for i in 0..children.len() {
+        if sides[i] != .Unrelated { matched_weight += std.num.max(children[i].weight, 1).to_u64() }
+    }
+    let matched_bps = marked_share(step.before, matched_before) + marked_share(step.after, matched_after)
+    if matched_bps == 0 { matched_bps = std.num.max(share_beside(step), 1) }
+    (insert_at, std.num.max(matched_weight, 1), matched_bps)
+}
+
+/// Marks the first unmarked branch `node` matches. False without one.
+priv fn claim_branch(
+    node: Node,
+    branches: [spaceman.window_memory.RememberedBranch],
+    slot_bundles: Map<spaceman.SlotId, str>,
+    mut marked: [bool]
+) -> bool {
+    for i in 0..branches.len() {
+        if !marked[i] && node_matches_branch(node, branches[i], slot_bundles) {
+            marked[i] = true
+            return true
+        }
+    }
+    false
+}
+
+priv fn marked_share(branches: [spaceman.window_memory.RememberedBranch], marked: [bool]) -> u32 {
+    let total: u32 = 0
+    for i in 0..branches.len() { if marked[i] { total += branches[i].share_bps.to_u32() } }
+    total
+}
+
+/// What the tile itself leaves of the split.
+priv fn share_beside(step: spaceman.window_memory.RememberedSplit) -> u32 {
+    spaceman.window_memory.SHARE_BPS_TOTAL.to_u32().saturating_sub(step.share_bps.to_u32())
+}
+
+/// Whether the tile goes before `subtree`, and the share `step` remembers for the neighbors in it.
 pub fn side_for_subtree(
     subtree: Node,
     step: spaceman.window_memory.RememberedSplit,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> (bool, u32) { spaceman.layout_tree.side_for_subtree(subtree, step, slot_bundles) }
+) -> (bool, u32) {
+    let before_bps = matching_share(subtree, step.before, slot_bundles)
+    let after_bps = matching_share(subtree, step.after, slot_bundles)
+    if after_bps > before_bps { return (true, after_bps) }
+    if before_bps > 0 { return (false, before_bps) }
+    let fallback = if step.before.len() > 0 { step.before[0].share_bps.to_u32() } else if step.after.len() > 0 {
+        step.after[0].share_bps.to_u32()
+    } else { share_beside(step) }
+    (false, std.num.max(fallback, 1))
+}
 
-pub fn pair_weights(
-    new_bps: u16,
-    existing_bps: u32
-) -> (u32, u32) { spaceman.layout_tree.pair_weights(new_bps, existing_bps) }
+priv fn matching_share(
+    node: Node,
+    branches: [spaceman.window_memory.RememberedBranch],
+    slot_bundles: Map<spaceman.SlotId, str>
+) -> u32 {
+    let total: u32 = 0
+    for branch in branches { if node_matches_branch(node, branch, slot_bundles) { total += branch.share_bps.to_u32() } }
+    total
+}
 
-pub fn scaled_weight(
-    existing_weight: u64,
-    new_bps: u16,
-    existing_bps: u32
-) -> u32 { spaceman.layout_tree.scaled_weight(existing_weight, new_bps, existing_bps) }
+pub fn scaled_weight(existing_weight: u64, new_bps: u16, existing_bps: u32) -> u32 {
+    let share = std.num.max(existing_bps, 1).to_u64()
+    let scaled = (std.num.max(existing_weight, 1) * std.num.max(new_bps, 1).to_u64() + share / 2) / share
+    std.num.clamp(scaled, 1, std.u32.MAX.to_u64() / 2).to_u32()
+}
 
-pub fn normalize_split_weights(mut children: [Child]) { spaceman.layout_tree.normalize_split_weights(mut children) }
-
-pub fn split_two(
-    axis: spaceman.Axis,
-    auto_axis: bool,
-    new_before: bool,
-    slot: spaceman.SlotId,
-    w_new: u32,
-    move existing: Node,
-    w_existing: u32
-) -> Node { spaceman.layout_tree.split_two(axis, auto_axis, new_before, slot, w_new, move existing, w_existing) }
-
-pub fn ordered_pair(
-    new_before: bool,
-    slot: spaceman.SlotId,
-    w_new: u32,
-    move existing: Node,
-    w_existing: u32
-) -> Vec<Child> { spaceman.layout_tree.ordered_pair(new_before, slot, w_new, move existing, w_existing) }
+/// Brings the children's weights to a scale where a remembered share is exact enough and no sum
+/// overflows.
+pub fn normalize_split_weights(mut children: [Child]) {
+    let sum = floored_weight(children)
+    if sum < WEIGHT_SCALE_MIN {
+        let factor = ((WEIGHT_SCALE_MIN + sum - 1) / sum).to_u32()
+        for child in mut children { child.weight = std.num.max(child.weight, 1).saturating_mul(factor) }
+    } else if sum > WEIGHT_SCALE_MAX {
+        for child in mut children {
+            let scaled = (std.num.max(child.weight, 1).to_u64() * 100_000 + sum / 2) / sum
+            child.weight = std.num.max(scaled, 1).to_u32()
+        }
+    }
+}
 
 /// Whether `tile` remembers a neighbor from `bundle`.
-pub fn tile_mentions(
-    tile: spaceman.window_memory.RememberedTile,
-    bundle: str
-) -> bool { spaceman.layout_tree.tile_mentions(tile, bundle) }
+pub fn tile_mentions(tile: spaceman.window_memory.RememberedTile, bundle: str) -> bool {
+    steps_mention(tile.splits, bundle)
+}
 
-pub fn steps_mention(
-    steps: [spaceman.window_memory.RememberedSplit],
-    bundle: str
-) -> bool { spaceman.layout_tree.steps_mention(steps, bundle) }
+pub fn steps_mention(steps: [spaceman.window_memory.RememberedSplit], bundle: str) -> bool {
+    steps.any({ step => step_mentions(step, bundle) })
+}
 
-pub fn step_mentions(
+pub fn step_mentions(step: spaceman.window_memory.RememberedSplit, bundle: str) -> bool {
+    step.before.any({ branch => branch.bundles.contains(bundle) })
+        || step.after.any({ branch => branch.bundles.contains(bundle) })
+}
+
+/// Whether `step` remembers a neighbor in `node`.
+priv fn node_mentioned(
+    node: Node,
     step: spaceman.window_memory.RememberedSplit,
-    bundle: str
-) -> bool { spaceman.layout_tree.step_mentions(step, bundle) }
+    slot_bundles: Map<spaceman.SlotId, str>
+) -> bool { node_matches_any(node, slot_bundles, { bundle => step_mentions(step, bundle) }) }
+
+/// Whether any of `steps` remembers a neighbor in `node`.
+priv fn node_mentioned_by_any(
+    node: Node,
+    steps: [spaceman.window_memory.RememberedSplit],
+    slot_bundles: Map<spaceman.SlotId, str>
+) -> bool { node_matches_any(node, slot_bundles, { bundle => steps_mention(steps, bundle) }) }
 
 pub fn node_matches_branches(
     node: Node,
     branches: [spaceman.window_memory.RememberedBranch],
     slot_bundles: Map<spaceman.SlotId, str>
-) -> bool { spaceman.layout_tree.node_matches_branches(node, branches, slot_bundles) }
+) -> bool { branches.any({ branch => node_matches_branch(node, branch, slot_bundles) }) }
 
 pub fn mark_matching_branches(
     node: Node,
     branches: [spaceman.window_memory.RememberedBranch],
     slot_bundles: Map<spaceman.SlotId, str>,
     mut marked: [bool]
-) { spaceman.layout_tree.mark_matching_branches(node, branches, slot_bundles, mut marked) }
+) { for i in 0..branches.len() { if node_matches_branch(node, branches[i], slot_bundles) { marked[i] = true } } }
 
 pub fn node_matches_branch(
     node: Node,
     branch: spaceman.window_memory.RememberedBranch,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> bool { spaceman.layout_tree.node_matches_branch(node, branch, slot_bundles) }
+) -> bool { node_matches_any(node, slot_bundles, { bundle => branch.bundles.contains(bundle) }) }
 
-pub fn node_matches_any(
-    node: Node,
-    slot_bundles: Map<spaceman.SlotId, str>,
-    predicate: (str) -> bool
-) -> bool { spaceman.layout_tree.node_matches_any(node, slot_bundles, predicate) }
+pub fn node_matches_any(node: Node, slot_bundles: Map<spaceman.SlotId, str>, wanted: (str) -> bool) -> bool {
+    match node {
+        .Leaf(slot) => if slot_bundles.index_of_opt(slot) is .Some(at) { wanted(slot_bundles.values_view()[at]) } else { false }
+        .Split { children, .. } => children.any({ child => node_matches_any(child.node, slot_bundles, wanted) })
+    }
+}

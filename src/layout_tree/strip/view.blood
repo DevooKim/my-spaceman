@@ -70,47 +70,169 @@ pub fn Viewport.new(
     centering: Centering,
     partial: Partial,
     pin: Option<Pin>
-) -> Viewport { spaceman.layout_tree.Viewport.new(move widths, offset, focus, centering, partial, pin) }
+) -> Viewport {
+    let pin: Option<Pin> = if pin is .Some(held) && held.column < widths.len() { pin } else { .None }
+    let pinned = if pin is .Some(pin) { widths[pin.column].to_i64() } else { 0 }
+    let view = spaceman.column_width.STRIP_UNIT.to_i64() - pinned
+    let total: i64 = 0
+    // Each column's span on the strip; the pinned one has none.
+    let spans: Vec<Option<(i64, i64)>> = Vec.with_capacity(widths.len())
+    for i in 0..widths.len() {
+        if pin is .Some(pin) && pin.column == i {
+            spans.push(.None)
+            continue
+        }
+        let start = total
+        total += widths[i].to_i64()
+        spans.push(.Some((start, total)))
+    }
+    let last = std.num.max(total - view, 0)
+    let held = std.num.clamp(offset.to_i64(), 0, last)
+    let focus = if focus is .Some(focused) && focused < spans.len() && spans[focused].is_some() { focus } else {
+        spans.find_index({ span => span is .Some(edges) && edges.1 > held })
+    }
+    let side: Option<spaceman.column_command.Side> = if pin is .Some(pin) { .Some(pin.side) } else { .None }
+    let offset = held
+    if focus is .Some(focused) && spans[focused] is .Some(edges) {
+        let (start, end) = edges
+        let oversized = end - start > view
+        if oversized && side == .Some(.Left) { offset = end - view }
+        else if oversized || start < offset { offset = start }
+        else if end > offset + view { offset = end - view }
+        let middle = (start + end - view) / 2
+        match (side, centering) {
+            (.Some(_), _) if oversized => ()
+            (_, .Held) => offset = middle
+            (.Some(.Left), _) => offset = next_start(spans, offset)
+            (.Some(.Right), _) => if total > view { offset = last_end(spans, view, offset) }
+            (.None, .Always) => offset = middle
+            (.None, .OnOverflow) => if offset != held { offset = std.num.clamp(middle, 0, last) }
+            (.None, .Least) => ()
+        }
+    }
+    Viewport {
+        widths,
+        offset: spaceman.fits_i32(offset) ?? 0,
+        focus,
+        partial: Partial {
+            free_left: partial.free_left && side != .Some(.Left),
+            free_right: partial.free_right && side != .Some(.Right)
+        },
+        pin
+    }
+}
+
+/// The first column's start at `offset` or past it, else `offset`.
+priv fn next_start(spans: [Option<(i64, i64)>], offset: i64) -> i64 {
+    for span in spans { if span is .Some(edges) && edges.0 >= offset { return edges.0 } }
+    offset
+}
+
+/// The furthest offset up to `offset` where a column ends at the end of a view `view_width` wide, else `offset`.
+priv fn last_end(spans: [Option<(i64, i64)>], view_width: i64, offset: i64) -> i64 {
+    let found = offset
+    for span in spans {
+        if span is .Some(edges) {
+            if edges.1 - view_width > offset { break }
+            found = edges.1 - view_width
+        }
+    }
+    found
+}
 
 /// Where the strip's part of the canvas starts and ends, in [`STRIP_UNIT`]s.
-pub fn Viewport.strip_part(me: Viewport) -> (i64, i64) { me.strip_part() }
+pub fn Viewport.strip_part(me: Viewport) -> (i64, i64) {
+    let unit = spaceman.column_width.STRIP_UNIT.to_i64()
+    match me.pin {
+        .Some(pin) => {
+            let pinned = me.widths[pin.column].to_i64()
+            match pin.side {
+                .Left => (pinned, unit)
+                .Right => (0, unit - pinned)
+            }
+        }
+        .None => (0, unit)
+    }
+}
 
 /// Each column's left and right edge on `canvas`, then whether it shows there.
-pub fn Viewport.columns(
-    me: Viewport,
-    canvas: spaceman.Rect,
-    count: u64
-) -> Vec<(spaceman.Rect, bool)> { me.columns(canvas, count) }
+pub fn Viewport.columns(me: Viewport, canvas: spaceman.Rect, count: u64) -> Vec<(spaceman.Rect, bool)> {
+    let (near, far) = me.strip_part()
+    let part = (px(near, canvas), px(far, canvas))
+    let next = near - me.offset.to_i64()
+    let columns: Vec<(spaceman.Rect, bool)> = Vec.with_capacity(count)
+    for index in 0..count {
+        // A missing width (a column the caller did not measure) still gets a place.
+        let width = (spaceman.nth(me.widths, index) ?? spaceman.column_width.STRIP_UNIT / 2).to_i64()
+        let side: Option<spaceman.column_command.Side> = if me.pin is .Some(pin) && pin.column == index { .Some(pin.side) } else { .None }
+        let start = match side {
+            .Some(.Left) => 0
+            .Some(.Right) => far
+            .None => next
+        }
+        if side.is_none() { next += width }
+        let (left, right) = (px(start, canvas), px(start + width, canvas))
+        let frame = spaceman.Rect {
+            x: spaceman.fits_i32(canvas.x.to_i64() + left) ?? std.i32.MAX,
+            width: spaceman.fits_i32(right - left) ?? std.i32.MAX,
+            ..canvas
+        }
+        columns.push((frame, side.is_some() || me.focus == .Some(index) || me.shows((left, right), part)))
+    }
+    columns
+}
+
+/// Points from the canvas's left edge, of `units` of a [`STRIP_UNIT`].
+priv fn px(units: i64, canvas: spaceman.Rect) -> i64 {
+    canvas.width.to_i64() * units / spaceman.column_width.STRIP_UNIT.to_i64()
+}
 
 /// Whether a column spanning `column` shows in the strip's part of the display, `part` (both
 /// left and right edges from the canvas's left edge): any of it inside, and none past an
 /// edge shared with another display or the pinned column.
-pub fn Viewport.shows(me: Viewport, column: (i64, i64), part: (i64, i64)) -> bool { me.shows(column, part) }
+pub fn Viewport.shows(me: Viewport, column: (i64, i64), part: (i64, i64)) -> bool {
+    if column.1 <= part.0 || column.0 >= part.1 { return false }
+    (column.0 >= part.0
+        || me.partial.free_left)
+        && (column.1 <= part.1
+            || me.partial.free_right)
+}
 
 /// The pinned column and its cell on `canvas`.
-pub fn Viewport.pinned_cell(
-    me: Viewport,
-    canvas: spaceman.Rect
-) -> Option<(Pin, spaceman.Rect)> { me.pinned_cell(canvas) }
+pub fn Viewport.pinned_cell(me: Viewport, canvas: spaceman.Rect) -> Option<(Pin, spaceman.Rect)> {
+    let pin = me.pin?
+    .Some((pin, me.columns(canvas, pin.column + 1)[pin.column].0))
+}
 
 /// The tiles of each column of the Scroll layout's strip: each child of a horizontal root,
 /// or the whole tree as one column.
-pub fn LayoutTree.strip_column_slots(me: LayoutTree) -> Vec<Vec<spaceman.SlotId>> { me.strip_column_slots() }
+pub fn LayoutTree.strip_column_slots(me: LayoutTree) -> Vec<Vec<spaceman.SlotId>> {
+    if me.columns() is .Some(columns) { return [leaves(column.node) for column in columns] }
+    let slots = me.slots()
+    if slots.is_empty() { [] } else { [slots] }
+}
 
-/// [`Self::fitted`] for a strip: every tile gets its window's minimum where its split can
+/// [`LayoutTree.fitted`] for a strip: every tile gets its window's minimum where its split can
 /// spare it, and no columns are grouped, since a strip may be wider than `output`.
 pub fn LayoutTree.fitted_columns(
     me: LayoutTree,
     output: spaceman.Rect,
     minimums: Map<spaceman.SlotId, (i32, i32)>
-) -> Option<LayoutTree> { me.fitted_columns(output, minimums) }
+) -> Option<LayoutTree> {
+    if minimums.is_empty() { return .None }
+    let candidate = me.clone()
+    let _ = candidate.fit_minimums(output, minimums)
+    if candidate != me { .Some(candidate) } else { .None }
+}
 
 /// The tiles of the columns showing.
-pub fn LayoutTree.slots_in_view(
-    me: LayoutTree,
-    canvas: spaceman.Rect,
-    viewport: Viewport
-) -> Vec<spaceman.SlotId> { me.slots_in_view(canvas, viewport) }
+pub fn LayoutTree.slots_in_view(me: LayoutTree, canvas: spaceman.Rect, viewport: Viewport) -> Vec<spaceman.SlotId> {
+    let slots: Vec<spaceman.SlotId> = []
+    for column in me.strip_columns(canvas, viewport) {
+        if column.0 { for cell in column.1 { slots.push(cell.0) } }
+    }
+    slots
+}
 
 /// Every tile's cell on the strip itself: columns out of view lie beyond `canvas`'s left and
 /// right edges. Directional focus and moves read this, never a window.
@@ -118,7 +240,11 @@ pub fn LayoutTree.strip_cells(
     me: LayoutTree,
     canvas: spaceman.Rect,
     viewport: Viewport
-) -> Vec<(spaceman.SlotId, spaceman.Rect)> { me.strip_cells(canvas, viewport) }
+) -> Vec<(spaceman.SlotId, spaceman.Rect)> {
+    let cells: Vec<(spaceman.SlotId, spaceman.Rect)> = []
+    for column in me.strip_columns(canvas, viewport) { for cell in column.1 { cells.push(cell) } }
+    cells
+}
 
 /// Every tile's cell on the display: columns showing keep their place on the strip, and the
 /// tiles of every other column take the focused tile's cell, behind it.
@@ -127,12 +253,45 @@ pub fn LayoutTree.scrolled_cells(
     canvas: spaceman.Rect,
     viewport: Viewport,
     focus: Option<spaceman.SlotId>
-) -> Vec<(spaceman.SlotId, spaceman.Rect)> { me.scrolled_cells(canvas, viewport, focus) }
+) -> Vec<(spaceman.SlotId, spaceman.Rect)> {
+    let columns = me.strip_columns(canvas, viewport)
+    let cover = cover_cell(columns, focus)
+    let cells: Vec<(spaceman.SlotId, spaceman.Rect)> = []
+    for column in columns {
+        for cell in column.1 { cells.push(if column.0 { cell } else { (cell.0, cover ?? cell.1) }) }
+    }
+    cells
+}
 
+/// The cell of `focus` among the columns showing, else the first one there.
+priv fn cover_cell(
+    columns: [(bool, Vec<(spaceman.SlotId, spaceman.Rect)>)],
+    focus: Option<spaceman.SlotId>
+) -> Option<spaceman.Rect> {
+    let first: Option<spaceman.Rect> = .None
+    for column in columns {
+        if !column.0 { continue }
+        for cell in column.1 {
+            if focus == .Some(cell.0) { return .Some(cell.1) }
+            if first.is_none() { first = .Some(cell.1) }
+        }
+    }
+    first
+}
+
+/// Whether each column shows, and its tiles' cells on the strip.
 pub fn LayoutTree.strip_columns(
     me: LayoutTree,
     canvas: spaceman.Rect,
     viewport: Viewport
-) -> Vec<(bool, Vec<(spaceman.SlotId, spaceman.Rect)>)> { me.strip_columns(canvas, viewport) }
-
-pub fn leaves(node: Node) -> Vec<spaceman.SlotId> { spaceman.layout_tree.leaves(node) }
+) -> Vec<(bool, Vec<(spaceman.SlotId, spaceman.Rect)>)> {
+    let .Some(columns) = me.columns() else { return [] }
+    let frames = viewport.columns(canvas, columns.len())
+    let placed: Vec<(bool, Vec<(spaceman.SlotId, spaceman.Rect)>)> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        let cells: Vec<(spaceman.SlotId, spaceman.Rect)> = []
+        place(columns[i].node, frames[i].0, mut cells)
+        placed.push((frames[i].1, cells))
+    }
+    placed
+}

@@ -6,19 +6,73 @@ pub fn LayoutTree.fitted(
     me: LayoutTree,
     output: spaceman.Rect,
     minimums: Map<spaceman.SlotId, (i32, i32)>
-) -> Option<LayoutTree> { me.fitted(output, minimums) }
+) -> Option<LayoutTree> {
+    if minimums.is_empty() { return .None }
+    let candidate = me.clone()
+    group_if_needed(mut candidate.root, output, minimums)
+    let _ = candidate.fit_minimums(output, minimums)
+    if candidate != me { .Some(candidate) } else { .None }
+}
 
 /// Whether this fit groups tiles that `requested` keeps apart, so it
 /// differs in more than weights and an edit to it must never be saved.
-pub fn LayoutTree.regroups(me: LayoutTree, requested: LayoutTree) -> bool { me.regroups(requested) }
+pub fn LayoutTree.regroups(me: LayoutTree, requested: LayoutTree) -> bool { !same_shape(me.root, requested.root) }
 
-pub fn same_shape(left: Node, right: Node) -> bool { spaceman.layout_tree.same_shape(left, right) }
+pub fn same_shape(left: Node, right: Node) -> bool {
+    match (left, right) {
+        (.Leaf(left), .Leaf(right)) => left == right
+        (.Split { axis: left_axis, children: left, .. }, .Split { axis: right_axis, children: right, .. }) => {
+            if left_axis != right_axis || left.len() != right.len() { return false }
+            for i in 0..left.len() { if !same_shape(left[i].node, right[i].node) { return false } }
+            true
+        }
+        _ => false
+    }
+}
 
 /// Grouping neighbors on the other axis saves the smaller of their two
 /// required extents, and costs the sum of their cross-axis minimums. Prefer
 /// the trailing pair to keep the leading tile in place.
-pub fn group_if_needed(
-    mut node: Node,
+pub fn group_if_needed(mut node: Node, output: spaceman.Rect, minimums: Map<spaceman.SlotId, (i32, i32)>) {
+    let .Split { axis, children, .. } = node else { return }
+    let .Some(index) = pair_to_group(children, axis, output, minimums) else { return }
+    match move node {
+        .Split { axis, auto_axis, children } => {
+            let right = spaceman.remove_at(mut children, index + 1)
+            let left = spaceman.remove_at(mut children, index)
+            let weight = left.weight.saturating_add(right.weight)
+            left.weight = 1
+            right.weight = 1
+            let stack: Node = .Split { axis: axis.other(), auto_axis: false, children: [left, right] }
+            node = if children.is_empty() { stack } else {
+                spaceman.insert_at(mut children, index, Child { weight, node: stack })
+                .Split { axis, auto_axis, children }
+            }
+        }
+        leaf => node = leaf
+    }
+}
+
+/// Where the last pair of neighbors starts that fits `output` when stacked on the other axis and
+/// makes up what the children lack along `axis`. `None` when nothing is short.
+priv fn pair_to_group(
+    children: [Child],
+    axis: spaceman.Axis,
     output: spaceman.Rect,
     minimums: Map<spaceman.SlotId, (i32, i32)>
-) { spaceman.layout_tree.group_if_needed(mut node, output, minimums) }
+) -> Option<u64> {
+    let sizes = [
+        (required_extent(child.node, axis, minimums).to_i64(), required_extent(child.node, axis.other(), minimums).to_i64())
+        for child in children
+    ]
+    let shortage = -extent(output, axis).to_i64()
+    for size in sizes { shortage += size.0 }
+    let available = extent(output, axis.other()).to_i64()
+    if shortage <= 0 || sizes.any({ size => size.1 > available }) { return .None }
+    for back in 1..sizes.len() {
+        let index = sizes.len() - 1 - back
+        let (left, right) = (sizes[index], sizes[index + 1])
+        if std.num.min(left.0, right.0) >= shortage && left.1 + right.1 <= available { return .Some(index) }
+    }
+    .None
+}

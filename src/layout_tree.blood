@@ -3,16 +3,12 @@ namespace spaceman.layout_tree
 /// The smallest cell a split gives a tile, before the inner gap.
 pub const MIN_TILE_EXTENT: i32 = 50
 
-@derive(Eq, Show)
-pub struct LayoutTree {
-    pub root: Node
-}
+@derive(Eq, Show, std.Json)
+pub struct LayoutTree { pub root: Node }
 
-pub fn LayoutTree.initial() -> LayoutTree { spaceman.layout_tree.LayoutTree.initial() }
+pub fn LayoutTree.initial() -> LayoutTree { LayoutTree.flat(.Horizontal, []) }
 
 impl Default for LayoutTree { fn default() -> LayoutTree { LayoutTree.initial() } }
-
-pub fn is_false(value: bool) -> bool { spaceman.layout_tree.is_false(value) }
 
 @derive(Eq, Show)
 pub enum Node {
@@ -27,29 +23,134 @@ pub enum Node {
     }
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Child {
     pub weight: u32
     pub node: Node
 }
 
-pub fn LayoutTree.flat(
-    axis: spaceman.Axis,
-    move slots: Vec<spaceman.SlotId>
-) -> LayoutTree { spaceman.layout_tree.LayoutTree.flat(axis, move slots) }
+/// A tile in a split.
+pub fn Child.leaf(slot: spaceman.SlotId, weight: u32) -> Child { Child { weight, node: .Leaf(slot) } }
 
-pub fn LayoutTree.weighted_flat(
-    axis: spaceman.Axis,
-    move slots: Vec<(spaceman.SlotId, u32)>
-) -> LayoutTree { spaceman.layout_tree.LayoutTree.weighted_flat(axis, move slots) }
+/// [[Node]] as it is read back: exactly one of the two is there.
+@derive(std.Json)
+priv struct StoredNode {
+    @std.Json(rename: "Leaf") leaf: Option<spaceman.SlotId>
+    @std.Json(rename: "Split") split: Option<StoredSplit>
+}
 
-pub fn LayoutTree.root_axis(me: LayoutTree) -> spaceman.Axis { me.root_axis() }
+@derive(std.Json)
+priv struct StoredSplit {
+    axis: spaceman.Axis
+    @std.Json(default: true) auto_axis: bool
+    children: Vec<Child>
+}
 
-pub fn LayoutTree.sync(
-    mut me: LayoutTree,
-    fallback_axis: spaceman.Axis,
-    slots: [spaceman.Slot]
-) { me.sync(fallback_axis, slots) }
+impl std.Json for Node {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Leaf(slot) => {
+                std.json.put(mut out, mut at, "{\"Leaf\":")
+                std.Json.to_json(slot, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            }
+            .Split { axis, auto_axis, children } => {
+                std.json.put(mut out, mut at, "{\"Split\":{\"axis\":")
+                std.Json.to_json(axis, mut out, mut at)
+                if auto_axis { std.json.put(mut out, mut at, ",\"auto_axis\":true") }
+                std.json.put(mut out, mut at, ",\"children\":")
+                std.Json.to_json(children, mut out, mut at)
+                std.json.put(mut out, mut at, "}}")
+            }
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Node fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Node fails { std.json.Bad } {
+        let start = at
+        let StoredNode { leaf, split } = std.Json.from_json_at<StoredNode>(bytes, mut at, depth)?
+        if leaf is .Some(slot) && split.is_none() { return .Leaf(slot) }
+        match move split {
+            .Some(split) if leaf.is_none() => {
+                let StoredSplit { axis, auto_axis, children } = split
+                .Split { axis, auto_axis, children }
+            }
+            _ => fail std.json.Bad { at: start, field: .None, expected: "a layout node", found: .Str }
+        }
+    }
+    fn absent() -> Node fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a layout node", found: .Str }
+    }
+}
+
+/// Runs `edit` on a split's axis, `auto_axis` and children, in place. A leaf gives `other`.
+pub fn Node.edit_split<T>(
+    mut me: Node,
+    move other: T,
+    edit: (mut spaceman.Axis, mut bool, mut Vec<Child>) -> T from {}
+) -> T {
+    match move me {
+        .Split { axis, auto_axis, children } => {
+            let result = edit(mut axis, mut auto_axis, mut children)
+            me = .Split { axis, auto_axis, children }
+            result
+        }
+        leaf => {
+            me = leaf
+            other
+        }
+    }
+}
+
+/// Tries `edit` on each child in turn until it answers true.
+pub fn edit_first(mut children: [Child], edit: (mut Node) -> bool) -> bool {
+    for child in mut children { if edit(mut child.node) { return true } }
+    false
+}
+
+pub fn Node.is_leaf(me: Node, slot: spaceman.SlotId) -> bool { me is .Leaf(existing) && existing == slot }
+
+pub fn Node.contains(me: Node, slot: spaceman.SlotId) -> bool {
+    match me {
+        .Leaf(existing) => existing == slot
+        .Split { children, .. } => children.any({ child => child.node.contains(slot) })
+    }
+}
+
+/// The node of the one child there is.
+pub fn sole_node(move children: Vec<Child>) -> Node {
+    let Child { node, .. } = spaceman.remove_at(mut children, 0)
+    node
+}
+
+/// Which of `children` holds `slot`.
+pub fn position_holding(children: [Child], slot: spaceman.SlotId) -> Option<u64> {
+    children.find_index({ child => child.node.contains(slot) })
+}
+
+pub fn LayoutTree.flat(axis: spaceman.Axis, move slots: Vec<spaceman.SlotId>) -> LayoutTree {
+    LayoutTree { root: .Split { axis, auto_axis: false, children: [Child.leaf(slot, 1) for slot in slots] } }
+}
+
+pub fn LayoutTree.weighted_flat(axis: spaceman.Axis, move slots: Vec<(spaceman.SlotId, u32)>) -> LayoutTree {
+    LayoutTree {
+        root: .Split {
+            axis,
+            auto_axis: false,
+            children: [Child.leaf(item.0, std.num.max(item.1, 1)) for item in slots]
+        }
+    }
+}
+
+pub fn LayoutTree.root_axis(me: LayoutTree) -> spaceman.Axis {
+    match me.root {
+        .Split { axis, .. } => axis
+        .Leaf(_) => .Horizontal
+    }
+}
+
+pub fn LayoutTree.sync(mut me: LayoutTree, fallback_axis: spaceman.Axis, slots: [spaceman.Slot]) {
+    let _ = me.sync_near(fallback_axis, slots, .None, .Columns, spaceman.Rect.default())
+}
 
 pub fn LayoutTree.sync_near(
     mut me: LayoutTree,
@@ -58,7 +159,7 @@ pub fn LayoutTree.sync_near(
     anchor: Option<spaceman.SlotId>,
     mode: spaceman.config.LayoutMode,
     output: spaceman.Rect
-) -> bool { me.sync_near(fallback_axis, slots, anchor, mode, output) }
+) -> bool { me.sync_shown(fallback_axis, slots, anchor, mode, output, .None) }
 
 /// Like `sync_near`, where `shown` is the layout on display when it differs
 /// from this requested one (a minimum-size fit): Dwindle splits the anchor
@@ -72,8 +173,10 @@ pub fn LayoutTree.sync_shown(
     mode: spaceman.config.LayoutMode,
     output: spaceman.Rect,
     shown: Option<view LayoutTree>
-) -> bool { me.sync_shown(fallback_axis, slots, anchor, mode, output, shown) }
+) -> bool { me.sync_shown_with_recalled(fallback_axis, slots, anchor, mode, output, shown, Map.new(), Map.new()) }
 
+/// Like `sync_shown`, where a tile in `recalled` returns to its remembered place beside the
+/// neighbors that are there. `slot_bundles` names every slot's app.
 pub fn LayoutTree.sync_shown_with_recalled(
     mut me: LayoutTree,
     fallback_axis: spaceman.Axis,
@@ -84,41 +187,137 @@ pub fn LayoutTree.sync_shown_with_recalled(
     move shown: Option<view LayoutTree>,
     recalled: Map<spaceman.SlotId, spaceman.window_memory.RememberedTile>,
     slot_bundles: Map<spaceman.SlotId, str>
-) -> bool { me.sync_shown_with_recalled(fallback_axis, slots, move anchor, mode, output, move shown, recalled, slot_bundles) }
+) -> bool {
+    let retained: Set<spaceman.SlotId> = Set.with_capacity(slots.len())
+    for slot in slots { let _ = retained.insert(slot.id) }
+    let existing = me.slot_set()
+    if existing == retained && existing.len() == slots.len() { return false }
+    // A tile leaving in this same change reshapes its neighbors, so the
+    // fit on display no longer shows the frame the anchor will have (#599).
+    if !existing.is_subset(retained) { shown = .None }
+    me.prune(retained, fallback_axis, mode, output)
 
-pub fn LayoutTree.slots(me: LayoutTree) -> Vec<spaceman.SlotId> { me.slots() }
+    let queue = [slot.id for slot in slots if !existing.contains(slot.id)]
+    if !recalled.is_empty() { queue.sort_by_key({ slot => !recalled.contains(slot) }) }
+    let deferred: Set<spaceman.SlotId> = Set.new()
+    let next: u64 = 0
+    while next < queue.len() {
+        let slot = queue[next]
+        next += 1
+        if recalled.get_view(slot) is .Some(tile) {
+            if me.insert_remembered(slot, tile, slot_bundles) {
+                shown = .None
+                continue
+            }
+            let neighbor_follows = deferred.insert(slot) && queue[next..].any({ later =>
+                slot_bundles.get_view(later) is .Some(bundle) && tile_mentions(tile, bundle)
+            })
+            if neighbor_follows {
+                // Its remembered neighbors arrive later in this same change
+                // (both windows of a pair returning together, #947): place
+                // them first so it can return beside them.
+                queue.push(slot)
+                continue
+            }
+        }
+        me.insert_new(slot, mut anchor, fallback_axis, mode, output, shown)
+        shown = .None
+    }
+    true
+}
 
-pub fn LayoutTree.validate(me: LayoutTree, slots: [spaceman.Slot]) -> Result<(), str> { me.validate(slots) }
-
-pub fn LayoutTree.weight(me: LayoutTree, slot: spaceman.SlotId) -> Option<u32> { me.weight(slot) }
-
-pub fn LayoutTree.placements(
-    me: LayoutTree,
-    output: spaceman.Rect
-) -> Vec<(spaceman.SlotId, spaceman.Rect)> { me.placements(output) }
-
-pub fn LayoutTree.swap(
+/// Adds a tile with no remembered place where `mode` puts new ones, beside `anchor`. It is the
+/// next one's anchor, unless Columns found none to put it beside.
+pub fn LayoutTree.insert_new(
     mut me: LayoutTree,
-    first: spaceman.SlotId,
-    second: spaceman.SlotId
-) -> bool { me.swap(first, second) }
+    slot: spaceman.SlotId,
+    mut anchor: Option<spaceman.SlotId>,
+    fallback_axis: spaceman.Axis,
+    mode: spaceman.config.LayoutMode,
+    output: spaceman.Rect,
+    shown: Option<view LayoutTree>
+) {
+    match mode {
+        .Dwindle => me.insert_dwindle(slot, anchor, output, shown)
+        .Columns => if !(anchor is .Some(previous) && insert_sibling(mut me.root, previous, slot)) {
+            me.append(fallback_axis, slot, 1)
+            return
+        }
+        .Scroll => me.insert_column(slot, anchor)
+    }
+    anchor = .Some(slot)
+}
+
+pub fn LayoutTree.slots(me: LayoutTree) -> Vec<spaceman.SlotId> { leaves(me.root) }
+
+pub fn LayoutTree.slot_set(me: LayoutTree) -> Set<spaceman.SlotId> {
+    let set: Set<spaceman.SlotId> = Set.new()
+    for slot in me.slots() { let _ = set.insert(slot) }
+    set
+}
+
+pub fn LayoutTree.validate(me: LayoutTree, slots: [spaceman.Slot]) -> Result<(), str> {
+    let expected: Set<spaceman.SlotId> = Set.with_capacity(slots.len())
+    for slot in slots { let _ = expected.insert(slot.id) }
+    if expected.len() != slots.len() { return .Err("layout slots contain duplicate IDs") }
+    let leaves: Set<spaceman.SlotId> = Set.new()
+    validate_node(me.root, true, mut leaves)?
+    if leaves != expected { return .Err("layout leaves do not exactly match workspace slots") }
+    .Ok(())
+}
+
+pub fn LayoutTree.weight(me: LayoutTree, slot: spaceman.SlotId) -> Option<u32> { leaf_weight(me.root, slot) }
+
+pub fn LayoutTree.placements(me: LayoutTree, output: spaceman.Rect) -> Vec<(spaceman.SlotId, spaceman.Rect)> {
+    let placements: Vec<(spaceman.SlotId, spaceman.Rect)> = []
+    place(me.root, output, mut placements)
+    placements
+}
+
+pub fn LayoutTree.swap(mut me: LayoutTree, first: spaceman.SlotId, second: spaceman.SlotId) -> bool {
+    if first == second || !me.root.contains(first) || !me.root.contains(second) { return false }
+    swap_slots(mut me.root, first, second)
+    true
+}
 
 pub fn LayoutTree.create_implicit_split(
     mut me: LayoutTree,
     slot: spaceman.SlotId,
     direction: spaceman.Direction
-) -> bool { me.create_implicit_split(slot, direction) }
+) -> bool {
+    let .Some((remaining, moved)) = me.take_slot(slot) else { return false }
+    me.root = split_pair(direction, move moved, move remaining)
+    true
+}
 
 pub fn LayoutTree.move_relative(
     mut me: LayoutTree,
     moved: spaceman.SlotId,
     target: spaceman.SlotId,
     direction: spaceman.Direction
-) -> bool { me.move_relative(moved, target, direction) }
+) -> bool {
+    if moved == target || !me.root.contains(target) { return false }
+    let .Some((remaining, extracted)) = me.take_slot(moved) else { return false }
+    if !insert_relative(mut remaining, target, move extracted, direction) { return false }
+    me.root = remaining
+    true
+}
 
-pub fn LayoutTree.toggle_root_axis(mut me: LayoutTree) { me.toggle_root_axis() }
+pub fn LayoutTree.toggle_root_axis(mut me: LayoutTree) {
+    me.unwrap_single_split_root()
+    me.root.edit_split(()) { mut axis, mut auto_axis, _ =>
+        axis = axis.other()
+        auto_axis = false
+    }
+}
 
-pub fn LayoutTree.take_slot(me: LayoutTree, slot: spaceman.SlotId) -> Option<(Node, Node)> { me.take_slot(slot) }
+/// What is left of the tree without `slot`, and its leaf. `None` when either would be missing.
+pub fn LayoutTree.take_slot(me: LayoutTree, slot: spaceman.SlotId) -> Option<(Node, Node)> {
+    match extract(me.root.clone(), slot) {
+        (.Some(remaining), .Some(moved)) => .Some((remaining, moved))
+        _ => .None
+    }
+}
 
 /// Insert `slot` by splitting the focused (or last) leaf along that tile's longer side.
 pub fn LayoutTree.insert_dwindle(
@@ -127,101 +326,257 @@ pub fn LayoutTree.insert_dwindle(
     anchor: Option<spaceman.SlotId>,
     output: spaceman.Rect,
     shown: Option<view LayoutTree>
-) -> spaceman.SlotId { me.insert_dwindle(slot, anchor, output, shown) }
+) {
+    let anchored = if anchor is .Some(id) && me.root.contains(id) { anchor } else { spaceman.last(me.slots()) }
+    let .Some(target) = anchored else {
+        me.root = .Split { axis: longer_axis(output), auto_axis: true, children: [Child.leaf(slot, 1)] }
+        return
+    }
+    // A user-arranged split, root (#507) or nested (#611), left holding
+    // just this tile keeps its direction for the next tile; only
+    // auto-chosen splits follow the shape.
+    if join_lone_manual_split(mut me.root, target, slot) { return }
+    let on_display: Option<spaceman.Rect> = if shown is .Some(shown) { tile_frame(shown.root, target, output) } else { .None }
+    let frame = on_display ?? tile_frame(me.root, target, output) ?? output
+    split_leaf(mut me.root, target, slot, longer_axis(frame))
+    me.unwrap_single_split_root()
+}
 
-pub fn LayoutTree.unwrap_single_split_root(mut me: LayoutTree) { me.unwrap_single_split_root() }
+pub fn LayoutTree.unwrap_single_split_root(mut me: LayoutTree) {
+    while me.root is .Split { children, .. } && children.len() == 1 && children[0].node is .Split { .. } {
+        match move me.root {
+            .Split { children, .. } => me.root = sole_node(move children)
+            leaf => me.root = leaf
+        }
+    }
+}
 
-pub fn LayoutTree.append(
-    mut me: LayoutTree,
-    axis: spaceman.Axis,
-    slot: spaceman.SlotId,
-    weight: u32
-) { me.append(axis, slot, weight) }
+pub fn LayoutTree.append(mut me: LayoutTree, axis: spaceman.Axis, slot: spaceman.SlotId, weight: u32) {
+    match move me.root {
+        .Split { axis, auto_axis, children } => {
+            children.push(Child.leaf(slot, if children.is_empty() { std.num.max(weight, 1) } else { average_weight(children) }))
+            me.root = .Split { axis, auto_axis, children }
+        }
+        leaf => me.root = .Split {
+            axis,
+            auto_axis: false,
+            children: [Child { weight: 1, node: leaf }, Child.leaf(slot, weight)]
+        }
+    }
+}
 
-pub fn longer_axis(rect: spaceman.Rect) -> spaceman.Axis { spaceman.layout_tree.longer_axis(rect) }
+pub fn longer_axis(rect: spaceman.Rect) -> spaceman.Axis {
+    if rect.height > rect.width { .Vertical } else { .Horizontal }
+}
 
-pub fn tile_frame(
-    node: Node,
-    target: spaceman.SlotId,
-    frame: spaceman.Rect
-) -> Option<spaceman.Rect> { spaceman.layout_tree.tile_frame(node, target, frame) }
+pub fn tile_frame(node: Node, target: spaceman.SlotId, frame: spaceman.Rect) -> Option<spaceman.Rect> {
+    match node {
+        .Leaf(slot) => if slot == target { .Some(frame) } else { .None }
+        .Split { axis, children, .. } => {
+            let frames = partition_children(frame, axis, children)
+            for i in 0..frames.len() {
+                if tile_frame(children[i].node, target, frames[i]) is .Some(found) { return .Some(found) }
+            }
+            .None
+        }
+    }
+}
 
-pub fn split_leaf(
-    mut node: Node,
-    target: spaceman.SlotId,
-    inserted: spaceman.SlotId,
-    axis: spaceman.Axis
-) -> bool { spaceman.layout_tree.split_leaf(mut node, target, inserted, axis) }
+/// Puts the leaf `target` and a new one, `inserted`, in a split of their own.
+pub fn split_leaf(mut node: Node, target: spaceman.SlotId, inserted: spaceman.SlotId, axis: spaceman.Axis) {
+    let _ = node.replace_leaf(target, { =>
+        .Split { axis, auto_axis: true, children: [Child.leaf(target, 1), Child.leaf(inserted, 1)] }
+    })
+}
+
+/// Puts what `with` makes in the leaf `slot`'s place, keeping its weight. False without that leaf.
+pub fn Node.replace_leaf(mut me: Node, slot: spaceman.SlotId, with: () -> Node) -> bool {
+    if me.is_leaf(slot) {
+        me = with()
+        return true
+    }
+    me.edit_split(false) { _, _, mut children =>
+        edit_first(mut children, { mut child => child.replace_leaf(slot, with) })
+    }
+}
 
 /// Add `inserted` beside `target` when `target` is the only tile left in a
 /// user-arranged split, so the pair keeps that split's direction.
-pub fn join_lone_manual_split(
-    mut node: Node,
-    target: spaceman.SlotId,
-    inserted: spaceman.SlotId
-) -> bool { spaceman.layout_tree.join_lone_manual_split(mut node, target, inserted) }
+pub fn join_lone_manual_split(mut node: Node, target: spaceman.SlotId, inserted: spaceman.SlotId) -> bool {
+    node.edit_split(false) { _, mut auto_axis, mut children =>
+        if !auto_axis && children.len() == 1 && children[0].node.is_leaf(target) {
+            children.push(Child.leaf(inserted, children[0].weight))
+            return true
+        }
+        edit_first(mut children, { mut child => join_lone_manual_split(mut child, target, inserted) })
+    }
+}
 
 /// Insert in the same container without changing its share of the parent.
-pub fn insert_sibling(
-    mut node: Node,
-    anchor: spaceman.SlotId,
-    slot: spaceman.SlotId
-) -> bool { spaceman.layout_tree.insert_sibling(mut node, anchor, slot) }
+pub fn insert_sibling(mut node: Node, anchor: spaceman.SlotId, slot: spaceman.SlotId) -> bool {
+    node.edit_split(false) { _, _, mut children =>
+        if children.find_index({ child => child.node.is_leaf(anchor) }) is .Some(i) {
+            let weight = average_weight(children)
+            spaceman.insert_at(mut children, i + 1, Child.leaf(slot, weight))
+            return true
+        }
+        edit_first(mut children, { mut child => insert_sibling(mut child, anchor, slot) })
+    }
+}
 
-pub fn validate_node(
-    node: Node,
-    root: bool,
-    mut leaves: Set<spaceman.SlotId>
-) -> Result<(), str> { spaceman.layout_tree.validate_node(node, root, mut leaves) }
+pub fn validate_node(node: Node, root: bool, mut leaves: Set<spaceman.SlotId>) -> Result<(), str> {
+    match node {
+        .Leaf(slot) => {
+            if root { return .Err("layout root must be a split") }
+            if !leaves.insert(slot) { return .Err("layout contains duplicate leaf ${slot.raw}") }
+        }
+        .Split { children, .. } => {
+            if !root && children.is_empty() { return .Err("layout contains an empty nested split") }
+            for child in children {
+                if child.weight == 0 { return .Err("layout contains a zero-weight child") }
+                validate_node(child.node, false, mut leaves)?
+            }
+        }
+    }
+    .Ok(())
+}
 
-pub fn direction_axis(
-    direction: spaceman.Direction
-) -> spaceman.Axis { spaceman.layout_tree.direction_axis(direction) }
+pub fn direction_axis(direction: spaceman.Direction) -> spaceman.Axis {
+    match direction {
+        .Left | .Right => .Horizontal
+        .Down | .Up => .Vertical
+    }
+}
 
-pub fn split_pair(
-    direction: spaceman.Direction,
-    move moved: Node,
-    move anchor: Node
-) -> Node { spaceman.layout_tree.split_pair(direction, move moved, move anchor) }
+/// `moved` on `anchor`'s `direction` side, in a split of their own.
+pub fn split_pair(direction: spaceman.Direction, move moved: Node, move anchor: Node) -> Node {
+    let moved = Child { weight: 1, node: moved }
+    let anchor = Child { weight: 1, node: anchor }
+    .Split {
+        axis: direction_axis(direction),
+        auto_axis: false,
+        children: if direction is .Left | .Up { [moved, anchor] } else { [anchor, moved] }
+    }
+}
 
 pub fn insert_relative(
     mut node: Node,
     target: spaceman.SlotId,
     move moved: Node,
     direction: spaceman.Direction
-) -> bool { spaceman.layout_tree.insert_relative(mut node, target, move moved, direction) }
+) -> bool {
+    match move node {
+        .Leaf(existing) => {
+            let found = existing == target
+            node = if found { split_pair(direction, move moved, .Leaf(existing)) } else { .Leaf(existing) }
+            found
+        }
+        .Split { axis, auto_axis, children } => {
+            let inserted = if position_holding(children, target) is .Some(index) {
+                if axis == direction_axis(direction) && children[index].node.is_leaf(target) {
+                    // Resize stores pixel-scale weights. A literal 1 here would
+                    // collapse the inserted tile beside those larger siblings.
+                    let weight = average_weight(children)
+                    let at = if direction is .Left | .Up { index } else { index + 1 }
+                    spaceman.insert_at(mut children, at, Child { weight, node: moved })
+                    auto_axis = false
+                    true
+                } else { insert_relative(mut children[index].node, target, move moved, direction) }
+            } else { false }
+            node = .Split { axis, auto_axis, children }
+            inserted
+        }
+    }
+}
 
-pub fn average_weight(children: [Child]) -> u32 { spaceman.layout_tree.average_weight(children) }
+pub fn total_weight(children: [Child]) -> u64 {
+    let total: u64 = 0
+    for child in children { total += child.weight.to_u64() }
+    total
+}
 
-pub fn collect_slots(
-    node: Node,
-    mut slots: Vec<spaceman.SlotId>
-) { spaceman.layout_tree.collect_slots(node, mut slots) }
+pub fn average_weight(children: [Child]) -> u32 {
+    // At most the largest weight, so it fits.
+    std.num.max(total_weight(children) / std.num.max(children.len(), 1), 1).to_u32()
+}
 
-pub fn leaf_weight(node: Node, slot: spaceman.SlotId) -> Option<u32> { spaceman.layout_tree.leaf_weight(node, slot) }
+pub fn collect_slots(node: Node, mut slots: Vec<spaceman.SlotId>) {
+    match node {
+        .Leaf(slot) => slots.push(slot)
+        .Split { children, .. } => for child in children { collect_slots(child.node, mut slots) }
+    }
+}
 
-pub fn place(
-    node: Node,
-    frame: spaceman.Rect,
-    mut placements: Vec<(spaceman.SlotId, spaceman.Rect)>
-) { spaceman.layout_tree.place(node, frame, mut placements) }
+/// The tiles of `node`, in order.
+pub fn leaves(node: Node) -> Vec<spaceman.SlotId> {
+    let slots: Vec<spaceman.SlotId> = []
+    collect_slots(node, mut slots)
+    slots
+}
 
-pub fn partition_children(
-    frame: spaceman.Rect,
-    axis: spaceman.Axis,
-    children: [Child]
-) -> Vec<spaceman.Rect> { spaceman.layout_tree.partition_children(frame, axis, children) }
+pub fn leaf_weight(node: Node, slot: spaceman.SlotId) -> Option<u32> {
+    let .Split { children, .. } = node else { return .None }
+    for child in children {
+        if child.node.is_leaf(slot) { return .Some(child.weight) }
+        if leaf_weight(child.node, slot) is .Some(weight) { return .Some(weight) }
+    }
+    .None
+}
 
-pub fn extent(frame: spaceman.Rect, axis: spaceman.Axis) -> i32 { spaceman.layout_tree.extent(frame, axis) }
+pub fn place(node: Node, frame: spaceman.Rect, mut placements: Vec<(spaceman.SlotId, spaceman.Rect)>) {
+    match node {
+        .Leaf(slot) => placements.push((slot, frame))
+        .Split { axis, children, .. } => {
+            let frames = partition_children(frame, axis, children)
+            for i in 0..frames.len() { place(children[i].node, frames[i], mut placements) }
+        }
+    }
+}
 
-pub fn leading(frame: spaceman.Rect, axis: spaceman.Axis) -> i32 { spaceman.layout_tree.leading(frame, axis) }
+/// Each child's share of `frame` along `axis`, meeting exactly; empty when nothing has weight.
+pub fn partition_children(frame: spaceman.Rect, axis: spaceman.Axis, children: [Child]) -> Vec<spaceman.Rect> {
+    let total = total_weight(children)
+    if total == 0 { return [] }
+    let length = extent(frame, axis)
+    let frames: Vec<spaceman.Rect> = Vec.with_capacity(children.len())
+    let start: i32 = 0
+    let cumulative: u64 = 0
+    for i in 0..children.len() {
+        cumulative += children[i].weight.to_u64()
+        let end = if i + 1 == children.len() { length } else {
+            (length.to_i64() * cumulative.to_i64() / total.to_i64()).to_i32()
+        }
+        frames.push(match axis {
+            .Horizontal => spaceman.Rect { x: frame.x + start, width: end - start, ..frame }
+            .Vertical => spaceman.Rect { y: frame.y + start, height: end - start, ..frame }
+        })
+        start = end
+    }
+    frames
+}
 
-pub fn trailing(frame: spaceman.Rect, axis: spaceman.Axis) -> i32 { spaceman.layout_tree.trailing(frame, axis) }
+pub fn extent(frame: spaceman.Rect, axis: spaceman.Axis) -> i32 {
+    match axis {
+        .Horizontal => frame.width
+        .Vertical => frame.height
+    }
+}
 
-pub fn Node.contains(me: Node, slot: spaceman.SlotId) -> bool { me.contains(slot) }
+pub fn leading(frame: spaceman.Rect, axis: spaceman.Axis) -> i32 {
+    match axis {
+        .Horizontal => frame.x
+        .Vertical => frame.y
+    }
+}
 
-pub fn swap_slots(
-    mut node: Node,
-    first: spaceman.SlotId,
-    second: spaceman.SlotId
-) { spaceman.layout_tree.swap_slots(mut node, first, second) }
+pub fn trailing(frame: spaceman.Rect, axis: spaceman.Axis) -> i32 { leading(frame, axis) + extent(frame, axis) }
+
+pub fn swap_slots(mut node: Node, first: spaceman.SlotId, second: spaceman.SlotId) {
+    match move node {
+        .Leaf(slot) => node = .Leaf(if slot == first { second } else if slot == second { first } else { slot })
+        .Split { axis, auto_axis, children } => {
+            for child in mut children { swap_slots(mut child.node, first, second) }
+            node = .Split { axis, auto_axis, children }
+        }
+    }
+}

@@ -8,9 +8,26 @@ pub struct Minimums {
     pub floor: i32
 }
 
-pub fn Minimums.FLOOR() -> Minimums { Minimums { known: .None, floor: MIN_TILE_EXTENT } }
+pub fn Minimums.leaf(me: Minimums, slot: spaceman.SlotId, axis: spaceman.Axis) -> i32 {
+    if me.known is .Some(known) { leaf_minimum(known, me.floor, slot, axis) } else { std.num.max(me.floor, 0) }
+}
 
-pub fn Minimums.leaf(me: Minimums, slot: spaceman.SlotId, axis: spaceman.Axis) -> i32 { me.leaf(slot, axis) }
+/// `slot`'s known minimum along `axis`, or `floor` when that is larger.
+priv fn leaf_minimum(
+    known: Map<spaceman.SlotId, (i32, i32)>,
+    floor: i32,
+    slot: spaceman.SlotId,
+    axis: spaceman.Axis
+) -> i32 {
+    let (width, height) = known.get_cloned(slot) ?? (0, 0)
+    std.num.max(if axis == .Horizontal { width } else { height }, floor)
+}
+
+priv fn sum(values: [i32]) -> i32 {
+    let total: i32 = 0
+    for value in values { total += value }
+    total
+}
 
 /// Reads a tile the user resized to `current` as the split boundaries it moved.
 pub fn LayoutTree.resize_within(
@@ -19,14 +36,39 @@ pub fn LayoutTree.resize_within(
     current: spaceman.Rect,
     output: spaceman.Rect,
     minimums: Minimums
-) -> bool { me.resize_within(slot, current, output, minimums) }
+) -> bool {
+    let .Some((_, expected)) = spaceman.find(me.placements(output), { tile => tile.0 == slot }) else { return false }
+    // A corner drag can cross one boundary on each axis. The two edits
+    // affect independent coordinates, even when one split contains the other.
+    let changed = false
+    for axis in [spaceman.Axis.Horizontal, .Vertical] {
+        if resize_candidate(me.root, slot, current, expected, output, [], axis) is .Some(candidate)
+            && me.apply_resize(candidate, output, minimums) { changed = true }
+    }
+    changed
+}
 
 pub fn LayoutTree.apply_resize(
     mut me: LayoutTree,
-    move candidate: ResizeCandidate,
+    candidate: ResizeCandidate,
     output: spaceman.Rect,
     minimums: Minimums
-) -> bool { me.apply_resize(move candidate, output, minimums) }
+) -> bool {
+    if candidate.delta.abs() <= 2 { return false }
+    me.root.edit_split_at(candidate.path, output, false) { split_frame, axis, mut children =>
+        let frames = partition_children(split_frame, axis, children)
+        let before = candidate.boundary
+        let after = before + 1
+        let pair_start = leading(frames[before], axis)
+        let pair_end = trailing(frames[after], axis)
+        let before_minimum = minimum_extent(children[before].node, axis, minimums)
+        let after_minimum = minimum_extent(children[after].node, axis, minimums)
+        if pair_end - pair_start < before_minimum + after_minimum { return false }
+        let boundary = std.num.clamp(candidate.coordinate, pair_start + before_minimum, pair_end - after_minimum)
+        set_pair_extents(mut children, frames, axis, (before, boundary - pair_start), (after, pair_end - boundary))
+        true
+    }
+}
 
 pub fn LayoutTree.resize_by_within(
     mut me: LayoutTree,
@@ -35,7 +77,23 @@ pub fn LayoutTree.resize_by_within(
     amount: i32,
     output: spaceman.Rect,
     minimums: Minimums
-) -> bool { me.resize_by_within(slot, direction, amount, output, minimums) }
+) -> bool {
+    let .Some((path, index)) = nearest_split(me.root, slot, .None, []) else { return false }
+    me.root.edit_split_at(path, output, false) { split_frame, axis, mut children =>
+        let neighbor = if index + 1 < children.len() { index + 1 } else { index - 1 }
+        let frames = partition_children(split_frame, axis, children)
+        let current = extent(frames[index], axis)
+        let pair_extent = current + extent(frames[neighbor], axis)
+        let focused_minimum = minimum_extent(children[index].node, axis, minimums)
+        let neighbor_minimum = minimum_extent(children[neighbor].node, axis, minimums)
+        if pair_extent < focused_minimum + neighbor_minimum { return false }
+        let delta = if direction == .Grow { amount } else { -amount }
+        let focused = std.num.clamp(current + delta, focused_minimum, pair_extent - neighbor_minimum)
+        if focused == current { return false }
+        set_pair_extents(mut children, frames, axis, (index, focused), (neighbor, pair_extent - focused))
+        true
+    }
+}
 
 /// Set the focused tile's extent along `axis` at the nearest split on that axis. The
 /// split's other children give or take the difference in proportion to their size (or to
@@ -47,14 +105,57 @@ pub fn LayoutTree.resize_to_within(
     target: i32,
     output: spaceman.Rect,
     minimums: Minimums
-) -> bool { me.resize_to_within(slot, axis, target, output, minimums) }
+) -> bool {
+    let .Some((path, index)) = nearest_split(me.root, slot, .Some(axis), []) else { return false }
+    me.root.edit_split_at(path, output, false) { split_frame, _, mut children =>
+        let extents = [extent(frame, axis) for frame in partition_children(split_frame, axis, children)]
+        let least = [minimum_extent(child.node, axis, minimums) for child in children]
+        let .Some(sized) = extents_with(extents, least, index, target) else { return false }
+        if sized == extents { return false }
+        set_extents(mut children, sized)
+        true
+    }
+}
 
 pub fn LayoutTree.balance_within(
     mut me: LayoutTree,
     slot: spaceman.SlotId,
     output: spaceman.Rect,
     minimums: Minimums
-) -> bool { me.balance_within(slot, output, minimums) }
+) -> bool {
+    let .Some((path, _)) = nearest_split(me.root, slot, .None, []) else { return false }
+    me.root.edit_split_at(path, output, false) { split_frame, axis, mut children =>
+        let least = [minimum_extent(child.node, axis, minimums) for child in children]
+        let .Some(extents) = balanced(least, extent(split_frame, axis)) else { return false }
+        if extents == [extent(frame, axis) for frame in partition_children(split_frame, axis, children)] { return false }
+        set_extents(mut children, extents)
+        true
+    }
+}
+
+/// `total` split as evenly as `minimums` allow, or `None` when they do not fit.
+priv fn balanced(minimums: [i32], total: i32) -> Option<Vec<i32>> {
+    if sum(minimums) > total { return .None }
+    // The highest floor that still fits, by bisection.
+    let low: i32 = 0
+    let high = total
+    while low < high {
+        let middle = low + (high - low + 1) / 2
+        let needed: i32 = 0
+        for minimum in minimums { needed += std.num.max(minimum, middle) }
+        if needed <= total { low = middle } else { high = middle - 1 }
+    }
+    let extents = [std.num.max(minimum, low) for minimum in minimums]
+    let remainder = total - sum(extents)
+    for extent in mut extents {
+        if remainder == 0 { break }
+        if extent == low {
+            extent += 1
+            remainder -= 1
+        }
+    }
+    .Some(extents)
+}
 
 /// Give every tile at least its window's known minimum `(width, height)`,
 /// taking the space from siblings in proportion to what each can spare.
@@ -63,21 +164,45 @@ pub fn LayoutTree.fit_minimums(
     mut me: LayoutTree,
     output: spaceman.Rect,
     minimums: Map<spaceman.SlotId, (i32, i32)>
-) -> bool { me.fit_minimums(output, minimums) }
+) -> bool { fit_node(mut me.root, output, minimums) }
 
-pub fn LayoutTree.split_at_mut(
-    mut me: LayoutTree,
-    output: spaceman.Rect,
-    path: [u64]
-) -> Option<(spaceman.Rect, spaceman.Axis, Vec<Child>)> { me.split_at_mut(output, path) }
+/// Runs `edit` on the split `path` leads to, in place: its part of `frame`, axis and children.
+/// Gives `other` when a leaf is in the way.
+pub fn Node.edit_split_at<T>(
+    mut me: Node,
+    path: [u64],
+    frame: spaceman.Rect,
+    move other: T,
+    edit: (spaceman.Rect, spaceman.Axis, mut Vec<Child>) -> T from {}
+) -> T {
+    match move me {
+        .Split { axis, auto_axis, children } => {
+            let result = if path.is_empty() { edit(frame, axis, mut children) } else {
+                let child_frame = partition_children(frame, axis, children)[path[0]]
+                children[path[0]].node.edit_split_at(path[1..], child_frame, move other, edit)
+            }
+            me = .Split { axis, auto_axis, children }
+            result
+        }
+        leaf => {
+            me = leaf
+            other
+        }
+    }
+}
 
+/// A split boundary a drag moved.
 pub struct ResizeCandidate {
+    /// The child to enter at each level, down to the split.
     pub path: Vec<u64>
+    /// The child before the boundary.
     pub boundary: u64
     pub coordinate: i32
     pub delta: i32
 }
 
+/// The boundary on `drag_axis` that moved the furthest when the tile went from `expected` to
+/// `current`; the deepest of equals.
 pub fn resize_candidate(
     node: Node,
     slot: spaceman.SlotId,
@@ -86,35 +211,114 @@ pub fn resize_candidate(
     frame: spaceman.Rect,
     move path: Vec<u64>,
     drag_axis: spaceman.Axis
-) -> Option<ResizeCandidate> { spaceman.layout_tree.resize_candidate(node, slot, current, expected, frame, move path, drag_axis) }
+) -> Option<ResizeCandidate> {
+    let .Split { axis, children, .. } = node else { return .None }
+    let index = position_holding(children, slot)?
+    let child_frame = partition_children(frame, axis, children)[index]
+    let best: Option<ResizeCandidate> = .None
+    if axis == drag_axis {
+        if index > 0 && leading(expected, axis) == leading(child_frame, axis) {
+            let coordinate = leading(current, axis)
+            let delta = coordinate - leading(child_frame, axis)
+            best = .Some(ResizeCandidate { path: path.clone(), boundary: index - 1, coordinate, delta })
+        }
+        if index + 1 < children.len() && trailing(expected, axis) == trailing(child_frame, axis) {
+            let coordinate = trailing(current, axis)
+            let delta = coordinate - trailing(child_frame, axis)
+            keep_furthest(mut best, ResizeCandidate { path: path.clone(), boundary: index, coordinate, delta })
+        }
+    }
+    path.push(index)
+    if resize_candidate(children[index].node, slot, current, expected, child_frame, move path, drag_axis) is .Some(nested) {
+        keep_furthest(mut best, nested)
+    }
+    best
+}
+
+priv fn keep_furthest(mut best: Option<ResizeCandidate>, move next: ResizeCandidate) {
+    if best is .Some(so_far) && so_far.delta.abs() > next.delta.abs() { return }
+    best = .Some(next)
+}
 
 /// `extents` with child `index` set to `target`, clamped so every child keeps its minimum.
 /// The others grow in proportion to their extents, or shrink in proportion to their slack.
 /// `None` when the minimums cannot all fit.
-pub fn extents_with(
-    extents: [i32],
-    minimums: [i32],
-    index: u64,
-    target: i32
-) -> Option<Vec<i32>> { spaceman.layout_tree.extents_with(extents, minimums, index, target) }
+pub fn extents_with(extents: [i32], minimums: [i32], index: u64, target: i32) -> Option<Vec<i32>> {
+    let total = sum(extents)
+    let needed = sum(minimums)
+    if needed > total { return .None }
+    let focused = std.num.clamp(target, minimums[index], total - (needed - minimums[index]))
+    // Positive: the others grow by this much; negative: they shrink.
+    let change = extents[index] - focused
+    let weights: Vec<i64> = Vec.with_capacity(extents.len())
+    let caps: Vec<i64> = Vec.with_capacity(extents.len())
+    for i in 0..extents.len() {
+        let slack = std.num.max(extents[i] - minimums[i], 0).to_i64()
+        let (weight, cap) = if i == index { (0i64, 0i64) } else if change > 0 {
+            (std.num.max(extents[i], 1).to_i64(), std.i64.MAX)
+        } else { (slack, slack) }
+        weights.push(weight)
+        caps.push(cap)
+    }
+    let shares = spread(change.abs().to_i64(), weights, caps)
+    let sized = extents.to_vec()
+    sized[index] = focused
+    for i in 0..sized.len() {
+        // No share is above `change`, so it fits.
+        let share = shares[i].to_i32()
+        sized[i] += if change > 0 { share } else { -share }
+    }
+    .Some(sized)
+}
 
 /// `amount` split over `weights` in proportion, in whole points, no share above its cap.
-pub fn spread(
-    amount: i64,
-    weights: [i64],
-    caps: [i64]
-) -> Vec<i64> { spaceman.layout_tree.spread(amount, weights, caps) }
+pub fn spread(amount: i64, weights: [i64], caps: [i64]) -> Vec<i64> {
+    let total: i64 = 0
+    for weight in weights { total += weight }
+    let shares: Vec<i64> = Vec.with_capacity(weights.len())
+    let left = amount
+    for i in 0..weights.len() {
+        let share: i64 = if total == 0 { 0 } else { std.num.min(amount * weights[i] / total, caps[i]) }
+        shares.push(share)
+        left -= share
+    }
+    while left > 0 {
+        let before = left
+        for i in 0..shares.len() {
+            if left > 0 && shares[i] < caps[i] {
+                shares[i] += 1
+                left -= 1
+            }
+        }
+        if left == before { break }
+    }
+    shares
+}
 
-/// The deepest split on `axis` with more than one child that contains `slot`, and the index of
-/// the child holding it: the split whose boundaries set the tile's extent along `axis`.
-pub fn nearest_split_on(
+/// The way from `node` (at `path`) to the deepest split, on `axis` when given, where the child
+/// holding `slot` has a sibling, and that child's index: the split whose boundaries set the
+/// tile's extent. A keyboard resize or balance takes any axis, so a one-child split kept for its
+/// direction (#611) leaves it to the nearest ancestor where the tile has a sibling.
+pub fn nearest_split(
     node: Node,
     slot: spaceman.SlotId,
-    axis: spaceman.Axis,
+    axis: Option<spaceman.Axis>,
     move path: Vec<u64>
-) -> Option<(Vec<u64>, u64)> { spaceman.layout_tree.nearest_split_on(node, slot, axis, move path) }
+) -> Option<(Vec<u64>, u64)> {
+    let .Split { axis: own_axis, children, .. } = node else { return .None }
+    let index = position_holding(children, slot)?
+    let child_path = path.clone()
+    child_path.push(index)
+    if nearest_split(children[index].node, slot, axis, move child_path) is .Some(deeper) { return .Some(deeper) }
+    if children.len() > 1 && (axis ?? own_axis) == own_axis { .Some((path, index)) } else { .None }
+}
 
-pub fn pixel_weight(extent: i32) -> u32 { spaceman.layout_tree.pixel_weight(extent) }
+pub fn pixel_weight(extent: i32) -> u32 { std.num.max(extent, 1).to_u32() }
+
+/// Weighs each child by its extent.
+priv fn set_extents(mut children: [Child], extents: [i32]) {
+    for i in 0..children.len() { children[i].weight = pixel_weight(extents[i]) }
+}
 
 pub fn set_pair_extents(
     mut children: [Child],
@@ -122,62 +326,81 @@ pub fn set_pair_extents(
     axis: spaceman.Axis,
     first: (u64, i32),
     second: (u64, i32)
-) { spaceman.layout_tree.set_pair_extents(mut children, frames, axis, first, second) }
+) {
+    for i in 0..children.len() { children[i].weight = pixel_weight(extent(frames[i], axis)) }
+    children[first.0].weight = pixel_weight(first.1)
+    children[second.0].weight = pixel_weight(second.1)
+}
 
-pub fn output_at(
-    root: Node,
-    output: spaceman.Rect,
-    path: [u64]
-) -> spaceman.Rect { spaceman.layout_tree.output_at(root, output, path) }
+/// `node`'s extent along `axis` when each tile takes what `leaf` gives.
+pub fn split_extent(node: Node, axis: spaceman.Axis, leaf: spaceman.SlotId -> i32) -> i32 {
+    match node {
+        .Leaf(slot) => leaf(slot)
+        .Split { axis: split_axis, children, .. } => {
+            let total: i32 = 0
+            for child in children {
+                let child_extent = split_extent(child.node, axis, leaf)
+                total = if split_axis == axis { total + child_extent } else { std.num.max(total, child_extent) }
+            }
+            total
+        }
+    }
+}
 
-pub fn node_at_mut(mut node: Node, path: [u64]) -> Option<Node> { spaceman.layout_tree.node_at_mut(mut node, path) }
+pub fn minimum_extent(node: Node, axis: spaceman.Axis, minimums: Minimums) -> i32 {
+    split_extent(node, axis, { slot => minimums.leaf(slot, axis) })
+}
 
-/// The split a keyboard resize or balance of `slot` acts on, and the index of the child that
-/// holds it: the split directly holding the tile, or, when that is a one-child split kept for
-/// its direction (#611), the nearest ancestor where the tile has a sibling.
-pub fn immediate_parent(
-    node: Node,
-    slot: spaceman.SlotId,
-    move path: Vec<u64>
-) -> Option<(Vec<u64>, u64)> { spaceman.layout_tree.immediate_parent(node, slot, move path) }
-
-pub fn sizing_parent(
-    node: Node,
-    slot: spaceman.SlotId,
-    move path: Vec<u64>
-) -> Option<(Vec<u64>, u64, u64)> { spaceman.layout_tree.sizing_parent(node, slot, move path) }
-
-pub fn split_extent(
-    node: Node,
-    axis: spaceman.Axis,
-    leaf: (spaceman.SlotId) -> i32
-) -> i32 { spaceman.layout_tree.split_extent(node, axis, leaf) }
-
-pub fn minimum_extent(
-    node: Node,
-    axis: spaceman.Axis,
-    minimums: Minimums
-) -> i32 { spaceman.layout_tree.minimum_extent(node, axis, minimums) }
+pub fn required_extent(node: Node, axis: spaceman.Axis, minimums: Map<spaceman.SlotId, (i32, i32)>) -> i32 {
+    split_extent(node, axis, { slot => leaf_minimum(minimums, MIN_TILE_EXTENT, slot, axis) })
+}
 
 /// Shortfalls this small are readback noise, not a refused size.
 pub const MINIMUM_TOLERANCE: i32 = 2
 
-pub fn fit_node(
-    mut node: Node,
-    frame: spaceman.Rect,
-    minimums: Map<spaceman.SlotId, (i32, i32)>
-) -> bool { spaceman.layout_tree.fit_node(mut node, frame, minimums) }
-
-pub fn required_extent(
-    node: Node,
-    axis: spaceman.Axis,
-    minimums: Map<spaceman.SlotId, (i32, i32)>
-) -> i32 { spaceman.layout_tree.required_extent(node, axis, minimums) }
+pub fn fit_node(mut node: Node, frame: spaceman.Rect, minimums: Map<spaceman.SlotId, (i32, i32)>) -> bool {
+    node.edit_split(false) { mut axis, _, mut children =>
+        let extents = [extent(child_frame, axis) for child_frame in partition_children(frame, axis, children)]
+        let required = [required_extent(child.node, axis, minimums) for child in children]
+        let changed = false
+        if redistribute(extents, required) is .Some(fitted) {
+            set_extents(mut children, fitted)
+            changed = true
+        }
+        let frames = partition_children(frame, axis, children)
+        for i in 0..frames.len() { if fit_node(mut children[i].node, frames[i], minimums) { changed = true } }
+        changed
+    }
+}
 
 /// Raise each extent short of its requirement and take the difference from
 /// the others in proportion to their slack. `None` when nothing is short or
 /// the requirements do not fit.
-pub fn redistribute(
-    extents: [i32],
-    required: [i32]
-) -> Option<Vec<i32>> { spaceman.layout_tree.redistribute(extents, required) }
+pub fn redistribute(extents: [i32], required: [i32]) -> Option<Vec<i32>> {
+    let short = false
+    for i in 0..extents.len() { if extents[i] + MINIMUM_TOLERANCE < required[i] { short = true } }
+    if !short || sum(required) > sum(extents) { return .None }
+    let fitted: Vec<i32> = Vec.with_capacity(extents.len())
+    let deficit: i32 = 0
+    let total_slack: i64 = 0
+    for i in 0..extents.len() {
+        let raised = std.num.max(extents[i], required[i])
+        fitted.push(raised)
+        deficit += raised - extents[i]
+        total_slack += (raised - required[i]).to_i64()
+    }
+    let missing = deficit.to_i64()
+    for i in 0..fitted.len() {
+        let share = (missing * (fitted[i] - required[i]).to_i64() / total_slack).to_i32()
+        fitted[i] -= share
+        deficit -= share
+    }
+    for i in 0..fitted.len() {
+        if deficit == 0 { break }
+        if fitted[i] > required[i] {
+            fitted[i] -= 1
+            deficit -= 1
+        }
+    }
+    .Some(fitted)
+}

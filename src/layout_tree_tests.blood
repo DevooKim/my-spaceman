@@ -1,0 +1,372 @@
+namespace spaceman.layout_tree
+
+fn id(raw: u64) -> spaceman.SlotId { spaceman.SlotId { raw } }
+
+fn ids(raw: [u64]) -> Vec<spaceman.SlotId> { [id(each) for each in raw] }
+
+fn rect(x: i32, y: i32, width: i32, height: i32) -> spaceman.Rect { spaceman.Rect { x, y, width, height } }
+
+fn test_window(raw: u64) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: raw.to_u32() }
+}
+
+/// Slots each bound to a window of its own.
+fn slots(raw: [u64]) -> Vec<spaceman.Slot> { [bound_slot(each) for each in raw] }
+
+fn bound_slot(raw: u64) -> spaceman.Slot { spaceman.Slot.bound(id(raw), test_window(raw)) }
+
+fn read_back(json: str) -> LayoutTree { spaceman.unwrap_ok(spaceman.decode<LayoutTree>(json)) }
+
+test "edge insertion after resize uses the destination weight scale" {
+    let output = rect(0, 0, 1000, 800)
+    for direction in [spaceman.Direction.Left, .Right] {
+        let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+        assert tree.resize_by(id(1), .Grow, 50, output)
+        assert tree.move_relative(id(3), id(2), direction)
+        let placements = tree.placements(output)
+        assert placements.all({ tile => tile.1.width >= MIN_TILE_EXTENT })
+        assert read_back(spaceman.encode(tree)).placements(output) == placements
+    }
+}
+
+test "implicit split preserves the remaining layout" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.create_implicit_split(id(2), .Up)
+    assert tree.slots() == ids([2, 1, 3])
+    assert tree.placements(rect(0, 0, 1200, 800)) == [
+        (id(2), rect(0, 0, 1200, 400)),
+        (id(1), rect(0, 400, 600, 400)),
+        (id(3), rect(600, 400, 600, 400))
+    ]
+}
+
+test "persisted layout validation rejects duplicate leaves and zero weights" {
+    let slots = slots([1])
+    let duplicate = read_back(
+        r#"{"root":{"Split":{"axis":"horizontal","children":[{"weight":1,"node":{"Leaf":1}},{"weight":1,"node":{"Leaf":1}}]}}}"#
+    )
+    let zero_weight = read_back(r#"{"root":{"Split":{"axis":"horizontal","children":[{"weight":0,"node":{"Leaf":1}}]}}}"#)
+    let nested_empty = read_back(
+        r#"{"root":{"Split":{"axis":"horizontal","children":[{"weight":1,"node":{"Leaf":1}},{"weight":1,"node":{"Split":{"axis":"vertical","children":[]}}}]}}}"#
+    )
+    let bare_leaf = read_back(r#"{"root":{"Leaf":1}}"#)
+    assert duplicate.validate(slots) == .Err("layout contains duplicate leaf 1")
+    assert zero_weight.validate(slots) == .Err("layout contains a zero-weight child")
+    assert nested_empty.validate(slots) == .Err("layout contains an empty nested split")
+    assert bare_leaf.validate(slots) == .Err("layout root must be a split")
+    assert LayoutTree.default().validate([]).is_ok()
+}
+
+test "edge insertion creates a split at the target" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.move_relative(id(1), id(2), .Up)
+    assert tree.placements(rect(0, 0, 1000, 800)) == [
+        (id(1), rect(0, 0, 500, 400)),
+        (id(2), rect(0, 400, 500, 400)),
+        (id(3), rect(500, 0, 500, 800))
+    ]
+}
+
+test "resize updates the nearest nested boundary" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.move_relative(id(1), id(2), .Up)
+    assert tree.resize(id(1), rect(0, 0, 500, 500), rect(0, 0, 1000, 800))
+    let placements = tree.placements(rect(0, 0, 1000, 800))
+    assert placements[0].1.height == 500
+    assert placements[1].1.y == 500
+    assert placements[2].1 == rect(500, 0, 500, 800)
+}
+
+test "resize ignores splits too small for both minimums" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2]))
+    assert !tree.resize(id(1), rect(0, 0, 60, 100), rect(0, 0, 80, 100))
+}
+
+fn output() -> spaceman.Rect { rect(0, 0, 1000, 800) }
+
+test "fitting minimums reaches into nested splits and leaves impossible splits alone" {
+    let layout = LayoutTree {
+        root: .Split {
+            axis: .Horizontal,
+            auto_axis: false,
+            children: [
+                Child.leaf(id(1), 1),
+                Child {
+                    weight: 1,
+                    node: .Split {
+                        axis: .Vertical,
+                        auto_axis: false,
+                        children: [Child.leaf(id(2), 1), Child.leaf(id(3), 1)]
+                    }
+                }
+            ]
+        }
+    }
+    let minimums = spaceman.map_of([(id(3), (700, 500))])
+    assert layout.fit_minimums(output(), minimums)
+    let frames = layout.placements(output())
+    assert frames[0].1.width == 300
+    assert frames[2].1.width == 700
+    assert frames[2].1.height == 500
+    assert frames[1].1.height == 300
+    assert !layout.fit_minimums(output(), minimums)
+    let before = layout.clone()
+    let impossible = spaceman.map_of([(id(1), (600, 0)), (id(3), (700, 0))])
+    assert !layout.fit_minimums(output(), impossible)
+    assert layout == before
+}
+
+test "keyboard resize grows and shrinks a flat tile by fifty pixels" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2]))
+    assert tree.resize_by(id(1), .Grow, 50, output())
+    assert tree.placements(output())[0].1.width == 550
+    assert tree.resize_by(id(1), .Shrink, 50, output())
+    assert tree.placements(output())[0].1.width == 500
+}
+
+test "keyboard resize uses the immediate nested parent" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.move_relative(id(1), id(2), .Up)
+    assert tree.resize_by(id(1), .Grow, 50, output())
+    let placements = tree.placements(output())
+    assert placements[0].1.height == 450
+    assert placements[1].1.height == 350
+    assert placements[2].1.width == 500
+}
+
+test "keyboard resize stops at recursive tile minimums" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.create_implicit_split(id(2), .Right)
+    for _ in 0u64..20 { let _ = tree.resize_by(id(2), .Grow, 50, output()) }
+    let placements = tree.placements(output())
+    assert placements[0].1.width == 50
+    assert placements[1].1.width == 50
+    assert placements[2].1.width == 900
+    assert !tree.resize_by(id(2), .Grow, 50, output())
+}
+
+test "balance equalizes the focused tiles immediate parent" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.move_relative(id(1), id(2), .Up)
+    assert tree.resize_by(id(1), .Grow, 50, output())
+    assert tree.balance(id(1), output())
+    let placements = tree.placements(output())
+    assert placements[0].1.height == 400
+    assert placements[1].1.height == 400
+    assert placements[2].1.width == 500
+}
+
+test "resize to sets the extent and keeps the other tiles proportions" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.resize_by(id(2), .Grow, 100, output())
+    // 333 | 433 | 234
+    assert tree.resize_to(id(1), .Horizontal, 600, output())
+    let widths = [tile.1.width for tile in tree.placements(output())]
+    assert widths[0] == 600
+    assert sum(widths) == 1000
+    // The other two give up 267 in proportion to what each could spare, 383 and 184.
+    assert widths[1..] == [252, 148]
+    // Asking again for the same size changes nothing.
+    assert !tree.resize_to(id(1), .Horizontal, 600, output())
+    // Shrinking gives the space back in proportion to the others' widths.
+    assert tree.resize_to(id(1), .Horizontal, 200, output())
+    let widths = [tile.1.width for tile in tree.placements(output())]
+    assert widths[0] == 200
+    assert sum(widths) == 1000
+}
+
+test "resize to uses the nearest split on its axis" {
+    // [1 / 2] | 3
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert tree.move_relative(id(1), id(2), .Up)
+    // Width is set at the root columns, so both stacked tiles get it.
+    assert tree.resize_to(id(1), .Horizontal, 700, output())
+    let frames = tree.placements(output())
+    assert frames[0].1.width == 700
+    assert frames[1].1.width == 700
+    assert frames[2].1.width == 300
+    // Height is set in the nested rows.
+    assert tree.resize_to(id(2), .Vertical, 300, output())
+    let frames = tree.placements(output())
+    assert frames[0].1.height == 500
+    assert frames[1].1.height == 300
+    assert frames[2].1.height == 800
+    // Tile 3 spans the full height: no split sets it.
+    assert !tree.resize_to(id(3), .Vertical, 300, output())
+}
+
+test "resize to stops at recursive tile minimums" {
+    // 1 | [2 / 3] | 4
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2, 3, 4]))
+    assert tree.move_relative(id(3), id(2), .Down)
+    assert tree.resize_to(id(1), .Horizontal, 5000, output())
+    let frames = spaceman.map_of(tree.placements(output()))
+    assert spaceman.at(frames, id(1)).width == 1000 - 2 * MIN_TILE_EXTENT
+    assert spaceman.at(frames, id(2)).width == MIN_TILE_EXTENT
+    assert spaceman.at(frames, id(4)).width == MIN_TILE_EXTENT
+    assert tree.resize_to(id(1), .Horizontal, 1, output())
+    assert tree.placements(output())[0].1.width == MIN_TILE_EXTENT
+}
+
+test "resize to leaves a lone tile alone" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1]))
+    assert !tree.resize_to(id(1), .Horizontal, 400, output())
+    assert !tree.resize_to(id(1), .Vertical, 400, output())
+}
+
+test "newly discovered slot uses existing weight scale" {
+    let tree = LayoutTree.weighted_flat(.Horizontal, [(id(1), 1480)])
+    let slots = [unresolved_slot(1), unresolved_slot(2)]
+    tree.sync(.Horizontal, slots)
+    assert tree.placements(rect(0, 0, 1000, 800)) == [
+        (id(1), rect(0, 0, 500, 800)),
+        (id(2), rect(500, 0, 500, 800))
+    ]
+}
+
+fn unresolved_slot(raw: u64) -> spaceman.Slot {
+    spaceman.Slot { id: id(raw), binding: .Unresolved { previous: test_window(raw), candidates: [], since: 0 } }
+}
+
+test "corner drag moves both nested boundaries" {
+    let output = rect(0, 0, 1200, 800)
+    let layout = LayoutTree.flat(.Horizontal, ids([1, 2, 3]))
+    assert layout.move_relative(id(1), id(2), .Up)
+    let dragged = rect(0, 0, 700, 460)
+    assert layout.resize(id(1), dragged, output)
+    let tiles = layout.placements(output)
+    assert tiles[0].1 == dragged
+    assert tiles[1].1.y == 460
+    assert tiles[2].1.x == 700
+}
+
+test "stacking is rejected when the other dimension cannot fit" {
+    let tree = LayoutTree.flat(.Horizontal, ids([1, 2]))
+    let output = rect(0, 0, 1000, 800)
+    let minimums = spaceman.map_of([(id(1), (600, 450)), (id(2), (600, 450))])
+    assert tree.fitted(output, minimums).is_none()
+}
+
+test "dwindle landscape splits one through four windows" {
+    let output = rect(0, 0, 1280, 800)
+    let tree = LayoutTree.default()
+    // 1 window -> fills display.
+    let slots = slots([1])
+    assert tree.sync_near(.Horizontal, slots, .None, .Dwindle, output)
+    assert tree.placements(output) == [(id(1), output)]
+    // 2 windows -> 50% | 50% left/right.
+    slots.push(bound_slot(2))
+    assert tree.sync_near(.Horizontal, slots, .Some(id(1)), .Dwindle, output)
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 640, 800)),
+        (id(2), rect(640, 0, 640, 800))
+    ]
+    // 3 windows -> [ 1 | (2 / 3) ] (tile 2 is 640x800, taller than wide).
+    slots.push(bound_slot(3))
+    assert tree.sync_near(.Horizontal, slots, .Some(id(2)), .Dwindle, output)
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 640, 800)),
+        (id(2), rect(640, 0, 640, 400)),
+        (id(3), rect(640, 400, 640, 400))
+    ]
+    // 4 windows -> [ 1 | (2 / (3 | 4)) ] (tile 3 is 640x400, wider than tall).
+    slots.push(bound_slot(4))
+    assert tree.sync_near(.Horizontal, slots, .Some(id(3)), .Dwindle, output)
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 640, 800)),
+        (id(2), rect(640, 0, 640, 400)),
+        (id(3), rect(640, 400, 320, 400)),
+        (id(4), rect(960, 400, 320, 400))
+    ]
+}
+
+test "dwindle portrait splits vertically first then alternates" {
+    let output = rect(0, 0, 1080, 1920)
+    let tree = LayoutTree.default()
+    let slots = slots([1, 2, 3, 4])
+    // 2 windows on portrait -> 50% / 50% top/bottom (#208).
+    assert tree.sync_near(.Horizontal, slots[..2], .None, .Dwindle, output)
+    assert tree.root_axis() == .Vertical
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 1080, 960)),
+        (id(2), rect(0, 960, 1080, 960))
+    ]
+    // 3rd window splits bottom 1080x960 horizontally -> [ 1 / (2 | 3) ].
+    assert tree.sync_near(.Horizontal, slots[..3], .None, .Dwindle, output)
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 1080, 960)),
+        (id(2), rect(0, 960, 540, 960)),
+        (id(3), rect(540, 960, 540, 960))
+    ]
+    // 4th window splits 540x960 vertically -> [ 1 / (2 | (3 / 4)) ].
+    assert tree.sync_near(.Horizontal, slots, .None, .Dwindle, output)
+    assert tree.placements(output)[2..] == [
+        (id(3), rect(540, 960, 540, 480)),
+        (id(4), rect(540, 1440, 540, 480))
+    ]
+}
+
+test "dwindle splits focused anchor and collapses on close" {
+    let output = rect(0, 0, 1280, 800)
+    let tree = LayoutTree.default()
+    let slots = slots([1, 2, 3])
+    let _ = tree.sync_near(.Horizontal, slots[..2], .None, .Dwindle, output)
+    // Focus left tile (1): 640x800 -> splits vertically into (1 / 3) on the left.
+    let _ = tree.sync_near(.Horizontal, slots, .Some(id(1)), .Dwindle, output)
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 640, 400)),
+        (id(3), rect(0, 400, 640, 400)),
+        (id(2), rect(640, 0, 640, 800))
+    ]
+    // Closing tile 2 promotes the surviving auto-chosen split (1 / 3) into the
+    // landscape root and re-orients it to two columns (1 | 3); toggle_root_axis
+    // then flips it to rows.
+    let _ = tree.sync_near(.Horizontal, slots([1, 3]), .None, .Dwindle, output)
+    assert tree.root_axis() == .Horizontal
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 640, 800)),
+        (id(3), rect(640, 0, 640, 800))
+    ]
+    tree.toggle_root_axis()
+    assert tree.root_axis() == .Vertical
+    assert tree.placements(output)[0].1.height == 400
+    assert tree.placements(output)[1].1.height == 400
+}
+
+test "columns mode preserves flat sibling insertion" {
+    let output = rect(0, 0, 1200, 800)
+    let tree = LayoutTree.default()
+    let slots = slots([1, 2, 3])
+    let _ = tree.sync_near(.Horizontal, slots, .None, .Columns, output)
+    assert tree.placements(output) == [
+        (id(1), rect(0, 0, 400, 800)),
+        (id(2), rect(400, 0, 400, 800)),
+        (id(3), rect(800, 0, 400, 800))
+    ]
+}
+
+test "dwindle keeps a flipped root axis when one tile is left and another joins" {
+    let output = rect(0, 0, 1080, 1920)
+    let dwindle = spaceman.config.LayoutMode.Dwindle
+    let tree = LayoutTree.default()
+    assert tree.sync_near(.Horizontal, slots([1, 2]), .None, dwindle, output)
+    assert tree.root_axis() == .Vertical
+    tree.toggle_root_axis()
+    // B leaves: the flipped root keeps its direction with one tile (#507).
+    assert tree.sync_near(.Horizontal, slots([1]), .None, dwindle, output)
+    assert tree.root_axis() == .Horizontal
+    // C joins: A and C finish side by side, not top and bottom.
+    assert tree.sync_near(.Horizontal, slots([1, 3]), .Some(id(1)), dwindle, output)
+    assert tree.placements(output) == [(id(1), rect(0, 0, 540, 1920)), (id(3), rect(540, 0, 540, 1920))]
+    // A fresh portrait workspace still starts with rows.
+    let fresh = LayoutTree.default()
+    assert fresh.sync_near(.Horizontal, slots([1]), .None, dwindle, output)
+    assert fresh.sync_near(.Horizontal, slots([1, 2]), .None, dwindle, output)
+    assert fresh.root_axis() == .Vertical
+}
+
+test "a saved tree names an automatic axis only when it is one" {
+    let text = r#"{"root":{"Split":{"axis":"vertical","auto_axis":true,"children":[{"weight":2,"node":{"Leaf":7}},{"weight":1,"node":{"Split":{"axis":"horizontal","children":[{"weight":1,"node":{"Leaf":8}}]}}}]}}}"#
+    assert spaceman.encode(read_back(text)) == text
+    assert spaceman.decode<LayoutTree>(r#"{"root":{"Branch":3}}"#).is_err()
+}

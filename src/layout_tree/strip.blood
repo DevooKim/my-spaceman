@@ -14,37 +14,75 @@
 /// others scroll in what it leaves.
 namespace spaceman.layout_tree
 
-pub fn LayoutTree.columns(me: LayoutTree) -> Option<[Child]> { me.columns() }
+pub fn LayoutTree.columns(me: LayoutTree) -> Option<[Child]> {
+    if me.root is .Split { axis, children, .. } && axis == .Horizontal { .Some(children) } else { .None }
+}
 
 /// Make the root a horizontal split, the strip, keeping what it holds as its first column.
-pub fn LayoutTree.ensure_strip_root(mut me: LayoutTree) { me.ensure_strip_root() }
+pub fn LayoutTree.ensure_strip_root(mut me: LayoutTree) {
+    if me.columns().is_some() { return }
+    let columns: Vec<Child> = match move me.root {
+        .Split { children, .. } if children.len() <= 1 => children
+        root => [Child { weight: 1, node: root }]
+    }
+    me.root = .Split { axis: .Horizontal, auto_axis: false, children: columns }
+}
 
 /// Open `slot` as a new column to the right of `anchor`'s column, or at the end of the strip.
-pub fn LayoutTree.insert_column(
-    mut me: LayoutTree,
-    slot: spaceman.SlotId,
-    anchor: Option<spaceman.SlotId>
-) { me.insert_column(slot, anchor) }
+pub fn LayoutTree.insert_column(mut me: LayoutTree, slot: spaceman.SlotId, anchor: Option<spaceman.SlotId>) {
+    me.ensure_strip_root()
+    me.root.edit_split(()) { _, _, mut children =>
+        let anchored: Option<u64> = if anchor is .Some(anchor) { position_holding(children, anchor) } else { .None }
+        let index = if anchored is .Some(index) { index + 1 } else { children.len() }
+        let weight = average_weight(children)
+        spaceman.insert_at(mut children, index, Child.leaf(slot, weight))
+    }
+}
 
 /// Move `slot` up or down past the end of its column: a tile alone in its column joins the
 /// column to its left (to its right from the first column), on top going up and at the
 /// bottom going down; a tile leaving a stacked column opens its own column to the right.
-pub fn LayoutTree.restack(
-    mut me: LayoutTree,
-    slot: spaceman.SlotId,
-    direction: spaceman.Direction
-) -> bool { me.restack(slot, direction) }
+pub fn LayoutTree.restack(mut me: LayoutTree, slot: spaceman.SlotId, direction: spaceman.Direction) -> bool {
+    if !(direction is .Up | .Down) { return false }
+    let .Some(columns) = me.columns() else { return false }
+    let .Some(index) = position_holding(columns, slot) else { return false }
+    let alone = columns[index].node.is_leaf(slot)
+    let beside = if !alone { index } else if index > 0 { index - 1 } else { 1 }
+    if beside >= columns.len() { return false }
+    let .Some(anchor) = other_leaf(columns[beside].node, slot) else { return false }
+    let .Some((remaining, _)) = me.take_slot(slot) else { return false }
+    me.root = remaining
+    if alone { return me.join_column(slot, anchor, direction == .Up) }
+    me.insert_column(slot, .Some(anchor))
+    true
+}
 
 /// Stack `slot`, already out of the tree, into `anchor`'s column: on top, or at the bottom.
-pub fn LayoutTree.join_column(
-    mut me: LayoutTree,
-    slot: spaceman.SlotId,
-    anchor: spaceman.SlotId,
-    top: bool
-) -> bool { me.join_column(slot, anchor, top) }
+pub fn LayoutTree.join_column(mut me: LayoutTree, slot: spaceman.SlotId, anchor: spaceman.SlotId, top: bool) -> bool {
+    me.ensure_strip_root()
+    me.root.edit_split(false) { _, _, mut columns =>
+        let .Some(at) = position_holding(columns, anchor) else { return false }
+        stack_leaf(mut columns[at].node, slot, top)
+        true
+    }
+}
+
+/// Adds a tile to a column, which becomes a vertical split when it was not one.
+priv fn stack_leaf(mut column: Node, slot: spaceman.SlotId, top: bool) {
+    match move column {
+        .Split { axis, auto_axis, children } if axis == .Vertical => {
+            let weight = average_weight(children)
+            spaceman.insert_at(mut children, if top { 0 } else { children.len() }, Child.leaf(slot, weight))
+            column = .Split { axis, auto_axis, children }
+        }
+        node => column = split_pair(if top { .Up } else { .Down }, .Leaf(slot), move node)
+    }
+}
 
 /// A leaf of `node` other than `slot`.
-pub fn other_leaf(
-    node: Node,
-    slot: spaceman.SlotId
-) -> Option<spaceman.SlotId> { spaceman.layout_tree.other_leaf(node, slot) }
+pub fn other_leaf(node: Node, slot: spaceman.SlotId) -> Option<spaceman.SlotId> {
+    match node {
+        .Leaf(leaf) => if leaf != slot { .Some(leaf) } else { .None }
+        .Split { children, .. } => spaceman.find_map(children, { child => other_leaf(child.node, slot) })
+    }
+}
