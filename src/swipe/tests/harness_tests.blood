@@ -1,0 +1,302 @@
+namespace spaceman.swipe
+
+fn fingers(x: f64, y: f64, count: u64) -> Vec<(f64, f64)> { [(x + finger.to_f64() * 0.05, y) for finger in 0..count] }
+
+/// Feeds a swipe from `from` to `to` in small steps, 10 ms apart.
+fn drag(
+    mut tracker: SwipeTracker,
+    start: f64,
+    from: (f64, f64),
+    to: (f64, f64),
+    count: u64
+) -> Vec<(Swipe, Fingers)> {
+    let out: Vec<(Swipe, Fingers)> = []
+    for step in 0u64..=20 {
+        let t = step.to_f64() / 20.0
+        let x = from.0 + (to.0 - from.0) * t
+        let y = from.1 + (to.1 - from.1) * t
+        if tracker.frame(start + step.to_f64() * 0.01, fingers(x, y, count)) is .Some(fired) { out.push(fired) }
+    }
+    out
+}
+
+test "three fingers left and right fire once each" {
+    let tracker = SwipeTracker {}
+    assert drag(mut tracker, 0.0, (0.6, 0.5), (0.2, 0.5), 3) == [(.Left, .Three)]
+    assert tracker.frame(0.3, []).is_none()
+    assert drag(mut tracker, 0.4, (0.2, 0.5), (0.6, 0.5), 3) == [(.Right, .Three)]
+}
+
+test "four finger swipes report four fingers" {
+    let tracker = SwipeTracker {}
+    assert drag(mut tracker, 0.0, (0.6, 0.5), (0.1, 0.5), 4) == [(.Left, .Four)]
+    let _ = tracker.frame(0.3, [])
+    // Three fingers land first, then the fourth: one four-finger swipe.
+    let _ = tracker.frame(0.4, fingers(0.2, 0.5, 3))
+    assert drag(mut tracker, 0.41, (0.2, 0.5), (0.6, 0.5), 4) == [(.Right, .Four)]
+}
+
+test "short vertical and five finger swipes do nothing" {
+    let tracker = SwipeTracker {}
+    assert drag(mut tracker, 0.0, (0.5, 0.5), (0.4, 0.5), 3).is_empty()
+    let _ = tracker.frame(0.3, [])
+    assert drag(mut tracker, 0.4, (0.5, 0.2), (0.3, 0.8), 3).is_empty()
+    let _ = tracker.frame(0.7, [])
+    assert drag(mut tracker, 0.8, (0.5, 0.2), (0.3, 0.8), 4).is_empty()
+    let _ = tracker.frame(1.1, [])
+    assert drag(mut tracker, 1.2, (0.6, 0.5), (0.1, 0.5), 5).is_empty()
+}
+
+test "lifting from four fingers to three does not fire" {
+    let tracker = SwipeTracker {}
+    let _ = tracker.frame(0.0, fingers(0.5, 0.5, 4))
+    assert drag(mut tracker, 0.01, (0.6, 0.5), (0.1, 0.5), 3).is_empty()
+}
+
+test "a missed lift does not block the next swipe" {
+    let tracker = SwipeTracker {}
+    assert drag(mut tracker, 0.0, (0.6, 0.5), (0.2, 0.5), 3).len() == 1
+    assert drag(mut tracker, 2.0, (0.6, 0.5), (0.2, 0.5), 3) == [(.Left, .Three)]
+}
+
+test "swipes follow the natural scrolling setting" {
+    assert Swipe.Left.for_scroll_direction(true) == .Left
+    assert Swipe.Right.for_scroll_direction(true) == .Right
+    assert Swipe.Left.for_scroll_direction(false) == .Right
+    assert Swipe.Right.for_scroll_direction(false) == .Left
+}
+
+test "horizontal space slide requires horizontal travel above threshold" {
+    let slide = SpaceSlide {}
+    assert !slide.frame(fingers(0.5, 0.5, 3))
+    // Sub-threshold horizontal jitter (stationary tap / resting palm).
+    assert !slide.frame(fingers(0.51, 0.5, 3))
+    // Upward vertical motion (Mission Control) does not count as horizontal.
+    assert !slide.frame(fingers(0.52, 0.55, 3))
+    // Horizontal motion >= 0.015 exceeding vertical motion arms the slide.
+    assert slide.frame(fingers(0.52, 0.505, 3))
+}
+
+/// #677: a resting thumb lifting (four to three) or a palm brushing the
+/// trackpad (five contacts) spends the workspace swipe, but macOS keeps
+/// sliding between desktops, so the slide still arms from where the new
+/// finger set landed.
+test "space slide survives finger count changes that spend a swipe" {
+    let tracker = SwipeTracker {}
+    let slide = SpaceSlide {}
+    let items: Vec<(f64, u64)> = [(0.0, 4), (0.01, 3), (0.02, 5), (0.03, 3)]
+    for item in items {
+        let touches = fingers(0.5, 0.5, item.1)
+        assert tracker.frame(item.0, touches).is_none()
+        assert !slide.frame(touches)
+    }
+    let moved = fingers(0.45, 0.5, 3)
+    assert tracker.frame(0.05, moved).is_none()
+    assert slide.frame(moved)
+}
+
+/// Feeds one gesture event through the filter to the tracker, ending the
+/// old gesture first when the filter says the fingers were replaced.
+fn feed(
+    mut filter: TouchFilter,
+    mut tracker: SwipeTracker,
+    at: f64,
+    touching: [(f64, f64)],
+    began: u64,
+    lifted: bool
+) -> Option<(Swipe, Fingers)> {
+    let accepted = filter.report(at, TouchReport { touching, began, lifted, identities: [] })?
+    if accepted.restart { assert tracker.frame(at, []) == .None }
+    tracker.frame(at, accepted.touches)
+}
+
+/// Three fingers land at `from_x` and slide to `to_x` in 0.02 steps,
+/// 10 ms apart, with complete reports.
+fn filtered_sweep(
+    mut filter: TouchFilter,
+    mut tracker: SwipeTracker,
+    start: f64,
+    from_x: f64,
+    to_x: f64,
+    landing: bool
+) -> Vec<(Swipe, Fingers)> {
+    let out: Vec<(Swipe, Fingers)> = []
+    for step in 0u64..=10 {
+        let x = from_x + (to_x - from_x) * step.to_f64() / 10.0
+        let began: u64 = if step == 0 && landing { 3 } else { 0 }
+        if feed(mut filter, mut tracker, start + step.to_f64() * 0.01, fingers(x, 0.5, 3), began, false) is .Some(fired) { out.push(fired) }
+    }
+    out
+}
+
+fn lift(mut filter: TouchFilter, mut tracker: SwipeTracker, at: f64) {
+    assert feed(mut filter, mut tracker, at, [], 0, true).is_none()
+}
+
+/// #781: macOS reports no touching contacts, or only some, between complete
+/// reports while the fingers stay down. Those must not restart the swipe.
+test "empty and partial reports mid swipe keep its origin" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    // Read as lifts, the same reports restart the swipe on every complete
+    // one and it never travels far enough.
+    let raw = SwipeTracker {}
+    assert feed(mut filter, mut tracker, 0.0, fingers(0.6, 0.5, 3), 3, false).is_none()
+    assert raw.frame(0.0, fingers(0.6, 0.5, 3)).is_none()
+    let swipes: Vec<(Swipe, Fingers)> = []
+    for step in 1u64..=20 {
+        let at = step.to_f64() * 0.01
+        let count: u64 = match step % 3 { 0 => 0, 1 => 2, _ => 3 }
+        let report = fingers(0.6 - at, 0.5, count)
+        if feed(mut filter, mut tracker, at, report, 0, false) is .Some(fired) { swipes.push(fired) }
+        assert raw.frame(at, report).is_none()
+    }
+    assert swipes == [(.Left, .Three)]
+}
+
+test "fresh fingers after a missed lift start a new swipe" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    assert filtered_sweep(mut filter, mut tracker, 0.0, 0.6, 0.4, true) == [(.Left, .Three)]
+    // The lift was never reported; three fingers land again 50 ms later.
+    assert filtered_sweep(mut filter, mut tracker, 0.15, 0.4, 0.6, true) == [(.Right, .Three)]
+}
+
+test "the same fingers resuming after a pause switch once until they lift" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    assert filtered_sweep(mut filter, mut tracker, 0.0, 0.6, 0.4, true) == [(.Left, .Three)]
+    // A short pause, then the same fingers slide on: still one switch.
+    assert filtered_sweep(mut filter, mut tracker, 0.4, 0.4, 0.2, false).is_empty()
+    lift(mut filter, mut tracker, 0.55)
+    assert filtered_sweep(mut filter, mut tracker, 0.65, 0.6, 0.4, true) == [(.Left, .Three)]
+}
+
+test "fewer contacts are believed once they persist" {
+    let filter = TouchFilter {}
+    let three = fingers(0.5, 0.5, 3)
+    let two = fingers(0.5, 0.5, 2)
+    assert shown(mut filter, 0.0, three).is_some()
+    assert shown(mut filter, 0.01, two).is_none()
+    assert shown(mut filter, 0.1, two).is_none()
+    assert shown(mut filter, 0.17, two) == .Some(AcceptedTouches { restart: false, touches: two.clone() })
+    // A brief empty report does not lift; a reported end does.
+    assert shown(mut filter, 0.2, []).is_none()
+    assert filter.report(0.21, TouchReport { touching: [], began: 0, lifted: true, identities: [] }) is .Some(accepted) && accepted.touches.is_empty()
+}
+
+/// One report of `touching`, with none landing or lifting.
+fn shown(mut filter: TouchFilter, at: f64, touching: [(f64, f64)]) -> Option<AcceptedTouches> {
+    filter.report(at, TouchReport { touching, began: 0, lifted: false, identities: [] })
+}
+
+/// A lift whose end was lost, followed by a landing whose start was lost
+/// too, must not swallow the next quick swipe: empty reports that persist
+/// count as the lift.
+test "persistent empty reports count as the missed lift" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    assert filtered_sweep(mut filter, mut tracker, 0.0, 0.6, 0.4, true) == [(.Left, .Three)]
+    for step in 1u64..=20 {
+        let at = 0.1 + step.to_f64() * 0.01
+        assert feed(mut filter, mut tracker, at, [], 0, false).is_none()
+    }
+    assert filtered_sweep(mut filter, mut tracker, 0.32, 0.4, 0.6, false) == [(.Right, .Three)]
+}
+
+/// Feeds one report with known contact identities.
+fn feed_identified(
+    mut filter: TouchFilter,
+    mut tracker: SwipeTracker,
+    at: f64,
+    touching: [(f64, f64)],
+    identities: [u64],
+    began: u64,
+    lifted: bool
+) -> Option<(Swipe, Fingers)> {
+    let accepted = filter.report(at, TouchReport { touching, began, lifted, identities })?
+    if accepted.restart { assert tracker.frame(at, []) == .None }
+    tracker.frame(at, accepted.touches)
+}
+
+/// #820: a partial report of only a newly landed fourth finger is not a
+/// fresh set of fingers, so it must not rearm a swipe that already fired.
+test "a stray finger landing does not rearm a fired swipe" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    let three: [u64; 3] = [1, 2, 3]
+    assert feed_identified(mut filter, mut tracker, 0.0, fingers(0.2, 0.3, 3), three, 3, false).is_none()
+    assert feed_identified(mut filter, mut tracker, 0.02, fingers(0.4, 0.3, 3), three, 0, false) == .Some((.Right, .Three))
+    assert feed_identified(mut filter, mut tracker, 0.04, [(0.5, 0.3)], [4], 1, false).is_none()
+    assert feed_identified(mut filter, mut tracker, 0.06, fingers(0.45, 0.3, 3), three, 0, true).is_none()
+    assert feed_identified(mut filter, mut tracker, 0.08, fingers(0.65, 0.3, 3), three, 0, false).is_none()
+}
+
+/// The same, without contact identities: phases alone must not rearm it.
+test "a stray finger landing does not rearm without identities" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    assert feed(mut filter, mut tracker, 0.0, fingers(0.2, 0.3, 3), 3, false).is_none()
+    assert feed(mut filter, mut tracker, 0.02, fingers(0.4, 0.3, 3), 0, false).is_some()
+    assert feed(mut filter, mut tracker, 0.04, [(0.5, 0.3)], 1, false).is_none()
+    assert feed(mut filter, mut tracker, 0.06, fingers(0.45, 0.3, 3), 0, true).is_none()
+    assert feed(mut filter, mut tracker, 0.08, fingers(0.65, 0.3, 3), 0, false).is_none()
+}
+
+/// #820: a quick second swipe whose lift and landing phases were both
+/// lost still switches, because its contacts are all new.
+test "new contacts after a lost lift and landing start a new swipe" {
+    let filter = TouchFilter {}
+    let tracker = SwipeTracker {}
+    let first: [u64; 3] = [1, 2, 3]
+    let second: [u64; 3] = [4, 5, 6]
+    assert feed_identified(mut filter, mut tracker, 0.0, fingers(0.2, 0.3, 3), first, 3, false).is_none()
+    assert feed_identified(mut filter, mut tracker, 0.02, fingers(0.4, 0.3, 3), first, 0, false) == .Some((.Right, .Three))
+    assert feed_identified(mut filter, mut tracker, 0.04, [], [], 0, false).is_none()
+    assert feed_identified(mut filter, mut tracker, 0.08, fingers(0.6, 0.3, 3), second, 0, false).is_none()
+    assert feed_identified(mut filter, mut tracker, 0.11, fingers(0.4, 0.3, 3), second, 0, false) == .Some((.Left, .Three))
+}
+
+test "threshold validates bounds and scales three and four finger travel" {
+    let items: Vec<i64> = [-5, 0, 2, 41, 100]
+    for invalid in items {
+        let err = spaceman.unwrap_err(SwipeThreshold.check(invalid))
+        assert err == "settings.trackpad_swipe_threshold must be between 3 and 40%, got $invalid"
+    }
+    assert SwipeThreshold.default() == SwipeThreshold.NORMAL
+    assert SwipeThreshold.default().percent() == 15
+    let items: Vec<(i64, Fingers)> = [(3, .Three), (6, .Three), (15, .Three), (25, .Four), (40, .Four)]
+    for item in items {
+        let threshold = spaceman.unwrap_ok(SwipeThreshold.check(item.0))
+        let count = item.1.count().to_u64()
+        let tracker = SwipeTracker.new(threshold)
+        assert tracker.threshold() == threshold
+        // Travel just shy of the threshold never fires.
+        let below = threshold.fraction() - 0.005
+        assert drag(mut tracker, 0.0, (0.5, 0.5), (0.5 - below, 0.5), count).is_empty()
+        let _ = tracker.frame(0.3, [])
+        // Travel past the threshold fires exactly once.
+        let above = threshold.fraction() + 0.005
+        assert drag(mut tracker, 0.4, (0.5, 0.5), (0.5 - above, 0.5), count) == [(.Left, item.1)]
+    }
+}
+
+test "direction dominance and live threshold updates hold at three percent" {
+    let tracker = SwipeTracker.new(SwipeThreshold.MIN)
+    // At 3%, stationary taps and diagonal/vertical drifts still do nothing:
+    // dx = 0.04 crosses 3%, but dy = 0.03 means dx < 2 * dy.
+    assert drag(mut tracker, 0.0, (0.5, 0.5), (0.5, 0.5), 3).is_empty()
+    let _ = tracker.frame(0.3, [])
+    assert drag(mut tracker, 0.4, (0.5, 0.5), (0.54, 0.53), 3).is_empty()
+    let _ = tracker.frame(0.7, [])
+    // Purely horizontal 3.7% travel fires at 3%.
+    assert drag(mut tracker, 0.8, (0.5, 0.5), (0.537, 0.5), 3) == [(.Right, .Three)]
+    // Live reload to Long (25%) takes effect without recreating the tracker,
+    // and reset() keeps the updated threshold.
+    tracker.set_threshold(SwipeThreshold.LONG)
+    tracker.reset()
+    assert tracker.threshold() == SwipeThreshold.LONG
+    assert drag(mut tracker, 1.2, (0.5, 0.5), (0.3, 0.5), 3).is_empty()
+    let _ = tracker.frame(1.5, [])
+    assert drag(mut tracker, 1.6, (0.6, 0.5), (0.3, 0.5), 3) == [(.Left, .Three)]
+}

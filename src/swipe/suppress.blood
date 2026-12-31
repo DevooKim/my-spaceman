@@ -45,7 +45,17 @@ pub enum ScrollPhase {
 impl Default for ScrollPhase { fn default() -> ScrollPhase { .None } }
 
 /// Maps a raw `CGScrollPhase` integer field value to [`ScrollPhase`].
-pub fn ScrollPhase.from_raw(raw: u32) -> ScrollPhase { spaceman.swipe.ScrollPhase.from_raw(raw) }
+pub fn ScrollPhase.from_raw(raw: u32) -> ScrollPhase {
+    match raw {
+        0 => .None
+        1 => .Began
+        2 => .Changed
+        4 => .Ended
+        8 => .Cancelled
+        128 => .MayBegin
+        other => .Other(other)
+    }
+}
 
 /// Post-lift inertial coasting phase of a continuous `ScrollWheel` event
 /// (`CGEventField::ScrollWheelEventMomentumPhase` / `CGMomentumScrollPhase`).
@@ -66,7 +76,15 @@ pub enum MomentumPhase {
 impl Default for MomentumPhase { fn default() -> MomentumPhase { .None } }
 
 /// Maps a raw `CGMomentumScrollPhase` integer field value to [`MomentumPhase`].
-pub fn MomentumPhase.from_raw(raw: u32) -> MomentumPhase { spaceman.swipe.MomentumPhase.from_raw(raw) }
+pub fn MomentumPhase.from_raw(raw: u32) -> MomentumPhase {
+    match raw {
+        0 => .None
+        1 => .Begin
+        2 => .Continue
+        3 => .End
+        other => .Other(other)
+    }
+}
 
 /// Pure summary of one `CGEventType::ScrollWheel` event.
 @derive(Copy, Eq, Show, Default)
@@ -87,19 +105,24 @@ pub struct ScrollEvent {
 @derive(Copy, Eq, Show)
 pub enum TouchState {
     Idle
-    Active {
-        start_x: f64,
-        start_y: f64,
-        last_at: f64,
-        horizontal: bool,
-        vertical: bool,
-        fired: bool,
-        peeling_since: Option<f64>,
-        saw_scroll_began: bool
-    }
+    Active(ActiveTouch)
     /// Disqualified gesture (e.g. 4->3 drop or 5+ contacts before firing): disarmed
     /// until every finger lifts so remaining fingers never masquerade as a fresh swipe.
     Spent { last_at: f64 }
+}
+
+/// A touch with the configured finger count, from where its fingers landed.
+@derive(Copy, Eq, Show)
+pub struct ActiveTouch {
+    pub start_x: f64
+    pub start_y: f64
+    pub last_at: f64
+    pub horizontal: bool
+    pub vertical: bool = false
+    pub fired: bool
+    /// When a fired swipe's contacts started lifting.
+    pub peeling_since: Option<f64> = .None
+    pub saw_scroll_began: bool = false
 }
 
 impl Default for TouchState { fn default() -> TouchState { .Idle } }
@@ -122,70 +145,277 @@ pub struct ScrollSuppressor {
     pub unclosed_scroll_began: bool
 }
 
-pub fn ScrollSuppressor.initial() -> ScrollSuppressor { spaceman.swipe.ScrollSuppressor.initial() }
+pub fn ScrollSuppressor.initial() -> ScrollSuppressor { ScrollSuppressor.new(.Three) }
 
 /// Creates a suppressor watching swipes with `fingers` contacts.
-pub fn ScrollSuppressor.new(fingers: Fingers) -> ScrollSuppressor { spaceman.swipe.ScrollSuppressor.new(fingers) }
+pub fn ScrollSuppressor.new(fingers: Fingers) -> ScrollSuppressor {
+    ScrollSuppressor {
+        fingers,
+        touch: .Idle,
+        scrub_hold: false,
+        momentum_window: .None,
+        unclosed_scroll_began: false
+    }
+}
 
 /// Configured workspace-swipe finger count (`Three` or `Four`).
-pub fn ScrollSuppressor.fingers(me: ScrollSuppressor) -> Fingers { me.fingers() }
+pub fn ScrollSuppressor.fingers(me: ScrollSuppressor) -> Fingers { me.fingers }
 
 /// Updates the configured workspace-swipe finger count; resets any active gate
 /// if the count changed.
-pub fn ScrollSuppressor.set_fingers(mut me: ScrollSuppressor, fingers: Fingers) { me.set_fingers(fingers) }
+pub fn ScrollSuppressor.set_fingers(mut me: ScrollSuppressor, fingers: Fingers) {
+    if me.fingers != fingers {
+        me.fingers = fingers
+        me.reset()
+    }
+}
 
 /// Marks whether an interactive HUD scrub is actively holding fingers on the trackpad.
-pub fn ScrollSuppressor.set_scrub_hold(mut me: ScrollSuppressor, scrub_hold: bool) { me.set_scrub_hold(scrub_hold) }
+pub fn ScrollSuppressor.set_scrub_hold(mut me: ScrollSuppressor, scrub_hold: bool) { me.scrub_hold = scrub_hold }
 
-pub fn ScrollSuppressor.active_stale_seconds(me: ScrollSuppressor) -> f64 { me.active_stale_seconds() }
+pub fn ScrollSuppressor.active_stale_seconds(me: ScrollSuppressor) -> f64 {
+    if me.scrub_hold { SCRUB_HOLD_STALE_SECONDS } else { STALE_SECONDS }
+}
 
 /// Ultra-fast `O(1)` check: `false` during all idle, two-finger, or disqualified
 /// states so `ScrollWheel` callbacks can return before reading any event fields.
-pub fn ScrollSuppressor.is_armed(me: ScrollSuppressor) -> bool { me.is_armed() }
+pub fn ScrollSuppressor.is_armed(me: ScrollSuppressor) -> bool {
+    me.touch is .Active(_) || me.momentum_window.is_some()
+}
 
 /// Immediately fails open, clearing both active touch and momentum suppression.
-pub fn ScrollSuppressor.reset(mut me: ScrollSuppressor) { me.reset() }
+pub fn ScrollSuppressor.reset(mut me: ScrollSuppressor) {
+    me.touch = .Idle
+    me.scrub_hold = false
+    me.momentum_window = .None
+    me.unclosed_scroll_began = false
+}
 
 /// Immediately fails open when a pointer button is pressed or dragged.
-pub fn ScrollSuppressor.pointer_pressed(mut me: ScrollSuppressor) { me.pointer_pressed() }
+pub fn ScrollSuppressor.pointer_pressed(mut me: ScrollSuppressor) { me.reset() }
 
 /// Inspects the raw `TouchReport` before `TouchFilter`'s partial-report hold:
 /// two or more fresh contacts (by `Began` phase or all-new touch identities) at a
 /// non-configured finger count disarm immediately.
-pub fn ScrollSuppressor.note_raw_report(
-    mut me: ScrollSuppressor,
-    move report: TouchReport,
-    all_new: bool
-) { me.note_raw_report(move report, all_new) }
+pub fn ScrollSuppressor.note_raw_report(mut me: ScrollSuppressor, report: TouchReport, all_new: bool) {
+    let count = report.touching.len()
+    if count >= 2 && (report.began == count || all_new) && Fingers.of(count) != .Some(me.fingers) { me.reset() }
+}
 
 /// Keeps the active touch timestamp fresh when `TouchFilter` skips a partial report,
 /// tolerating minor cross-stream timestamp skew up to `POST_LIFT_TAIL_SECONDS`.
-pub fn ScrollSuppressor.hold(mut me: ScrollSuppressor, at: f64) { me.hold(at) }
+pub fn ScrollSuppressor.hold(mut me: ScrollSuppressor, at: f64) {
+    match me.touch {
+        .Active(touch) if is_fresh(at, touch.last_at, me.active_stale_seconds()) => {
+            me.touch = .Active(ActiveTouch { last_at: later(touch.last_at, at), ..touch })
+        }
+        .Spent { last_at } if is_fresh(at, last_at, STALE_SECONDS) => me.touch = .Spent { last_at: later(last_at, at) }
+        .Active(_) | .Spent { .. } => me.reset()
+        .Idle => ()
+    }
+}
 
-pub fn ScrollSuppressor.expire_stale(mut me: ScrollSuppressor, at: f64) { me.expire_stale(at) }
+/// Whether an event at `at` continues what was last heard at `last_at`.
+priv fn is_fresh(at: f64, last_at: f64, limit: f64) -> bool {
+    at + POST_LIFT_TAIL_SECONDS >= last_at && at - last_at <= limit
+}
+
+priv fn later(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+pub fn ScrollSuppressor.expire_stale(mut me: ScrollSuppressor, at: f64) {
+    if me.touch is .Active(touch) {
+        let peel_expired = touch.peeling_since is .Some(since) && at - since > PEEL_MAX_SECONDS
+        if peel_expired || !is_fresh(at, touch.last_at, me.active_stale_seconds()) {
+            me.touch = .Idle
+            me.scrub_hold = false
+            me.unclosed_scroll_began = false
+            if peel_expired { me.momentum_window = .None }
+        }
+    } else if me.touch is .Spent { last_at } && !is_fresh(at, last_at, STALE_SECONDS) { me.touch = .Idle }
+    if me.momentum_window is .Some((lifted_at, deadline)) && !(at + POST_LIFT_TAIL_SECONDS >= lifted_at && at <= deadline) {
+        me.momentum_window = .None
+        if me.touch is .Idle { me.unclosed_scroll_began = false }
+    }
+}
 
 /// Arms the bounded peel-off grace or post-lift momentum tail when an interactive
 /// scrub finishes on finger release or peel-off (including after a motionless pause
 /// longer than `STALE_SECONDS` or at `target_offset == 0`).
-pub fn ScrollSuppressor.note_scrub_committed(
-    mut me: ScrollSuppressor,
-    at: f64,
-    touches: [(f64, f64)]
-) { me.note_scrub_committed(at, touches) }
+pub fn ScrollSuppressor.note_scrub_committed(mut me: ScrollSuppressor, at: f64, touches: [(f64, f64)]) {
+    me.scrub_hold = false
+    if touches.is_empty() {
+        me.touch = .Idle
+        me.momentum_window = .Some((at, at + MOMENTUM_DEADLINE_SECONDS))
+    } else {
+        let (x, y) = centroid(touches)
+        me.touch = .Active(ActiveTouch {
+            start_x: x,
+            start_y: y,
+            last_at: at,
+            horizontal: true,
+            fired: true,
+            peeling_since: .Some(at)
+        })
+    }
+}
+
+/// The active touch, once its swipe fired.
+priv fn fired_touch(me: ScrollSuppressor) -> Option<ActiveTouch> {
+    if me.touch is .Active(touch) && touch.fired { .Some(touch) } else { .None }
+}
+
+/// The contacts of a fired swipe changed: release peel-off for a moment, then a new gesture.
+priv fn peel(mut me: ScrollSuppressor, at: f64, touch: ActiveTouch) {
+    let since = touch.peeling_since ?? at
+    me.touch = .Active(ActiveTouch { last_at: later(touch.last_at, at), peeling_since: .Some(since), ..touch })
+    if at - since > PEEL_MAX_SECONDS { me.reset() }
+}
 
 /// Feeds one accepted touch frame at `at` (seconds), with `swipe_fired` true
 /// when `SwipeTracker` fired a workspace step for `self.fingers` on this frame.
-pub fn ScrollSuppressor.on_frame(
-    mut me: ScrollSuppressor,
-    at: f64,
-    touches: [(f64, f64)],
-    swipe_fired: bool
-) { me.on_frame(at, touches, swipe_fired) }
+pub fn ScrollSuppressor.on_frame(mut me: ScrollSuppressor, at: f64, touches: [(f64, f64)], swipe_fired: bool) {
+    me.expire_stale(at)
+    let fired = fired_touch(me)
+    if touches.is_empty() {
+        if fired.is_some() {
+            me.momentum_window = .Some((at, at + MOMENTUM_DEADLINE_SECONDS))
+        } else { me.unclosed_scroll_began = false }
+        me.touch = .Idle
+        me.scrub_hold = false
+        return
+    }
+    if touches.len() > MAX_FINGERS {
+        if fired is .Some(touch) { peel(mut me, at, touch) } else {
+            me.touch = .Spent { last_at: at }
+            me.momentum_window = .None
+            me.unclosed_scroll_began = false
+        }
+        return
+    }
+    let .Some(fingers) = Fingers.of(touches.len()) else {
+        // 1 or 2 contacts: either bounded finger peel-off at the end of a fired swipe,
+        // or an ordinary pointer/two-finger gesture that clears momentum.
+        if fired is .Some(touch) { peel(mut me, at, touch) } else {
+            me.touch = .Idle
+            me.unclosed_scroll_began = false
+            if touches.len() >= 2 { me.momentum_window = .None }
+        }
+        return
+    }
+    if me.touch is .Spent { last_at } {
+        me.touch = .Spent { last_at: later(last_at, at) }
+        return
+    }
+    if fired is .Some(touch) {
+        if fingers == me.fingers {
+            me.touch = .Active(ActiveTouch { last_at: later(touch.last_at, at), peeling_since: .None, ..touch })
+        } else { peel(mut me, at, touch) }
+        return
+    }
+    if fingers != me.fingers {
+        me.momentum_window = .None
+        me.unclosed_scroll_began = false
+        let disqualified = me.fingers is .Three || me.touch is .Active(_)
+        me.touch = if disqualified { .Spent { last_at: at } } else { .Idle }
+        return
+    }
+    let (x, y) = centroid(touches)
+    if me.touch is .Active(touch) {
+        let dx = (x - touch.start_x).abs()
+        let dy = (y - touch.start_y).abs()
+        me.touch = .Active(ActiveTouch {
+            last_at: later(touch.last_at, at),
+            horizontal: swipe_fired || (dx >= SCROLL_LOCK_DISTANCE && dx >= DOMINANCE * dy),
+            vertical: !swipe_fired && dy >= SCROLL_LOCK_DISTANCE && dy > dx,
+            fired: swipe_fired,
+            peeling_since: .None,
+            ..touch
+        })
+    } else {
+        me.unclosed_scroll_began = false
+        me.touch = .Active(ActiveTouch {
+            start_x: x,
+            start_y: y,
+            last_at: at,
+            horizontal: swipe_fired,
+            fired: swipe_fired
+        })
+    }
+}
 
 /// Returns `true` iff `event` at `at` (seconds) belongs to an active workspace
 /// swipe or its bounded post-lift momentum tail and should be dropped.
-pub fn ScrollSuppressor.should_suppress_scroll(
-    mut me: ScrollSuppressor,
-    at: f64,
-    event: ScrollEvent
-) -> bool { me.should_suppress_scroll(at, event) }
+pub fn ScrollSuppressor.should_suppress_scroll(mut me: ScrollSuppressor, at: f64, event: ScrollEvent) -> bool {
+    if !me.is_armed() || !event.is_continuous { return false }
+    me.expire_stale(at)
+    if event.momentum != .None {
+        if me.momentum_window.is_some() {
+            if event.momentum == .End {
+                me.momentum_window = .None
+                if me.touch is .Idle { me.unclosed_scroll_began = false }
+            }
+            return true
+        }
+        if fired_touch(me).is_some() {
+            me.touch = .Idle
+            if event.momentum == .End { me.unclosed_scroll_began = false } else {
+                me.momentum_window = .Some((at, at + MOMENTUM_DEADLINE_SECONDS))
+            }
+            return true
+        }
+        if me.touch is .Active(_) {
+            me.touch = .Idle
+            me.unclosed_scroll_began = false
+        }
+        return false
+    }
+    let ending = event.phase is .Ended | .Cancelled
+    let motionless = event.delta_x == 0.0 && event.delta_y == 0.0
+    if me.touch is .Active(touch) {
+        if !(event.phase is .None | .MayBegin) { me.momentum_window = .None }
+        if event.phase is .MayBegin | .Began && (touch.peeling_since.is_some() || touch.saw_scroll_began) {
+            me.reset()
+            return false
+        }
+        let pre_lock_horizontal = !touch.vertical
+            && event.delta_x.abs() > 0.0
+            && event.delta_x.abs() >= DOMINANCE * event.delta_y.abs()
+        if event.phase == .Began {
+            if touch.fired && !pre_lock_horizontal {
+                me.reset()
+                return false
+            }
+            me.touch = .Active(ActiveTouch { saw_scroll_began: true, ..touch })
+        }
+        if !touch.vertical && event.phase == .MayBegin { return true }
+        let closes = me.unclosed_scroll_began && ending && motionless
+        let suppressed = touch.fired || touch.horizontal || pre_lock_horizontal
+        if ending && (closes || suppressed) {
+            me.touch = .Active(ActiveTouch { peeling_since: .Some(touch.peeling_since ?? at), ..touch })
+        }
+        if closes {
+            me.unclosed_scroll_began = false
+            return false
+        }
+        if suppressed { return true }
+        if event.phase == .Began { me.unclosed_scroll_began = true } else if ending { me.unclosed_scroll_began = false }
+        return false
+    }
+    if me.momentum_window is .Some((lifted_at, _)) {
+        if event.phase is .MayBegin | .Began {
+            me.momentum_window = .None
+            me.unclosed_scroll_began = false
+            return false
+        }
+        if ending {
+            let closes = me.unclosed_scroll_began && motionless
+            if closes { me.unclosed_scroll_began = false }
+            return !closes
+        }
+        if event.phase == .Changed && at <= lifted_at + POST_LIFT_TAIL_SECONDS { return true }
+        me.momentum_window = .None
+        me.unclosed_scroll_began = false
+        return false
+    }
+    false
+}
