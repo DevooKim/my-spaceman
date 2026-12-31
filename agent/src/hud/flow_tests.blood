@@ -1,0 +1,363 @@
+namespace spaceman.agent.hud
+
+fn id(number: u8) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(number)) }
+
+fn workspace(number: u8, apps: [str]) -> spaceman.app.UiHudWorkspace {
+    let count = std.num.max(apps.len(), 1).to_i32()
+    spaceman.app.UiHudWorkspace {
+        workspace: id(number),
+        fullscreen: false,
+        front_tile: .None,
+        tiles: [
+            spaceman.app.UiHudTile {
+                key: number.to_u64() * 100 + index,
+                rect: spaceman.Rect { x: index.to_i32() * 1500 / count, y: 0, width: 1500 / count, height: 1100 },
+                bundle: .Some(apps[index].clone())
+            }
+            for index in 0..apps.len()
+        ],
+        floating: []
+    }
+}
+
+/// Workspaces 1 to 3 occupied, `visible` shown, arrived at from `from`.
+fn row(visible: u8, from: Option<u8>) -> spaceman.app.UiHudDisplay {
+    let workspaces: Vec<spaceman.app.UiHudWorkspace> = [
+        workspace(1, ["a", "b"]),
+        workspace(2, ["c"]),
+        workspace(3, ["d", "e", "f"])
+    ]
+    if visible > 3 { workspaces.push(workspace(visible, [])) }
+    spaceman.app.UiHudDisplay {
+        id: "main",
+        visible: .Some(id(visible)),
+        from: if from is .Some(value) { .Some(id(value)) } else { .None },
+        workspaces,
+        order: [],
+        portrait: false
+    }
+}
+
+fn numbers(flow: HudFlow) -> Vec<spaceman.WorkspaceId> {
+    [entry.workspace for entry in spaceman.unwrap(flow.view(false)).entries()]
+}
+
+fn shown(flow: HudFlow) -> bool { flow.view(false) is .Some(view) && view.shown }
+
+fn focus(flow: HudFlow) -> (Option<spaceman.WorkspaceId>, bool) {
+    let view = spaceman.unwrap(flow.view(false))
+    (view.focus, view.fresh)
+}
+
+/// Shown and arrived, as the overlay's first frame and poll leave it.
+fn arrived(mut flow: HudFlow, move row: spaceman.app.UiHudDisplay, now_ms: u64) {
+    let _ = flow.trigger(row, now_ms)
+    flow.mark_drawn()
+    assert flow.tick(now_ms + FRESH_MS) == .Arrive
+}
+
+test "shows on first trigger and updates in place while visible" {
+    let flow = HudFlow.new(true)
+    assert flow.view(false).is_none()
+    arrived(mut flow, row(1, .None), 1_000)
+    assert shown(flow)
+    assert flow.remaining_ms(1_400) == .Some(HOLD_MS - 400)
+    // A rapid second switch extends the hold without showing the panel again.
+    assert flow.trigger(row(2, .Some(1)), 1_500) == .Update
+    assert flow.tick(1_000 + HOLD_MS) == .Idle
+    assert shown(flow)
+    // The hold runs out: the capsule leaves, and the panel stays up until its exit has played.
+    let left = 1_500 + HOLD_MS
+    assert flow.tick(left) == .Leave
+    assert !shown(flow)
+    assert flow.remaining_ms(left) == .Some(LEAVE_MS)
+    assert flow.tick(left + LEAVE_MS - 1) == .Idle
+    // The last row stays through the exit, so the capsule never blanks on its way out.
+    assert focus(flow).0 == .Some(id(2))
+    assert flow.tick(left + LEAVE_MS) == .Gone
+    assert flow.remaining_ms(left + LEAVE_MS) == .None
+    assert flow.tick(left + LEAVE_MS + 1) == .Idle
+}
+
+test "a switch during the exit brings the same capsule back" {
+    let flow = HudFlow.new(true)
+    arrived(mut flow, row(1, .None), 0)
+    assert flow.tick(HOLD_MS) == .Leave
+    // Not a new show: the panel is still up and the marker heads straight for the new one.
+    assert flow.trigger(row(2, .Some(1)), HOLD_MS + 60) == .Update
+    assert shown(flow)
+    assert focus(flow) == (.Some(id(2)), false)
+    assert flow.tick(HOLD_MS + LEAVE_MS) == .Idle
+    assert flow.tick(HOLD_MS + 60 + HOLD_MS) == .Leave
+}
+
+test "a fresh show starts on the workspace the switch left" {
+    let flow = HudFlow.new(true)
+    assert flow.trigger(row(3, .Some(1)), 0) == .Show
+    assert focus(flow) == (.Some(id(1)), true)
+    // Not until the panel has drawn it there, however long that takes.
+    assert flow.tick(FRESH_MS) == .Idle
+    assert flow.remaining_ms(FRESH_MS) == .Some(16)
+    // Before the first frame drew, a second switch still starts from where the first left.
+    let _ = flow.trigger(row(2, .Some(3)), FRESH_MS + 5)
+    assert focus(flow) == (.Some(id(1)), true)
+    flow.mark_drawn()
+    assert flow.tick(FRESH_MS + 10) == .Arrive
+    assert focus(flow) == (.Some(id(2)), false)
+    assert flow.tick(FRESH_MS + 20) == .Idle
+    // Once the first frame HAS drawn, a rapid second switch leaves `fresh` immediately so it
+    // springs smoothly instead of snapping with `instant_changes()`.
+    let rapid = HudFlow.new(true)
+    let _ = rapid.trigger(row(2, .Some(1)), 0)
+    rapid.mark_drawn()
+    let _ = rapid.trigger(row(3, .Some(2)), 8)
+    assert focus(rapid) == (.Some(id(3)), false)
+    // With nowhere to come from, it lands at rest on the visible one.
+    let flow = HudFlow.new(true)
+    let _ = flow.trigger(row(2, .None), 0)
+    assert focus(flow) == (.Some(id(2)), true)
+}
+
+test "a workspace the row no longer lists stays while the marker leaves it" {
+    let flow = HudFlow.new(true)
+    // Left an empty workspace 5, which drops out of the row once you're not on it.
+    let _ = flow.trigger(row(2, .Some(5)), 0)
+    assert numbers(flow) == [id(1), id(2), id(3), id(5)]
+    flow.mark_drawn()
+    let _ = flow.tick(FRESH_MS)
+    assert numbers(flow) == [id(1), id(2), id(3)]
+}
+
+test "disabling hud suppresses triggers and dismisses active pill" {
+    let flow = HudFlow.new(true)
+    assert flow.trigger(row(3, .None), 500) == .Show
+    assert flow.set_enabled(false, 600)
+    assert !shown(flow)
+    assert flow.trigger(row(4, .Some(3)), 650) == .Ignored
+    assert flow.tick(600 + LEAVE_MS) == .Gone
+    // Turning it off again while it's already hidden leaves nothing to dismiss.
+    assert !flow.set_enabled(false, 2_000)
+}
+
+test "hovering holds the hud open and resumes dismiss on leave" {
+    let flow = HudFlow.new(true)
+    arrived(mut flow, row(1, .None), 0)
+    assert flow.set_hovered(true, 400)
+    assert flow.is_held()
+    assert flow.remaining_ms(400) == .None
+    // Past the original hold deadline: stays shown while hovered.
+    assert flow.tick(HOLD_MS * 3) == .Idle
+    assert shown(flow)
+    // Pointer leaves: resumes auto-dismiss after RESUME_HOLD_MS.
+    let leave_hover = HOLD_MS * 3
+    assert flow.set_hovered(false, leave_hover)
+    assert !flow.is_held()
+    assert flow.remaining_ms(leave_hover) == .Some(RESUME_HOLD_MS)
+    assert flow.tick(leave_hover + RESUME_HOLD_MS - 1) == .Idle
+    assert flow.tick(leave_hover + RESUME_HOLD_MS) == .Leave
+    // Catching the pill mid-exit with hover restores it cleanly.
+    let caught = leave_hover + RESUME_HOLD_MS + 40
+    assert flow.set_hovered(true, caught)
+    assert shown(flow)
+    assert flow.tick(caught + LEAVE_MS + 100) == .Idle
+    // An open context menu keeps the pill up even after the pointer leaves the capsule.
+    let _ = flow.set_menu_open(true, caught + 200)
+    let _ = flow.set_hovered(false, caught + 250)
+    assert flow.is_held()
+    assert flow.tick(caught + HOLD_MS * 2) == .Idle
+    let closed = caught + HOLD_MS * 2
+    let _ = flow.set_menu_open(false, closed)
+    assert !flow.is_held()
+    assert flow.tick(closed + RESUME_HOLD_MS) == .Leave
+    assert flow.tick(closed + RESUME_HOLD_MS + LEAVE_MS) == .Gone
+}
+
+test "visited empty workspaces stay in the row until hud hides" {
+    let flow = HudFlow.new(true)
+    arrived(mut flow, row(1, .None), 0)
+    assert numbers(flow) == [id(1), id(2), id(3)]
+    let _ = flow.trigger(row(4, .Some(1)), 80)
+    assert numbers(flow) == [id(1), id(2), id(3), id(4)]
+    // Flick to another empty workspace (5): 4 stays in the row so width doesn't jitter.
+    let _ = flow.trigger(row(5, .Some(4)), 160)
+    assert numbers(flow) == [id(1), id(2), id(3), id(4), id(5)]
+    // Back to occupied workspace 2: 4 and 5 stay for the remainder of this show.
+    let _ = flow.trigger(row(2, .Some(5)), 240)
+    assert numbers(flow) == [id(1), id(2), id(3), id(4), id(5)]
+    // Once the HUD hides and opens again, empty workspaces are cleared.
+    assert flow.tick(240 + HOLD_MS) == .Leave
+    assert flow.tick(240 + HOLD_MS + LEAVE_MS) == .Gone
+    arrived(mut flow, row(2, .None), 240 + HOLD_MS + LEAVE_MS + 50)
+    assert numbers(flow) == [id(1), id(2), id(3)]
+}
+
+fn named(letter: u32) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.named(letter)) }
+
+/// As the runtime sends it: occupied 1, then the visible (empty) one, in `order`.
+fn named_row(order: [spaceman.WorkspaceId], visible: u32, from: Option<u32>) -> spaceman.app.UiHudDisplay {
+    spaceman.app.UiHudDisplay {
+        id: "main",
+        visible: .Some(named(visible)),
+        from: if from is .Some(value) { .Some(named(value)) } else { .None },
+        workspaces: [workspace(1, ["a"]), empty_workspace(named(visible))],
+        order: order.to_vec(),
+        portrait: false
+    }
+}
+
+fn empty_workspace(workspace: spaceman.WorkspaceId) -> spaceman.app.UiHudWorkspace {
+    spaceman.app.UiHudWorkspace { workspace, fullscreen: false, front_tile: .None, tiles: [], floating: [] }
+}
+
+test "visited empty workspaces keep the configured workspace order" {
+    let keyboard_row: Vec<spaceman.WorkspaceId> = [id(1), named('Q'), named('W'), named('E')]
+    let order = keyboard_row.clone()
+    for workspace in spaceman.WorkspaceId.all() { if !keyboard_row.contains(workspace) { order.push(workspace) } }
+    let flow = HudFlow.new(true)
+    arrived(mut flow, named_row(order, 'Q', .None), 0)
+    // Flick across the empty Q, W and E: the ones left stay where `order` puts them.
+    let _ = flow.trigger(named_row(order, 'W', .Some('Q')), 80)
+    let _ = flow.trigger(named_row(order, 'E', .Some('W')), 160)
+    assert numbers(flow) == keyboard_row
+}
+
+// #419: an empty workspace moved to another display leaves this display's row.
+fn empty_display(display: str, visible: u8, from: Option<u8>) -> spaceman.app.UiHudDisplay {
+    spaceman.app.UiHudDisplay {
+        id: display.clone(),
+        visible: .Some(id(visible)),
+        from: if from is .Some(value) { .Some(id(value)) } else { .None },
+        workspaces: [workspace(visible, [])],
+        order: spaceman.WorkspaceId.all(),
+        portrait: false
+    }
+}
+
+fn rows(flows: [HudFlow]) -> Vec<Vec<spaceman.WorkspaceId>> { [numbers(flow) for flow in flows] }
+
+fn flows_showing_empty_workspaces() -> Vec<HudFlow> {
+    let flows: Vec<HudFlow> = [HudFlow.new(true), HudFlow.new(true), HudFlow.new(true)]
+    arrived(mut flows[0], empty_display("main-id", 2, .Some(1)), 0)
+    arrived(mut flows[1], empty_display("secondary-id", 6, .None), 0)
+    arrived(mut flows[2], empty_display("third-id", 9, .None), 0)
+    flows
+}
+
+test "moving an empty workspace away retires its slot on the old display" {
+    let control = flows_showing_empty_workspaces()
+    let _ = control[0].trigger(empty_display("main-id", 1, .Some(2)), 100)
+    assert rows(control) == [[id(1), id(2)], [id(6)], [id(9)]]
+    let flows = flows_showing_empty_workspaces()
+    assert flows[0].trigger(empty_display("main-id", 1, .None), 100) == .Update
+    assert flows[1].trigger(empty_display("secondary-id", 2, .Some(6)), 100) == .Update
+    assert flows[2].trigger(empty_display("third-id", 9, .None), 100) == .Update
+    assert rows(flows) == [[id(1)], [id(2), id(6)], [id(9)]]
+}
+
+test "transient status toast shows even when workspace hud is off and holds for toast duration" {
+    let flow = HudFlow.new(false)
+    // Normal workspace HUD events stay ignored while HUD is off.
+    assert flow.trigger(row(1, .None), 1_000) == .Ignored
+    assert flow.view(false).is_none()
+    assert flow.toast_view(false).is_none()
+    // A status toast still shows cleanly when Workspace HUD is off.
+    let paused = spaceman.app.UiHudToast.paused("Tiling paused — built-in display")
+    assert flow.trigger_toast(paused.clone(), 1_000) == .Show
+    assert flow.view(false).is_none()
+    let view = spaceman.unwrap(flow.toast_view(false))
+    assert view.shown
+    assert view.toast.to_owned() == paused
+    assert flow.remaining_ms(1_000) == .Some(TOAST_HOLD_MS)
+    // Re-affirming HUD off does not prematurely dismiss an active status toast.
+    assert !flow.set_enabled(false, 1_500)
+    assert flow.toast_view(false) is .Some(v) && v.shown
+    // Still shown before TOAST_HOLD_MS, then leaves and hides cleanly.
+    assert flow.tick(1_000 + TOAST_HOLD_MS - 1) == .Idle
+    assert flow.tick(1_000 + TOAST_HOLD_MS) == .Leave
+    assert flow.toast_view(false) is .Some(v) && !v.shown
+    assert flow.tick(1_000 + TOAST_HOLD_MS + LEAVE_MS) == .Gone
+    assert !flow.is_up()
+    // A resumed toast also renders and replaces an active toast in place.
+    let resumed = spaceman.app.UiHudToast.resumed("Tiling resumed — external display")
+    assert flow.trigger_toast(paused, 5_000) == .Show
+    assert flow.trigger_toast(resumed.clone(), 5_200) == .Update
+    assert spaceman.unwrap(flow.toast_view(false)).toast.to_owned() == resumed
+}
+
+fn sample_row(visible: u8) -> spaceman.app.UiHudDisplay {
+    spaceman.app.UiHudDisplay {
+        id: "main",
+        visible: .Some(id(visible)),
+        from: .None,
+        workspaces: [
+            workspace(1, ["a"]),
+            workspace(2, ["b", "c", "d"]),
+            workspace(3, ["e", "f"])
+        ],
+        order: [],
+        portrait: false
+    }
+}
+
+test "scrub holds hud open until commit or cancel and works when passive hud is off" {
+    let flow = HudFlow.new(true)
+    assert flow.scrub_update(sample_row(1), 0.3, id(1), 1_000) == .Show
+    flow.mark_drawn()
+    assert flow.is_held()
+    assert flow.is_scrubbing()
+    // First tick past FRESH_MS clears fresh; even well past HOLD_MS, auto-hide stays
+    // suspended while scrubbing.
+    assert flow.tick(1_020) == .Arrive
+    assert flow.tick(1_000 + HOLD_MS * 5) == .Idle
+    assert spaceman.unwrap(flow.view(false)).shown
+    // Committing switches focus to target, clears scrub, and resumes HOLD_MS auto-hide.
+    assert flow.scrub_commit(id(3), 8_000)
+    assert !flow.is_scrubbing()
+    assert !flow.is_held()
+    assert spaceman.unwrap(flow.view(false)).focus == .Some(id(3))
+    assert flow.tick(8_000 + HOLD_MS - 1) == .Idle
+    assert flow.tick(8_000 + HOLD_MS) == .Leave
+    assert flow.tick(8_000 + HOLD_MS + LEAVE_MS) == .Gone
+    // With passive HUD disabled, scrub still shows while fingers are down and dismisses
+    // cleanly after SCRUB_DISMISS_MS on cancel and commit — even when redundant
+    // set_enabled(false, ...) snapshot refreshes arrive during the snap hold.
+    let off = HudFlow.new(false)
+    assert off.scrub_update(sample_row(1), 0.2, id(1), 10_000) == .Show
+    assert spaceman.unwrap(off.view(false)).shown
+    assert off.scrub_cancel(10_500)
+    assert !off.is_scrubbing()
+    assert !off.set_enabled(false, 10_510)
+    assert off.tick(10_500 + SCRUB_DISMISS_MS - 1) == .Idle
+    assert off.tick(10_500 + SCRUB_DISMISS_MS) == .Leave
+    let off_commit = HudFlow.new(false)
+    let _ = off_commit.scrub_update(sample_row(1), 0.65, id(2), 15_000)
+    off_commit.mark_drawn()
+    assert off_commit.scrub_commit(id(2), 15_200)
+    assert !off_commit.set_enabled(false, 15_220)
+    assert spaceman.unwrap(off_commit.view(false)).shown
+    assert off_commit.tick(15_200 + SCRUB_DISMISS_MS - 1) == .Idle
+    assert off_commit.tick(15_200 + SCRUB_DISMISS_MS) == .Leave
+    // With passive HUD enabled, cancel holds for RESUME_HOLD_MS before fading out.
+    let on = HudFlow.new(true)
+    let _ = on.scrub_update(sample_row(1), 0.2, id(1), 20_000)
+    assert on.scrub_cancel(20_200)
+    assert on.tick(20_200 + RESUME_HOLD_MS - 1) == .Idle
+    assert on.tick(20_200 + RESUME_HOLD_MS) == .Leave
+}
+
+test "scrub preserves visited empty workspace without wobbling capsule width" {
+    let flow = HudFlow.new(true)
+    let empty_row = sample_row(4)
+    empty_row.workspaces.push(workspace(4, []))
+    let _ = flow.scrub_update(empty_row, 3.0, id(4), 1_000)
+    flow.mark_drawn()
+    // Commit to workspace 2; worker's subsequent row omits empty workspace 4, yet
+    // HudView::entries keeps workspace 4 until the HUD hides so the capsule never wobbles.
+    assert flow.scrub_commit(id(2), 1_200)
+    let _ = flow.trigger(sample_row(2), 1_230)
+    assert numbers(flow) == [id(1), id(2), id(3), id(4)]
+    // Starting a new scrub while the HUD is still shown prunes stale ghost empty cells
+    // (workspace 4 is no longer in sample_row(2)) so drawn entries stay 1:1 with the scrub row.
+    let _ = flow.scrub_update(sample_row(2), 1.0, id(2), 1_300)
+    assert numbers(flow) == [id(1), id(2), id(3)]
+}

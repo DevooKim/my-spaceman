@@ -1,0 +1,158 @@
+/// The switcher's stage: the pill of apps at Tahoe `⌘Tab`'s exact geometry, 128 pt icons 6 pt apart
+/// inside 24 pt of glass on every side with one selection square inset `ceil(icon / 32)` into the
+/// selected icon, and the row of desk capsules and float orbs `PILL_GAP` below it.
+namespace spaceman.agent.switcher
+
+/// The app row's geometry, in the pill's own space.
+@derive(Copy, Eq, Show)
+pub struct PillLayout {
+    pub width: f32
+    /// The inset before the first icon: `PILL_PAD`.
+    pub pad: f32
+    pub height: f32
+    /// One app's icon image, and its column.
+    pub icon: f32
+}
+
+/// The row for `apps` apps: 128 pt icons 6 pt apart inside 24 pt of padding all round,
+/// the icons narrowing only once they and their gaps would pass `ROW_MAX_W`.
+pub fn PillLayout.build(apps: u64) -> PillLayout {
+    let count = std.num.max(apps, 1).to_f32()
+    let gaps = (count - 1.0) * ICON_GAP
+    let icon = std.num.min(ICON, ((ROW_MAX_W - gaps) / count).floor())
+    PillLayout { width: 2.0 * PILL_PAD + count * icon + gaps, pad: PILL_PAD, height: 2.0 * PILL_PAD + icon, icon }
+}
+
+/// How far the icons have narrowed: 1 at a full 128 pt.
+pub fn PillLayout.scale(me: PillLayout) -> f32 { me.icon / ICON }
+
+/// The pill's continuous corner radius: 58 pt at full size.
+pub fn PillLayout.radius(me: PillLayout) -> f32 { PILL_RADIUS * me.scale() }
+
+/// The selection square's continuous corner radius: 33.28 pt at full size.
+pub fn PillLayout.select_radius(me: PillLayout) -> f32 { SELECT_RADIUS * me.scale() }
+
+/// How far the selection square sits inside its icon's rect: `ceil(icon / 32)`.
+pub fn PillLayout.select_inset(me: PillLayout) -> f32 { (me.icon / SELECT_INSET_DIV).ceil() }
+
+/// The left edge of app `index`'s icon.
+pub fn PillLayout.cell_x(me: PillLayout, index: u64) -> f32 { me.pad + index.to_f32() * (me.icon + ICON_GAP) }
+
+/// The selection square behind app `index`.
+pub fn PillLayout.square(me: PillLayout, index: u64) -> [f32; 4] {
+    let inset = me.select_inset()
+    [me.cell_x(index) + inset, PILL_PAD + inset, me.icon - 2.0 * inset, me.icon - 2.0 * inset]
+}
+
+/// The top of the window dots in the icon's own space: inside the bottom of the selection
+/// square, `PIP_ABOVE_SQUARE` above its edge.
+pub fn PillLayout.pip_top(me: PillLayout) -> f32 { me.icon - me.select_inset() - PIP_ABOVE_SQUARE - PIP }
+
+/// The top of the name's line: `LABEL_BOTTOM` above the pill's bottom edge.
+pub fn PillLayout.label_top(me: PillLayout) -> f32 { me.height - LABEL_BOTTOM - LABEL_LINE }
+
+/// Where a name `text_w` wide sits when app `index` is selected (`None`: centred in the
+/// pill): centred on the icon, slid only as far as keeps it inside the pill's padding.
+pub fn PillLayout.label(me: PillLayout, index: Option<u64>, text_w: f32) -> [f32; 2] {
+    let w = std.num.min(std.num.min(text_w + 8.0, LABEL_MAX_W), me.width - 2.0 * PILL_PAD)
+    let centre = if index is .Some(index) { me.cell_x(index) + me.icon / 2.0 } else { me.width / 2.0 }
+    let x = std.num.clamp(centre - w / 2.0, PILL_PAD, me.width - PILL_PAD - w)
+    [x, w]
+}
+
+/// The app pill on top and the desk row centred under it.
+@derive(Eq)
+pub struct StageLayout {
+    pub width: f32
+    pub height: f32
+    pub pill_x: f32
+    pub pill: PillLayout
+    /// The desk row's box, `[x, y, w, h]`: no glass of its own, only where the pointer wakes it.
+    /// While a drag opens its drop orb it grows rightward only, so nothing on screen moves.
+    pub dock: [f32; 4]
+    /// The desk row canvas's top-left in stage space.
+    pub canvas_origin: (f32, f32)
+    pub canvas: CanvasLayout
+}
+
+/// The stage, with the float drop orb open when `dragging`.
+pub fn StageLayout.build(state: spaceman.app.UiSwitcherState, dragging: bool) -> StageLayout {
+    let pill = PillLayout.build(state.apps.len())
+    let canvas = CanvasLayout.build(state.snapshot, dragging)
+    let rest_w = canvas.width - canvas.pocket_w
+    let width = std.num.max(pill.width, rest_w)
+    let dock_x = (width - rest_w) / 2.0
+    let dock_y = pill.height + PILL_GAP
+    StageLayout {
+        width,
+        height: dock_y + canvas.height,
+        pill_x: (width - pill.width) / 2.0,
+        pill,
+        dock: [dock_x, dock_y, canvas.width, canvas.height],
+        canvas_origin: (dock_x, dock_y),
+        canvas
+    }
+}
+
+/// How far to drop the stage inside a box `room` tall so that, centred there, the pill
+/// lands at the box's vertical centre (where macOS draws `⌘Tab`) with the desks under it;
+/// short of room it rises only as far as keeps the desks inside.
+pub fn StageLayout.centring_lift(me: StageLayout, room: f32) -> f32 {
+    std.num.max(std.num.min(me.height - me.pill.height, room - me.height), 0.0)
+}
+
+/// The app holding the selection, by its place in the row.
+pub fn selected_app(
+    state: spaceman.app.UiSwitcherState,
+    selected: Option<spaceman.app.UiSwitcherSelection>
+) -> Option<u64> {
+    let selected = selected?
+    if selected.target.is_none() { return .None }
+    state.apps.find_index({ app => app.windows.contains(selected) })
+}
+
+/// Where an icon `want` points across sits in a tile at `[x, y, w, h]` (canvas space), as
+/// `[left, top, size]` in the tile's own space: centred, unless that would slide it under the
+/// desk's corner badge, which then keeps it in the larger free strip beside or below the badge,
+/// shrunk to fit.
+pub fn icon_spot(tile: [f32; 4], want: f32, card: CardLayout) -> [f32; 3] {
+    let w = tile[2]
+    let h = tile[3]
+    let left = (w - want) / 2.0
+    let top = (h - want) / 2.0
+    let badge = card.badge_origin()
+    let badge_left = badge.0 - tile[0]
+    let badge_top = badge.1 - tile[1]
+    let badge_right = badge_left + BADGE_D + BADGE_CLEAR
+    let badge_bottom = badge_top + BADGE_D + BADGE_CLEAR
+    let clear_of_badge = left >= badge_right || top >= badge_bottom || left + want <= badge_left || top + want <= badge_top
+    if card.content is .Empty || clear_of_badge { return [left, top, want] }
+    let beside = std.num.max(badge_right, 0.0)
+    let below = std.num.max(badge_bottom, 0.0)
+    let a = fit_icon([beside, 0.0, w - beside, h], want)
+    let b = fit_icon([0.0, below, w, h - below], want)
+    if a[2] >= b[2] { a } else { b }
+}
+
+/// The air an icon keeps from the corner badge.
+const BADGE_CLEAR: f32 = 2.0
+
+/// The largest square up to `want` across that `strip` holds with room to spare, centred there.
+priv fn fit_icon(strip: [f32; 4], want: f32) -> [f32; 3] {
+    let size = std.num.min(std.num.min(want, strip[2] - 2.0 * BADGE_CLEAR), strip[3] - 2.0 * BADGE_CLEAR).floor()
+    [strip[0] + (strip[2] - size) / 2.0, strip[1] + (strip[3] - size) / 2.0, size]
+}
+
+/// About how wide `text` sets in SF Pro at `size` and `weight`: the label only needs it to
+/// centre under its icon, so an estimate a few points off is fine.
+pub fn text_width(text: str, size: f32, weight: f32) -> f32 {
+    let em: f32 = 0.0
+    for c in spaceman.chars(text) {
+        em += match c {
+            'i' | 'l' | 'j' | 't' | 'f' | 'r' | '.' | ',' | '·' | ' ' | 39 | '|' | 'I' => 0.30
+            'm' | 'w' | 'M' | 'W' => 0.86
+            _ => if spaceman.is_ascii_uppercase(c) || spaceman.is_ascii_digit(c) { 0.64 } else { 0.54 }
+        }
+    }
+    em * size * (1.0 + std.num.max(weight - 500.0, 0.0) / 2000.0)
+}

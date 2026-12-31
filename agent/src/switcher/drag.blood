@@ -1,0 +1,136 @@
+/// Live drag-and-drop inside the open Desk Switcher: any tile, float orb or app icon can be
+/// dragged onto another workspace's desk (tiled there) or onto the float orbs (floated on its own
+/// workspace), where a round glass drop orb opens while dragging when nothing floats yet. A press
+/// that travels less than `DRAG_SLOP` is a click and commits; a drag lights the target under it,
+/// and on release asks the worker to move the window while the switcher stays open on it.
+namespace spaceman.agent.switcher
+
+/// What a press picked up: a window, and its app for the ghost.
+@derive(Eq, Show)
+pub struct DragSource {
+    pub selection: spaceman.app.UiSwitcherSelection
+    pub bundle: Option<str>
+}
+
+pub fn DragSource.floating(me: DragSource) -> bool { me.selection.target is .Some(.Window(_)) }
+
+/// One press under way, from Down to Up.
+@derive(Eq, Show)
+pub struct DragState {
+    pub source: DragSource
+    /// The pressed element's key, so a stray phase from another element is ignored.
+    pub key: str
+    /// The press in stage space.
+    pub press: (f32, f32)
+    pub delta: (f32, f32)
+    /// It travelled past the slop: a drag, not a click.
+    pub moved: bool
+    pub target: Option<DropTarget>
+}
+
+/// A drag held at stage point `point` over `target`, for Playground stills.
+pub fn DragState.fixture(move source: DragSource, point: (f32, f32), target: Option<DropTarget>) -> DragState {
+    DragState { source: move source, key: "", press: point, delta: (0.0, 0.0), moved: true, target }
+}
+
+pub fn DragState.point(me: DragState) -> (f32, f32) { (me.press.0 + me.delta.0, me.press.1 + me.delta.1) }
+
+/// `selection` is the window being dragged.
+pub fn DragState.lifts(me: DragState, selection: spaceman.app.UiSwitcherSelection) -> bool {
+    me.moved && me.source.selection == selection
+}
+
+/// The dragged window belongs to `app`.
+pub fn DragState.is_from_app(me: DragState, app: spaceman.app.UiSwitcherApp) -> bool {
+    me.moved && app.windows.contains(me.source.selection)
+}
+
+/// What letting go here asks for, or `None` when it would change nothing.
+pub fn DragState.drop(me: DragState) -> Option<spaceman.app.UiSwitcherDrop> {
+    let from = me.source.selection
+    let target = from.target?
+    let (to, float) = match me.target? {
+        .Desk(workspace) => (workspace, false)
+        .Float => (from.workspace, true)
+    }
+    if to == from.workspace && float == me.source.floating() { return .None }
+    .Some(spaceman.app.UiSwitcherDrop { workspace: from.workspace, target, to, float: .Some(float) })
+}
+
+/// What the ghost says letting go here does.
+pub fn DragState.label(me: DragState) -> str {
+    let floating = me.source.floating()
+    let from = me.source.selection.workspace
+    match me.target {
+        .None => "Drop on a workspace"
+        .Some(.Desk(ws)) if ws == from && !floating => "Already on Workspace $ws"
+        .Some(.Desk(ws)) if floating => "Tile on Workspace $ws"
+        .Some(.Desk(ws)) => "Move to Workspace $ws"
+        .Some(.Float) if floating => "Already floating"
+        .Some(.Float) => "Float on Workspace $from"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DragPhase { Down, Move, Up }
+
+/// What letting go of a press does.
+@derive(Copy, Eq, Show)
+pub enum DragOutcome {
+    /// It never travelled: the switcher commits to this window.
+    Click(spaceman.app.UiSwitcherSelection)
+    Drop(spaceman.app.UiSwitcherDrop)
+}
+
+/// One event of a press on a tile, float orb or app icon.
+pub struct DragEvent {
+    pub phase: DragPhase
+    /// The press in the element's own points.
+    pub start: (f32, f32)
+    pub delta: (f32, f32)
+    pub cancelled: bool
+}
+
+/// Follows one press on the element `key`, whose top-left sits at `origin` in stage space, and
+/// says what letting go does.
+pub fn drag_step(
+    mut drag: Option<DragState>,
+    state: spaceman.app.UiSwitcherState,
+    event: DragEvent,
+    source: DragSource,
+    origin: (f32, f32),
+    key: str
+) -> Option<DragOutcome> {
+    if event.phase is .Down {
+        drag = .Some(DragState {
+            source: source.clone(),
+            key: key.clone(),
+            press: (origin.0 + event.start.0, origin.1 + event.start.1),
+            delta: (0.0, 0.0),
+            moved: false,
+            target: .None
+        })
+        return .None
+    }
+    let .Some(held) = std.mem.take(mut drag) else { return .None }
+    if event.phase is .Up {
+        if held.key != key || event.cancelled { return .None }
+        if !held.moved { return .Some(.Click(source.selection)) }
+        return if held.drop() is .Some(drop) { .Some(.Drop(drop)) } else { .None }
+    }
+    if held.key == key { held.travel(state, event.delta) }
+    drag = .Some(move held)
+    .None
+}
+
+/// Moves the press `delta` from where it went down and aims it.
+priv fn DragState.travel(mut me: DragState, state: spaceman.app.UiSwitcherState, delta: (f32, f32)) {
+    me.delta = delta
+    let travelled = std.num.max(delta.0.abs(), delta.1.abs()) >= DRAG_SLOP
+    me.moved = me.moved || (travelled && me.source.selection.target.is_some())
+    if !me.moved { return }
+    let stage = StageLayout.build(state, true)
+    let (x, y) = me.point()
+    // The desk row is awake, so lifted, with its drop orb open, while anything drags.
+    me.target = stage.canvas.drop_at(x - stage.canvas_origin.0, y - (stage.canvas_origin.1 - DOCK_LIFT))
+}

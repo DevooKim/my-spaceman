@@ -1,0 +1,444 @@
+/// Pure HUD visibility, hold, hover, and deadline state machine for one display's capsule.
+namespace spaceman.agent.hud
+
+pub const HOLD_MS: u64 = 1_150
+
+/// How long a transient status toast stays on screen before fading out.
+pub const TOAST_HOLD_MS: u64 = 2_500
+
+/// Grace period before auto-dismissing once the pointer leaves the pill or a context menu closes.
+pub const RESUME_HOLD_MS: u64 = 600
+
+/// Brief hold after an interactive scrub lifts while passive Workspace HUD is off, long enough
+/// for the marker's snap spring to land visibly before fading out.
+pub const SCRUB_DISMISS_MS: u64 = 260
+
+/// Continuous finger-tracked scrub state while fingers remain on the trackpad (`[labs] swipe_scrub`).
+@derive(Copy, Eq, Show)
+pub struct ScrubVisual {
+    /// Continuous index across `row.workspaces` (softly rubber-banded past `0` and `len - 1`).
+    pub position: f32
+    /// Nearest valid workspace that will commit when fingers lift.
+    pub selected: spaceman.WorkspaceId
+}
+
+/// How long the capsule's exit gets before the panel is ordered out, so the cut removes nothing
+/// that shows. Reduce Motion sets it: the exit spring gives way (under 1/255 by ~140 ms) to a
+/// fixed 0.18 s ease-in-out fade, which still shows at about 0.14 at 125 ms.
+pub const LEAVE_MS: u64 = 170
+
+/// A freshly shown HUD draws its marker where the switch started for one frame, then sends it
+/// on without a hitch.
+pub const FRESH_MS: u64 = 16
+
+/// Waiting on that first frame, how soon to look again.
+pub const DRAW_RETRY_MS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum HudTransition {
+    /// The HUD is off.
+    Ignored
+    /// It was hidden: order the panel in.
+    Show
+    /// It was up or on its way out: the capsule carries on from where it is.
+    Update
+}
+
+@derive(Copy, Eq, Show)
+pub enum HudTick {
+    Idle
+    /// The fresh capsule has drawn: the marker sets off for the visible workspace.
+    Arrive
+    /// The hold ran out: the capsule starts to leave.
+    Leave
+    /// The exit has played: order the panel out.
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Hidden
+    Shown { hide_at_ms: u64 }
+    Leaving { gone_at_ms: u64 }
+}
+
+@derive(Eq, Show)
+pub enum HudContent {
+    Workspaces(spaceman.app.UiHudDisplay)
+    Toast(spaceman.app.UiHudToast)
+}
+
+/// Pure HUD visibility and deadline state machine for one display's capsule.
+pub struct HudFlow {
+    pub enabled: bool
+    pub stage: Stage
+    pub content: Option<HudContent>
+    /// Where a fresh show's marker starts: the workspace the switch left on this display.
+    pub from: Option<spaceman.WorkspaceId>
+    pub fresh: bool
+    pub fresh_until_ms: u64
+    /// The view has been built since the HUD was shown, so its marker has been drawn at `from`.
+    pub drawn: bool
+    /// Pointer is hovering over the capsule: pauses auto-dismiss until it leaves.
+    pub hovered: bool
+    /// A per-app context menu is tracking over the capsule: pauses auto-dismiss until it closes.
+    pub menu_open: bool
+    /// Active interactive trackpad scrub: holds the capsule open and drives the marker directly.
+    pub scrub: Option<ScrubVisual>
+    /// Empty workspaces visited during this HUD show, kept until hidden so rapid switches across
+    /// empty workspaces don't wobble the capsule width underneath the moving marker.
+    pub visited_empty: std.BTreeSet<spaceman.WorkspaceId>
+}
+
+/// One build of the capsule: what it shows and how it got here.
+pub struct HudView {
+    pub row: view spaceman.app.UiHudDisplay
+    /// Up, or on its way out.
+    pub shown: bool
+    /// Just shown: everything lands where it is drawn, with the marker on `focus`.
+    pub fresh: bool
+    /// Where the marker sits: the visible workspace, or while fresh the one a switch left.
+    pub focus: Option<spaceman.WorkspaceId>
+    /// Active finger-tracked scrub state; when set and `!still`, the marker tracks fingers 1:1.
+    pub scrub: Option<ScrubVisual>
+    /// Reduce Motion: it fades where it rests, with no scale or drop to land in one frame.
+    pub still: bool
+    /// Empty workspaces visited during this HUD show, kept in the row until it hides so rapid
+    /// flicks across empty workspaces never wobble the capsule width underneath the marker.
+    pub visited_empty: view std.BTreeSet<spaceman.WorkspaceId>
+}
+
+/// One build of a status toast.
+pub struct ToastView {
+    pub toast: view spaceman.app.UiHudToast
+    /// Up, or on its way out.
+    pub shown: bool
+    /// Reduce Motion: fades in place with no scale or drop.
+    pub still: bool
+}
+
+/// The row's workspaces, plus any empty workspace visited during this show and the one a
+/// fresh marker starts on, so the marker glides smoothly without the capsule wobbling.
+pub fn HudView.entries(me: HudView) -> Vec<spaceman.app.UiHudWorkspace> {
+    let entries: Vec<spaceman.app.UiHudWorkspace> = me.row.workspaces.clone()
+    me.visited_empty.for_each({ workspace => add_entry(mut entries, me.row.order, workspace) })
+    if me.focus is .Some(workspace) { add_entry(mut entries, me.row.order, workspace) }
+    entries
+}
+
+/// Puts an empty `workspace` where `order` lists it, unless `entries` has it.
+priv fn add_entry(
+    mut entries: Vec<spaceman.app.UiHudWorkspace>,
+    order: [spaceman.WorkspaceId],
+    workspace: spaceman.WorkspaceId
+) {
+    if entries.any({ entry => entry.workspace == workspace }) { return }
+    let at = std.slice.partition_point(entries, { entry => comes_before(order, entry.workspace, workspace) })
+    spaceman.insert_at(
+        mut entries,
+        at,
+        spaceman.app.UiHudWorkspace { workspace, fullscreen: false, front_tile: .None, tiles: [], floating: [] }
+    )
+}
+
+/// Whether `a` is listed before `b`; an empty `order` is 1-10, then A-Z.
+priv fn comes_before(order: [spaceman.WorkspaceId], a: spaceman.WorkspaceId, b: spaceman.WorkspaceId) -> bool {
+    for listed in order {
+        if listed == a { return a != b }
+        if listed == b { return false }
+    }
+    a < b
+}
+
+pub fn HudFlow.initial() -> HudFlow { HudFlow.new(true) }
+
+pub fn HudFlow.new(enabled: bool) -> HudFlow {
+    HudFlow {
+        enabled,
+        stage: .Hidden,
+        content: .None,
+        from: .None,
+        fresh: true,
+        fresh_until_ms: 0,
+        drawn: false,
+        hovered: false,
+        menu_open: false,
+        scrub: .None,
+        visited_empty: std.BTreeSet.new()
+    }
+}
+
+/// What the workspace capsule draws now; the last row stays through the exit so it never blanks.
+pub fn HudFlow.view(me: HudFlow, still: bool) -> Option<HudView> {
+    let .Some(row) = me.current() else { return .None }
+    let visible = row.visible
+    .Some(HudView {
+        row,
+        shown: me.is_shown(),
+        fresh: me.fresh,
+        focus: if me.scrub is .Some(scrub) {
+            .Some(scrub.selected)
+        } else if me.fresh && me.from.is_some() { me.from } else { visible },
+        scrub: me.scrub,
+        still,
+        visited_empty: me.visited_empty
+    })
+}
+
+/// What a transient status toast draws now; stays through its exit so it never blanks.
+pub fn HudFlow.toast_view(me: HudFlow, still: bool) -> Option<ToastView> {
+    let .Some(.Toast(toast)) = me.content else { return .None }
+    .Some(ToastView { toast, shown: me.is_shown(), still })
+}
+
+pub fn HudFlow.current(me: HudFlow) -> Option<view spaceman.app.UiHudDisplay> {
+    match me.content {
+        .Some(.Workspaces(row)) => .Some(row)
+        _ => .None
+    }
+}
+
+/// The view was built: a fresh marker has been drawn where it starts.
+pub fn HudFlow.mark_drawn(mut me: HudFlow) { me.drawn = true }
+
+pub fn HudFlow.is_shown(me: HudFlow) -> bool { me.stage is .Shown { .. } }
+
+pub fn HudFlow.is_up(me: HudFlow) -> bool { !(me.stage is .Hidden) }
+
+pub fn HudFlow.is_scrubbing(me: HudFlow) -> bool { me.scrub.is_some() }
+
+pub fn HudFlow.is_held(me: HudFlow) -> bool { me.hovered || me.menu_open || me.scrub.is_some() }
+
+/// Updates pointer hover over the capsule. Hovering while visible pauses auto-dismiss;
+/// catching a capsule mid-exit restores it cleanly; leaving resumes auto-dismiss after a
+/// short grace period.
+pub fn HudFlow.set_hovered(mut me: HudFlow, hovered: bool, now_ms: u64) -> bool {
+    if me.stage is .Hidden {
+        me.hovered = false
+        return false
+    }
+    let was_held = me.is_held()
+    me.hovered = hovered
+    me.hold_changed(now_ms, was_held, hovered)
+}
+
+/// Tracks an open per-app context menu so the capsule stays visible while the menu tracks
+/// (even when the pointer moves onto the menu) and resumes auto-dismiss once it closes.
+pub fn HudFlow.set_menu_open(mut me: HudFlow, open: bool, now_ms: u64) -> bool {
+    if me.stage is .Hidden || (open && me.current().is_none()) {
+        me.menu_open = false
+        return false
+    }
+    let was_held = me.is_held()
+    me.menu_open = open
+    me.hold_changed(now_ms, was_held, open)
+}
+
+/// Moves the deadline after one hold turned `active` or not; says whether anything changed.
+priv fn HudFlow.hold_changed(mut me: HudFlow, now_ms: u64, was_held: bool, active: bool) -> bool {
+    let resurrected = active && me.stage is .Leaving { .. }
+    if resurrected { me.show_for(HOLD_MS, now_ms) }
+    if !active && !me.is_held() && me.stage is .Shown { hide_at_ms } {
+        me.stage = .Shown { hide_at_ms: std.num.max(hide_at_ms, now_ms.saturating_add(RESUME_HOLD_MS)) }
+    }
+    resurrected || was_held != me.is_held()
+}
+
+priv fn HudFlow.show_for(mut me: HudFlow, hold_ms: u64, now_ms: u64) {
+    me.stage = .Shown { hide_at_ms: now_ms.saturating_add(hold_ms) }
+}
+
+/// Starts a fresh show, with the marker on `from`.
+priv fn HudFlow.start(mut me: HudFlow, from: Option<spaceman.WorkspaceId>, now_ms: u64) {
+    me.fresh = true
+    me.fresh_until_ms = now_ms.saturating_add(FRESH_MS)
+    me.from = from
+    me.drawn = false
+    me.hovered = false
+    me.menu_open = false
+    me.visited_empty.clear()
+}
+
+/// Keeps `workspace` in the row until the HUD hides, when nothing is on it.
+priv fn HudFlow.keep_if_empty(
+    mut me: HudFlow,
+    workspaces: [spaceman.app.UiHudWorkspace],
+    workspace: spaceman.WorkspaceId
+) {
+    if !occupied(workspaces, workspace) { let _ = me.visited_empty.insert(workspace) }
+}
+
+priv fn occupied(workspaces: [spaceman.app.UiHudWorkspace], workspace: spaceman.WorkspaceId) -> bool {
+    workspaces.any({ entry =>
+        entry.workspace == workspace && !(entry.tiles.is_empty() && entry.floating.is_empty())
+    })
+}
+
+pub fn HudFlow.trigger(mut me: HudFlow, move row: spaceman.app.UiHudDisplay, now_ms: u64) -> HudTransition {
+    if !me.enabled { return .Ignored }
+    if me.scrub.is_some() { return .Update }
+    let hidden = me.stage is .Hidden
+    if hidden {
+        me.start(row.from, now_ms)
+    } else if me.fresh {
+        if me.drawn {
+            // First frame already drew the starting pose: leave `fresh` now so a rapid
+            // second keypress springs smoothly instead of snapping.
+            me.fresh = false
+        } else if me.from.is_none() {
+            // Another event before the first frame drew: still starts where the first left.
+            me.from = row.from
+        }
+    }
+    // The workspace this display showed left it without a switch here (it
+    // moved to another display), so it keeps no slot in this row (#419).
+    let shown: Option<spaceman.WorkspaceId> = if me.current() is .Some(current) { current.visible } else { .None }
+    if shown is .Some(left) && row.visible != .Some(left) && row.from != .Some(left) {
+        let _ = me.visited_empty.remove(left)
+    }
+    if row.visible is .Some(visible) { me.keep_if_empty(row.workspaces, visible) }
+    me.show_for(HOLD_MS, now_ms)
+    me.content = .Some(.Workspaces(move row))
+    if hidden { .Show } else { .Update }
+}
+
+/// Updates the capsule for an active interactive trackpad scrub (`[labs] swipe_scrub`).
+/// Keeps the capsule open until release even if passive Workspace HUD is turned off.
+pub fn HudFlow.scrub_update(
+    mut me: HudFlow,
+    move row: spaceman.app.UiHudDisplay,
+    position: f32,
+    selected: spaceman.WorkspaceId,
+    now_ms: u64
+) -> HudTransition {
+    let hidden = me.stage is .Hidden
+    if hidden {
+        me.start(.None, now_ms)
+    } else {
+        if me.fresh && me.drawn { me.fresh = false }
+        if me.scrub.is_none() {
+            // Starting a scrub while the HUD is already up: prune any stale ghost empty
+            // cells from a prior switch so drawn entries stay 1:1 with `row.workspaces`.
+            for workspace in me.visited_empty.to_vec_cloned() {
+                if !row.workspaces.any({ entry => entry.workspace == workspace }) {
+                    let _ = me.visited_empty.remove(workspace)
+                }
+            }
+        }
+    }
+    if row.visible is .Some(visible) { me.keep_if_empty(row.workspaces, visible) }
+    me.scrub = .Some(ScrubVisual { position, selected })
+    me.show_for(HOLD_MS, now_ms)
+    me.content = .Some(.Workspaces(move row))
+    if hidden { .Show } else { .Update }
+}
+
+/// Commits an active scrub onto `target`, re-enabling the marker's snap spring and
+/// resuming normal auto-dismiss.
+pub fn HudFlow.scrub_commit(mut me: HudFlow, target: spaceman.WorkspaceId, now_ms: u64) -> bool {
+    let was_scrubbing = me.scrub.is_some()
+    me.scrub = .None
+    me.fresh = false
+    if !me.is_up() { return was_scrubbing }
+    if !(me.content is .Some(.Workspaces(_))) { return was_scrubbing }
+    let .Some(.Workspaces(row)) = std.mem.take(mut me.content) else { return was_scrubbing }
+    row.from = row.visible
+    row.visible = .Some(target)
+    me.keep_if_empty(row.workspaces, target)
+    me.content = .Some(.Workspaces(move row))
+    me.show_for(if me.enabled { HOLD_MS } else { SCRUB_DISMISS_MS }, now_ms)
+    true
+}
+
+/// Ends an active scrub without switching workspaces: snaps the marker back onto the
+/// starting workspace and resumes auto-dismiss.
+pub fn HudFlow.scrub_cancel(mut me: HudFlow, now_ms: u64) -> bool {
+    let was_scrubbing = me.scrub.is_some()
+    me.scrub = .None
+    me.fresh = false
+    if was_scrubbing && me.is_up() {
+        me.show_for(if me.enabled { RESUME_HOLD_MS } else { SCRUB_DISMISS_MS }, now_ms)
+        return true
+    }
+    false
+}
+
+/// Triggers a transient status toast (~2.5 s) regardless of whether the Workspace HUD is
+/// enabled.
+pub fn HudFlow.trigger_toast(mut me: HudFlow, move toast: spaceman.app.UiHudToast, now_ms: u64) -> HudTransition {
+    let hidden = me.stage is .Hidden
+    me.fresh = false
+    me.from = .None
+    me.hovered = false
+    me.menu_open = false
+    me.scrub = .None
+    me.visited_empty.clear()
+    me.show_for(TOAST_HOLD_MS, now_ms)
+    me.content = .Some(.Toast(move toast))
+    if hidden { .Show } else { .Update }
+}
+
+/// Advances the timers to `now_ms`.
+pub fn HudFlow.tick(mut me: HudFlow, now_ms: u64) -> HudTick {
+    if me.fresh && me.is_up() && now_ms >= me.fresh_until_ms && me.drawn {
+        me.fresh = false
+        return .Arrive
+    }
+    match me.stage {
+        .Shown { hide_at_ms } if !me.is_held() && now_ms >= hide_at_ms => {
+            me.leave(now_ms)
+            .Leave
+        }
+        .Leaving { gone_at_ms } if now_ms >= gone_at_ms => {
+            me.stage = .Hidden
+            me.hovered = false
+            me.menu_open = false
+            me.visited_empty.clear()
+            .Gone
+        }
+        _ => .Idle
+    }
+}
+
+/// Until the next deadline, while one is pending.
+pub fn HudFlow.remaining_ms(me: HudFlow, now_ms: u64) -> Option<u64> {
+    let arrive: Option<u64> = if !me.fresh { .None } else if now_ms < me.fresh_until_ms {
+        .Some(me.fresh_until_ms - now_ms)
+    } else { .Some(DRAW_RETRY_MS) }
+    match me.stage {
+        .Hidden => .None
+        .Shown { .. } if me.is_held() => if arrive is .Some(ms) { .Some(std.num.max(ms, 1)) } else { .None }
+        .Shown { hide_at_ms: until } | .Leaving { gone_at_ms: until } => {
+            let remaining = until.saturating_sub(now_ms)
+            if arrive is .Some(arrive) { remaining = std.num.min(remaining, arrive) }
+            .Some(std.num.max(remaining, 1))
+        }
+    }
+}
+
+/// Updates `enabled`; returns `true` if a shown workspace HUD starts to leave now.
+/// An active status toast keeps showing until its hold expires.
+pub fn HudFlow.set_enabled(mut me: HudFlow, enabled: bool, now_ms: u64) -> bool {
+    if me.enabled == enabled { return false }
+    me.enabled = enabled
+    if !enabled && me.scrub.is_none() && me.stage is .Shown { .. } && me.content is .Some(.Workspaces(_)) {
+        me.hovered = false
+        me.menu_open = false
+        me.leave(now_ms)
+        return true
+    }
+    false
+}
+
+/// Gone at once: its display went away or another event left it out.
+pub fn HudFlow.dismiss(mut me: HudFlow) {
+    me.stage = .Hidden
+    me.hovered = false
+    me.menu_open = false
+    me.scrub = .None
+    me.visited_empty.clear()
+}
+
+pub fn HudFlow.leave(mut me: HudFlow, now_ms: u64) {
+    me.stage = .Leaving { gone_at_ms: now_ms.saturating_add(LEAVE_MS) }
+}

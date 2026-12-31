@@ -1,0 +1,332 @@
+/// Pure 2D geometry for the Desk Switcher's desk row: maps a `UiSwitcherSnapshot` into
+/// deterministic canvas rectangles for every workspace desk capsule (side by side per display,
+/// displays a wider gap apart), each tiled window straight on the glass (via
+/// `spaceman.agent.hud.scale_tile_in`, `DESK_INSET` from every edge and `TILE_GAP` apart) and
+/// Fullscreen stack chip, and, `FLOAT_BREATH` past the last desk, one round orb per floating
+/// window (one row up to three, then two rows, the last orb a `+N` past `ORB_MAX_COLS`
+/// columns), plus exact targets for the springing focus ring and the drop targets a drag aims at.
+/// Every rectangle is in one canvas space, so a window that moves desks, or floats, flies there.
+namespace spaceman.agent.switcher
+
+/// A portrait display's desk: the landscape one turned on its side at the same height.
+pub const PORTRAIT_W: f32 = SCREEN_H * SCREEN_H / LANDSCAPE_W
+
+/// How far a drop may miss a desk or the float orbs and still land there, in points.
+const DROP_SLACK: f32 = 5.0
+
+/// Exact canvas rectangle and corner radius for the springing selection focus ring.
+@derive(Copy, Eq, Show)
+pub struct RingTarget {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub radius: f32
+}
+
+/// One miniature window (a split tile, or a Fullscreen stack chip) in canvas space.
+@derive(Eq, Show)
+pub struct TileBox {
+    pub slot: u64
+    /// Its window number: the tile's identity across desks, so a moved window flies.
+    pub window: Option<u32>
+    pub bundle: Option<str>
+    pub rect: [f32; 4]
+}
+
+/// What sits inside a workspace desk capsule.
+@derive(Eq, Show)
+pub enum CardContent {
+    Split(Vec<TileBox>)
+    FullscreenSingle(TileBox)
+    FullscreenDeck { hero_rect: [f32; 4], front_slot: Option<u64>, chips: Vec<TileBox> }
+    Empty
+}
+
+/// One workspace desk: its Liquid Glass capsule and what it holds.
+@derive(Eq, Show)
+pub struct CardLayout {
+    pub workspace: spaceman.WorkspaceId
+    /// The capsule, `[x, y, w, h]`.
+    pub screen: [f32; 4]
+    pub content: CardContent
+}
+
+/// Where its corner badge's top-left sits: centred on the capsule's corner arc centre.
+pub fn CardLayout.badge_origin(me: CardLayout) -> (f32, f32) {
+    (me.screen[0] + BADGE_AT, me.screen[1] + BADGE_AT)
+}
+
+/// One floating or Scratchpad window's orb, in canvas space.
+@derive(Eq, Show)
+pub struct FloatBox {
+    pub window_id: u32
+    pub workspace: spaceman.WorkspaceId
+    pub bundle: Option<str>
+    pub rect: [f32; 4]
+}
+
+/// The float orbs past the last desk. With nothing floating it exists only while dragging, as
+/// one empty drop orb.
+@derive(Eq)
+pub struct FloatSection {
+    /// Where a drop floats a window: from halfway across the breath to the last orb, the row's
+    /// whole height.
+    pub zone: [f32; 4]
+    pub orbs: Vec<FloatBox>
+    /// The `+N` orb standing for floats past the last column, and how many it holds.
+    pub more: Option<([f32; 4], u64)>
+    /// The empty drop orb a drag opens when nothing floats.
+    pub pocket: Option<[f32; 4]>
+}
+
+/// No windows float: this is the drag's drop orb.
+pub fn FloatSection.is_pocket(me: FloatSection) -> bool { me.pocket.is_some() }
+
+/// The laid-out desk row for a switcher snapshot.
+@derive(Eq)
+pub struct CanvasLayout {
+    pub width: f32
+    pub height: f32
+    pub cards: Vec<CardLayout>
+    pub floats: Option<FloatSection>
+    /// How much of `width` is a drag's drop orb, so the row grows only rightward for it.
+    pub pocket_w: f32
+    pub ring_targets: Vec<(spaceman.app.UiSwitcherSelection, RingTarget)>
+}
+
+/// Where a dragged window would land.
+@derive(Copy, Eq, Show)
+pub enum DropTarget {
+    /// The workspace's desk: tiled there.
+    Desk(spaceman.WorkspaceId)
+    /// The float orbs: floating, on its own workspace.
+    Float
+}
+
+/// Builds the desk row for `snapshot`; `pocket` opens an empty drop orb (while dragging)
+/// when no window floats.
+pub fn CanvasLayout.build(snapshot: spaceman.app.UiSwitcherSnapshot, pocket: bool) -> CanvasLayout {
+    let sizes = [block_size(display) for display in snapshot.displays if !display.workspaces.is_empty()]
+    let total: f32 = DISPLAY_GAP * sizes.len().saturating_sub(1).to_f32()
+    for size in sizes { total += size.0 }
+    let side_by_side = total <= DOCK_MAX_W
+    let layout = CanvasLayout { width: 0.0, height: 0.0, cards: [], floats: .None, pocket_w: 0.0, ring_targets: [] }
+    let floating: Vec<FloatBox> = []
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let index: u64 = 0
+    for display in snapshot.displays {
+        if display.workspaces.is_empty() { continue }
+        if index > 0 { if side_by_side { x += DISPLAY_GAP } else { y += DISPLAY_GAP } }
+        layout.place_cards(display, x, y)
+        let (width, height) = sizes[index]
+        if side_by_side {
+            x += width
+            layout.height = std.num.max(layout.height, height)
+            layout.width = x
+        } else {
+            y += height
+            layout.width = std.num.max(layout.width, width)
+            layout.height = y
+        }
+        for entry in display.workspaces {
+            for float in entry.floating {
+                floating.push(FloatBox {
+                    window_id: float.window_id,
+                    workspace: entry.workspace,
+                    bundle: float.bundle.clone(),
+                    rect: [0.0; 4]
+                })
+            }
+        }
+        index += 1
+    }
+    layout.width = std.num.max(layout.width, LANDSCAPE_W)
+    layout.height = std.num.max(layout.height, SCREEN_H)
+    if !floating.is_empty() || pocket {
+        let before = layout.width
+        layout.float_section(move floating)
+        if layout.floats is .Some(floats) && floats.is_pocket() { layout.pocket_w = layout.width - before }
+    }
+    layout
+}
+
+pub fn CanvasLayout.place_cards(mut me: CanvasLayout, display: spaceman.app.UiSwitcherDisplay, x: f32, y: f32) {
+    let width = screen_width(display.portrait)
+    for index in 0..display.workspaces.len() {
+        let column = (index % MAX_CARDS_PER_ROW).to_f32()
+        let row = (index / MAX_CARDS_PER_ROW).to_f32()
+        me.layout_card(
+            display.workspaces[index],
+            display.portrait,
+            x + column * (width + CARD_GAP),
+            y + row * (SCREEN_H + ROW_GAP),
+            width
+        )
+    }
+}
+
+/// One orb per float, centred on the row's height: one row of up to `ORB_ONE_ROW`, else a
+/// two-row grid, its last orb a `+N` once more would pass `ORB_MAX_COLS` columns. With
+/// nothing floating, one empty drop orb.
+pub fn CanvasLayout.float_section(mut me: CanvasLayout, move orbs: Vec<FloatBox>) {
+    let x0 = me.width + FLOAT_BREATH
+    let capacity = 2 * ORB_MAX_COLS
+    let shown = if orbs.len() > capacity { capacity - 1 } else { orbs.len() }
+    let hidden = orbs.len() - shown
+    let slots = std.num.max(shown + (if hidden > 0 { 1 } else { 0 }), 1)
+    let rows: u64 = if slots <= ORB_ONE_ROW { 1 } else { 2 }
+    let cols = (slots + rows - 1) / rows
+    let top = (me.height - rows.to_f32() * ORB_SIZE - (rows - 1).to_f32() * ORB_GAP) / 2.0
+    for index in 0..orbs.len() {
+        // The hidden ones all sit in the `+N` orb after the last one shown.
+        let rect = orb_at(std.num.min(index, shown), cols, x0, top)
+        orbs[index].rect = rect
+        me.ring(orbs[index].workspace, .Some(.Window(orbs[index].window_id)), RingTarget.around(rect, ORB_RADIUS))
+    }
+    let pocket: Option<[f32; 4]> = if orbs.is_empty() { .Some(orb_at(0, cols, x0, top)) } else { .None }
+    let more: Option<([f32; 4], u64)> = if hidden > 0 { .Some((orbs[shown].rect, hidden)) } else { .None }
+    orbs.truncate(shown)
+    let right = x0 + cols.to_f32() * ORB_SIZE + (cols - 1).to_f32() * ORB_GAP
+    let left = x0 - FLOAT_BREATH / 2.0
+    me.floats = .Some(FloatSection { zone: [left, 0.0, right - left, me.height], orbs: move orbs, more, pocket })
+    me.width = right
+}
+
+priv fn orb_at(index: u64, cols: u64, x0: f32, top: f32) -> [f32; 4] {
+    let cell = ORB_SIZE + ORB_GAP
+    [x0 + (index % cols).to_f32() * cell, top + (index / cols).to_f32() * cell, ORB_SIZE, ORB_SIZE]
+}
+
+/// Exact canvas rectangle and corner radius for `selection`, if present.
+pub fn CanvasLayout.focus_ring_for(
+    me: CanvasLayout,
+    selection: spaceman.app.UiSwitcherSelection
+) -> Option<RingTarget> {
+    for target in me.ring_targets { if target.0 == selection { return .Some(target.1) } }
+    .None
+}
+
+/// The workspace's whole desk, for a selection with no window of its own listed.
+pub fn CanvasLayout.screen_ring_for(me: CanvasLayout, workspace: spaceman.WorkspaceId) -> Option<RingTarget> {
+    me.focus_ring_for(spaceman.app.UiSwitcherSelection { workspace, target: .None })
+}
+
+/// What a drag at canvas point `(x, y)` aims at: the float orbs float the window, a desk
+/// tiles it there. A miss by a few points still counts, so a drop on an edge isn't lost.
+pub fn CanvasLayout.drop_at(me: CanvasLayout, x: f32, y: f32) -> Option<DropTarget> {
+    if me.floats is .Some(floats) && near(floats.zone, x, y) { return .Some(.Float) }
+    for card in me.cards { if near(card.screen, x, y) { return .Some(.Desk(card.workspace)) } }
+    .None
+}
+
+/// Whether the point is on `rect`, or misses it by at most `DROP_SLACK`.
+priv fn near(rect: [f32; 4], x: f32, y: f32) -> bool {
+    x >= rect[0] - DROP_SLACK
+        && x <= rect[0] + rect[2] + DROP_SLACK
+        && y >= rect[1] - DROP_SLACK
+        && y <= rect[1] + rect[3] + DROP_SLACK
+}
+
+pub fn CanvasLayout.layout_card(
+    mut me: CanvasLayout,
+    desk: spaceman.app.UiSwitcherWorkspace,
+    portrait: bool,
+    x: f32,
+    y: f32,
+    width: f32
+) {
+    let screen: [f32; 4] = [x, y, width, SCREEN_H]
+    let inner: [f32; 4] = [x + DESK_INSET, y + DESK_INSET, width - 2.0 * DESK_INSET, SCREEN_H - 2.0 * DESK_INSET]
+    me.ring(desk.workspace, .None, RingTarget.around(screen, DESK_RADIUS))
+    let content: CardContent = if desk.tiles.is_empty() {
+        .Empty
+    } else if desk.fullscreen && desk.tiles.len() == 1 {
+        .FullscreenSingle(me.tile(desk.workspace, desk.tiles[0], inner, TILE_RADIUS))
+    } else if desk.fullscreen {
+        me.fullscreen_deck(desk, inner)
+    } else {
+        // `scale_tile_in` pads every tile by its gap on all four sides: widen the area by
+        // half a gap all round so tiles on an edge sit exactly `DESK_INSET` in, concentric
+        // with the capsule, and neighbours exactly `TILE_GAP` apart.
+        let half = TILE_GAP / 2.0
+        let preview = spaceman.app.hud_preview_rect(portrait)
+        let tiles: Vec<TileBox> = []
+        for tile in desk.tiles {
+            let (left, top, w, h) = spaceman.agent.hud.scale_tile_in(
+                tile.tile.rect,
+                preview,
+                DESK_INSET - half,
+                inner[2] + TILE_GAP,
+                inner[3] + TILE_GAP,
+                half,
+                12.0
+            )
+            tiles.push(me.tile(desk.workspace, tile, [x + left, y + top, w, h], TILE_RADIUS))
+        }
+        .Split(move tiles)
+    }
+    me.cards.push(CardLayout { workspace: desk.workspace, screen, content: move content })
+}
+
+/// The front window's place in `inner`, over one chip for each window of the stack.
+pub fn CanvasLayout.fullscreen_deck(
+    mut me: CanvasLayout,
+    desk: spaceman.app.UiSwitcherWorkspace,
+    inner: [f32; 4]
+) -> CardContent {
+    let hero_w = inner[2]
+    let hero_h = std.num.max(inner[3] - TILE_GAP - STACK_CHIP_H, 24.0)
+    let count = desk.tiles.len().to_f32()
+    let gaps = (count - 1.0) * STACK_CHIP_GAP
+    let chip_w = if count * STACK_CHIP_W + gaps <= hero_w { STACK_CHIP_W } else {
+        std.num.max((hero_w - gaps) / count, 12.0)
+    }
+    let start_x = inner[0] + std.num.max((hero_w - count * chip_w - gaps) / 2.0, 0.0)
+    let chips: Vec<TileBox> = []
+    for index in 0..desk.tiles.len() {
+        let rect: [f32; 4] = [
+            start_x + index.to_f32() * (chip_w + STACK_CHIP_GAP),
+            inner[1] + hero_h + TILE_GAP,
+            chip_w,
+            STACK_CHIP_H
+        ]
+        chips.push(me.tile(desk.workspace, desk.tiles[index], rect, STACK_CHIP_RADIUS))
+    }
+    .FullscreenDeck { hero_rect: [inner[0], inner[1], hero_w, hero_h], front_slot: desk.front_tile, chips: move chips }
+}
+
+pub fn CanvasLayout.tile(
+    mut me: CanvasLayout,
+    workspace: spaceman.WorkspaceId,
+    tile: spaceman.app.UiSwitcherTile,
+    rect: [f32; 4],
+    radius: f32
+) -> TileBox {
+    me.ring(workspace, .Some(.Slot(spaceman.SlotId { raw: tile.tile.key })), RingTarget.around(rect, radius))
+    TileBox { slot: tile.tile.key, window: tile.window, bundle: tile.tile.bundle.clone(), rect }
+}
+
+pub fn CanvasLayout.ring(
+    mut me: CanvasLayout,
+    workspace: spaceman.WorkspaceId,
+    target: Option<spaceman.window_mru.SwitchWindowTarget>,
+    ring: RingTarget
+) { me.ring_targets.push((spaceman.app.UiSwitcherSelection { workspace, target }, ring)) }
+
+pub fn RingTarget.around(rect: [f32; 4], radius: f32) -> RingTarget {
+    RingTarget { x: rect[0], y: rect[1], w: rect[2], h: rect[3], radius }
+}
+
+pub fn screen_width(portrait: bool) -> f32 { if portrait { PORTRAIT_W } else { LANDSCAPE_W } }
+
+/// A display's desks, rows of at most `MAX_CARDS_PER_ROW`, as one block.
+pub fn block_size(display: spaceman.app.UiSwitcherDisplay) -> (f32, f32) {
+    let width = screen_width(display.portrait)
+    let rows = std.num.max((display.workspaces.len() + MAX_CARDS_PER_ROW - 1) / MAX_CARDS_PER_ROW, 1)
+    let per_row = std.num.min(display.workspaces.len(), MAX_CARDS_PER_ROW)
+    let block_w = per_row.to_f32() * width + per_row.saturating_sub(1).to_f32() * CARD_GAP
+    let block_h = rows.to_f32() * SCREEN_H + (rows - 1).to_f32() * ROW_GAP
+    (block_w, block_h)
+}
