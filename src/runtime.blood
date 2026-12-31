@@ -52,92 +52,179 @@ pub struct DisplayFit {
     pub tree: Option<spaceman.layout_tree.LayoutTree>
 }
 
+/// The tree `fit` shows in place of the requested one, when it needs its own.
+pub fn fitted_tree(fit: Option<DisplayFit>) -> Option<view spaceman.layout_tree.LayoutTree> {
+    if fit is .Some(shown) && shown.tree is .Some(tree) { .Some(tree) } else { .None }
+}
+
 namespace spaceman
 
-pub fn Engine.invalidate(mut me: Engine) { me.invalidate() }
+pub fn Engine.invalidate(mut me: Engine) {
+    me.pending = .None
+    me.revision = me.revision.saturating_add(1)
+}
 
-pub fn Engine.begin_cycle(mut me: Engine) -> CycleTicket { me.begin_cycle() }
+pub fn Engine.begin_cycle(mut me: Engine) -> CycleTicket {
+    me.next_cycle = me.next_cycle.saturating_add(1)
+    let ticket = CycleTicket { cycle: me.next_cycle, revision: me.revision }
+    me.pending = .Some(ticket)
+    ticket
+}
 
 pub fn Engine.accept(
     mut me: Engine,
     ticket: CycleTicket,
     observation: NativeObservation,
     settings: Settings
-) -> Result<Reconciliation, StaleCycle> { me.accept(ticket, observation, settings) }
+) -> Result<Reconciliation, StaleCycle> {
+    if me.pending != .Some(ticket) || observation.cycle != ticket.cycle {
+        return .Err(StaleCycle { ticket, current_revision: me.revision })
+    }
+    me.pending = .None
+    let result = spaceman.reconcile.reconcile(me.model, observation, me.evidence, settings)
+    me.evidence.non_tab_windows.clear()
+    let recalled_tiles = std.mem.take(mut me.recalled_tiles)
+    let known_bundles = std.mem.take(mut me.known_bundles)
+    let slot_recalled: Map<SlotId, spaceman.window_memory.RememberedTile> = Map.new()
+    if !recalled_tiles.is_empty() {
+        for app in observation.applications {
+            if app is .Complete { app, .. } { known_bundles.insert(app.id, app.bundle_id.clone()) }
+        }
+        for slot in result.model.workspace.slots {
+            if slot.bound_window() is .Some(window) && recalled_tiles.remove(window) is .Some(tile) {
+                slot_recalled.insert(slot.id, tile)
+            }
+        }
+    }
+    let slot_bundles: Map<SlotId, str> = Map.new()
+    if !slot_recalled.is_empty() {
+        for slot in result.model.workspace.slots {
+            if known_bundles.get_view(slot.identity_window().app) is .Some(bundle) {
+                slot_bundles.insert(slot.id, bundle.to_owned())
+            }
+        }
+    }
+    // My Spaceman: a tile recalled into the strip now brings what its column kept (MY-146),
+    // and a new column never opens beside a pinned one (MY-147).
+    let tiled = me.layout.slots()
+    let recalled_columns = [slot for slot in slot_recalled.keys_view() if !tiled.contains(slot)]
+    let anchor = me.insertion_focus
+    if settings.layout == .Scroll && anchor is .Some(slot) { anchor = .Some(me.column_anchor(slot)) }
+    if me.layout.sync_shown_with_recalled(
+        me.layout.root_axis(),
+        result.model.workspace.slots,
+        anchor,
+        settings.layout,
+        settings.canvas(),
+        spaceman.runtime.fitted_tree(me.fit),
+        slot_recalled,
+        slot_bundles
+    ) {
+        me.fit = .None
+        if me.insertion_focus is .Some(slot) && result.model.slot(slot).is_none() { me.insertion_focus = .None }
+        me.remember_columns()
+        for slot in recalled_columns { me.scroll.widths.recall(slot, spaceman.at_view(slot_recalled, slot)) }
+    }
+    result.placements = spaceman.runtime.placements_for(me.display_layout(), result.model, settings)
+    me.evidence.record(observation, result)
+    me.model = result.model.clone()
+    me.prune_focus_order()
+    .Ok(result)
+}
 
-pub fn Engine.model(me: Engine) -> view Model { me.model() }
+pub fn Engine.model(me: Engine) -> view Model { me.model }
 
-pub fn Engine.revision(me: Engine) -> u64 { me.revision() }
+pub fn Engine.revision(me: Engine) -> u64 { me.revision }
 
-pub fn Engine.bound_windows(me: Engine) -> Vec<PhysicalWindowId> { me.bound_windows() }
+pub fn Engine.bound_windows(me: Engine) -> Vec<PhysicalWindowId> {
+    me.windows_of(me.layout.slots())
+}
 
-pub fn Engine.placements(me: Engine, settings: Settings) -> Vec<Placement> { me.placements(settings) }
+pub fn Engine.placements(me: Engine, settings: Settings) -> Vec<Placement> {
+    let layout = me.display_layout()
+    spaceman.runtime.placed(me.cells(layout, settings), me.model, settings)
+}
 
 /// Whether this workspace's reconciliation would bind the app's focused window to its
 /// one missing tile as a native-tab replacement
-/// ([`crate::reconcile::replaces_native_tab`]).
+/// ([`spaceman.reconcile.replaces_native_tab`]).
 pub fn Engine.replaces_native_tab(
     me: Engine,
     settings: Settings,
     windows: [ObservedWindow],
     unbound: [PhysicalWindowId],
     focused: Option<PhysicalWindowId>
-) -> bool { me.replaces_native_tab(settings, windows, unbound, focused) }
+) -> bool { spaceman.reconcile.replaces_native_tab(me.model, me.evidence, settings, windows, unbound, focused) }
 
 /// Whether `candidate` sits at one of its app's tiles here mid native-tab handoff
-/// ([`crate::reconcile::native_tab_handoff_pending`]).
+/// ([`spaceman.reconcile.native_tab_handoff_pending`]).
 pub fn Engine.native_tab_handoff_pending(
     me: Engine,
     settings: Settings,
     candidate: ObservedWindow,
     windows: [ObservedWindow]
-) -> bool { me.native_tab_handoff_pending(settings, candidate, windows) }
+) -> bool { spaceman.reconcile.native_tab_handoff_pending(me.model, me.evidence, settings, candidate, windows) }
 
 /// The bound window of the tile `candidate` sits at mid native-tab handoff
-/// ([`crate::reconcile::native_tab_handoff_target`]).
+/// ([`spaceman.reconcile.native_tab_handoff_target`]).
 pub fn Engine.native_tab_handoff_target(
     me: Engine,
     settings: Settings,
     candidate: ObservedWindow,
     windows: [ObservedWindow]
-) -> Option<PhysicalWindowId> { me.native_tab_handoff_target(settings, candidate, windows) }
+) -> Option<PhysicalWindowId> {
+    spaceman.reconcile.native_tab_handoff_target(me.model, me.evidence, settings, candidate, windows)
+}
 
-pub fn Engine.set_non_tab_windows(
-    mut me: Engine,
-    move windows: Set<PhysicalWindowId>
-) { me.set_non_tab_windows(move windows) }
+pub fn Engine.set_non_tab_windows(mut me: Engine, move windows: Set<PhysicalWindowId>) {
+    me.evidence.non_tab_windows = windows
+}
 
 pub fn Engine.set_recalled_tiles(
     mut me: Engine,
     move tiles: Map<PhysicalWindowId, spaceman.window_memory.RememberedTile>,
     move bundles: Map<AppInstanceId, str>
-) { me.set_recalled_tiles(move tiles, move bundles) }
+) {
+    me.recalled_tiles = tiles
+    me.known_bundles = bundles
+}
 
-pub fn Engine.record_placement_target(
-    mut me: Engine,
-    slot: SlotId,
-    frame: Rect
-) { me.record_placement_target(slot, frame) }
+pub fn Engine.record_placement_target(mut me: Engine, slot: SlotId, frame: Rect) {
+    me.evidence.previous_placements.insert(slot, frame)
+}
 
 /// Remember `frame` as where the slot's window was last seen, as a cycle would.
-pub fn Engine.record_observed_frame(
-    mut me: Engine,
-    slot: SlotId,
-    frame: Rect
-) { me.record_observed_frame(slot, frame) }
+pub fn Engine.record_observed_frame(mut me: Engine, slot: SlotId, frame: Rect) {
+    me.evidence.previous_frames.insert(slot, frame)
+}
 
-pub fn Engine.take_all_slots(
-    mut me: Engine,
-    mode: spaceman.config.LayoutMode,
-    output: Rect
-) -> Vec<Slot> { me.take_all_slots(mode, output) }
+pub fn Engine.take_all_slots(mut me: Engine, mode: spaceman.config.LayoutMode, output: Rect) -> Vec<Slot> {
+    if me.model.workspace.slots.is_empty() { return [] }
+    let slots = std.mem.take(mut me.model.workspace.slots)
+    me.model.continuity.clear()
+    me.evidence.previous_placements.clear()
+    me.evidence.previous_frames.clear()
+    me.sync_layout(.None, mode, output)
+    me.prune_ghost_stage_real_slots(mode, output)
+    me.invalidate_layout()
+    slots
+}
 
 pub fn Engine.take_slot_with(
     mut me: Engine,
     window: PhysicalWindowId,
     mode: spaceman.config.LayoutMode,
     output: Rect
-) -> Option<Slot> { me.take_slot_with(window, mode, output) }
+) -> Option<Slot> {
+    let index = me.model.workspace.slots.find_index({ slot => slot.bound_window() == .Some(window) })?
+    let slot = spaceman.remove_at(mut me.model.workspace.slots, index)
+    me.sync_layout(.None, mode, output)
+    me.prune_ghost_stage_real_slots(mode, output)
+    let _ = me.evidence.previous_placements.remove(slot.id)
+    let _ = me.evidence.previous_frames.remove(slot.id)
+    me.invalidate_layout()
+    .Some(slot)
+}
 
 /// Remove every slot, bound or unresolved, whose identity belongs to `app`.
 pub fn Engine.forget_app_with(
@@ -145,9 +232,23 @@ pub fn Engine.forget_app_with(
     app: AppInstanceId,
     mode: spaceman.config.LayoutMode,
     output: Rect
-) -> bool { me.forget_app_with(app, mode, output) }
+) -> bool {
+    let before = me.model.workspace.slots.len()
+    me.model.workspace.slots.retain({ slot => !slot.belongs_to(app) })
+    let _ = me.model.continuity.remove(app)
+    if me.model.workspace.slots.len() == before { return false }
+    let slots = me.model.workspace.slots
+    me.evidence.previous_placements.retain({ id, _ => slots.any({ slot => slot.id == id }) })
+    me.evidence.previous_frames.retain({ id, _ => slots.any({ slot => slot.id == id }) })
+    me.sync_layout(.None, mode, output)
+    me.prune_ghost_stage_real_slots(mode, output)
+    me.invalidate_layout()
+    true
+}
 
-pub fn Engine.insert_slot(mut me: Engine, move slot: Slot) { me.insert_slot(move slot) }
+pub fn Engine.insert_slot(mut me: Engine, move slot: Slot) {
+    me.insert_slot_with(slot, .Columns, Rect.default(), .None)
+}
 
 pub fn Engine.insert_slot_with(
     mut me: Engine,
@@ -155,7 +256,7 @@ pub fn Engine.insert_slot_with(
     mode: spaceman.config.LayoutMode,
     output: Rect,
     anchor: Option<SlotId>
-) { me.insert_slot_with(move slot, mode, output, anchor) }
+) { me.insert_recalled_slot_with(slot, mode, output, anchor, .None, Map.new()) }
 
 pub fn Engine.insert_recalled_slot_with(
     mut me: Engine,
@@ -165,26 +266,59 @@ pub fn Engine.insert_recalled_slot_with(
     anchor: Option<SlotId>,
     recalled: Option<view spaceman.window_memory.RememberedTile>,
     slot_bundles: Map<SlotId, str>
-) { me.insert_recalled_slot_with(move slot, mode, output, anchor, recalled, slot_bundles) }
+) {
+    if me.model.workspace.slots.any({ known => known.id == slot.id }) {
+        slot.id = SlotId { raw: me.model.next_slot_id }
+    }
+    me.model.next_slot_id = std.num.max(me.model.next_slot_id, slot.id.raw.saturating_add(1))
+    let slot_id = slot.id
+    // A tile arriving here has not had focus here, whatever its ID ranked before.
+    me.focus_order.retain({ id => id != slot_id })
+    me.model.workspace.slots.push(slot)
+    if recalled is .Some(tile) && me.layout.insert_remembered(slot_id, tile, slot_bundles) {
+        me.fit = .None
+    } else {
+        me.sync_layout(anchor, mode, output)
+    }
+    me.invalidate_layout()
+    // My Spaceman (MY-146).
+    if recalled is .Some(tile) { me.scroll.widths.recall(slot_id, tile) }
+}
 
 /// The slot a newly adopted window is inserted next to.
-pub fn Engine.insertion_focus(me: Engine) -> Option<SlotId> { me.insertion_focus() }
+pub fn Engine.insertion_focus(me: Engine) -> Option<SlotId> { me.insertion_focus }
 
-pub fn Engine.remember_insertion_focus(
-    mut me: Engine,
-    window: PhysicalWindowId
-) { me.remember_insertion_focus(window) }
+pub fn Engine.remember_insertion_focus(mut me: Engine, window: PhysicalWindowId) {
+    me.insertion_focus = me.slot_for_window(window)
+    if me.insertion_focus is .Some(slot) {
+        me.focus_order.retain({ id => id != slot })
+        spaceman.insert_at(mut me.focus_order, 0, slot)
+    }
+    me.prune_focus_order()
+}
 
 /// Drops closed or moved-out tiles, so an ID reused later starts unranked.
-pub fn Engine.prune_focus_order(mut me: Engine) { me.prune_focus_order() }
+pub fn Engine.prune_focus_order(mut me: Engine) {
+    me.focus_order.retain({ id => me.model.slot(id).is_some() })
+}
 
 /// How recently `window`'s tile had focus: 0 for the most recent, None for
 /// a tile not focused since Spaceman started (or not on this workspace).
-pub fn Engine.focus_recency(me: Engine, window: PhysicalWindowId) -> Option<u64> { me.focus_recency(window) }
+pub fn Engine.focus_recency(me: Engine, window: PhysicalWindowId) -> Option<u64> {
+    let slot = me.slot_for_window(window)?
+    me.focus_order.find_index({ id => id == slot })
+}
 
-pub fn Engine.display_layout(me: Engine) -> view spaceman.layout_tree.LayoutTree { me.display_layout() }
+pub fn Engine.display_layout(me: Engine) -> view spaceman.layout_tree.LayoutTree {
+    if me.ghost_stage is .Some(stage) {
+        return spaceman.runtime.fitted_tree(stage.fit) ?? stage.layout
+    }
+    me.real_display_layout()
+}
 
-pub fn Engine.real_display_layout(me: Engine) -> view spaceman.layout_tree.LayoutTree { me.real_display_layout() }
+pub fn Engine.real_display_layout(me: Engine) -> view spaceman.layout_tree.LayoutTree {
+    spaceman.runtime.fitted_tree(me.fit) ?? me.layout
+}
 
 /// Re-evaluate even without a new refusal: a removed sibling or a larger
 /// display can make the original split usable again.
@@ -192,7 +326,18 @@ pub fn Engine.slot_minimums(
     me: Engine,
     settings: Settings,
     minimums: Map<PhysicalWindowId, (i32, i32)>
-) -> Map<SlotId, (i32, i32)> { me.slot_minimums(settings, minimums) }
+) -> Map<SlotId, (i32, i32)> {
+    let slots: Map<SlotId, (i32, i32)> = Map.new()
+    if minimums.is_empty() { return slots }
+    // Every cell gives one whole gap to the space around its window.
+    let gap = settings.spacing.inner
+    for slot in me.model.workspace.slots {
+        if slot.bound_window() is .Some(window) && minimums.get_cloned(window) is .Some(minimum) {
+            slots.insert(slot.id, (minimum.0 + gap, minimum.1 + gap))
+        }
+    }
+    slots
+}
 
 /// Compute placements for a candidate layout tree (including any temporary
 /// minimum-size fit) without mutating the committed workspace layout.
@@ -201,68 +346,137 @@ pub fn Engine.placements_for_tree(
     layout: spaceman.layout_tree.LayoutTree,
     settings: Settings,
     minimums: Map<PhysicalWindowId, (i32, i32)>
-) -> Vec<Placement> { me.placements_for_tree(layout, settings, minimums) }
+) -> Vec<Placement> {
+    let slots = me.slot_minimums(settings, minimums)
+    if !slots.is_empty() && spaceman.runtime.fitted(layout, settings, me.scroll.widths, slots) is .Some(fitted) {
+        return spaceman.runtime.placed(me.cells(fitted, settings), me.model, settings)
+    }
+    spaceman.runtime.placed(me.cells(layout, settings), me.model, settings)
+}
 
 /// The requested layout and the fit on display, to make an edit again from the same start.
-pub fn Engine.layout_snapshot(me: Engine) -> spaceman.runtime.LayoutSnapshot { me.layout_snapshot() }
+pub fn Engine.layout_snapshot(me: Engine) -> spaceman.runtime.LayoutSnapshot {
+    spaceman.runtime.LayoutSnapshot {
+        layout: me.layout.clone(),
+        fit: me.fit.clone(),
+        ghost_stage: me.ghost_stage.clone()
+    }
+}
 
 /// Put back a [`Self::layout_snapshot`]; slots and bindings are untouched.
-pub fn Engine.restore_layout_snapshot(
-    mut me: Engine,
-    move snapshot: spaceman.runtime.LayoutSnapshot
-) { me.restore_layout_snapshot(move snapshot) }
+pub fn Engine.restore_layout_snapshot(mut me: Engine, move snapshot: spaceman.runtime.LayoutSnapshot) {
+    me.layout = snapshot.layout
+    me.fit = snapshot.fit
+    me.ghost_stage = snapshot.ghost_stage
+    me.invalidate()
+}
 
 /// Commit an already-edited layout tree as the workspace's requested layout.
-pub fn Engine.commit_layout_tree(
-    mut me: Engine,
-    move layout: spaceman.layout_tree.LayoutTree
-) { me.commit_layout_tree(move layout) }
+pub fn Engine.commit_layout_tree(mut me: Engine, move layout: spaceman.layout_tree.LayoutTree) {
+    if me.ghost_stage is .Some(stage) {
+        let desired = [slot.id for slot in me.model.workspace.slots]
+        spaceman.extend_from(mut desired, stage.slots)
+        let _ = layout.sync_ids(layout.root_axis(), desired, me.insertion_focus, stage.mode, stage.canvas, .None)
+    }
+    me.commit_edited(move layout)
+}
 
-pub fn Engine.fit_minimums(
-    mut me: Engine,
-    settings: Settings,
-    minimums: Map<PhysicalWindowId, (i32, i32)>
-) -> bool { me.fit_minimums(settings, minimums) }
+/// Save `layout`, an edit of the requested one, through the ghost stage while there is one.
+pub fn Engine.commit_edited(mut me: Engine, move layout: spaceman.layout_tree.LayoutTree) {
+    if me.ghost_stage.is_some() {
+        me.commit_ghost_stage_layout(move layout)
+    } else {
+        me.layout = layout
+        me.commit_layout()
+    }
+}
 
-pub fn Engine.layout(me: Engine) -> view spaceman.layout_tree.LayoutTree { me.layout() }
+/// The layout edits apply to: the ghost stage's while there is one.
+pub fn Engine.requested_layout(me: Engine) -> view spaceman.layout_tree.LayoutTree {
+    if me.ghost_stage is .Some(stage) { stage.layout } else { me.layout }
+}
 
-pub fn Engine.root_axis(me: Engine) -> Axis { me.root_axis() }
+pub fn Engine.fit_minimums(mut me: Engine, settings: Settings, minimums: Map<PhysicalWindowId, (i32, i32)>) -> bool {
+    if me.fit_ghost_minimums(settings, minimums) is .Some(changed) { return changed }
+    let output = settings.canvas()
+    let slots = me.slot_minimums(settings, minimums)
+    if slots.is_empty() { return spaceman.runtime.fitted_tree(std.mem.take(mut me.fit)).is_some() }
+    if me.fit is .Some(fit) && fit.output == output && fit.minimums == slots { return false }
+    // My Spaceman: a Scroll strip's columns are never grouped to fit the display.
+    let tree = spaceman.runtime.fitted(me.layout, settings, me.scroll.widths, slots)
+    let changed = spaceman.runtime.fitted_tree(me.fit) != spaceman.borrowed(tree)
+        || me.strip_minimums_change(settings, slots)
+    me.fit = .Some(spaceman.runtime.DisplayFit { output, minimums: slots, tree })
+    changed
+}
+
+pub fn Engine.layout(me: Engine) -> view spaceman.layout_tree.LayoutTree { me.layout }
+
+pub fn Engine.root_axis(me: Engine) -> Axis { me.display_layout().root_axis() }
 
 /// Each tile's slot, window and frame in `output`, in layout order.
-pub fn Engine.preview_placements(me: Engine, output: Rect) -> Vec<Placement> { me.preview_placements(output) }
+pub fn Engine.preview_placements(me: Engine, output: Rect) -> Vec<Placement> {
+    spaceman.runtime.placements_for(me.display_layout(), me.model, Settings.for_output(output))
+}
 
-pub fn Engine.preview(me: Engine, output: Rect) -> Vec<Rect> { me.preview(output) }
+pub fn Engine.preview(me: Engine, output: Rect) -> Vec<Rect> {
+    [item.1 for item in me.real_display_layout().placements(output)]
+}
 
-pub fn Engine.restore_layout(
-    mut me: Engine,
-    move layout: spaceman.layout_tree.LayoutTree
-) { me.restore_layout(move layout) }
+pub fn Engine.restore_layout(mut me: Engine, move layout: spaceman.layout_tree.LayoutTree) {
+    layout.sync(layout.root_axis(), me.model.workspace.slots)
+    me.layout = layout
+    me.commit_layout()
+}
 
 /// Hands `from`'s slot (its id, weight and place) to `to`: the window a tab
 /// group shows once the tab `from` was is moved out of it.
-pub fn Engine.rebind_window(
-    mut me: Engine,
-    from: PhysicalWindowId,
-    to: PhysicalWindowId
-) -> bool { me.rebind_window(from, to) }
+pub fn Engine.rebind_window(mut me: Engine, from: PhysicalWindowId, to: PhysicalWindowId) -> bool {
+    let .Some(at) = me.model.workspace.slots.find_index({ slot => slot.bound_window() == .Some(from) }) else {
+        return false
+    }
+    me.model.workspace.slots[at].binding = .Bound(to)
+    me.invalidate_layout()
+    true
+}
 
 /// Where `window`'s tile here was last asked to go and last seen.
-pub fn Engine.known_frames(me: Engine, window: PhysicalWindowId) -> Vec<Rect> { me.known_frames(window) }
+pub fn Engine.known_frames(me: Engine, window: PhysicalWindowId) -> Vec<Rect> {
+    let .Some(slot) = me.slot_for_window(window) else { return [] }
+    let frames: Vec<Rect> = []
+    if me.evidence.previous_placements.get_cloned(slot) is .Some(asked) { frames.push(asked) }
+    if me.evidence.previous_frames.get_cloned(slot) is .Some(seen) { frames.push(seen) }
+    frames
+}
 
-pub fn Engine.slot_for_window(me: Engine, window: PhysicalWindowId) -> Option<SlotId> { me.slot_for_window(window) }
+pub fn Engine.slot_for_window(me: Engine, window: PhysicalWindowId) -> Option<SlotId> {
+    for slot in me.model.workspace.slots { if slot.bound_window() == .Some(window) { return .Some(slot.id) } }
+    .None
+}
 
-pub fn Engine.invalidate_layout(mut me: Engine) { me.invalidate_layout() }
+pub fn Engine.invalidate_layout(mut me: Engine) {
+    me.fit = .None
+    if me.insertion_focus is .Some(slot) && me.model.slot(slot).is_none() { me.insertion_focus = .None }
+    me.prune_focus_order()
+    // My Spaceman: each Scroll column keeps its width through the change.
+    me.remember_columns()
+    me.invalidate()
+}
 
-pub fn Engine.commit_layout(mut me: Engine) { me.commit_layout() }
+pub fn Engine.commit_layout(mut me: Engine) { me.invalidate_layout() }
 
 /// Bring the layout's leaves in step with the model's slots after one was
 /// added or removed. The layout alone holds the split axis and weights.
-pub fn Engine.sync_layout(
-    mut me: Engine,
-    anchor: Option<SlotId>,
-    mode: spaceman.config.LayoutMode,
-    output: Rect
-) { me.sync_layout(anchor, mode, output) }
+pub fn Engine.sync_layout(mut me: Engine, anchor: Option<SlotId>, mode: spaceman.config.LayoutMode, output: Rect) {
+    let _ = me.layout.sync_shown(
+        me.layout.root_axis(),
+        me.model.workspace.slots,
+        anchor,
+        mode,
+        output,
+        spaceman.runtime.fitted_tree(me.fit)
+    )
+}
 
 namespace spaceman.runtime
 
@@ -270,11 +484,19 @@ pub fn placements_for(
     layout: spaceman.layout_tree.LayoutTree,
     model: spaceman.Model,
     settings: spaceman.Settings
-) -> Vec<spaceman.Placement> { spaceman.runtime.placements_for(layout, model, settings) }
+) -> Vec<spaceman.Placement> { placed(layout.placements(settings.canvas()), model, settings) }
 
 /// `cells` of `settings.canvas()` as the frames their tiles' windows take.
 pub fn placed(
     move cells: Vec<(spaceman.SlotId, spaceman.Rect)>,
     model: spaceman.Model,
     settings: spaceman.Settings
-) -> Vec<spaceman.Placement> { spaceman.runtime.placed(move cells, model, settings) }
+) -> Vec<spaceman.Placement> {
+    let out: Vec<spaceman.Placement> = Vec.with_capacity(cells.len())
+    for (id, frame) in move settings.spacing.place(settings.usable(), move cells) {
+        if model.slot(id) is .Some(slot) {
+            out.push(spaceman.Placement { slot: id, window: slot.bound_window(), frame })
+        }
+    }
+    out
+}

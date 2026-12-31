@@ -1,0 +1,224 @@
+namespace spaceman
+
+fn Engine.take_slot(mut me: Engine, window: PhysicalWindowId) -> Option<Slot> {
+    me.take_slot_with(window, .Columns, Rect.default())
+}
+
+namespace spaceman.runtime
+
+fn window_of_app(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn slot(id: u64) -> spaceman.Slot {
+    spaceman.Slot.bound(spaceman.SlotId { raw: id }, window_of_app(1, id.to_u32()))
+}
+
+test "new window joins the focused nested split" {
+    let engine = spaceman.Engine.default()
+    for i in 1..=3 { engine.insert_slot(slot(i)) }
+    let windows = engine.bound_windows()
+    assert engine.move_window_relative(windows[0], windows[1], .Up)
+    engine.remember_insertion_focus(windows[0])
+    let ticket = engine.begin_cycle()
+    let columns = settings().with_layout(.Columns)
+    let _ = spaceman.unwrap_ok(engine.accept(ticket, observation(ticket.cycle, 4), columns))
+    let output = spaceman.Rect { width: 1200, height: 800 }
+    let tiles = engine.layout.placements(output)
+    assert [item.0.raw for item in tiles] == [1, 4, 2, 3]
+    assert tiles[0].1.width == 600
+    assert tiles[1].1.width == 600
+    assert tiles[3].1 == spaceman.Rect { x: 600, width: 600, ..output }
+}
+
+test "focus recency orders tiles and ignores floats" {
+    let engine = spaceman.Engine.default()
+    for i in 1..=3 { engine.insert_slot(slot(i)) }
+    let windows = engine.bound_windows()
+    assert engine.focus_recency(windows[1]) == .None
+    engine.remember_insertion_focus(windows[2])
+    engine.remember_insertion_focus(windows[1])
+    engine.remember_insertion_focus(windows[0])
+    let float = window_of_app(9, 99)
+    engine.remember_insertion_focus(float)
+    assert engine.focus_recency(windows[0]) == .Some(0)
+    assert engine.focus_recency(windows[1]) == .Some(1)
+    assert engine.focus_recency(windows[2]) == .Some(2)
+    engine.remember_insertion_focus(windows[2])
+    assert engine.focus_recency(windows[2]) == .Some(0)
+    assert engine.focus_recency(windows[0]) == .Some(1)
+}
+
+test "a reused slot id starts unranked" {
+    let engine = spaceman.Engine.default()
+    for i in 1..=2 { engine.insert_slot(slot(i)) }
+    let windows = engine.bound_windows()
+    engine.remember_insertion_focus(windows[1])
+    engine.remember_insertion_focus(windows[0])
+    assert engine.focus_recency(windows[1]) == .Some(1)
+    assert engine.take_slot(windows[1]).is_some()
+    // A tile moved in from another workspace keeps its ID, here the closed tile's.
+    let arriving = spaceman.Slot.bound(spaceman.SlotId { raw: 2 }, window_of_app(7, 70))
+    let window = spaceman.unwrap(arriving.bound_window())
+    engine.insert_slot(arriving)
+    assert engine.slot_for_window(window) == .Some(spaceman.SlotId { raw: 2 })
+    assert engine.focus_recency(window) == .None
+    assert engine.focus_recency(windows[0]) == .Some(0)
+}
+
+test "dwindle splits the focused tile along its longer side" {
+    let engine = spaceman.Engine.default()
+    for i in 1..=3 { engine.insert_slot(slot(i)) }
+    let windows = engine.bound_windows()
+    assert engine.move_window_relative(windows[0], windows[1], .Up)
+    engine.remember_insertion_focus(windows[0])
+    let output = spaceman.Rect { width: 1200, height: 800 }
+    let ticket = engine.begin_cycle()
+    let _ = spaceman.unwrap_ok(engine.accept(
+        ticket,
+        observation(ticket.cycle, 4),
+        spaceman.Settings.for_output(output)
+    ))
+    // Tile 1 was 600x400 (wider than tall), so window 4 splits it horizontally.
+    let tiles = engine.layout.placements(output)
+    assert [item.0.raw for item in tiles] == [1, 4, 2, 3]
+    assert tiles[0].1 == spaceman.Rect { x: 0, y: 0, width: 300, height: 400 }
+    assert tiles[1].1 == spaceman.Rect { x: 300, y: 0, width: 300, height: 400 }
+}
+
+test "structural layout edits commit axis and slot weights" {
+    let engine = spaceman.Engine.default()
+    for i in 1..=3 { engine.insert_slot(slot(i)) }
+    let windows = engine.bound_windows()
+    let output = spaceman.Rect { width: 1000, height: 800 }
+    assert engine.resize_focused_tile(
+        windows[0],
+        .Grow,
+        50,
+        spaceman.Settings.for_output(output),
+        Map.new()
+    )
+    assert engine.create_implicit_split(windows[1], .Up)
+    assert engine.layout().root_axis() == .Vertical
+    assert engine.layout().weight(spaceman.SlotId { raw: 2 }) == .Some(1)
+    assert engine.move_window_relative(windows[2], windows[0], .Right)
+    assert engine.layout().weight(spaceman.SlotId { raw: 3 }) == .Some(1)
+}
+
+test "implicit split returns false when saved shape is unchanged" {
+    let output = spaceman.Rect { width: 1000, height: 800 }
+    for mode in [spaceman.config.LayoutMode.Columns, .Dwindle] {
+        let engine = spaceman.Engine.default()
+        engine.insert_slot_with(slot(1), mode, output, .None)
+        engine.insert_slot_with(slot(2), mode, output, .Some(spaceman.SlotId { raw: 1 }))
+        let windows = engine.bound_windows()
+        let before = engine.layout().to_owned()
+        let revision = engine.revision()
+        assert !engine.create_implicit_split(windows[0], .Left)
+        assert !engine.create_implicit_split(windows[1], .Right)
+        assert engine.layout() == before
+        assert engine.revision() == revision
+        // Reversing the pair or re-orienting vertically changes the shape.
+        assert engine.create_implicit_split(windows[0], .Up)
+        assert engine.layout().root_axis() == .Vertical
+    }
+}
+
+fn observation(cycle: u64, window_id: u32) -> spaceman.NativeObservation {
+    let app = spaceman.AppInstanceId { pid: 10, launched_at: 1 }
+    let window = spaceman.PhysicalWindowId { app, window_id }
+    spaceman.NativeObservation {
+        cycle,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: app, bundle_id: "com.example.Editor" },
+                focused: .Some(window),
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: window,
+                        frame: spaceman.Rect { width: 100, height: 100 },
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+fn settings() -> spaceman.Settings {
+    spaceman.Settings.for_output(spaceman.Rect { width: 100, height: 100 })
+}
+
+test "accepted cycle commits model and evidence" {
+    let engine = spaceman.Engine.default()
+    engine.invalidate()
+    let ticket = engine.begin_cycle()
+    let result = engine.accept(ticket, observation(ticket.cycle, 1), settings())
+    assert spaceman.unwrap_ok(result).model.workspace.slots.len() == 1
+    assert engine.model().workspace.slots.len() == 1
+}
+
+test "invalidation rejects an in flight cycle without mutation" {
+    let engine = spaceman.Engine.default()
+    engine.invalidate()
+    let ticket = engine.begin_cycle()
+    engine.invalidate()
+    let error = spaceman.unwrap_err(engine.accept(ticket, observation(ticket.cycle, 1), settings()))
+    assert error.current_revision == 2
+    assert engine.model().workspace.slots.is_empty()
+}
+
+test "mismatched observation cycle is rejected" {
+    let engine = spaceman.Engine.default()
+    let ticket = engine.begin_cycle()
+    assert engine.accept(ticket, observation(ticket.cycle + 1, 1), settings()).is_err()
+}
+
+test "newer cycle supersedes an older ticket in the same revision" {
+    let engine = spaceman.Engine.default()
+    let older = engine.begin_cycle()
+    let current = engine.begin_cycle()
+    assert engine.accept(older, observation(older.cycle, 1), settings()).is_err()
+    assert engine.accept(current, observation(current.cycle, 1), settings()).is_ok()
+}
+
+test "accepted ticket cannot be committed twice" {
+    let engine = spaceman.Engine.default()
+    let ticket = engine.begin_cycle()
+    let observation = observation(ticket.cycle, 1)
+    assert engine.accept(ticket, observation, settings()).is_ok()
+    assert engine.accept(ticket, observation, settings()).is_err()
+}
+
+test "reordering a window invalidates pending work" {
+    let first = window_of_app(1, 1)
+    let second = spaceman.PhysicalWindowId { window_id: 2, ..first }
+    let engine = spaceman.Engine.default()
+    engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId { raw: 1 }, first))
+    engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId { raw: 2 }, second))
+    let pending = engine.begin_cycle()
+    assert engine.swap_windows(second, first)
+    assert engine.bound_windows() == [second, first]
+    assert engine.accept(pending, observation(pending.cycle, 1), settings()).is_err()
+}
+
+test "taking a slot invalidates pending work" {
+    let window = window_of_app(1, 1)
+    let engine = spaceman.Engine.default()
+    engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId { raw: 1 }, window))
+    let pending = engine.begin_cycle()
+    assert engine.take_slot(window).is_some()
+    assert engine.accept(pending, observation(pending.cycle, 1), settings()).is_err()
+    assert engine.model().workspace.slots.is_empty()
+}
+
+test "inserting a slot invalidates pending work" {
+    let engine = spaceman.Engine.default()
+    let pending = engine.begin_cycle()
+    engine.insert_slot(spaceman.Slot.bound(spaceman.SlotId { raw: 1 }, window_of_app(1, 1)))
+    assert engine.accept(pending, observation(pending.cycle, 1), settings()).is_err()
+    assert engine.model().workspace.slots.len() == 1
+}

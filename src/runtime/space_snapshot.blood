@@ -19,13 +19,36 @@ pub fn EngineSpaceSnapshot.retain_windows(
     move me: EngineSpaceSnapshot,
     kept: Set<spaceman.PhysicalWindowId>,
     settings: spaceman.Settings
-) -> Option<EngineSpaceSnapshot> { me.retain_windows(kept, settings) }
+) -> Option<EngineSpaceSnapshot> {
+    me.slots.retain({ pair => kept.contains(pair.1) })
+    if me.slots.is_empty() { return .None }
+    let slots = [spaceman.Slot.bound(id, window) for (id, window) in me.slots]
+    let _ = me.layout.sync_near(me.layout.root_axis(), slots, .None, settings.layout, settings.canvas())
+    if me.layout.validate(slots).is_err() { return .None }
+    if me.insertion_focus is .Some(id) && !has(id, slots) { me.insertion_focus = .None }
+    me.focus_order.retain({ id => has(id, slots) })
+    .Some(me)
+}
+
+priv fn has(id: spaceman.SlotId, slots: Vec<spaceman.Slot>) -> bool { slots.any({ slot => slot.id == id }) }
 
 namespace spaceman
 
 /// Snapshot the workspace's settled tile bindings, layout tree and focus
 /// order when every slot is cleanly bound (#826).
-pub fn Engine.space_snapshot(me: Engine) -> Option<spaceman.runtime.EngineSpaceSnapshot> { me.space_snapshot() }
+pub fn Engine.space_snapshot(me: Engine) -> Option<spaceman.runtime.EngineSpaceSnapshot> {
+    let current = me.model.workspace.slots
+    if current.is_empty() || me.layout.validate(current).is_err() { return .None }
+    let slots: Vec<(SlotId, PhysicalWindowId)> = Vec.with_capacity(current.len())
+    for slot in current { slots.push((slot.id, slot.bound_window()?)) }
+    .Some(spaceman.runtime.EngineSpaceSnapshot {
+        slots,
+        layout: me.layout.clone(),
+        insertion_focus: me.insertion_focus,
+        focus_order: me.focus_order.clone(),
+        widths: me.scroll.widths.clone()
+    })
+}
 
 /// Commit a returning macOS Space's exact saved layout and slot bindings in
 /// place of re-inserting the same live windows as brand-new tiles (#826).
@@ -35,4 +58,47 @@ pub fn Engine.accept_space_restore(
     observation: NativeObservation,
     settings: Settings,
     move snapshot: spaceman.runtime.EngineSpaceSnapshot
-) -> Result<Reconciliation, StaleCycle> { me.accept_space_restore(ticket, observation, settings, move snapshot) }
+) -> Result<Reconciliation, StaleCycle> {
+    if me.pending != .Some(ticket) || observation.cycle != ticket.cycle {
+        return .Err(StaleCycle { ticket, current_revision: me.revision })
+    }
+    me.pending = .None
+    me.evidence.non_tab_windows.clear()
+    let restored: Set<PhysicalWindowId> = Set.with_capacity(snapshot.slots.len())
+    for (_, window) in snapshot.slots { let _ = restored.insert(window) }
+    let decisions: Vec<Decision> = []
+    for existing in me.model.workspace.slots {
+        let window = existing.identity_window()
+        if !restored.contains(window) { decisions.push(.WindowRemoved { slot: existing.id, window }) }
+    }
+    for app_observation in observation.applications {
+        if app_observation is .Terminated { app } { decisions.push(.ApplicationTerminated { app }) }
+    }
+    for (slot, window) in snapshot.slots {
+        if me.slot_for_window(window).is_none() { decisions.push(.WindowInserted { slot, window }) }
+    }
+    let slots = [Slot.bound(id, window) for (id, window) in snapshot.slots]
+    let min_next = spaceman.max_of(slots, { slot => Option.Some(slot.id.raw.saturating_add(1)) }) ?? 1
+    let next_slot_id = std.num.max(me.model.next_slot_id, min_next)
+    let continuity: Map<AppInstanceId, spaceman.model.AppContinuity> = Map.new()
+    for app_observation in observation.applications {
+        if app_observation is .Complete { app, focused, .. }
+            && focused.is_some()
+            && slots.any({ slot => slot.belongs_to(app.id) }) {
+            continuity.insert(app.id, spaceman.model.AppContinuity { previous_focused: focused })
+        }
+    }
+    me.model = Model { workspace: spaceman.model.Workspace { slots }, continuity, next_slot_id }
+    me.layout = snapshot.layout
+    me.fit = .None
+    me.insertion_focus = snapshot.insertion_focus.filter({ slot => me.model.slot(slot).is_some() })
+    me.focus_order = snapshot.focus_order
+    me.prune_focus_order()
+    me.scroll.widths = snapshot.widths
+    me.remember_columns()
+    let placements = spaceman.runtime.placements_for(me.display_layout(), me.model, settings)
+    let result = Reconciliation { model: me.model.clone(), placements, decisions }
+    me.evidence.previous_frames.clear()
+    me.evidence.record(observation, result)
+    .Ok(result)
+}

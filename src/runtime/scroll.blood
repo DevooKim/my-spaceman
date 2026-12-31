@@ -36,11 +36,18 @@ pub struct PinnedColumn {
 /// Narrow the column at `pinned` until the strip beside it has [`MIN_STRIP_WIDTH`], or what its
 /// widest window needs at least, and the strip's columns to what that leaves. False, changing
 /// nothing, when the pinned column's own window leaves the strip no room.
-pub fn fit_pinned(
-    mut widths: [u32],
-    minimums: [u32],
-    pinned: u64
-) -> bool { spaceman.runtime.fit_pinned(mut widths, minimums, pinned) }
+pub fn fit_pinned(mut widths: [u32], minimums: [u32], pinned: u64) -> bool {
+    let whole = spaceman.column_width.STRIP_UNIT
+    let narrowest = spaceman.column_width.MIN_COLUMN_WIDTH
+    let beside = MIN_STRIP_WIDTH
+    for index in 0..minimums.len() { if index != pinned { beside = std.num.max(beside, minimums[index]) } }
+    let width = std.num.min(widths[pinned], whole.saturating_sub(beside))
+    width = std.num.max(std.num.max(width, minimums[pinned]), narrowest)
+    if width > whole - narrowest { return false }
+    for index in 0..widths.len() { widths[index] = std.num.min(widths[index], whole - width) }
+    widths[pinned] = width
+    true
+}
 
 /// Each column's width while `settings` lay out a strip of `columns`, or None while the tree
 /// places its tiles as it stands: equal shares while more columns than
@@ -49,7 +56,16 @@ pub fn strip_widths(
     settings: spaceman.Settings,
     columns: [Vec<spaceman.SlotId>],
     widths: ColumnWidths
-) -> Option<Vec<u32>> { spaceman.runtime.strip_widths(settings, columns, widths) }
+) -> Option<Vec<u32>> {
+    if settings.layout != .Scroll { return .None }
+    let count = columns.len()
+    if settings.scroll.columns is .Some(visible) {
+        let visible = std.num.max(visible, 1)
+        if count <= visible.to_u64() { return .None }
+        return .Some(Vec.filled(count, spaceman.column_width.STRIP_UNIT / visible.to_u32()))
+    }
+    if count < 2 { .None } else { .Some(widths.widths(columns, settings.scroll.column_width)) }
+}
 
 /// `layout` fitted to its windows' known minimum sizes. A strip is wider than the display by
 /// design, so its columns are never grouped into a stack to make them fit side by side.
@@ -58,7 +74,14 @@ pub fn fitted(
     settings: spaceman.Settings,
     widths: ColumnWidths,
     minimums: Map<spaceman.SlotId, (i32, i32)>
-) -> Option<spaceman.layout_tree.LayoutTree> { spaceman.runtime.fitted(layout, settings, widths, minimums) }
+) -> Option<spaceman.layout_tree.LayoutTree> {
+    let columns = layout.strip_column_slots()
+    if strip_widths(settings, columns, widths).is_some() {
+        layout.fitted_columns(settings.canvas(), minimums)
+    } else {
+        layout.fitted(settings.canvas(), minimums)
+    }
+}
 
 namespace spaceman
 
@@ -68,7 +91,7 @@ pub fn Engine.viewport(
     me: Engine,
     layout: spaceman.layout_tree.LayoutTree,
     settings: Settings
-) -> Option<spaceman.layout_tree.Viewport> { me.viewport(layout, settings) }
+) -> Option<spaceman.layout_tree.Viewport> { me.viewport_after(layout, settings, false) }
 
 /// [`Self::viewport`], once focus has `moved` to the column in view from another.
 pub fn Engine.viewport_after(
@@ -76,107 +99,204 @@ pub fn Engine.viewport_after(
     layout: spaceman.layout_tree.LayoutTree,
     settings: Settings,
     moved: bool
-) -> Option<spaceman.layout_tree.Viewport> { me.viewport_after(layout, settings, moved) }
+) -> Option<spaceman.layout_tree.Viewport> {
+    let columns = layout.strip_column_slots()
+    let widths = spaceman.runtime.strip_widths(settings, columns, me.scroll.widths)?
+    let focus: Option<u64> = if me.scroll.in_view is .Some(slot) {
+        columns.find_index({ column => column.contains(slot) })
+    } else { .None }
+    // My Spaceman: `column center`, then `scroll_center_focused_column`.
+    let centering: spaceman.layout_tree.Centering = match settings.scroll.center {
+        _ if me.scroll.centered.is_some() && focus.is_some() => .Held
+        .Always => .Always
+        .OnOverflow if moved => .OnOverflow
+        _ => .Least
+    }
+    let partial = spaceman.layout_tree.Partial {
+        free_left: !settings.scroll.shared_left,
+        free_right: !settings.scroll.shared_right
+    }
+    let minimums = me.column_minimums(columns, settings)
+    let pin = me.scroll.widths.pinned(columns)
+    if pin is .Some(found) && !spaceman.runtime.fit_pinned(mut widths, minimums, found.column) { pin = .None }
+    // MY-139: a column is as wide as its widest window's known minimum, so the next column
+    // starts where that window really ends. Its own width stays as it was.
+    for index in 0..widths.len() { widths[index] = std.num.max(widths[index], minimums[index]) }
+    .Some(.new(move widths, me.scroll.offset, focus, centering, partial, pin))
+}
 
 /// For each of `columns`, the widest known minimum of its windows, in strip units.
-pub fn Engine.column_minimums(
-    me: Engine,
-    columns: [Vec<SlotId>],
-    settings: Settings
-) -> Vec<u32> { me.column_minimums(columns, settings) }
+pub fn Engine.column_minimums(me: Engine, columns: [Vec<SlotId>], settings: Settings) -> Vec<u32> {
+    let .Some(fit) = me.fit else { return Vec.filled(columns.len(), 0) }
+    let canvas = std.num.max(settings.canvas().width, 1).to_i64()
+    let minimums: Vec<u32> = Vec.with_capacity(columns.len())
+    for column in columns {
+        let widest = spaceman.max_of(column, { slot => fit.minimums.get_cloned(slot).map({ move cell => cell.0.to_i64() }) })
+        let units = ((widest ?? 0) * spaceman.column_width.STRIP_UNIT.to_i64() + canvas - 1) / canvas
+        minimums.push(spaceman.fits_u32(units) ?? std.u32.MAX)
+    }
+    minimums
+}
 
 /// Whether `minimums` (each tile's cell minimum) widen or narrow a column of this strip
 /// from what it is laid out with now (MY-139): the strip then moves though its tree stays.
-pub fn Engine.strip_minimums_change(
-    me: Engine,
-    settings: Settings,
-    minimums: Map<SlotId, (i32, i32)>
-) -> bool { me.strip_minimums_change(settings, minimums) }
+pub fn Engine.strip_minimums_change(me: Engine, settings: Settings, minimums: Map<SlotId, (i32, i32)>) -> bool {
+    if me.fit is .Some(fit) && fit.minimums == minimums { return false }
+    me.viewport(me.display_layout(), settings).is_some()
+}
 
 /// Each tile's cell in `settings.canvas()`: the tree's own, or the Scroll layout's strip.
-pub fn Engine.cells(
-    me: Engine,
-    layout: spaceman.layout_tree.LayoutTree,
-    settings: Settings
-) -> Vec<(SlotId, Rect)> { me.cells(layout, settings) }
+pub fn Engine.cells(me: Engine, layout: spaceman.layout_tree.LayoutTree, settings: Settings) -> Vec<(SlotId, Rect)> {
+    let canvas = settings.canvas()
+    match me.viewport(layout, settings) {
+        .Some(viewport) => layout.scrolled_cells(canvas, viewport, me.scroll.focus)
+        .None => layout.placements(canvas)
+    }
+}
 
 /// The tiles showing on the display, or None while the tree places its tiles as it stands.
-pub fn Engine.tiles_in_view(me: Engine, settings: Settings) -> Option<Set<SlotId>> { me.tiles_in_view(settings) }
+pub fn Engine.tiles_in_view(me: Engine, settings: Settings) -> Option<Set<SlotId>> {
+    let layout = me.display_layout()
+    let viewport = me.viewport(layout, settings)?
+    .Some(spaceman.set_of(layout.slots_in_view(settings.canvas(), viewport)))
+}
 
 /// Where each tile sits on the strip, columns out of view lying past the display's edges,
 /// for directional focus and moves. Never a frame to give a window. None while the tree
 /// places its tiles as it stands.
-pub fn Engine.strip_placements(
-    me: Engine,
-    settings: Settings
-) -> Option<Vec<Placement>> { me.strip_placements(settings) }
+pub fn Engine.strip_placements(me: Engine, settings: Settings) -> Option<Vec<Placement>> {
+    let layout = me.display_layout()
+    let viewport = me.viewport(layout, settings)?
+    .Some(spaceman.runtime.placed(layout.strip_cells(settings.canvas(), viewport), me.model, settings))
+}
 
 /// [`Self::strip_placements`] as a directional key pressed at `from` walks them. From a
 /// strip's tile, the pinned column lies past the strip's end on its side, so the keys walk
 /// the whole strip before they reach it. From the pinned column or another workspace it lies
 /// where it is, beside the columns in view.
-pub fn Engine.direction_placements(
-    me: Engine,
-    settings: Settings,
-    from: PhysicalWindowId
-) -> Option<Vec<Placement>> { me.direction_placements(settings, from) }
+pub fn Engine.direction_placements(me: Engine, settings: Settings, from: PhysicalWindowId) -> Option<Vec<Placement>> {
+    let placements = me.strip_placements(settings)?
+    if me.pinned_column(settings) is .Some(pinned)
+        && me.slot_for_window(from) is .Some(slot)
+        && !pinned.tiles.contains(slot) {
+        let strip = [placement.frame for placement in placements if !pinned.tiles.contains(placement.slot)]
+        let end = (match pinned.side {
+            .Left => spaceman.min_of(strip, { frame => Option.Some(frame.x) })
+            .Right => spaceman.max_of(strip, { frame => Option.Some(frame.x + frame.width) })
+        })?
+        for placement in mut placements {
+            if pinned.tiles.contains(placement.slot) {
+                placement.frame.x = match pinned.side {
+                    .Left => end - placement.frame.width
+                    .Right => end
+                }
+            }
+        }
+    }
+    .Some(placements)
+}
 
 /// The pinned column where `settings` lay it out, or None without one beside a strip.
-pub fn Engine.pinned_column(
-    me: Engine,
-    settings: Settings
-) -> Option<spaceman.runtime.PinnedColumn> { me.pinned_column(settings) }
+pub fn Engine.pinned_column(me: Engine, settings: Settings) -> Option<spaceman.runtime.PinnedColumn> {
+    let layout = me.display_layout()
+    let (pin, cell) = me.viewport(layout, settings)?.pinned_cell(settings.canvas())?
+    let frame = settings.spacing.tile(cell)
+    let columns = layout.strip_column_slots()
+    .Some(spaceman.runtime.PinnedColumn {
+        side: pin.side,
+        tiles: spaceman.remove_at(mut columns, pin.column),
+        edge: match pin.side {
+            .Left => frame.x + frame.width + settings.spacing.inner
+            .Right => frame.x - settings.spacing.inner
+        }
+    })
+}
 
 /// Whether the pinned column is between `window` and `target`, holding one of them: it keeps
 /// its place and its windows, so the two never trade places.
-pub fn Engine.pin_parts(
-    me: Engine,
-    window: PhysicalWindowId,
-    target: PhysicalWindowId,
-    settings: Settings
-) -> bool { me.pin_parts(window, target, settings) }
+pub fn Engine.pin_parts(me: Engine, window: PhysicalWindowId, target: PhysicalWindowId, settings: Settings) -> bool {
+    let .Some(pinned) = me.pinned_column(settings) else { return false }
+    let holds_window = me.slot_for_window(window) is .Some(slot) && pinned.tiles.contains(slot)
+    let holds_target = me.slot_for_window(target) is .Some(slot) && pinned.tiles.contains(slot)
+    holds_window != holds_target
+}
 
 /// The tile a new column opens beside when the tile focused last is `focused`: that one, or
 /// while its column is pinned, the strip's tile in view.
-pub fn Engine.column_anchor(me: Engine, focused: SlotId) -> SlotId { me.column_anchor(focused) }
+pub fn Engine.column_anchor(me: Engine, focused: SlotId) -> SlotId {
+    if me.scroll.widths.is_pinned(focused) { me.scroll.in_view ?? focused } else { focused }
+}
 
 /// Put the pinned column back at its end of the strip after a tile was moved, dropped or
 /// opened past it.
-pub fn Engine.settle_pin(mut me: Engine) { me.settle_pin() }
+pub fn Engine.settle_pin(mut me: Engine) {
+    let columns = me.display_layout().strip_column_slots()
+    let .Some(pin) = me.scroll.widths.pinned(columns) else { return }
+    let (end, place): (spaceman.column_command.ColumnEnd, u64) = match pin.side {
+        .Left => (.First, 0)
+        .Right => (.Last, columns.len() - 1)
+    }
+    if pin.column == place { return }
+    let slot = columns[pin.column][0]
+    me.fit = spaceman.runtime.with_column_at(std.mem.take(mut me.fit), slot, end)
+    if std.mem.take(mut me.ghost_stage) is .Some(stage) {
+        stage.fit = spaceman.runtime.with_column_at(std.mem.take(mut stage.fit), slot, end)
+        let _ = stage.layout.move_column(slot, .End(end))
+        me.ghost_stage = .Some(stage)
+    }
+    let _ = me.layout.move_column(slot, .End(end))
+    me.remember_columns()
+}
 
 /// `slot` has focus: it covers the columns out of view, and its column stays in view. While
 /// it is pinned the strip stays as it is instead.
-pub fn Engine.note_focus(mut me: Engine, slot: SlotId) { me.note_focus(slot) }
+pub fn Engine.note_focus(mut me: Engine, slot: SlotId) {
+    me.scroll.focus = .Some(slot)
+    if me.scroll.widths.is_pinned(slot) { return }
+    let shown = std.mem.replace(mut me.scroll.in_view, .Some(slot))
+    if !(shown is .Some(shown) && me.scroll.widths.together(shown, slot)) { me.scroll.centered = .None }
+}
 
 /// The strip's columns that keep a width or a pin, for `workspace-state.json` (MY-146).
-pub fn Engine.saved_columns(me: Engine) -> Vec<spaceman.runtime.StripColumn> { me.saved_columns() }
+pub fn Engine.saved_columns(me: Engine) -> Vec<spaceman.runtime.StripColumn> { me.scroll.widths.saved() }
 
 /// Give the restored strip's columns what they kept. A column whose tiles are not here
 /// anymore is dropped.
-pub fn Engine.restore_columns(
-    mut me: Engine,
-    move columns: Vec<spaceman.runtime.StripColumn>
-) { me.restore_columns(move columns) }
+pub fn Engine.restore_columns(mut me: Engine, move columns: Vec<spaceman.runtime.StripColumn>) {
+    me.scroll.widths = spaceman.runtime.ColumnWidths.restored(columns)
+    me.remember_columns()
+}
 
 /// `slot`'s place in the layout ([`LayoutTree::remember_tile`]), with what its column keeps.
 pub fn Engine.remember_tile(
     me: Engine,
     slot: SlotId,
     slot_bundles: Map<SlotId, str>
-) -> Option<spaceman.window_memory.RememberedTile> { me.remember_tile(slot, slot_bundles) }
+) -> Option<spaceman.window_memory.RememberedTile> {
+    let tile = me.layout.remember_tile(slot, slot_bundles)?
+    me.scroll.widths.note_on(slot, mut tile)
+    .Some(tile)
+}
 
 /// Take the strip's columns as they now stand, each keeping its width
 /// ([`ColumnWidths::remember`]). Flipped to rows (`layout`) the tree is no strip: what its
 /// columns kept waits for it to flip back.
-pub fn Engine.remember_columns(mut me: Engine) { me.remember_columns() }
+pub fn Engine.remember_columns(mut me: Engine) {
+    if me.display_layout().root_axis() == .Vertical {
+        let tiles = me.display_layout().slots()
+        me.scroll.widths.retain(tiles)
+    } else {
+        let columns = me.display_layout().strip_column_slots()
+        me.scroll.widths.remember(columns)
+    }
+}
 
 /// Move `window` up or down past the end of its column
 /// ([`LayoutTree::restack`]): into the neighboring column, or out of a stack into its own.
-pub fn Engine.restack(
-    mut me: Engine,
-    window: PhysicalWindowId,
-    direction: Direction
-) -> bool { me.restack(window, direction) }
+pub fn Engine.restack(mut me: Engine, window: PhysicalWindowId, direction: Direction) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    me.edit_strip(.Some(slot), { mut layout => layout.restack(slot, direction) })
+}
 
 /// Edit the strip's tree with `edit` (which says whether it changed anything), each column
 /// keeping its width, and the tile `forget` (leaving its column) starting at the default one.
@@ -184,21 +304,60 @@ pub fn Engine.edit_strip(
     mut me: Engine,
     forget: Option<SlotId>,
     edit: (mut spaceman.layout_tree.LayoutTree) -> bool
-) -> bool { me.edit_strip(forget, edit) }
+) -> bool {
+    let layout = me.requested_layout().to_owned()
+    if !edit(mut layout) { return false }
+    me.remember_columns()
+    if forget is .Some(slot) { me.scroll.widths.forget(slot) }
+    me.commit_edited(move layout)
+    true
+}
 
 /// Scroll just far enough that `window`'s column is whole in view. A window that is not a
 /// tile here leaves the strip where it is.
-pub fn Engine.scroll_to(
-    mut me: Engine,
-    window: PhysicalWindowId,
-    settings: Settings
-) { me.scroll_to(window, settings) }
+pub fn Engine.scroll_to(mut me: Engine, window: PhysicalWindowId, settings: Settings) {
+    let .Some(slot) = me.slot_for_window(window) else { return }
+    let moved = me.scroll.focus != .Some(slot)
+    me.remember_columns()
+    if settings.layout == .Scroll { me.settle_pin() }
+    me.note_focus(slot)
+    if me.viewport_after(me.display_layout(), settings, moved) is .Some(viewport) {
+        me.scroll.offset = viewport.offset
+    }
+}
 
 /// `balance` on a strip (MY-152): give its columns one width, the widest with which all of
 /// them fit on the display beside those whose windows need more, and no less than the
 /// narrowest preset. Returns whether the strip changed, or None without one whose columns
 /// keep their own widths.
-pub fn Engine.balance_columns(mut me: Engine, settings: Settings) -> Option<bool> { me.balance_columns(settings) }
+pub fn Engine.balance_columns(mut me: Engine, settings: Settings) -> Option<bool> {
+    if settings.scroll.columns.is_some() { return .None }
+    let before = me.viewport(me.display_layout(), settings)?
+    let columns = me.display_layout().strip_column_slots()
+    let minimums = me.column_minimums(columns, settings)
+    let narrowest = spaceman.column_width.COLUMN_WIDTH_PRESETS[0]
+    let width = std.num.max(spaceman.column_width.STRIP_UNIT / columns.len().to_u32(), narrowest)
+    while width > narrowest && !fits_display(minimums, width) { width -= 1 }
+    for index in 0..minimums.len() {
+        let width = std.num.clamp(minimums[index], width, spaceman.column_width.STRIP_UNIT)
+        me.scroll.widths.set(columns, index, width, .None)
+    }
+    // From the strip's start, so that columns and not parts of them meet the display's edges.
+    me.scroll.offset = 0
+    me.scroll.centered = .None
+    let after = me.viewport(me.display_layout(), settings)?
+    me.scroll.offset = after.offset
+    let changed = after != before
+    if changed { me.invalidate() }
+    .Some(changed)
+}
+
+/// Whether columns at least `width` wide and as wide as `minimums` all fit on the display.
+priv fn fits_display(minimums: [u32], width: u32) -> bool {
+    let total: u64 = 0
+    for minimum in minimums { total += std.num.max(minimum, width).to_u64() }
+    total <= spaceman.column_width.STRIP_UNIT.to_u64()
+}
 
 /// Change the width of `window`'s column. None when the column has no width of its own to
 /// change: outside a Scroll workspace whose columns keep their own widths, and for `resize
@@ -208,4 +367,39 @@ pub fn Engine.change_column_width(
     window: PhysicalWindowId,
     change: spaceman.column_width.ColumnWidthChange,
     settings: Settings
-) -> Option<bool> { me.change_column_width(window, change, settings) }
+) -> Option<bool> {
+    if settings.layout != .Scroll || settings.scroll.columns.is_some() { return .None }
+    let slot = me.slot_for_window(window)?
+    let columns = me.display_layout().strip_column_slots()
+    let index = columns.find_index({ column => column.contains(slot) })?
+    if change is .Step(_) && columns[index].len() > 1 { return .None }
+    // A pinned column leaves the strip room, so it never takes the whole display (MY-147).
+    let pinned = me.scroll.widths.pinned(columns) is .Some(pin) && pin.column == index
+    if pinned && change == .Full { return .Some(false) }
+    let widest = spaceman.column_width.STRIP_UNIT - (if pinned { spaceman.runtime.MIN_STRIP_WIDTH } else { 0 })
+    let default = settings.scroll.column_width
+    let (width, before_full) = me.scroll.widths.get(columns, index)
+    let width = std.num.min(width ?? default, widest)
+    let (changed, before_full) = change.apply(width, before_full, default)
+    let changed = std.num.min(changed, widest)
+    me.scroll.widths.set(columns, index, changed, before_full)
+    me.note_focus(slot)
+    if changed == width { return .Some(false) }
+    me.invalidate()
+    .Some(true)
+}
+
+namespace spaceman.runtime
+
+/// `fit` with the column holding `slot` moved to the `end` of its strip.
+priv fn with_column_at(
+    move fit: Option<DisplayFit>,
+    slot: spaceman.SlotId,
+    end: spaceman.column_command.ColumnEnd
+) -> Option<DisplayFit> {
+    let .Some(fit) = move fit else { return .None }
+    let .Some(tree) = std.mem.take(mut fit.tree) else { return .Some(fit) }
+    let _ = tree.move_column(slot, .End(end))
+    fit.tree = .Some(tree)
+    .Some(fit)
+}

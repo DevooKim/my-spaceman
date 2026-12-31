@@ -2,19 +2,36 @@
 namespace spaceman
 
 /// The windows stacked in `window`'s column, top to bottom.
-pub fn Engine.column_windows(
-    me: Engine,
-    window: PhysicalWindowId
-) -> Vec<PhysicalWindowId> { me.column_windows(window) }
+pub fn Engine.column_windows(me: Engine, window: PhysicalWindowId) -> Vec<PhysicalWindowId> {
+    let .Some(slot) = me.slot_for_window(window) else { return [] }
+    for column in me.display_layout().strip_column_slots() {
+        if column.contains(slot) { return me.windows_of(column) }
+    }
+    []
+}
 
-pub fn Engine.windows_of(me: Engine, slots: [SlotId]) -> Vec<PhysicalWindowId> { me.windows_of(slots) }
+pub fn Engine.windows_of(me: Engine, slots: [SlotId]) -> Vec<PhysicalWindowId> {
+    let windows: Vec<PhysicalWindowId> = []
+    for id in slots {
+        if me.model.slot(id) is .Some(slot) && slot.bound_window() is .Some(window) { windows.push(window) }
+    }
+    windows
+}
 
 /// The window `column focus first|last` focuses: the tile of that end column focused most
 /// recently, else its topmost one. A pinned column is not part of the strip.
-pub fn Engine.column_edge_window(
-    me: Engine,
-    end: spaceman.column_command.ColumnEnd
-) -> Option<PhysicalWindowId> { me.column_edge_window(end) }
+pub fn Engine.column_edge_window(me: Engine, end: spaceman.column_command.ColumnEnd) -> Option<PhysicalWindowId> {
+    let columns = me.display_layout().strip_column_slots()
+    if me.scroll.widths.pinned(columns) is .Some(pin) { let _ = spaceman.remove_at(mut columns, pin.column) }
+    if columns.is_empty() { return .None }
+    let column = columns[match end { .First => 0, .Last => columns.len() - 1 }]
+    if spaceman.find(me.focus_order, { slot => column.contains(slot) }) is .Some(recent)
+        && me.model.slot(recent) is .Some(slot)
+        && slot.bound_window() is .Some(window) {
+        return .Some(window)
+    }
+    spaceman.nth(me.windows_of(column), 0)
+}
 
 /// Move `window`'s column, and scroll to keep it in view. False when it stays where it is.
 pub fn Engine.move_column(
@@ -22,7 +39,12 @@ pub fn Engine.move_column(
     window: PhysicalWindowId,
     to: spaceman.column_command.ColumnMove,
     settings: Settings
-) -> bool { me.move_column(window, to, settings) }
+) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    if !me.edit_strip(.None, { mut layout => layout.move_column(slot, to) }) { return false }
+    me.scroll_to(window, settings)
+    true
+}
 
 /// `column consume-or-expel`, scrolled to keep `window` in view.
 pub fn Engine.consume_or_expel(
@@ -30,7 +52,12 @@ pub fn Engine.consume_or_expel(
     window: PhysicalWindowId,
     side: spaceman.column_command.Side,
     settings: Settings
-) -> bool { me.consume_or_expel(window, side, settings) }
+) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    if !me.edit_strip(.Some(slot), { mut layout => layout.consume_or_expel(slot, side) }) { return false }
+    me.scroll_to(window, settings)
+    true
+}
 
 /// `column pin`: unpin `window`'s column, or pin it to the side of the display it is on, the
 /// left one from the middle, in place of any other. Returns the side it is pinned to now, or
@@ -39,25 +66,68 @@ pub fn Engine.toggle_column_pin(
     mut me: Engine,
     window: PhysicalWindowId,
     settings: Settings
-) -> Option<Option<spaceman.column_command.Side>> { me.toggle_column_pin(window, settings) }
+) -> Option<Option<spaceman.column_command.Side>> {
+    let slot = me.slot_for_window(window)?
+    if me.root_axis() == .Vertical { return .None }
+    let columns = me.display_layout().strip_column_slots()
+    let index = columns.find_index({ column => column.contains(slot) })?
+    let side: Option<spaceman.column_command.Side> = if me.scroll.widths.is_pinned(slot) {
+        .None
+    } else {
+        let placements = me.placements(settings)
+        let frame = spaceman.find(placements, { tile => tile.slot == slot })?.frame
+        let display = settings.usable()
+        // Twice each center, as whole points.
+        let right = 2 * frame.x + frame.width > 2 * display.x + display.width
+        .Some(if right { .Right } else { .Left })
+    }
+    me.scroll.widths.pin(columns, index, side)
+    if side.is_some() {
+        // The strip goes on from its tile focused last.
+        me.scroll.in_view = spaceman.find(me.focus_order, { known => !columns[index].contains(known) })
+        me.scroll.centered = .None
+    }
+    me.invalidate()
+    me.scroll_to(window, settings)
+    .Some(side)
+}
 
 /// `column center`: put `window`'s column in the middle of the display, or of what a pinned
 /// column leaves, until another comes into view; or when it is held there already, the strip
 /// back where it stood. False when nothing moves: a pinned column stays at its side, and a
 /// column alone, or sharing the display equally with the others, is on no strip.
-pub fn Engine.center_column(
-    mut me: Engine,
-    window: PhysicalWindowId,
-    settings: Settings
-) -> bool { me.center_column(window, settings) }
+pub fn Engine.center_column(mut me: Engine, window: PhysicalWindowId, settings: Settings) -> bool {
+    let .Some(slot) = me.slot_for_window(window) else { return false }
+    me.remember_columns()
+    if me.scroll.widths.is_pinned(slot) { return false }
+    me.note_focus(slot)
+    let .Some(stood) = me.strip_offset(settings) else { return false }
+    if me.scroll.centered is .Some(before) {
+        me.scroll.centered = .None
+        me.scroll.offset = before
+    } else {
+        me.scroll.centered = .Some(stood)
+    }
+    me.scroll.offset = me.strip_offset(settings) ?? stood
+    if me.scroll.offset == stood { return false }
+    me.invalidate()
+    true
+}
+
+/// Where the strip stands on the display, or None without one.
+priv fn Engine.strip_offset(me: Engine, settings: Settings) -> Option<i32> {
+    .Some(me.viewport(me.display_layout(), settings)?.offset)
+}
 
 /// `window`'s column's own width in strip units; None outside a Scroll workspace whose
 /// columns keep their own widths.
-pub fn Engine.column_width_units(
-    me: Engine,
-    window: PhysicalWindowId,
-    settings: Settings
-) -> Option<u32> { me.column_width_units(window, settings) }
+pub fn Engine.column_width_units(me: Engine, window: PhysicalWindowId, settings: Settings) -> Option<u32> {
+    if settings.layout != .Scroll || settings.scroll.columns.is_some() { return .None }
+    let slot = me.slot_for_window(window)?
+    let columns = me.display_layout().strip_column_slots()
+    let index = columns.find_index({ column => column.contains(slot) })?
+    .Some(me.scroll.widths.get(columns, index).0 ?? settings.scroll.column_width)
+}
 
 /// Stack `windows` (in order) into one column of this strip, `width` wide when given, and
 /// scroll to the first.
@@ -66,4 +136,18 @@ pub fn Engine.stack_column(
     windows: [PhysicalWindowId],
     width: Option<u32>,
     settings: Settings
-) -> bool { me.stack_column(windows, width, settings) }
+) -> bool {
+    let slots: Vec<SlotId> = []
+    for window in windows { if me.slot_for_window(window) is .Some(slot) { slots.push(slot) } }
+    let .Some(first) = spaceman.nth(slots, 0) else { return false }
+    if !me.edit_strip(.None, { mut layout => layout.stack_slots(slots) }) { return false }
+    if width is .Some(width) {
+        let columns = me.display_layout().strip_column_slots()
+        if columns.find_index({ column => column.contains(first) }) is .Some(index) {
+            me.scroll.widths.set(columns, index, width, .None)
+        }
+    }
+    me.invalidate()
+    me.scroll_to(windows[0], settings)
+    true
+}

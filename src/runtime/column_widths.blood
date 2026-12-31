@@ -18,60 +18,81 @@ pub struct ColumnWidths {
 pub struct StripColumn {
     pub slots: Vec<spaceman.SlotId>
     /// None while the column has the default width.
-    @std.Json(default: true, omit_empty: true)
+    @std.Json(omit_empty: true)
     pub width: Option<u32>
     /// The width `column-width full` goes back to.
-    @std.Json(default: true, omit_empty: true)
+    @std.Json(omit_empty: true)
     pub before_full: Option<u32>
     /// The side of the display it is pinned to. At most one column is.
-    @std.Json(default: true, omit_empty: true)
+    @std.Json(omit_empty: true)
     pub pinned: Option<spaceman.column_command.Side>
 }
 
 /// A width read from a file, within what a column may have.
-pub fn in_range(width: u32) -> u32 { spaceman.runtime.in_range(width) }
+pub fn in_range(width: u32) -> u32 {
+    std.num.clamp(width, spaceman.column_width.MIN_COLUMN_WIDTH, spaceman.column_width.STRIP_UNIT)
+}
 
 /// The columns with something to save.
-pub fn ColumnWidths.saved(me: ColumnWidths) -> Vec<StripColumn> { me.saved() }
+pub fn ColumnWidths.saved(me: ColumnWidths) -> Vec<StripColumn> {
+    [column.clone() for column in me.columns if (column.width.is_some() || column.pinned.is_some())]
+}
 
 /// [`Self::saved`] read back.
-pub fn ColumnWidths.restored(
-    move columns: Vec<StripColumn>
-) -> ColumnWidths { spaceman.runtime.ColumnWidths.restored(move columns) }
+pub fn ColumnWidths.restored(move columns: Vec<StripColumn>) -> ColumnWidths {
+    for column in mut columns {
+        column.width = column.width.map({ move width => in_range(width) })
+        column.before_full = column.before_full.map({ move width => in_range(width) })
+    }
+    ColumnWidths { columns }
+}
 
-pub fn ColumnWidths.holding(me: ColumnWidths, slot: spaceman.SlotId) -> Option<view StripColumn> { me.holding(slot) }
+pub fn ColumnWidths.holding(me: ColumnWidths, slot: spaceman.SlotId) -> Option<view StripColumn> {
+    spaceman.find_view(me.columns, { column => column.slots.contains(slot) })
+}
 
 /// Whether `first` and `second` are in one column.
-pub fn ColumnWidths.together(
-    me: ColumnWidths,
-    first: spaceman.SlotId,
-    second: spaceman.SlotId
-) -> bool { me.together(first, second) }
+pub fn ColumnWidths.together(me: ColumnWidths, first: spaceman.SlotId, second: spaceman.SlotId) -> bool {
+    me.holding(first) is .Some(column) && column.slots.contains(second)
+}
 
 /// Note on `tile`, the remembered place of `slot`, what its column keeps.
 pub fn ColumnWidths.note_on(
     me: ColumnWidths,
     slot: spaceman.SlotId,
     mut tile: spaceman.window_memory.RememberedTile
-) { me.note_on(slot, mut tile) }
+) {
+    if me.holding(slot) is .Some(column) {
+        tile.column_width = column.width
+        tile.column_pin = column.pinned
+    }
+}
 
 /// `slot` came back to the strip at its remembered place `tile`. Its column has the width it
 /// had when `slot` left, unless tiles that stayed in it gave it one, and is pinned as it was,
 /// unless another column is by now.
-pub fn ColumnWidths.recall(
-    mut me: ColumnWidths,
-    slot: spaceman.SlotId,
-    tile: spaceman.window_memory.RememberedTile
-) { me.recall(slot, tile) }
+pub fn ColumnWidths.recall(mut me: ColumnWidths, slot: spaceman.SlotId, tile: spaceman.window_memory.RememberedTile) {
+    let any_pinned = me.columns.any({ column => column.pinned.is_some() })
+    let .Some(at) = me.columns.find_index({ column => column.slots.contains(slot) }) else { return }
+    if me.columns[at].width.is_none() { me.columns[at].width = tile.column_width.map({ move width => in_range(width) }) }
+    if !any_pinned { me.columns[at].pinned = tile.column_pin }
+}
 
 /// The pinned column among `columns` (each a column's tiles).
-pub fn ColumnWidths.pinned(
-    me: ColumnWidths,
-    columns: [Vec<spaceman.SlotId>]
-) -> Option<spaceman.layout_tree.Pin> { me.pinned(columns) }
+pub fn ColumnWidths.pinned(me: ColumnWidths, columns: [Vec<spaceman.SlotId>]) -> Option<spaceman.layout_tree.Pin> {
+    let known = me.matched(columns)
+    for column in 0..known.len() {
+        if known[column] is .Some(at) && me.columns[at].pinned is .Some(side) {
+            return .Some(spaceman.layout_tree.Pin { column, side })
+        }
+    }
+    .None
+}
 
 /// Whether `slot` is in the pinned column.
-pub fn ColumnWidths.is_pinned(me: ColumnWidths, slot: spaceman.SlotId) -> bool { me.is_pinned(slot) }
+pub fn ColumnWidths.is_pinned(me: ColumnWidths, slot: spaceman.SlotId) -> bool {
+    me.holding(slot) is .Some(column) && column.pinned.is_some()
+}
 
 /// Pin the column at `index` of `columns` to `side` in place of any other, or with None
 /// unpin it.
@@ -80,37 +101,72 @@ pub fn ColumnWidths.pin(
     columns: [Vec<spaceman.SlotId>],
     index: u64,
     side: Option<spaceman.column_command.Side>
-) { me.pin(columns, index, side) }
+) {
+    me.remember(columns)
+    for column in mut me.columns { column.pinned = .None }
+    me.columns[index].pinned = side
+}
 
 /// For each of `columns` (each a column's tiles), the remembered column it continues.
-pub fn ColumnWidths.matched(
-    me: ColumnWidths,
-    columns: [Vec<spaceman.SlotId>]
-) -> Vec<Option<u64>> { me.matched(columns) }
+pub fn ColumnWidths.matched(me: ColumnWidths, columns: [Vec<spaceman.SlotId>]) -> Vec<Option<u64>> {
+    // The most shared tiles first, then the nearer column.
+    let pairs: Vec<(u64, u64, u64, u64)> = []
+    for index in 0..columns.len() {
+        for known in 0..me.columns.len() {
+            let shared = columns[index].count({ slot => me.columns[known].slots.contains(slot) })
+            if shared > 0 { pairs.push((std.u64.MAX - shared, spaceman.abs_diff_u64(index, known), index, known)) }
+        }
+    }
+    pairs.sort()
+    let matched: Vec<Option<u64>> = Vec.filled(columns.len(), .None)
+    let taken = Vec.filled(me.columns.len(), false)
+    for (_, _, index, known) in pairs {
+        if matched[index].is_none() && !taken[known] {
+            matched[index] = .Some(known)
+            taken[known] = true
+        }
+    }
+    matched
+}
 
 /// Each of `columns`' width, `default` for a column without its own.
-pub fn ColumnWidths.widths(
-    me: ColumnWidths,
-    columns: [Vec<spaceman.SlotId>],
-    default: u32
-) -> Vec<u32> { me.widths(columns, default) }
+pub fn ColumnWidths.widths(me: ColumnWidths, columns: [Vec<spaceman.SlotId>], default: u32) -> Vec<u32> {
+    [(if known is .Some(at) { me.columns[at].width ?? default } else { default }) for known in me.matched(columns)]
+}
 
 /// The width of the column at `index` and the width `column-width full` goes back to.
-pub fn ColumnWidths.get(
-    me: ColumnWidths,
-    columns: [Vec<spaceman.SlotId>],
-    index: u64
-) -> (Option<u32>, Option<u32>) { me.get(columns, index) }
+pub fn ColumnWidths.get(me: ColumnWidths, columns: [Vec<spaceman.SlotId>], index: u64) -> (Option<u32>, Option<u32>) {
+    let known = me.matched(columns)
+    if index < known.len() && known[index] is .Some(at) { (me.columns[at].width, me.columns[at].before_full) } else { (.None, .None) }
+}
 
 /// Forget every tile but `tiles`.
-pub fn ColumnWidths.retain(mut me: ColumnWidths, tiles: [spaceman.SlotId]) { me.retain(tiles) }
+pub fn ColumnWidths.retain(mut me: ColumnWidths, tiles: [spaceman.SlotId]) {
+    for column in mut me.columns { column.slots.retain({ slot => spaceman.contains(tiles, slot) }) }
+    me.columns.retain({ column => !column.slots.is_empty() })
+}
 
 /// Take `columns` as the strip now stands, each keeping the width of the column it continues.
-pub fn ColumnWidths.remember(mut me: ColumnWidths, columns: [Vec<spaceman.SlotId>]) { me.remember(columns) }
+pub fn ColumnWidths.remember(mut me: ColumnWidths, columns: [Vec<spaceman.SlotId>]) {
+    let known = me.matched(columns)
+    let next: Vec<StripColumn> = Vec.with_capacity(columns.len())
+    for index in 0..columns.len() {
+        let column = StripColumn { slots: columns[index].clone(), width: .None, before_full: .None, pinned: .None }
+        if known[index] is .Some(at) {
+            column.width = me.columns[at].width
+            column.before_full = me.columns[at].before_full
+            column.pinned = me.columns[at].pinned
+        }
+        next.push(column)
+    }
+    me.columns = next
+}
 
 /// Forget that `slot` was in its column: a tile stacked into another column takes that
 /// column's width, and one expelled into its own starts at the default.
-pub fn ColumnWidths.forget(mut me: ColumnWidths, slot: spaceman.SlotId) { me.forget(slot) }
+pub fn ColumnWidths.forget(mut me: ColumnWidths, slot: spaceman.SlotId) {
+    for column in mut me.columns { column.slots.retain({ known => known != slot }) }
+}
 
 /// Give the column at `index` of `columns` its own width.
 pub fn ColumnWidths.set(
@@ -119,4 +175,10 @@ pub fn ColumnWidths.set(
     index: u64,
     width: u32,
     before_full: Option<u32>
-) { me.set(columns, index, width, before_full) }
+) {
+    me.remember(columns)
+    if index < me.columns.len() {
+        me.columns[index].width = .Some(width)
+        me.columns[index].before_full = before_full
+    }
+}

@@ -1,0 +1,530 @@
+namespace spaceman.runtime
+
+fn window(id: u64) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: id.to_u32() }
+}
+
+fn engine(tiles: u64, settings: spaceman.Settings) -> spaceman.Engine {
+    let engine = spaceman.Engine.default()
+    for id in 1..=tiles {
+        engine.insert_slot_with(
+            spaceman.Slot.bound(spaceman.SlotId { raw: id }, window(id)),
+            settings.layout,
+            settings.canvas(),
+            engine.insertion_focus()
+        )
+        engine.remember_insertion_focus(window(id))
+    }
+    engine
+}
+
+/// Columns of their own widths, a new one half the display.
+fn strip_settings() -> spaceman.Settings {
+    spaceman.Settings.for_output(spaceman.Rect { x: 0, y: 0, width: 1200, height: 800 }).with_layout(.Scroll)
+}
+
+/// `scroll_visible_columns = 2`.
+fn equal(visible: u8) -> spaceman.Settings {
+    strip_settings().with_scroll(
+        spaceman.config.ScrollSettings { columns: .Some(visible), ..spaceman.config.ScrollSettings.DEFAULT }
+    )
+}
+
+fn xs(engine: spaceman.Engine, settings: spaceman.Settings) -> Vec<(u64, i32, i32)> {
+    [(placement.slot.raw, placement.frame.x, placement.frame.width) for placement in engine.placements(settings)]
+}
+
+fn widths(engine: spaceman.Engine, settings: spaceman.Settings) -> Vec<i32> {
+    [placement.frame.width for placement in spaceman.unwrap(engine.strip_placements(settings))]
+}
+
+fn change(
+    mut engine: spaceman.Engine,
+    id: u64,
+    change: spaceman.column_width.ColumnWidthChange,
+    settings: spaceman.Settings
+) { assert engine.change_column_width(window(id), change, settings) == .Some(true) }
+
+test "equal columns two fill the display like any split" {
+    let settings = equal(2)
+    let engine = engine(2, settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 600, 600)]
+    assert engine.strip_placements(settings).is_none()
+}
+
+test "equal columns follow focus and hide the rest behind the focused tile" {
+    let settings = equal(2)
+    let engine = engine(4, settings)
+    engine.scroll_to(window(4), settings)
+    assert xs(engine, settings) == [(1, 600, 600), (2, 600, 600), (3, 0, 600), (4, 600, 600)]
+    // The column beside it is already in view: nothing scrolls.
+    engine.scroll_to(window(3), settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 0, 600), (3, 0, 600), (4, 600, 600)]
+    engine.scroll_to(window(2), settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 0, 600), (3, 600, 600), (4, 0, 600)]
+    let strip: Vec<i32> = [placement.frame.x for placement in spaceman.unwrap(engine.strip_placements(settings))]
+    assert strip == [-600, 0, 600, 1200]
+    // Width commands belong to columns of their own widths.
+    assert engine.change_column_width(window(2), .Next, settings) == .None
+}
+
+test "other layouts never scroll" {
+    let scroll = equal(2)
+    let engine = engine(4, scroll)
+    engine.scroll_to(window(4), scroll)
+    let columns = scroll.with_layout(.Columns)
+    assert xs(engine, columns) == [(1, 0, 300), (2, 300, 300), (3, 600, 300), (4, 900, 300)]
+    assert engine.change_column_width(window(2), .Next, columns) == .None
+}
+
+test "a lone column fills the display and two halves share it" {
+    let settings = strip_settings()
+    let engine_one = engine(1, settings)
+    assert xs(engine_one, settings) == [(1, 0, 1200)]
+    assert engine_one.strip_placements(settings).is_none()
+    let engine = engine(2, settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 600, 600)]
+}
+
+test "a strip narrower than the display stays left aligned" {
+    let settings = strip_settings()
+    let engine = engine(2, settings)
+    change(mut engine, 1, .Prev, settings)
+    change(mut engine, 2, .Prev, settings)
+    engine.scroll_to(window(2), settings)
+    assert xs(engine, settings) == [(1, 0, 400), (2, 400, 400)]
+}
+
+test "mixed widths scroll the least that shows the focused column whole" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    // Columns 1/3, 1/2, 1/2 of a 1200-point display: 400, 600, 600.
+    change(mut engine, 1, .Prev, settings)
+    assert widths(engine, settings) == [400, 600, 600]
+    // Right to the last: the strip moves 400 points, the first column leaves view.
+    engine.scroll_to(window(3), settings)
+    assert xs(engine, settings) == [(1, 600, 600), (2, 0, 600), (3, 600, 600)]
+    // The middle one is whole in view: nothing scrolls.
+    engine.scroll_to(window(2), settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 0, 600), (3, 600, 600)]
+    // Back left to the first: the strip moves back 400 points. The last column shows its
+    // first 200 points past the free right edge.
+    engine.scroll_to(window(1), settings)
+    assert xs(engine, settings) == [(1, 0, 400), (2, 400, 600), (3, 1000, 600)]
+    let strip: Vec<i32> = [placement.frame.x for placement in spaceman.unwrap(engine.strip_placements(settings))]
+    assert strip == [0, 400, 1000]
+}
+
+test "a column partly in view stays past a free edge but not a shared one" {
+    let settings = strip_settings()
+    let engine = engine(2, settings)
+    // 2/3 and 1/2: 800 and 600 points on a 1200-point display.
+    change(mut engine, 1, .Next, settings)
+    engine.scroll_to(window(1), settings)
+    assert xs(engine, settings) == [(1, 0, 800), (2, 800, 600)]
+    assert spaceman.unwrap(engine.tiles_in_view(settings)).len() == 2
+    engine.scroll_to(window(2), settings)
+    assert xs(engine, settings) == [(1, -200, 800), (2, 600, 600)]
+    // Another display beside each edge: the column partly past it waits behind the focused
+    // tile instead, never on the neighbor.
+    assert xs(engine, shared(true, false, settings)) == [(1, 600, 600), (2, 600, 600)]
+    assert spaceman.unwrap(engine.tiles_in_view(shared(true, false, settings))).len() == 1
+    engine.scroll_to(window(1), settings)
+    assert xs(engine, shared(false, true, settings)) == [(1, 0, 800), (2, 0, 800)]
+    assert xs(engine, shared(true, false, settings)) == [(1, 0, 800), (2, 800, 600)]
+}
+
+priv fn shared(left: bool, right: bool, settings: spaceman.Settings) -> spaceman.Settings {
+    settings.with_scroll(
+        spaceman.config.ScrollSettings {
+            shared_left: left,
+            shared_right: right,
+            ..spaceman.config.ScrollSettings.DEFAULT
+        }
+    )
+}
+
+test "a column reaching the display stays on the strip however little shows" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    // 2/3, 2/3, 1/2: the second shows 400 of its 800 points, its center on the edge; the third
+    // starts past the edge and waits behind the focused tile.
+    change(mut engine, 1, .Next, settings)
+    change(mut engine, 2, .Next, settings)
+    engine.scroll_to(window(1), settings)
+    assert xs(engine, settings) == [(1, 0, 800), (2, 800, 800), (3, 0, 800)]
+}
+
+test "width commands cycle toggle full and step" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    change(mut engine, 2, .Next, settings)
+    assert width(engine, settings) == 800
+    change(mut engine, 2, .Next, settings)
+    assert width(engine, settings) == 400
+    change(mut engine, 2, .Prev, settings)
+    assert width(engine, settings) == 800
+    change(mut engine, 2, .Full, settings)
+    assert width(engine, settings) == 1200
+    // Full width scrolls the strip so the whole column shows, alone.
+    assert xs(engine, settings) == [(1, 0, 1200), (2, 0, 1200), (3, 0, 1200)]
+    change(mut engine, 2, .Full, settings)
+    assert width(engine, settings) == 800
+    let grow = spaceman.column_width.ColumnWidthChange.Step(.Grow)
+    let shrink = spaceman.column_width.ColumnWidthChange.Step(.Shrink)
+    change(mut engine, 2, grow, settings)
+    assert width(engine, settings) == 860
+    change(mut engine, 2, shrink, settings)
+    change(mut engine, 2, shrink, settings)
+    assert width(engine, settings) == 740
+    change(mut engine, 2, .To(1800), settings)
+    assert width(engine, settings) == 600
+    change(mut engine, 2, .Full, settings)
+    assert engine.change_column_width(window(2), grow, settings) == .Some(false)
+}
+
+priv fn width(engine: spaceman.Engine, settings: spaceman.Settings) -> i32 { widths(engine, settings)[1] }
+
+test "widths follow columns through reorder stack and expel" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    change(mut engine, 1, .Prev, settings)
+    change(mut engine, 3, .Next, settings)
+    assert widths(engine, settings) == [400, 600, 800]
+    // Reordered: each column keeps its width.
+    assert engine.swap_windows(window(1), window(2))
+    assert widths(engine, settings) == [600, 400, 800]
+    // The 2/3 column stacked into the 1/3 one: that column keeps 1/3.
+    assert engine.restack(window(3), .Down)
+    assert widths(engine, settings) == [600, 400, 400]
+    // A stacked tile changes its height on grow, not its column's width.
+    assert engine.change_column_width(window(3), .Step(.Grow), settings) == .None
+    // Expelled again: the column left keeps 1/3, the expelled tile starts at the default.
+    assert engine.restack(window(3), .Down)
+    assert engine.layout().slots() == [
+        spaceman.SlotId { raw: 2 },
+        spaceman.SlotId { raw: 1 },
+        spaceman.SlotId { raw: 3 }
+    ]
+    let strip = spaceman.unwrap(engine.strip_placements(settings))
+    assert (width_of(2, strip), width_of(1, strip), width_of(3, strip)) == (600, 400, 600)
+    // The first column stacked into its neighbor: the neighbor's width stays.
+    assert engine.restack(window(2), .Up)
+    assert widths(engine, settings)[..1] == [400]
+}
+
+priv fn width_of(id: u64, strip: Vec<spaceman.Placement>) -> i32 {
+    spaceman.unwrap(spaceman.find(strip, { tile => tile.slot.raw == id })).frame.width
+}
+
+test "widths come back with a returning macos space" {
+    let settings = strip_settings()
+    let engine = engine(2, settings)
+    change(mut engine, 2, .Prev, settings)
+    let snapshot = spaceman.unwrap(engine.space_snapshot())
+    // The Space leaves the screen: its tiles are released, then adopted again on return.
+    let _ = engine.take_all_slots(settings.layout, settings.canvas())
+    let ticket = engine.begin_cycle()
+    let observation = spaceman.NativeObservation { cycle: ticket.cycle, mouse_down: false, applications: [] }
+    let _ = spaceman.unwrap_ok(engine.accept_space_restore(ticket, observation, settings, snapshot))
+    assert widths(engine, settings) == [600, 400]
+}
+
+test "the offset survives a change of display size" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    engine.scroll_to(window(3), settings)
+    assert xs(engine, settings)[1..] == [(2, 0, 600), (3, 600, 600)]
+    let wide = spaceman.Settings.for_output(spaceman.Rect { x: 0, y: 0, width: 2400, height: 800 }).with_layout(
+        .Scroll
+    )
+    assert xs(engine, wide)[1..] == [(2, 0, 1200), (3, 1200, 1200)]
+}
+
+// My Spaceman: `scroll_center_focused_column` and the `column` commands (MY-137).
+fn centering(center: spaceman.config.CenterFocusedColumn) -> spaceman.Settings {
+    strip_settings().with_scroll(spaceman.config.ScrollSettings { center, ..spaceman.config.ScrollSettings.DEFAULT })
+}
+
+/// Four columns 400, 600, 800 and 600 points wide, starting at 0, 400, 1000 and 1800 on a
+/// strip 2400 points long, for a 1200-point display.
+fn mixed(settings: spaceman.Settings) -> spaceman.Engine {
+    let engine = engine(4, settings)
+    change(mut engine, 1, .Prev, settings)
+    change(mut engine, 3, .Next, settings)
+    engine
+}
+
+/// Where the column holding tile `id` sits on the strip: its left edge and width.
+fn on_strip(engine: spaceman.Engine, settings: spaceman.Settings, id: u64) -> (i32, i32) {
+    let strip = spaceman.unwrap(engine.strip_placements(settings))
+    let placement = spaceman.unwrap(spaceman.find(strip, { tile => tile.slot.raw == id }))
+    (placement.frame.x, placement.frame.width)
+}
+
+test "never scrolls the least that shows the focused column whole" {
+    let settings = centering(.Never)
+    let engine = mixed(settings)
+    engine.scroll_to(window(1), settings)
+    assert on_strip(engine, settings, 1) == (0, 400)
+    engine.scroll_to(window(3), settings)
+    assert on_strip(engine, settings, 3) == (400, 800)
+    engine.scroll_to(window(4), settings)
+    assert on_strip(engine, settings, 4) == (600, 600)
+}
+
+test "always centers every focus including the strip ends" {
+    let settings = centering(.Always)
+    let engine = mixed(settings)
+    // Each column's middle on the display's, 600: empty space shows past either end.
+    let centered: Vec<(u64, i32, i32)> = [(1, 400, 400), (2, 300, 600), (3, 200, 800), (4, 300, 600)]
+    for (id, x, width) in centered {
+        engine.scroll_to(window(id), settings)
+        assert on_strip(engine, settings, id) == (x, width)
+        assert x + width / 2 == 600
+    }
+    // What the display shows follows, not only what a focus left behind: the focused column
+    // is on screen at its centered place.
+    engine.scroll_to(window(1), settings)
+    assert xs(engine, settings)[0] == (1, 400, 400)
+}
+
+test "on overflow centers a column that was not whole in view and stops at the ends" {
+    let settings = centering(.OnOverflow)
+    let engine = mixed(settings)
+    // The first two are whole in view from the start: nothing scrolls.
+    engine.scroll_to(window(1), settings)
+    engine.scroll_to(window(2), settings)
+    assert on_strip(engine, settings, 2) == (400, 600)
+    // The third runs past the right edge: centered.
+    engine.scroll_to(window(3), settings)
+    assert on_strip(engine, settings, 3) == (200, 800)
+    // The second now starts left of the display: centered, short of the strip's start.
+    engine.scroll_to(window(2), settings)
+    assert on_strip(engine, settings, 2) == (300, 600)
+    // The last is far past the right edge: centered as far as the strip's end allows.
+    engine.scroll_to(window(4), settings)
+    assert on_strip(engine, settings, 4) == (600, 600)
+    // Focus did not move: a cycle's scroll_to leaves the strip alone.
+    engine.scroll_to(window(4), settings)
+    assert on_strip(engine, settings, 4) == (600, 600)
+}
+
+test "center command centers any column and puts the strip back" {
+    for center in [spaceman.config.CenterFocusedColumn.Never, .OnOverflow] {
+        let settings = centering(center)
+        // The first, one between and the last column, each from where a view of it stands.
+        let cases: Vec<(u64, (i32, i32), (i32, i32))> = [
+            (1, (0, 400), (400, 400)),
+            (2, (0, 600), (300, 600)),
+            (4, (600, 600), (300, 600))
+        ]
+        for (id, stood, middle) in cases {
+            let engine = mixed(centering(.Never))
+            engine.scroll_to(window(4), settings)
+            engine.scroll_to(window(id), centering(.Never))
+            assert on_strip(engine, settings, id) == stood
+            assert engine.center_column(window(id), settings)
+            assert on_strip(engine, settings, id) == middle
+            // Held there while the column has focus, as it widens too.
+            engine.scroll_to(window(id), settings)
+            assert on_strip(engine, settings, id) == middle
+            change(mut engine, id, .Full, settings)
+            assert on_strip(engine, settings, id) == (0, 1200)
+            change(mut engine, id, .Full, settings)
+            assert engine.center_column(window(id), settings)
+            assert on_strip(engine, settings, id) == stood
+        }
+    }
+}
+
+test "a centered column lets go when another comes into view" {
+    let settings = strip_settings()
+    // Two halves, whole on the display: the first centered leaves the second half in view.
+    let engine = engine(2, settings)
+    engine.scroll_to(window(1), settings)
+    assert engine.center_column(window(1), settings)
+    assert xs(engine, settings) == [(1, 300, 600), (2, 900, 600)]
+    engine.scroll_to(window(2), settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 600, 600)]
+    engine.scroll_to(window(1), settings)
+    assert xs(engine, settings) == [(1, 0, 600), (2, 600, 600)]
+    // Its window closed, the column taking its place is not centered.
+    let three = spaceman.runtime.engine(3, settings)
+    assert three.center_column(window(3), settings)
+    three.scroll.in_view = .Some(spaceman.SlotId { raw: 9 })
+    assert on_strip(three, settings, 2).0 == 0
+}
+
+test "balance shares the display and keeps a third for each of many columns" {
+    let settings = strip_settings()
+    // Two thirds, a half and a half: a third each, all on the display from its left edge.
+    let three = engine(3, settings)
+    change(mut three, 1, .Next, settings)
+    three.scroll_to(window(3), settings)
+    assert three.balance_columns(settings) == .Some(true)
+    let thirds: Vec<(u64, i32, i32)> = [(1, 0, 400), (2, 400, 400), (3, 800, 400)]
+    assert xs(three, settings) == thirds
+    assert three.balance_columns(settings) == .Some(false)
+    // A centered one goes back to its place with them.
+    assert three.center_column(window(3), settings)
+    assert three.balance_columns(settings) == .Some(true)
+    assert xs(three, settings) == thirds
+    let two = engine(2, settings)
+    change(mut two, 2, .Prev, settings)
+    assert two.balance_columns(settings) == .Some(true)
+    assert widths(two, settings) == [600, 600]
+    // Five keep a third each, whole columns in view with the focused one among them.
+    let five = engine(5, settings)
+    five.scroll_to(window(4), settings)
+    assert five.balance_columns(settings) == .Some(true)
+    assert widths(five, settings) == [400, 400, 400, 400, 400]
+    assert on_strip(five, settings, 2) == (0, 400)
+    // Alone, or equal by `scroll_visible_columns`, there is nothing to balance.
+    let one = engine(1, settings)
+    assert one.balance_columns(settings) == .None
+    let equals = engine(3, equal(2))
+    assert equals.balance_columns(equal(2)) == .None
+}
+
+test "balance gives a wide window what it needs and the others the rest" {
+    let settings = strip_settings()
+    assert balanced([(1, 500)], settings) == [600, 600]
+    assert balanced([(1, 780)], settings) == [780, 420]
+    // No room for a third beside it: the strip scrolls.
+    assert balanced([(1, 900)], settings) == [900, 400]
+    assert balanced([(1, 1500)], settings) == [1500, 400]
+}
+
+/// Each window's known minimum: its width, and 300 high.
+fn at_least(widths: [(u64, i32)]) -> Map<spaceman.PhysicalWindowId, (i32, i32)> {
+    spaceman.map_of([(window(id), (width, 300)) for (id, width) in widths])
+}
+
+priv fn balanced(minimums: [(u64, i32)], settings: spaceman.Settings) -> Vec<i32> {
+    let engine = engine(2, settings)
+    let _ = engine.fit_minimums(settings, at_least(minimums))
+    let _ = engine.balance_columns(settings)
+    widths(engine, settings)
+}
+
+test "a partly visible column follows the free edge rule when centered" {
+    // Centering the first of two columns leaves the second, wide enough to run past the right
+    // edge, to follow the rule for a column partly in view.
+    let settings = centering(.Always)
+    let engine = engine(2, settings)
+    change(mut engine, 1, .Prev, settings)
+    change(mut engine, 2, .Next, settings)
+    engine.scroll_to(window(1), settings)
+    // Column 1 (400) centered at 400..800; column 2 (800) runs from 800 to 1600, half of it
+    // in view, and stays there past the free edge.
+    assert xs(engine, settings) == [(1, 400, 400), (2, 800, 800)]
+    // Past a shared edge it waits behind the focused tile.
+    let shared = settings.with_scroll(
+        spaceman.config.ScrollSettings {
+            shared_right: true,
+            center: .Always,
+            ..spaceman.config.ScrollSettings.DEFAULT
+        }
+    )
+    assert xs(engine, shared) == [(1, 400, 400), (2, 400, 400)]
+}
+
+/// Each column's width, in points.
+fn column_widths(engine: spaceman.Engine, settings: spaceman.Settings) -> Vec<i32> {
+    [on_strip(engine, settings, column[0].raw).1 for column in engine.layout().strip_column_slots()]
+}
+
+fn slots(engine: spaceman.Engine) -> Vec<u64> { [slot.raw for slot in engine.layout().slots()] }
+
+test "column moves take the stack and its width along" {
+    let settings = strip_settings()
+    let engine = engine(4, settings)
+    change(mut engine, 2, .Prev, settings)
+    // 4 stacked into 3's column, so 3 and 4 are one column; 2 is a third wide.
+    assert engine.restack(window(4), .Down)
+    assert slots(engine) == [1, 2, 3, 4]
+    assert column_widths(engine, settings) == [600, 400, 600]
+    // The stacked column left one place, to the second place.
+    assert engine.move_column(window(4), .Side(.Left), settings)
+    assert slots(engine) == [1, 3, 4, 2]
+    assert column_widths(engine, settings) == [600, 600, 400]
+    // Right, back.
+    assert engine.move_column(window(3), .Side(.Right), settings)
+    assert slots(engine) == [1, 2, 3, 4]
+    assert column_widths(engine, settings) == [600, 400, 600]
+    // First and last.
+    assert engine.move_column(window(3), .End(.First), settings)
+    assert slots(engine) == [3, 4, 1, 2]
+    assert column_widths(engine, settings) == [600, 600, 400]
+    assert engine.move_column(window(3), .End(.Last), settings)
+    assert slots(engine) == [1, 2, 3, 4]
+    // Already at an end: nothing moves.
+    assert !engine.move_column(window(1), .Side(.Left), settings)
+    assert !engine.move_column(window(1), .End(.First), settings)
+    assert !engine.move_column(window(4), .Side(.Right), settings)
+    assert !engine.move_column(window(4), .End(.Last), settings)
+    assert slots(engine) == [1, 2, 3, 4]
+}
+
+test "a moved column is scrolled into view" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    engine.scroll_to(window(3), settings)
+    // The last column moved to the start: the strip scrolls back to it.
+    assert engine.move_column(window(3), .End(.First), settings)
+    assert on_strip(engine, settings, 3) == (0, 600)
+}
+
+test "consume or expel joins the neighbor or opens a column with the default width" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    change(mut engine, 2, .Prev, settings)
+    // At the strip's ends a lone tile has no neighbor on that side.
+    assert !engine.consume_or_expel(window(1), .Left, settings)
+    assert !engine.consume_or_expel(window(3), .Right, settings)
+    // 1 joins 2's column on its right, at the bottom, and the column keeps 2's width.
+    assert engine.consume_or_expel(window(1), .Right, settings)
+    assert engine.column_windows(window(1)) == [window(2), window(1)]
+    assert column_widths(engine, settings) == [400, 600]
+    // 3 joins the stack from the other side, at the bottom as well.
+    assert engine.consume_or_expel(window(3), .Left, settings)
+    assert engine.column_windows(window(1)) == [window(2), window(1), window(3)]
+    // A tile of a stack leaves it for its own column, to the left or the right.
+    assert engine.consume_or_expel(window(1), .Left, settings)
+    assert slots(engine) == [1, 2, 3]
+    assert engine.column_windows(window(2)) == [window(2), window(3)]
+    assert column_widths(engine, settings) == [600, 400]
+    assert engine.consume_or_expel(window(3), .Right, settings)
+    assert slots(engine) == [1, 2, 3]
+    assert column_widths(engine, settings) == [600, 400, 600]
+}
+
+test "the end columns are found by recent focus then topmost tile" {
+    let settings = strip_settings()
+    let engine = engine(3, settings)
+    assert engine.restack(window(3), .Down)
+    // Columns [1], [2, 3]: 3 was focused last, then 2, then 1.
+    assert engine.column_edge_window(.First) == .Some(window(1))
+    assert engine.column_edge_window(.Last) == .Some(window(3))
+    engine.remember_insertion_focus(window(2))
+    assert engine.column_edge_window(.Last) == .Some(window(2))
+}
+
+test "a strip never stacks columns to fit their minimum widths" {
+    // Three windows 500 wide cannot share 1200: a split groups two of them into a stack.
+    let split = spaceman.Settings.for_output(strip_settings().canvas()).with_layout(.Columns)
+    assert columns_shown(split) == 2
+    // A strip scrolls instead, with own widths and with equal shares.
+    assert columns_shown(strip_settings()) == 3
+    assert columns_shown(equal(2)) == 3
+    // Equal shares with room for every column lay out as a split does.
+    assert columns_shown(equal(3)) == 2
+}
+
+/// How many columns three windows at least 500 wide lay out as.
+priv fn columns_shown(settings: spaceman.Settings) -> u64 {
+    let engine = engine(3, settings)
+    let _ = engine.fit_minimums(settings, at_least([(1, 500), (2, 500), (3, 500)]))
+    engine.display_layout().strip_column_slots().len()
+}

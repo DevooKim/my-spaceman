@@ -2,11 +2,10 @@
 namespace spaceman
 
 pub fn Engine.toggle_axis(mut me: Engine) {
-    if (if me.ghost_stage is .Some(stage) {
-        Option.Some(stage.layout.clone())
-    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(layout) {
+    if me.ghost_stage is .Some(stage) {
+        let layout = stage.layout.clone()
         layout.toggle_root_axis()
-        me.commit_ghost_stage_layout(layout)
+        me.commit_ghost_stage_layout(move layout)
         return
     }
     me.layout.toggle_root_axis()
@@ -100,18 +99,9 @@ pub fn Engine.resize_focused_tile_to(
 /// same saved shape; returning `false` lets `reorder_focused` cross displays.
 pub fn Engine.create_implicit_split(mut me: Engine, window: PhysicalWindowId, direction: Direction) -> bool {
     let .Some(slot) = me.slot_for_window(window) else { return false }
-    if (if me.ghost_stage is .Some(stage) {
-        Option.Some(stage.layout.clone())
-    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(base) {
-        let layout = base.clone()
-        if !layout.create_implicit_split(slot, direction) || !layout.regroups(base) { return false }
-        me.commit_ghost_stage_layout(layout)
-        return true
-    }
-    let layout = me.layout.clone()
-    if !layout.create_implicit_split(slot, direction) || !layout.regroups(me.layout) { return false }
-    me.layout = layout
-    me.commit_layout()
+    let layout = me.requested_layout().to_owned()
+    if !layout.create_implicit_split(slot, direction) || !layout.regroups(me.requested_layout()) { return false }
+    me.commit_edited(move layout)
     true
 }
 
@@ -130,25 +120,6 @@ pub fn Engine.move_window_relative(
     me.edit_requested(moved, { mut layout, moved => layout.move_relative(moved, target, direction) })
 }
 
-/// Edits the layout on display, a fit included, and saves it. Only for
-/// size edits through a fit that keeps the requested grouping (see
-/// `edit_weights`); structural edits go through `edit_requested`.
-pub fn Engine.edit_shown(
-    mut me: Engine,
-    slot: SlotId,
-    op: (mut spaceman.layout_tree.LayoutTree, SlotId) -> bool
-) -> bool {
-    let layout = me.display_layout().to_owned()
-    if !op(mut layout, slot) { return false }
-    if me.ghost_stage.is_some() {
-        me.commit_ghost_stage_layout(layout)
-        return true
-    }
-    me.layout = layout
-    me.commit_layout()
-    true
-}
-
 /// Edits the requested layout, never the temporary fit on display, so a
 /// structural edit made while a fit stacks tiles does not save the stack.
 pub fn Engine.edit_requested(
@@ -157,23 +128,15 @@ pub fn Engine.edit_requested(
     op: (mut spaceman.layout_tree.LayoutTree, SlotId) -> bool
 ) -> bool {
     let .Some(slot) = me.slot_for_window(window) else { return false }
-    if (if me.ghost_stage is .Some(stage) {
-        Option.Some(stage.layout.clone())
-    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(layout) {
-        if !op(mut layout, slot) { return false }
-        me.commit_ghost_stage_layout(layout)
-        return true
-    }
-    let layout = me.layout.clone()
+    let layout = me.requested_layout().to_owned()
     if !op(mut layout, slot) { return false }
-    me.layout = layout
-    me.commit_layout()
+    me.commit_edited(move layout)
     true
 }
 
-/// Edits tile sizes. While the display shows an automatic grouping the
-/// requested layout lacks, the edit changes only that temporary fit:
-/// saving it would make the grouping permanent.
+/// Edits tile sizes in the layout on display, a fit included, and saves it. While the
+/// display shows an automatic grouping the requested layout lacks, the edit changes only
+/// that temporary fit: saving it would make the grouping permanent.
 ///
 /// Every tile keeps its window's known minimum size and, past the inner
 /// gap, at least `MIN_TILE_EXTENT` of its own frame (#407, #408, #409).
@@ -190,31 +153,33 @@ pub fn Engine.edit_weights(
         known: .Some(known),
         floor: spaceman.layout_tree.MIN_TILE_EXTENT + std.num.max(settings.spacing.inner, 0)
     }
-    if me.ghost_stage is .Some(stage) {
-        if (if (if stage.fit is .Some(fit) {
-            fit.tree
-        } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(tree) && tree.regroups(
-            stage.layout
-        ) { Option.Some(tree) } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(tree) {
-            let edited = tree.clone()
-            if !op(mut edited, slot, floors) { return false }
-            tree = edited
-            me.invalidate()
-            return true
+    let layout = me.display_layout().to_owned()
+    let fit = if me.ghost_stage is .Some(stage) { spaceman.runtime.fitted_tree(stage.fit) } else { spaceman.runtime.fitted_tree(me.fit) }
+    let regrouped = fit is .Some(fit) && fit.regroups(me.requested_layout())
+    if !op(mut layout, slot, floors) { return false }
+    if !regrouped {
+        me.commit_edited(move layout)
+        return true
+    }
+    match move me.ghost_stage {
+        .Some(stage) => {
+            stage.fit = spaceman.runtime.with_tree(stage.fit, move layout)
+            me.ghost_stage = .Some(stage)
         }
-        return me.edit_shown(slot, { mut layout, slot => op(mut layout, slot, floors) })
+        .None => {
+            me.ghost_stage = .None
+            me.fit = spaceman.runtime.with_tree(std.mem.take(mut me.fit), move layout)
+        }
     }
-    let requested = me.layout
-    let .Some(tree) = (if (if me.fit is .Some(fit) {
-        fit.tree
-    } else { Option<spaceman.layout_tree.LayoutTree>.None }) is .Some(tree) && tree.regroups(
-        requested
-    ) { Option.Some(tree) } else { Option<spaceman.layout_tree.LayoutTree>.None }) else {
-        return me.edit_shown(slot, { mut layout, slot => op(mut layout, slot, floors) })
-    }
-    let edited = tree.clone()
-    if !op(mut edited, slot, floors) { return false }
-    tree = edited
     me.invalidate()
     true
+}
+
+namespace spaceman.runtime
+
+/// `fit` showing `tree` instead of its own.
+priv fn with_tree(move fit: Option<DisplayFit>, move tree: spaceman.layout_tree.LayoutTree) -> Option<DisplayFit> {
+    let .Some(fit) = move fit else { return .None }
+    fit.tree = .Some(tree)
+    .Some(fit)
 }

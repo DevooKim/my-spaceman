@@ -8,11 +8,11 @@ namespace spaceman.runtime
 
 pub const GHOST_SLOT_BIT: u64 = 1 << 62
 
-pub fn ghost_slot_id(seq: u64) -> spaceman.SlotId { spaceman.runtime.ghost_slot_id(seq) }
+pub fn ghost_slot_id(seq: u64) -> spaceman.SlotId { spaceman.SlotId { raw: GHOST_SLOT_BIT | seq } }
 
-pub fn ghost_slot_key(id: spaceman.SlotId) -> u64 { spaceman.runtime.ghost_slot_key(id) }
+pub fn ghost_slot_key(id: spaceman.SlotId) -> u64 { id.raw & ~GHOST_SLOT_BIT }
 
-pub fn is_ghost_slot(id: spaceman.SlotId) -> bool { spaceman.runtime.is_ghost_slot(id) }
+pub fn is_ghost_slot(id: spaceman.SlotId) -> bool { (id.raw & GHOST_SLOT_BIT) != 0 }
 
 @derive(Show)
 pub struct GhostStage {
@@ -25,16 +25,24 @@ pub struct GhostStage {
 
 namespace spaceman
 
-pub fn Engine.has_ghost_stage(me: Engine) -> bool { me.has_ghost_stage() }
+pub fn Engine.has_ghost_stage(me: Engine) -> bool { me.ghost_stage.is_some() }
 
-pub fn Engine.clear_ghost_stage(mut me: Engine) -> bool { me.clear_ghost_stage() }
+pub fn Engine.clear_ghost_stage(mut me: Engine) -> bool {
+    if me.ghost_stage.is_none() { return false }
+    me.ghost_stage = .None
+    me.invalidate()
+    true
+}
 
 /// Reserved ghost-slot frames in `settings`'s display space, matching real tile spacing and
 /// minimum-size fitting to the point.
-pub fn Engine.ghost_placements(
-    me: Engine,
-    settings: Settings
-) -> Vec<(SlotId, Rect)> { me.ghost_placements(settings) }
+pub fn Engine.ghost_placements(me: Engine, settings: Settings) -> Vec<(SlotId, Rect)> {
+    let .Some(stage) = me.ghost_stage else { return [] }
+    if stage.slots.is_empty() { return [] }
+    let tiles = settings.spacing.place(settings.usable(), me.display_layout().placements(settings.canvas()))
+    tiles.retain({ tile => spaceman.runtime.is_ghost_slot(tile.0) && stage.slots.contains(tile.0) })
+    tiles
+}
 
 /// Projects `tree` down to only real slots currently in `self.model.workspace.slots`.
 pub fn Engine.retain_real_layout(
@@ -42,22 +50,47 @@ pub fn Engine.retain_real_layout(
     tree: spaceman.layout_tree.LayoutTree,
     mode: spaceman.config.LayoutMode,
     canvas: Rect
-) -> spaceman.layout_tree.LayoutTree { me.retain_real_layout(tree, mode, canvas) }
+) -> spaceman.layout_tree.LayoutTree {
+    let real: Set<SlotId> = Set.with_capacity(me.model.workspace.slots.len())
+    for slot in me.model.workspace.slots { let _ = real.insert(slot.id) }
+    let reorient = mode == .Dwindle && canvas.width > 0 && canvas.height > 0
+    let projected = tree.retained_for(real, tree.root_axis(), canvas, reorient)
+    let _ = projected.sync_near(projected.root_axis(), me.model.workspace.slots, me.insertion_focus, mode, canvas)
+    projected
+}
 
 /// Commits an edited staged layout tree and re-projects the ghost-free `self.layout` using
 /// the stage's recorded `(mode, canvas)`, keeping persisted state aligned with `sync_ghost_slots`.
-pub fn Engine.commit_ghost_stage_layout(
-    mut me: Engine,
-    move layout: spaceman.layout_tree.LayoutTree
-) { me.commit_ghost_stage_layout(move layout) }
+pub fn Engine.commit_ghost_stage_layout(mut me: Engine, move layout: spaceman.layout_tree.LayoutTree) {
+    let .Some(stage) = std.mem.take(mut me.ghost_stage) else { return }
+    me.layout = me.retain_real_layout(layout, stage.mode, stage.canvas)
+    stage.layout = layout
+    stage.fit = .None
+    me.ghost_stage = .Some(stage)
+    me.commit_layout()
+}
 
 /// Prunes any removed real slots from `ghost_stage` when a tile leaves outside a cycle
 /// (`take_slot_with`, `take_all_slots`, `forget_app_with`).
-pub fn Engine.prune_ghost_stage_real_slots(
-    mut me: Engine,
-    mode: spaceman.config.LayoutMode,
-    canvas: Rect
-) { me.prune_ghost_stage_real_slots(mode, canvas) }
+pub fn Engine.prune_ghost_stage_real_slots(mut me: Engine, mode: spaceman.config.LayoutMode, canvas: Rect) {
+    let .Some(stage) = std.mem.take(mut me.ghost_stage) else { return }
+    stage.mode = mode
+    stage.canvas = canvas
+    let desired = [slot.id for slot in me.model.workspace.slots]
+    spaceman.extend_from(mut desired, stage.slots)
+    stage.sync(desired, me.insertion_focus)
+    me.ghost_stage = .Some(stage)
+}
+
+/// Bring the staged layout's tiles in step with `desired`, dropping its fit when they changed.
+priv fn spaceman.runtime.GhostStage.sync(
+    mut me: spaceman.runtime.GhostStage,
+    desired: [SlotId],
+    anchor: Option<SlotId>
+) {
+    let shown = spaceman.runtime.fitted_tree(me.fit)
+    if me.layout.sync_ids(me.layout.root_axis(), desired, anchor, me.mode, me.canvas, shown) { me.fit = .None }
+}
 
 /// Synchronizes active `ghost_slots` and any newly satisfied `(ghost_id, real_id)` `claims`
 /// into this workspace's layout, keeping `self.layout` strictly ghost-free for persistence.
@@ -68,10 +101,69 @@ pub fn Engine.sync_ghost_slots(
     mode: spaceman.config.LayoutMode,
     canvas: Rect,
     anchor: Option<SlotId>
-) -> bool { me.sync_ghost_slots(ghost_slots, claims, mode, canvas, anchor) }
+) -> bool {
+    if me.ghost_stage.is_none() && ghost_slots.is_empty() && claims.is_empty() { return false }
+    let prev_layout = me.display_layout().to_owned()
+    let stage = std.mem.take(mut me.ghost_stage) ?? spaceman.runtime.GhostStage {
+        slots: [],
+        layout: me.layout.clone(),
+        fit: .None,
+        mode,
+        canvas
+    }
+    let prev_slots = std.mem.take(mut stage.slots)
+    stage.mode = mode
+    stage.canvas = canvas
+    let claimed_any = false
+    for (ghost, real) in claims {
+        if me.model.slot(real).is_some() && stage.layout.replace_slot(ghost, real) { claimed_any = true }
+    }
+    if claimed_any { stage.fit = .None }
+    let desired = [slot.id for slot in me.model.workspace.slots]
+    for ghost in ghost_slots {
+        if spaceman.runtime.is_ghost_slot(ghost) && !desired.contains(ghost) { desired.push(ghost) }
+    }
+    stage.sync(desired, if anchor.is_some() { anchor } else { me.insertion_focus })
+    let real_only = me.retain_real_layout(stage.layout, mode, canvas)
+    if me.layout != real_only {
+        me.layout = real_only
+        me.fit = .None
+    }
+    stage.slots = [ghost for ghost in ghost_slots if spaceman.runtime.is_ghost_slot(ghost)]
+    let same_slots = prev_slots == stage.slots
+    if !ghost_slots.is_empty() { me.ghost_stage = .Some(stage) }
+    let changed = claimed_any || !same_slots || me.display_layout() != prev_layout
+    if changed { me.invalidate() }
+    changed
+}
 
+/// [[Engine.fit_minimums]] of the ghost stage, or `None` without one.
 pub fn Engine.fit_ghost_minimums(
     mut me: Engine,
     settings: Settings,
     minimums: Map<PhysicalWindowId, (i32, i32)>
-) -> Option<bool> { me.fit_ghost_minimums(settings, minimums) }
+) -> Option<bool> {
+    if me.ghost_stage.is_none() { return .None }
+    let slots = me.slot_minimums(settings, minimums)
+    let stage = std.mem.take(mut me.ghost_stage)?
+    let changed = stage.refit(settings, me.scroll.widths, move slots)
+    me.ghost_stage = .Some(stage)
+    .Some(changed)
+}
+
+/// Fits the staged layout to `minimums`. Returns whether what it shows changed.
+priv fn spaceman.runtime.GhostStage.refit(
+    mut me: spaceman.runtime.GhostStage,
+    settings: Settings,
+    widths: spaceman.runtime.ColumnWidths,
+    move minimums: Map<SlotId, (i32, i32)>
+) -> bool {
+    if minimums.is_empty() { return spaceman.runtime.fitted_tree(std.mem.take(mut me.fit)).is_some() }
+    let output = settings.canvas()
+    if me.fit is .Some(fit) && fit.output == output && fit.minimums == minimums { return false }
+    // My Spaceman: a Scroll strip's columns are never grouped to fit the display.
+    let tree = spaceman.runtime.fitted(me.layout, settings, widths, minimums)
+    let changed = spaceman.runtime.fitted_tree(me.fit) != spaceman.borrowed(tree)
+    me.fit = .Some(spaceman.runtime.DisplayFit { output, minimums, tree })
+    changed
+}
