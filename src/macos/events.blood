@@ -21,8 +21,8 @@ pub const TITLE_REFRESH_INTERVAL: u64 = spaceman.millis(500)
 /// What the main thread, its `NSWorkspace` callbacks and the AX thread share.
 pub struct EventShared {
     pub invalidation: EventInvalidation
-    /// Wakes the AX thread. `.None` in an inert monitor.
-    pub waker: Option<RunLoopWaker>
+    /// Wakes the AX thread.
+    pub waker: RunLoopWaker
     pub stopped: std.sync.Atomic<bool>
 }
 
@@ -50,30 +50,68 @@ pub struct EventInvalidation {
 }
 
 /// Marks window state dirty so the next tick observes at once.
-pub fn EventInvalidation.invalidate(me: EventInvalidation) { me.invalidate() }
+pub fn EventInvalidation.invalidate(me: EventInvalidation) { me.dirty.store(true, .Release) }
 
 /// An application was hidden or unhidden: its windows left or rejoined the
 /// screen, so the next tick observes at once.
-pub fn EventInvalidation.app_visibility_changed(me: EventInvalidation) { me.app_visibility_changed() }
+pub fn EventInvalidation.app_visibility_changed(me: EventInvalidation) { me.invalidate() }
 
 pub fn EventInvalidation.take_dirty(
     me: EventInvalidation,
     mut last_title_refresh: Option<u64>,
     now: u64
-) -> bool { me.take_dirty(mut last_title_refresh, now) }
+) -> bool {
+    let dirty = me.dirty.swap(false, .AcqRel)
+    let titles = !dirty && title_refresh_due(last_title_refresh, now) && me.title_changed.swap(false, .AcqRel)
+    // This refresh reads every title, so pending title changes are covered.
+    if dirty { me.title_changed.store(false, .Release) }
+    if dirty || titles { last_title_refresh = .Some(now) }
+    dirty || titles
+}
+
+/// A monitor that watches nothing, for tests: no thread, nothing dirty.
+pub fn WindowEventMonitor.inert() -> WindowEventMonitor {
+    WindowEventMonitor {
+        shared: std.sync.Shared.new(EventShared {
+            invalidation: EventInvalidation {
+                dirty: std.sync.Atomic.new(false)
+                window_created: std.sync.Atomic.new(false)
+                title_changed: std.sync.Atomic.new(false)
+                frontmost_changed: std.sync.Atomic.new(false)
+                sweep_requested: std.sync.Atomic.new(false)
+            }
+            waker: RunLoopWaker.idle()
+            stopped: std.sync.Atomic.new(true)
+        })
+        thread: .None
+        workspace_observers: []
+        context: 0
+        last_title_refresh: .None
+    }
+}
 
 pub fn WindowEventMonitor.new() -> WindowEventMonitor needs { Native, std.sys.Clock, std.sys.Threads } { spaceman.macos.WindowEventMonitor.new() }
 
 /// Whether windows changed since the last call. Title-only changes count
 /// at most once per `TITLE_REFRESH_INTERVAL`; the rest stay pending.
-pub fn WindowEventMonitor.take_dirty(mut me: WindowEventMonitor) -> bool needs { std.sys.Clock } { me.take_dirty() }
+pub fn WindowEventMonitor.take_dirty(mut me: WindowEventMonitor) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let last = me.last_title_refresh
+    let dirty = me.shared.with { shared => shared.invalidation.take_dirty(mut last, now) }
+    me.last_title_refresh = last
+    dirty
+}
 
-pub fn WindowEventMonitor.take_window_created(me: WindowEventMonitor) -> bool { me.take_window_created() }
+pub fn WindowEventMonitor.take_window_created(me: WindowEventMonitor) -> bool {
+    me.shared.with { shared => shared.invalidation.window_created.swap(false, .AcqRel) }
+}
 
 /// Whether `NSWorkspace` activated another application since the last call.
-pub fn WindowEventMonitor.take_frontmost_changed(me: WindowEventMonitor) -> bool { me.take_frontmost_changed() }
+pub fn WindowEventMonitor.take_frontmost_changed(me: WindowEventMonitor) -> bool {
+    me.shared.with { shared => shared.invalidation.frontmost_changed.swap(false, .AcqRel) }
+}
 
-pub fn WindowEventMonitor.invalidate(me: WindowEventMonitor) { me.invalidate() }
+pub fn WindowEventMonitor.invalidate(me: WindowEventMonitor) { me.shared.with { shared => shared.invalidation.invalidate() } }
 
 /// Asks the AX thread to re-read the running applications. Launches and
 /// terminations already do this, so callers rarely need to.
@@ -81,9 +119,32 @@ pub fn WindowEventMonitor.refresh_applications(me: WindowEventMonitor) needs { N
 
 pub fn WindowEventMonitor.initial() -> WindowEventMonitor needs { Native, std.sys.Clock, std.sys.Threads } { spaceman.macos.WindowEventMonitor.initial() }
 
-pub fn WindowEventMonitor.drop(move me: WindowEventMonitor) needs { Native } { spaceman.macos.WindowEventMonitor.drop(move me) }
+pub fn WindowEventMonitor.drop(move me: WindowEventMonitor) needs { Native } {
+    let WindowEventMonitor { shared, thread, workspace_observers, context, .. } = me
+    for token in workspace_observers {
+        AppKit.stop_observing_workspace(token)
+        release_ref(token)
+    }
+    shared.with { shared =>
+        shared.stopped.store(true, .Release)
+        shared.waker.wake()
+    }
+    if move thread is .Some(thread) { thread.join() }
+    if context != 0 { release_shared(move std.hot.box_into_inner<std.sync.Shared<EventShared>>(context)) }
+    release_shared(move shared)
+}
 
-pub fn title_refresh_due(last: Option<u64>, now: u64) -> bool { spaceman.macos.title_refresh_due(last, now) }
+/// Gives up one share; the last one closes the waker.
+priv fn release_shared(move shared: std.sync.Shared<EventShared>) needs { Native } {
+    std.sync.Shared.release_with(move shared) { move shared =>
+        let EventShared { waker, .. } = shared
+        waker.close()
+    }
+}
+
+pub fn title_refresh_due(last: Option<u64>, now: u64) -> bool {
+    match last { .Some(last) => now.saturating_sub(last) >= TITLE_REFRESH_INTERVAL, .None => true }
+}
 
 /// Subscribes to application activation, hiding, launch, termination, Space
 /// changes, and display wake. `NSWorkspace` posts these on the main thread;
@@ -94,7 +155,7 @@ pub fn observe_workspace(context: u64) -> Vec<Ref<NotificationToken>> needs { Na
 /// The AX thread's body, on a share of the monitor's state.
 pub fn run_event_loop(
     shared: EventShared
-) needs { Native, std.sys.Clock } { spaceman.macos.run_event_loop(shared) }
+) needs { Sys, std.sys.Clock } { spaceman.macos.run_event_loop(shared) }
 
 /// When to try an application's observer again after it failed.
 @derive(Copy, Eq, Show)
