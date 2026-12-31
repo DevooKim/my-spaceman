@@ -1,0 +1,168 @@
+/// Frame-by-frame checks of the Try it step: the real window, played on a virtual clock and read back
+/// as shown rects and opacity.
+namespace spaceman.agent.onboarding
+
+priv const PAGE: [str; 5] = ["tour", "middle", "rail", "step-try", "try-it"]
+priv const SCREEN: [str; 4] = ["display", "demo-stage", "inset", "screen"]
+priv const PROMPT: [str; 2] = ["prompt", "card"]
+priv const SAFARI_AT: str = "w-com.apple.Safari"
+priv const TERMINAL_AT: str = "w-com.apple.Terminal"
+
+fn under(place: [str], path: [str]) -> Vec<str> {
+    let out = PAGE.to_vec()
+    for part in place { out.push(part.clone()) }
+    for part in path { out.push(part.clone()) }
+    out
+}
+
+/// `path` inside the miniature's screen.
+fn on_screen(path: [str]) -> Vec<str> { under(SCREEN, path) }
+
+fn in_prompt(path: [str]) -> Vec<str> { under(PROMPT, path) }
+
+/// The miniature window `name` of workspace 1.
+fn sheet(name: str) -> Vec<str> { on_screen(["strip", "shifted", "ws0", "desk", name.clone(), "window"]) }
+
+/// Try it at rest.
+fn practice() -> spaceman.agent.TestWindow needs { spaceman.agent.World } {
+    let window = showing("onboarding-try-it")
+    window.play(500)
+    window
+}
+
+/// Presses `mv`, plays `ms` and answers what each of `paths` showed on every frame, the first being
+/// the one before the press.
+fn film(mut window: spaceman.agent.TestWindow, mv: Move, ms: u64, paths: [Vec<str>]) -> Vec<Vec<(ui.Rect, f32)>> needs { spaceman.agent.World } {
+    let out = [[window.node(path)] for path in paths]
+    assert pressed(mut window.state.app, mv, window.now)
+    window.draw()
+    for _ in 0..ms / 8 {
+        window.play(8)
+        for i in 0..paths.len() { out[i].push(window.node(paths[i])) }
+    }
+    out
+}
+
+fn last(shots: [(ui.Rect, f32)]) -> ui.Rect { shots[shots.len() - 1].0 }
+
+/// Every step between two frames is smaller than `most`, so nothing jumped.
+fn glides(values: [f32], most: f32) -> bool {
+    for i in 1..values.len() { if (values[i] - values[i - 1]).abs() >= most { return false } }
+    true
+}
+
+fn same(a: ui.Rect, b: ui.Rect) -> bool {
+    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5 && (a.w - b.w).abs() < 0.5 && (a.h - b.h).abs() < 0.5
+}
+
+test "a switch slides the workspaces and the HUD's marker stretches across" {
+    provide { spaceman.agent.World } {
+        let window = practice()
+        let hud = on_screen(["hud", "capsule"])
+        let marker = on_screen(["hud", "capsule", "marker", "fill"])
+        let there = film(mut window, .There, 1_000, [on_screen(["strip", "shifted"]), hud, marker.clone(), on_screen(["hud", "capsule", "screen1", "scaled"])])
+        assert there[0][0].0.x - last(there[0]).x > 400.0
+        assert glides([shot.0.x for shot in there[0]], 30.0)
+        // The HUD stays up, and workspace 2's screen grows to full size.
+        assert there[1].all({ shot => shot.1 > 0.99 })
+        assert last(there[3]).w > there[3][0].0.w * 1.4
+        // Back again: the marker is wider on its way than at either end.
+        let back = film(mut window, .Back, 1_000, [marker])[0].clone()
+        let widest: f32 = 0.0
+        for shot in back { widest = std.num.max<f32>(widest, shot.0.w) }
+        assert last(back).x < back[0].0.x - 20.0 && (last(back).w - back[0].0.w).abs() < 0.5
+        assert widest > back[0].0.w + 2.0
+        window.play(1_500)
+        assert !window.moves()
+    }
+}
+
+test "floating lifts the window off the grid while the other springs wide" {
+    provide { spaceman.agent.World } {
+        let window = practice()
+        let paths = [sheet(SAFARI_AT), sheet(TERMINAL_AT)]
+        let shots = film(mut window, .Float, 1_000, paths)
+        let (safari, terminal) = (shots[0][0].0, shots[1][0].0)
+        let (lifted, wide) = (last(shots[0]), last(shots[1]))
+        assert lifted.x > safari.x + 20.0 && lifted.y > safari.y + 20.0 && lifted.right() < terminal.right() - 20.0
+        assert (wide.x - safari.x).abs() < 0.5 && wide.w > 2.0 * terminal.w
+        assert glides([shot.0.w for shot in shots[1]], 30.0)
+        // Again, and both are back on the grid.
+        let shots = film(mut window, .Float, 1_000, paths)
+        assert same(last(shots[0]), safari) && same(last(shots[1]), terminal)
+    }
+}
+
+test "fullscreen leaves a tab of the window behind, which its number brings forward" {
+    provide { spaceman.agent.World } {
+        let window = practice()
+        let paths = [sheet(SAFARI_AT), sheet(TERMINAL_AT)]
+        let shots = film(mut window, .Fullscreen, 1_000, paths)
+        let (tiled, terminal) = (shots[0][0].0, shots[1][0].0)
+        let (front, tab) = (last(shots[0]), last(shots[1]))
+        assert front.w > 2.0 * tiled.w
+        assert tab.y < front.y && tab.h < 20.0 && tab.x > front.x && tab.right() < front.right()
+
+        // The two trade places, and the menu bar and the HUD name the app in front.
+        let shots = film(mut window, .Back, 1_000, paths)
+        assert same(last(shots[1]), front) && same(last(shots[0]), tab)
+        assert glides([shot.0.h for shot in shots[1]], 30.0)
+        assert window.node(on_screen(["menu-bar", "menus-com.apple.Terminal"])).1 > 0.99
+        assert window.node(on_screen(["menu-bar", "menus-com.apple.Safari"])).1 == 0.0
+        let ahead = window.node(on_screen(["hud", "capsule", "screen0", "scaled", "i-com.apple.Terminal", "faded"]))
+        let behind = window.node(on_screen(["hud", "capsule", "screen0", "scaled", "i-com.apple.Safari", "faded"]))
+        assert ahead.0.w > behind.0.w * 1.4 && ahead.0.x < behind.0.x && ahead.1 > 0.99 && behind.1 < 0.6
+
+        let shots = film(mut window, .Fullscreen, 1_000, paths)
+        assert same(last(shots[0]), tiled) && same(last(shots[1]), terminal)
+    }
+}
+
+test "the prompt and its keys stay on screen from one lesson to the next" {
+    provide { spaceman.agent.World } {
+        let window = practice()
+        let tray = in_prompt(["keys"])
+        let option = in_prompt(["keys", "keycap-option", "at", "key"])
+        let action = in_prompt(["keys", "keycap-action", "at", "key"])
+        let paths = [in_prompt([]), in_prompt(["ask", "title"]), in_prompt(["ask", "progress"]), tray, option, action]
+        // Option-2, Option-1, then Option-Shift-Space is asked for: Shift joins between Option and
+        // the last key, which grows for its new legend.
+        let shots = film(mut window, .There, 1_200, paths)
+        let more = film(mut window, .Back, 1_200, paths)
+        assert shown(window).play.card() == .Lesson { index: 2, learned: false }
+        for i in 0..paths.len() {
+            shots[i].append_cloned(more[i])
+            assert shots[i].all({ shot => shot.1 > 0.99 })
+        }
+        assert window.node(in_prompt(["keys", "keycap-shift", "at", "key"])).1 > 0.99
+        assert window.node(in_prompt(["ask", "progress", "mark1", "done"])).0.w > 11.0
+        assert window.node(in_prompt(["ask", "progress", "mark2", "done"])).0.w == 0.0
+        // The tray widens to the left only, flush with the card's inset; Option slides along.
+        let edge = shots[3][0].0.right()
+        assert (shots[0][0].0.right() - edge - PROMPT_INSET).abs() < 0.5
+        assert shots[3].all({ shot => (shot.0.right() - edge).abs() < 0.5 })
+        assert last(shots[4]).x < shots[4][0].0.x - 10.0 && glides([shot.0.x for shot in shots[4]], 6.0)
+        assert last(shots[5]).w > shots[5][0].0.w + 10.0 && (last(shots[5]).right() - shots[5][0].0.right()).abs() < 0.5
+        window.play(1_000)
+        assert !window.moves()
+    }
+}
+
+test "the last lesson brings the seal and the desktop stays free to play with" {
+    provide { spaceman.agent.World } {
+        let window = practice()
+        for mv in ALL_LESSONS {
+            assert window.node(in_prompt(["keys"])).1 > 0.99
+            let _ = film(mut window, mv, 1_200, [])
+        }
+        for mv in [Move.Back, .There, .Float] {
+            assert shown(window).play.card() == .Ready && shown(window).flow.step == .TryIt
+            assert window.node(in_prompt(["seal"])).1 > 0.99 && window.node(in_prompt(["keys"])).1 == 0.0
+            for i in 0..LESSONS.len() { assert window.node(in_prompt(["ask", "progress", "mark$i", "done"])).0.w > 11.0 }
+            let _ = film(mut window, mv, 1_200, [])
+        }
+        assert shown(window).play.demo.workspace == 1 && shown(window).play.demo.desks[1].mode == .Floated
+        window.play(1_000)
+        assert !window.moves()
+    }
+}
