@@ -7,42 +7,120 @@ namespace spaceman.agent_log
 /// Largest `agent.log` the agent keeps writing to before it moves the file aside.
 pub const LIMIT: u64 = 5 * 1024 * 1024
 
-/// Bytes written between size checks, so a busy log costs one `fstat` per 64 KiB.
-pub const CHECK_EVERY: u64 = 64 * 1024
+pub shareable extern service Descriptors {
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn pid() -> i32 = "getpid"
+    fn describe(pid: i32, file: i32, flavor: i32, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidfdinfo"
+}
+
+/// libproc's `PROC_PIDFDVNODEPATHINFO`, which fills a `vnode_fdinfowithpath`: this size, its path
+/// (ending in a zero byte) at this offset.
+const VNODE_PATH_INFO: i32 = 2
+const VNODE_PATH_INFO_SIZE: i32 = 1200
+const VNODE_PATH_OFFSET: u64 = 176
 
 /// Points stderr at the log file at `path`, first moving a file past [`LIMIT`] to `.prev`.
 /// Does nothing more if the file can't be opened.
-pub fn redirect_stderr(path: str) needs { std.sys.Fs } { spaceman.agent_log.redirect_stderr(path) }
-
-/// Writes one whole line to stderr in a single call, ignoring a failed write (such as a full
-/// disk) rather than panicking, and keeps a redirected log under [`LIMIT`].
-pub fn write_line(line: str) needs { std.sys.Fs } { spaceman.agent_log.write_line(line) }
-
-pub fn sink() -> Option<Sink> { spaceman.agent_log.sink() }
-
-/// The open log file stderr writes to, and how much has been written since its size was checked.
-pub struct Sink {
-    pub path: str
-    pub file: spaceman.Foreign
-    pub limit: u64
-    pub unchecked: u64
+pub fn redirect_stderr(path: str) needs { std.sys.Fs, Descriptors } {
+    if (try std.path.parent(path)) is .Ok(parent) { let _ = spaceman.files.make_dir_all(parent) }
+    // Keep one previous generation: the history before a restart is
+    // usually what a bug report needs.
+    if spaceman.files.stat(path) is .Ok(found) && found.len > LIMIT { move_aside(path) ?? () }
+    let file = open(path) catch { _ => return }
+    redirect_stderr_to(move file)
 }
 
-pub fn Sink.new(
-    move path: str,
-    move file: spaceman.Foreign,
-    limit: u64
-) -> Sink { spaceman.agent_log.Sink.new(move path, move file, limit) }
+/// Writes one whole line to stderr in a single call, ignoring a failed write (such as a full
+/// disk) rather than panicking.
+pub fn write_line(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(std.bytes.of_str(line)) ?? () }
 
-/// Counts `bytes` just written. Once the file is past the limit, moves it to `.prev` and
-/// returns a fresh file for stderr; if it can't be moved or replaced, empties it in place.
-pub fn Sink.record(mut me: Sink, bytes: u64) -> Option<spaceman.Foreign> needs { std.sys.Fs } { me.record(bytes) }
+/// Keeps the log file stderr writes to under [`LIMIT`].
+///
+/// Any thread may log, so whoever finds the file too long holds the log's folder locked while it
+/// looks again and moves the file: two threads can't both move it.
+pub fn cap_stderr() needs { std.sys.Fs, Descriptors } {
+    let stderr = std.os.from_raw(2)
+    if is_past(stderr, LIMIT) && path_of(2) is .Some(path) {
+        let folder = (try std.sys.Fs.open(std.path.parent(path) ?? ".", .Read)).ok()
+        if folder is .Some(folder) { std.sys.Fs.lock(folder, .Exclusive) ?? () }
+        if is_past(stderr, LIMIT) && replace_file(stderr, path) is .Some(fresh) { redirect_stderr_to(move fresh) }
+        if move folder is .Some(folder) { std.sys.Fs.close_quiet(move folder) }
+    }
+    let _ = std.os.into_raw(move stderr)
+}
+
+/// Where the open file `raw` is now.
+priv fn path_of(raw: i32) -> Option<str> needs { Descriptors } {
+    let info = Vec.zeroed_u8(VNODE_PATH_INFO_SIZE.to_u64())
+    let size = Descriptors.describe(Descriptors.pid(), raw, VNODE_PATH_INFO, mut info, VNODE_PATH_INFO_SIZE)
+    if size != VNODE_PATH_INFO_SIZE { return .None }
+    let path = info[VNODE_PATH_OFFSET..]
+    let end = path.find_index({ byte => byte == 0 })?
+    (try std.bytes.to_str(path[..end])).ok()
+}
+
+/// Whether the open file is longer than `limit`: the file itself, not its path, so it counts
+/// every writer to stderr and survives a rename.
+pub fn is_past(file: std.os.Fd, limit: u64) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat_fd(file) catch { _ => return false }
+    found.kind is .File && found.len > limit
+}
+
+/// Moves the log at `path`, open as `file`, to `.prev` and returns a fresh file for stderr; if it
+/// can't be moved or replaced, empties it in place.
+pub fn replace_file(file: std.os.Fd, path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    try {
+        move_aside(path)?
+        .Some(open(path)?)
+    } catch {
+        _ => {
+            // Appends continue from the new end, so the file stays bounded either way.
+            std.sys.Fs.truncate(file, 0) ?? ()
+            .None
+        }
+    }
+}
 
 /// Moves the log at `path` to `<path>.prev`, owner-only, replacing any previous generation.
-pub fn move_aside(
-    path: str
-) -> Result<(), std.sys.IoError> needs { std.sys.Fs } { spaceman.agent_log.move_aside(path) }
+pub fn move_aside(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(path, "$path.prev")?
+    let _ = spaceman.files.set_mode("$path.prev", 0o600)
+}
 
-pub fn open(path: str) -> Result<spaceman.Foreign, std.sys.IoError> needs { std.sys.Fs } { spaceman.agent_log.open(path) }
+pub fn open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    std.sys.set_file_mode(file, 0o600) ?? ()
+    move file
+}
 
-pub fn redirect_stderr_to(file: spaceman.Foreign) -> bool { spaceman.agent_log.redirect_stderr_to(file) }
+/// Replaces descriptor 2 with a duplicate of `file` in one step.
+pub fn redirect_stderr_to(move file: std.os.Fd) needs { std.sys.Fs, Descriptors } {
+    let raw = std.os.into_raw(move file)
+    let _ = try Descriptors.dup2(raw, 2)
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+namespace spaceman
+
+/// The agent's log: stderr, which [[spaceman.agent_log.redirect_stderr]] points at `agent.log`,
+/// kept under its limit. Holds no state, so every thread may provide or inherit it.
+pub layer Log.File: Log needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio, spaceman.agent_log.Descriptors
+} {
+    fn line(text: str) {
+        spaceman.agent_log.write_line(stamped(text))
+        spaceman.agent_log.cap_stderr()
+    }
+}
+
+/// The log of a command run in a terminal: stderr as it is.
+pub layer Log.Stderr: Log needs { std.sys.Clock, std.sys.Stdio } {
+    fn line(text: str) { spaceman.agent_log.write_line(stamped(text)) }
+}
+
+/// `[seconds.millis] text`, the way every log line starts.
+priv fn stamped(text: str) -> str needs { std.sys.Clock } {
+    let now = spaceman.config.now()
+    let millis = now / 1_000_000 % 1_000
+    "[${now / 1_000_000_000}.${if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }}$millis] $text\n"
+}

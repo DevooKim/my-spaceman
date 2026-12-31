@@ -1,0 +1,88 @@
+namespace spaceman.agent_log
+
+fn folder(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folder = std.path.join(std.sys.temp_dir(), "spaceman-agent-log-$name-${std.sys.Process.pid()}")
+    let _ = spaceman.files.remove_tree(folder)
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(folder))
+    folder
+}
+
+fn filled(count: u64, byte: u8) -> Vec<u8> { Vec.filled(count, byte) }
+
+fn fd_of(move file: Option<std.os.Fd>) -> std.os.Fd {
+    match move file {
+        .Some(file) => move file
+        .None => spaceman.unreachable()
+    }
+}
+
+fn mode(path: str) -> u32 needs { std.sys.Fs } { spaceman.unwrap_ok(spaceman.files.stat(path)).mode.to_u32() & 0o777 }
+
+test "moves the log aside once it passes the limit" {
+    provide { std.sys.Host } {
+        let folder = folder("rotate")
+        let path = std.path.join(folder, "agent.log")
+        let file = open(path)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, filled(80, 'x'))?
+        assert !is_past(file, 100)
+        std.sys.Fs.write_all(file, filled(40, 'y'))?
+        assert is_past(file, 100)
+        let fresh = fd_of(replace_file(file, path))
+        defer std.sys.Fs.close_quiet(move fresh)
+        assert spaceman.unwrap_ok(spaceman.files.stat("$path.prev")).len == 120
+        assert mode("$path.prev") == 0o600
+        std.sys.Fs.write_all(fresh, std.bytes.of_str("next\n"))?
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "next\n"
+        assert mode(path) == 0o600
+        spaceman.unwrap_ok(spaceman.files.remove_tree(folder))
+    }
+}
+
+test "empties the log in place when it cannot be moved" {
+    provide { std.sys.Host } {
+        let folder = folder("truncate")
+        let path = std.path.join(folder, "agent.log")
+        let file = open(path)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, filled(150, 'x'))?
+        spaceman.unwrap_ok(spaceman.files.remove(path))
+        if replace_file(file, path) is .Some(fresh) {
+            std.sys.Fs.close_quiet(move fresh)
+            assert false
+        }
+        assert std.sys.Fs.stat_fd(file)?.len == 0
+        std.sys.Fs.write_all(file, std.bytes.of_str("next\n"))?
+        assert std.sys.Fs.stat_fd(file)?.len == 5
+        spaceman.unwrap_ok(spaceman.files.remove_tree(folder))
+    }
+}
+
+test "finds the path of an open file" {
+    provide { std.sys.Host, Descriptors } {
+        let folder = folder("path")
+        let path = std.path.join(folder, "agent.log")
+        let file = open(path)?
+        let raw = std.os.into_raw(move file)
+        defer std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        // macOS resolves /var to /private/var.
+        assert spaceman.unwrap(path_of(raw)).ends_with(path)
+        spaceman.unwrap_ok(spaceman.files.remove_tree(folder))
+    }
+}
+
+/// Two threads finding the log too long take turns at its folder.
+test "a folder can be locked" {
+    provide { std.sys.Host } {
+        let folder = folder("lock")
+        let first = std.sys.Fs.open(folder, .Read)?
+        defer std.sys.Fs.close_quiet(move first)
+        let second = std.sys.Fs.open(folder, .Read)?
+        defer std.sys.Fs.close_quiet(move second)
+        std.sys.Fs.lock(first, .Exclusive)?
+        assert (try std.sys.Fs.lock(second, .ExclusiveNonBlocking)).is_err()
+        std.sys.Fs.lock(first, .Unlock)?
+        assert (try std.sys.Fs.lock(second, .ExclusiveNonBlocking)).is_ok()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(folder))
+    }
+}
