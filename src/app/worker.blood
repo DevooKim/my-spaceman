@@ -1,13 +1,99 @@
+/// The window-management thread: one runtime, one command at a time.
 namespace spaceman.app
 
-pub fn spawn_worker(
+/// Frees what macOS autoreleases on a thread without a run loop.
+pub shareable service AutoreleasePool {
+    fn push() -> u64
+    fn pop(token: u64)
+}
+
+pub layer AutoreleasePool.Null: AutoreleasePool {
+    fn push() -> u64 { 0 }
+    fn pop(token: u64) {}
+}
+
+/// Runs `commands` until they end, one stops the worker, or nobody takes its results. Blocks:
+/// it is a thread of its own.
+pub fn run_worker(
     move commands: std.sync.Channel<spaceman.app.WorkerCommand>,
     move results: std.sync.Sink<spaceman.app.WorkerResult>,
-    move cancelled: std.sync.Atomic<bool>,
+    move cancelled: std.sync.Shared<std.sync.Atomic<bool>>,
     scope: ManagementScope,
     move parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
     move config: spaceman.config.Config,
     move workspace_state: Option<spaceman.workspace.WorkspaceState>,
     move initial_outputs: Option<spaceman.macos.DisplayOutputs>,
     move bridge: UiBridge
-) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.app.spawn_worker(move commands, move results, move cancelled, scope, move parked, move config, move workspace_state, move initial_outputs, move bridge) }
+) needs {
+    spaceman.Log, WorkspaceBackend, MainWake, AutoreleasePool, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    defer std.sync.Channel.release(move commands)
+    defer std.sync.Sink.release(move results)
+    defer std.sync.Shared.release_atomic(move cancelled)
+    defer UiBridge.release(move bridge)
+    let config_stamp = spaceman.config.modified()
+    let runtime = start_runtime(scope, move parked, move config, move workspace_state, move initial_outputs)
+    loop {
+        let command = commands.recv() catch { std.sync.ChannelClosed {} => return }
+        // Every command starts uncancelled: a cancellation aimed at previous
+        // work must never abort a freshly dispatched command. Background
+        // cycles and previews remain interruptible; explicit user
+        // commands are atomic once native writes begin.
+        std.sync.Shared.with(cancelled, { flag => flag.store(false, std.sync.Ordering.Release) })
+        let stamp = spaceman.config.modified()
+        if stamp != config_stamp {
+            config_stamp = stamp
+            match move spaceman.config.Config.load() {
+                .Ok(config) => {
+                    runtime.replace_config(move config)
+                    spaceman.Log.line("reloaded config")
+                }
+                .Err(error) => spaceman.Log.line("kept the previous config: $error")
+            }
+        }
+        let label = command.label()
+        let started = std.sys.Clock.now()
+        let pool = AutoreleasePool.push()
+        let executed = std.sync.Shared.with(cancelled, { flag => runtime.execute(move command, flag) })
+        AutoreleasePool.pop(pool)
+        let .Some(result) = executed else { return }
+        if runtime.take_undo_kept() is .Some(kept) && undo_partial_restore_message(kept) is .Some(message) {
+            bridge.publish_toast(UiHudToast.paused(message))
+            bridge.publish_undo_kept(kept)
+        }
+        // My Spaceman (MY-147).
+        if runtime.pin_notice.take() is .Some(notice) { bridge.publish_toast(UiHudToast.resumed(notice)) }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= SLOW_WORKER_COMMAND {
+            spaceman.Log.line("slow worker command: $label took ${elapsed / spaceman.millis(1)}ms")
+        }
+        if results.try_send(move result).is_err() { return }
+    }
+}
+
+/// The runtime as the saved state left it, with windows parked by a run that saved none put back.
+priv fn start_runtime(
+    scope: ManagementScope,
+    move parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
+    move config: spaceman.config.Config,
+    move workspace_state: Option<spaceman.workspace.WorkspaceState>,
+    move initial_outputs: Option<spaceman.macos.DisplayOutputs>
+) -> WorkspaceRuntime needs {
+    spaceman.Log, WorkspaceBackend, AutoreleasePool, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    let pool = AutoreleasePool.push()
+    defer AutoreleasePool.pop(pool)
+    let restore_on_start = workspace_state.is_none()
+    let runtime = WorkspaceRuntime.new(scope, move parked, move config, move workspace_state)
+    runtime.restore_window_memory(load_window_memory())
+    runtime.journal_start(!restore_on_start)
+    if initial_outputs is .Some(outputs) { runtime.note_outputs(outputs) }
+    // Windows still parked afterwards are retried by the paused loop's
+    // restore or, while tiling, by each cycle's unowned-window recovery.
+    if restore_on_start {
+        let requested = runtime.parked.len()
+        let failed = runtime.restore_all()
+        if requested > 0 { runtime.journal_restore("startup without saved workspaces", requested, failed) }
+    }
+    runtime
+}
