@@ -54,18 +54,56 @@ pub fn strip_bounds(
     display: spaceman.motion.ScrollingDisplayBounds,
     before: Option<view spaceman.runtime.PinnedColumn>,
     after: Option<view spaceman.runtime.PinnedColumn>
-) -> spaceman.motion.ScrollingDisplayBounds { spaceman.app.strip_bounds(display, before, after) }
+) -> spaceman.motion.ScrollingDisplayBounds {
+    let .Some(before) = before else { return display }
+    let .Some(after) = after else { return display }
+    if before.side != after.side || before.tiles != after.tiles { return display }
+    let frame = display.frame
+    match after.side {
+        .Left => {
+            let x = std.num.min(before.edge, after.edge)
+            spaceman.motion.ScrollingDisplayBounds {
+                frame: spaceman.Rect { x, width: frame.x + frame.width - x, ..frame },
+                adjacent_left: true,
+                ..display
+            }
+        }
+        .Right => spaceman.motion.ScrollingDisplayBounds {
+            frame: spaceman.Rect { width: std.num.max(before.edge, after.edge) - frame.x, ..frame },
+            adjacent_right: true,
+            ..display
+        }
+    }
+}
 
 /// Whether `window` comes into view already in its place, as a column does from the side of
 /// a pinned one or of a neighboring display: only the windows sliding off it show the
 /// change, so it is raised after them (MY-149).
-pub fn Slide.uncovers(me: Slide, window: spaceman.PhysicalWindowId) -> bool { me.uncovers(window) }
+pub fn Slide.uncovers(me: Slide, window: spaceman.PhysicalWindowId) -> bool {
+    let start = me.position(window, 0.0)
+    start.is_some() && start == me.position(window, 1.0)
+}
+
+priv fn Slide.position(me: Slide, window: spaceman.PhysicalWindowId, progress: f64) -> Option<(i32, i32)> {
+    let moving = spaceman.find(me.positions(progress), { item => item.0 == window })?
+    .Some(moving.1)
+}
 
 /// Each window's position `progress` (0 to 1) of the way through.
-pub fn Slide.positions(
-    me: Slide,
-    progress: f64
-) -> Vec<(spaceman.PhysicalWindowId, (i32, i32))> { me.positions(progress) }
+pub fn Slide.positions(me: Slide, progress: f64) -> Vec<(spaceman.PhysicalWindowId, (i32, i32))> {
+    // Ease out: quick to start, so the key press is answered at once, and gentle to land.
+    let left = 1.0 - std.num.clamp(progress, 0.0, 1.0)
+    let eased = 1.0 - left * left * left
+    let out: Vec<(spaceman.PhysicalWindowId, (i32, i32))> = Vec.with_capacity(me.travels.len())
+    for travel in me.travels {
+        let x = between(travel.from.x, travel.to.x, eased)
+        if !travel.pinned { x = me.bounds.clamp_column_x(x, travel.to.width, PEEK) }
+        out.push((travel.window, (x, between(travel.from.y, travel.to.y, eased))))
+    }
+    out
+}
+
+priv fn between(from: i32, to: i32, eased: f64) -> i32 { from + ((to - from).to_f64() * eased).round().to_i32() }
 
 /// A Scroll strip as it stood before a change, to slide from once the change is made.
 pub struct StripShot {
@@ -80,20 +118,42 @@ pub struct StripShot {
     pub pinned: Option<spaceman.runtime.PinnedColumn>
 }
 
+/// `slot`'s frame on the display.
+priv fn StripShot.frame_of(me: StripShot, slot: spaceman.SlotId) -> Option<spaceman.Rect> {
+    let placement = spaceman.find(me.frames, { item => item.slot == slot })?
+    .Some(placement.frame)
+}
+
 /// `workspace`'s strip on `output` as it stands. None unless it is a Scroll strip that
 /// slides (`scroll_animation`).
 pub fn WorkspaceRuntime.strip_shot(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     output: spaceman.Rect
-) -> Option<StripShot> { me.strip_shot(workspace, output) }
+) -> Option<StripShot> {
+    if me.config.layout_for(workspace) != .Scroll || me.workspaces.deck(workspace).is_monocle() { return .None }
+    let settings = me.layout_settings(workspace, output)
+    if !settings.scroll.animate { return .None }
+    let engine = me.workspaces.engine(workspace)
+    .Some(StripShot {
+        workspace,
+        output,
+        strip: engine.strip_placements(settings)?,
+        shown: engine.tiles_in_view(settings)?,
+        frames: engine.placements(settings),
+        pinned: engine.pinned_column(settings)
+    })
+}
 
 /// [`Self::strip_shot`] of `workspace` on the display showing it.
 pub fn WorkspaceRuntime.strip_shot_on(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<StripShot> { me.strip_shot_on(workspace, outputs) }
+) -> Option<StripShot> {
+    let output = spaceman.find_view(me.visible_workspaces(outputs), { item => item.workspace == workspace })?.output
+    me.strip_shot(workspace, output)
+}
 
 /// Scroll `target`'s strip to it and return the slide that shows the scroll, or None when
 /// focusing `target` scrolls nothing. Columns coming into view are sized and put at their
@@ -102,7 +162,13 @@ pub fn WorkspaceRuntime.prepare_slide(
     mut me: WorkspaceRuntime,
     target: spaceman.PhysicalWindowId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<Slide> needs { WorkspaceBackend } { me.prepare_slide(target, outputs) }
+) -> Option<Slide> needs { WorkspaceBackend } {
+    let workspace = me.workspaces.workspace_of(target)?
+    let shot = me.strip_shot_on(workspace, outputs)?
+    let settings = me.layout_settings(workspace, shot.output)
+    me.workspaces.engines[workspace.index()].scroll_to(target, settings)
+    me.slide_since(shot, .None)
+}
 
 /// After a command changed the strip `shot` was taken of, slide its windows to their new
 /// places. The caller then writes the layout's frames.
@@ -110,7 +176,9 @@ pub fn WorkspaceRuntime.slide_strip(
     mut me: WorkspaceRuntime,
     move shot: Option<StripShot>,
     cancelled: std.sync.Atomic<bool>
-) needs { WorkspaceBackend } { me.slide_strip(move shot, cancelled) }
+) needs { WorkspaceBackend } {
+    if shot is .Some(shot) && me.slide_since(shot, .None) is .Some(slide) { me.play_slide(slide, false, cancelled) }
+}
 
 /// After a cycle changed the strip `shot` was taken of, slide the windows `observed` where
 /// `shot` had them to their new places. Returns the windows that moved.
@@ -119,7 +187,11 @@ pub fn WorkspaceRuntime.slide_strip_seen(
     shot: StripShot,
     observed: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
     cancelled: std.sync.Atomic<bool>
-) -> Set<spaceman.PhysicalWindowId> needs { WorkspaceBackend } { me.slide_strip_seen(shot, observed, cancelled) }
+) -> Set<spaceman.PhysicalWindowId> needs { WorkspaceBackend } {
+    let .Some(slide) = me.slide_since(shot, .Some(observed)) else { return Set.new() }
+    me.play_slide(slide, false, cancelled)
+    spaceman.set_of([travel.window for travel in slide.travels])
+}
 
 /// The slide from `shot` to the strip as it stands now, or None when no window changes
 /// place. With `observed` (the frames a cycle just read), a tile in view that is not where
@@ -134,7 +206,73 @@ pub fn WorkspaceRuntime.slide_since(
     mut me: WorkspaceRuntime,
     shot: StripShot,
     observed: Option<view Map<spaceman.PhysicalWindowId, spaceman.Rect>>
-) -> Option<Slide> needs { WorkspaceBackend } { me.slide_since(shot, observed) }
+) -> Option<Slide> needs { WorkspaceBackend } {
+    let settings = me.layout_settings(shot.workspace, shot.output)
+    let engine = me.workspaces.engine(shot.workspace)
+    let after = engine.strip_placements(settings)?
+    let shown_after = engine.tiles_in_view(settings)?
+    if shot.strip == after && shot.shown == shown_after { return .None }
+    let pinned = engine.pinned_column(settings)
+    let bounds = strip_bounds(
+        spaceman.motion.ScrollingDisplayBounds {
+            frame: shot.output,
+            adjacent_left: settings.scroll.shared_left,
+            adjacent_right: settings.scroll.shared_right
+        },
+        spaceman.borrowed(shot.pinned),
+        spaceman.borrowed(pinned)
+    )
+    let travels: Vec<Travel> = []
+    let written: Vec<spaceman.Placement> = []
+    // Tiles out of view before and after, each with the frame it waits at.
+    let covered: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for to in after {
+        let .Some(window) = to.window else { continue }
+        let .Some(from) = spaceman.find(shot.strip, { item => item.slot == to.slot }) else { continue }
+        let was_shown = shot.shown.contains(to.slot)
+        if !was_shown && !shown_after.contains(to.slot) {
+            if shot.frame_of(to.slot) is .Some(frame) { covered.push((window, frame)) }
+            continue
+        }
+        if was_shown && observed is .Some(observed) {
+            let still = observed.get_cloned(window) is .Some(frame) && spaceman.macos.placed_at(frame, from.frame)
+            if !still { continue }
+        }
+        let start = if was_shown {
+            spaceman.Rect {
+                width: std.num.max(from.frame.width, to.frame.width),
+                height: std.num.max(from.frame.height, to.frame.height),
+                ..from.frame
+            }
+        } else {
+            spaceman.Rect {
+                x: bounds.clamp_column_x(from.frame.x, to.frame.width, PEEK),
+                y: from.frame.y,
+                ..to.frame
+            }
+        }
+        if start != from.frame {
+            written.push(spaceman.Placement { slot: to.slot, window: .Some(window), frame: start })
+        }
+        travels.push(Travel {
+            window,
+            from: from.frame,
+            to: to.frame,
+            waits_at: if was_shown { shot.frame_of(to.slot) } else { .None },
+            pinned: pinned is .Some(column) && column.tiles.contains(to.slot)
+        })
+    }
+    if travels.all({ item => item.from.x == item.to.x && item.from.y == item.to.y }) { return .None }
+    // A tile out of view rides under the tile covering it, or the slide would bare it.
+    for entry in covered {
+        let (window, frame) = entry
+        if spaceman.find(travels, { item => item.waits_at == Option.Some(frame) }) is .Some(cover) {
+            travels.push(Travel { window, waits_at: .None, ..cover })
+        }
+    }
+    if !written.is_empty() { let _ = WorkspaceBackend.apply_managed(written, settings, std.sync.Atomic.new(false)) }
+    .Some(Slide { bounds, travels })
+}
 
 /// Play `slide` on the worker's clock, stopping where it is once `cancelled` is raised (a
 /// pause or quit never waits for it). The windows end at the strip's new places; the
@@ -145,4 +283,19 @@ pub fn WorkspaceRuntime.play_slide(
     slide: Slide,
     brief: bool,
     cancelled: std.sync.Atomic<bool>
-) needs { WorkspaceBackend } { me.play_slide(slide, brief, cancelled) }
+) needs { WorkspaceBackend } {
+    if slide.travels.is_empty() { return }
+    let started = WorkspaceBackend.now()
+    let repeated = me.last_slide is .Some(ended) && started.saturating_sub(ended) < REPEAT_WINDOW
+    let duration = if brief || repeated { SLIDE_BRIEF } else { SLIDE }
+    let frames = duration / FRAME
+    let windows = [travel.window for travel in slide.travels]
+    WorkspaceBackend.slide_begin(windows)
+    for frame in 1..=frames {
+        if cancelled.load(std.sync.Ordering.Acquire) { break }
+        WorkspaceBackend.slide(slide.positions(frame.to_f64() / frames.to_f64()))
+        if frame < frames { WorkspaceBackend.pause(FRAME) }
+    }
+    WorkspaceBackend.slide_end()
+    me.last_slide = .Some(WorkspaceBackend.now())
+}

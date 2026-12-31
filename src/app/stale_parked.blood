@@ -46,21 +46,30 @@ pub fn UnmovableStale.refresh(
     mut me: UnmovableStale,
     displays: [spaceman.Rect],
     server_frames: Map<u32, spaceman.Rect>
-) { me.refresh(displays, server_frames) }
+) {
+    if me.displays != displays {
+        me.displays = displays.to_vec()
+        me.windows.clear()
+        me.ignored.clear()
+    }
+    me.windows.retain({ id, failure => server_frames.get_cloned(id) == .Some(failure.frame) })
+    me.ignored.retain({ id, frame => server_frames.get_cloned(id) == .Some(frame) })
+}
 
 /// Judge every window again: the rules changed.
-pub fn UnmovableStale.forget_ignored(mut me: UnmovableStale) { me.forget_ignored() }
+pub fn UnmovableStale.forget_ignored(mut me: UnmovableStale) { me.ignored.clear() }
 
-pub fn UnmovableStale.waiting(me: UnmovableStale, id: u32, now: u64) -> bool { me.waiting(id, now) }
+pub fn UnmovableStale.waiting(me: UnmovableStale, id: u32, now: u64) -> bool {
+    me.windows.get_cloned(id) is .Some(failure) && now < failure.retry_at
+}
 
-pub fn UnmovableStale.failed(
-    mut me: UnmovableStale,
-    id: u32,
-    frame: spaceman.Rect,
-    now: u64
-) { me.failed(id, frame, now) }
+pub fn UnmovableStale.failed(mut me: UnmovableStale, id: u32, frame: spaceman.Rect, now: u64) {
+    let earlier: u32 = if me.windows.get_cloned(id) is .Some(failure) { failure.failures } else { 0 }
+    let delay = std.num.min(RESCUE_RETRY_FIRST << std.num.min(earlier, 8).to_u64(), RESCUE_RETRY_CAP)
+    me.windows.insert(id, RescueFailure { frame, failures: earlier + 1, retry_at: now + delay })
+}
 
-pub fn UnmovableStale.succeeded(mut me: UnmovableStale, id: u32) { me.succeeded(id) }
+pub fn UnmovableStale.succeeded(mut me: UnmovableStale, id: u32) { let _ = me.windows.remove(id) }
 
 /// Reveal every window sitting exactly at a display's parking spot that Spaceman neither
 /// parked nor owns.
@@ -70,7 +79,100 @@ pub fn WorkspaceRuntime.recover_stale_parked_windows(
     server_frames: Map<u32, spaceman.Rect>,
     parked_before: Set<spaceman.PhysicalWindowId>,
     already_rescued: Set<u32>
-) needs { spaceman.Log, WorkspaceBackend } { me.recover_stale_parked_windows(outputs, server_frames, parked_before, already_rescued) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let displays = outputs.frames()
+    let screens = outputs.screens()
+    let parked_ids: Set<u32> = spaceman.set_of([window.window_id for window in me.parked.records.keys_view()])
+    for window in parked_before.items_view() { let _ = parked_ids.insert(window.window_id) }
+    let now = WorkspaceBackend.now()
+    me.prune_parked_app_dialogs(.Some(outputs))
+    me.unmovable_stale.refresh(displays, server_frames)
+    // Almost every window is on screen or parked by Spaceman (or just rescued as a modal):
+    // all are skipped before any geometry or window-server lookup. Menu-bar strips (more
+    // than the parking strip, give or take its one-pixel tolerance, shows on a screen),
+    // one-pixel and empty windows are never at a parking spot.
+    let stale: Vec<(u32, spaceman.Rect, spaceman.Rect)> = []
+    server_frames.for_each({ id, frame =>
+        if parked_ids.contains(id)
+            || already_rescued.contains(id)
+            || me.parked_app_dialogs.contains(id)
+            || me.unmovable_stale.waiting(id, now)
+            || me.unmovable_stale.ignored.contains(id)
+            || frame.width <= 1
+            || frame.height <= 1
+            || displays.any({ item => item.contains_center(frame) })
+            || spaceman.geometry.shows_wider_than(frame, screens, 2) { return }
+        for display in outputs.displays() {
+            let parked = spaceman.geometry.parked_frame_clear_of(display.frame, displays, screens, frame)
+            if spaceman.geometry.parked_at(frame, parked, 1) {
+                stale.push((id, frame, display.frame))
+                return
+            }
+        }
+    })
+    if stale.is_empty() { return }
+    // A window Spaceman owns but did not park (an app holding it off screen itself) is never
+    // rescued; leave it out before asking the window server, so it costs nothing per cycle.
+    let owned: Set<u32> = Set.new()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        for window in me.workspaces.windows(workspace) { let _ = owned.insert(window.window_id) }
+    }
+    stale.retain({ entry => !owned.contains(entry.0) })
+    if stale.is_empty() { return }
+    // Off-screen surfaces (embedded XPC extension views moving alongside a parked host window,
+    // hidden apps, or windows on another macOS Space) cannot be rescued from this Space; skip
+    // them without caching them as ignored so switching to their Space still rescues them.
+    let .Some(onscreen) = WorkspaceBackend.onscreen_window_frames() else { return }
+    stale.retain({ entry => onscreen.contains(entry.0) })
+    if stale.is_empty() { return }
+    // Rescue in creation order, so the cascade matches the order recall assigns.
+    stale.sort_by_key({ entry => entry.0 })
+    let ids: Set<u32> = spaceman.set_of([entry.0 for entry in stale])
+    // Always-on-top windows have no owner here: observation ignores them, so recall and
+    // tiling could never adopt one, and an app may keep a hidden one at the edge (#581).
+    let owners = WorkspaceBackend.window_owners(ids)
+    let cascade: Map<(i32, i32), i32> = Map.new()
+    for entry in stale {
+        let (id, frame, output) = entry
+        let .Some(app) = owners.get_cloned(id) else {
+            me.unmovable_stale.ignored.insert(id, frame)
+            continue
+        }
+        let window = spaceman.PhysicalWindowId { app, window_id: id }
+        if me.workspaces.workspace_of_any(window).is_some()
+            || me.workspaces.scratchpad().contains(window)
+            || me.focus.guards_departing_window(now, window) { continue }
+        match me.stale_window_ignored(window, frame) {
+            .Some(false) => ()
+            .Some(true) => {
+                me.unmovable_stale.ignored.insert(id, frame)
+                continue
+            }
+            .None => {
+                spaceman.Log.line("stale parked window $window: title unreadable for its rules; retrying")
+                me.unmovable_stale.failed(id, frame, now)
+                continue
+            }
+        }
+        let offset = cascade.get_cloned((output.x, output.y)) ?? 0
+        cascade.insert((output.x, output.y), offset + RESCUE_CASCADE)
+        let target = spaceman.Rect { x: output.x + offset, y: output.y + offset, ..frame }
+        // A window Accessibility never reaches is retried every 32 seconds for as long as it
+        // stays put (once 2,488 lines in 12 hours): only its first attempt is logged.
+        let retrying = me.unmovable_stale.windows.contains(id)
+        if !retrying { spaceman.Log.line("recover stale parked window: $window from $frame to $target") }
+        let outcome = WorkspaceBackend.set_position(window, target)
+        if outcome is .Applied {
+            if retrying { spaceman.Log.line("recovered stale parked window $window on a retry") }
+            me.unmovable_stale.succeeded(id)
+        } else {
+            if !retrying {
+                spaceman.Log.line("stale parked recovery incomplete for $window: ${spaceman.variant_name(outcome)}; retrying quietly")
+            }
+            me.unmovable_stale.failed(id, frame, now)
+        }
+    }
+}
 
 /// Whether an `ignore` rule covers a window no observation in hand lists (a stale parked
 /// window, #562, or one about to be parked, #663), judged by its app's bundle and its title
@@ -81,4 +183,11 @@ pub fn WorkspaceRuntime.stale_window_ignored(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     frame: spaceman.Rect
-) -> Option<bool> needs { WorkspaceBackend } { me.stale_window_ignored(window, frame) }
+) -> Option<bool> needs { WorkspaceBackend } {
+    let .Some(probe) = WorkspaceBackend.window_rule_probe(window) else {
+        return .Some(me.bundle_disposition(window, frame) is .Some(patch) && patch.is_ignored())
+    }
+    if !probe.resolved && me.config.has_title_rules(probe.bundle_id) { return .None }
+    let observed = spaceman.ObservedWindow { id: window, frame, resizable: true, title: probe.title, document: .None }
+    .Some(me.config.patch(probe.bundle_id, observed).is_ignored())
+}
