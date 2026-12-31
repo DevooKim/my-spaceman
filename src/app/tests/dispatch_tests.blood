@@ -198,39 +198,43 @@ test "dispatch classifies cancellation before worker receipt" {
 }
 
 test "restoration request sends now or waits for the current worker" {
-    let items: Vec<bool> = [false, true]
-    for was_busy in items {
-        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
-        defer std.sync.Channel.release(move receiver)
-        let dispatch = WorkerDispatch.new(receiver.sink())
-        defer WorkerDispatch.release(move dispatch)
-        if was_busy {
-            assert dispatch.send(.Action(.Retile, outputs()))
-            assert receiver.try_recv().is_ok()
+    provide { spaceman.macos.Native } {
+        let items: Vec<bool> = [false, true]
+        for was_busy in items {
+            let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move receiver)
+            let dispatch = WorkerDispatch.new(receiver.sink())
+            defer WorkerDispatch.release(move dispatch)
+            if was_busy {
+                assert dispatch.send(.Action(.Retile, outputs()))
+                assert receiver.try_recv().is_ok()
+            }
+            dispatch.request_restore(.Restore)
+            assert dispatch.is_busy()
+            assert dispatch.is_restoring() == !was_busy
+            assert dispatch.is_restoring_or_pending()
+            assert dispatch.is_interruptible_busy() == was_busy
+            if was_busy {
+                assert receiver.try_recv() is .Err(.Empty)
+                dispatch.finish_command()
+                assert dispatch.start_pending_restore() == .Some(true)
+                assert dispatch.is_restoring()
+            }
+            assert receiver.try_recv() is .Ok(.RestoreAll(_))
         }
-        dispatch.request_restore(.Restore)
-        assert dispatch.is_busy()
-        assert dispatch.is_restoring() == !was_busy
-        assert dispatch.is_restoring_or_pending()
-        assert dispatch.is_interruptible_busy() == was_busy
-        if was_busy {
-            assert receiver.try_recv() is .Err(.Empty)
-            dispatch.finish_command()
-            assert dispatch.start_pending_restore() == .Some(true)
-            assert dispatch.is_restoring()
-        }
-        assert receiver.try_recv() is .Ok(.RestoreAll(_))
     }
 }
 
 test "disconnected worker does not claim restoration is running" {
-    let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move receiver)
-    let dispatch = WorkerDispatch.new(receiver.sink())
-    defer WorkerDispatch.release(move dispatch)
-    receiver.close()
-    dispatch.request_restore(.Restore)
-    assert !dispatch.is_busy() && !dispatch.is_restoring_or_pending()
+    provide { spaceman.macos.Native } {
+        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move receiver)
+        let dispatch = WorkerDispatch.new(receiver.sink())
+        defer WorkerDispatch.release(move dispatch)
+        receiver.close()
+        dispatch.request_restore(.Restore)
+        assert !dispatch.is_busy() && !dispatch.is_restoring_or_pending()
+    }
 }
 
 /// What the HUD shows after a command.
@@ -284,33 +288,35 @@ fn retile() -> WorkerCommand { .Action(.Retile, outputs()) }
 fn switch_two() -> WorkerCommand { .Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO), outputs()) }
 
 test "queued input cancels only background work in flight" {
-    let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move receiver)
-    let dispatch = WorkerDispatch.new(receiver.sink())
-    defer WorkerDispatch.release(move dispatch)
-    let cancelled = std.sync.Atomic.new(false)
-    // Nothing in flight: nothing to cancel.
-    assert !preempts(dispatch, false, cancelled)
-    // A shortcut pressed during a background retile stops it rather than
-    // waiting out its Accessibility reads.
-    assert dispatch.send(retile())
-    assert preempts(dispatch, false, cancelled)
-    // The retile that binds a Space slide's windows before held input runs
-    // with that input queued; newer input leaves it be (#770).
-    assert !preempts(dispatch, true, cancelled)
-    dispatch.finish_command()
-    // A drag preview yields too.
-    let preview = WorkerCommand.Gesture(FinalGesture.drop(window(10), (50, 50)), true, outputs())
-    assert dispatch.send(preview)
-    assert preempts(dispatch, false, cancelled)
-    dispatch.finish_command()
-    // An explicit command, such as a workspace switch, always finishes.
-    assert dispatch.send(switch_two())
-    assert !preempts(dispatch, false, cancelled)
-    dispatch.finish_command()
-    // So does a restoration.
-    assert dispatch.send_restore()
-    assert !preempts(dispatch, false, cancelled)
+    provide { spaceman.macos.Native } {
+        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move receiver)
+        let dispatch = WorkerDispatch.new(receiver.sink())
+        defer WorkerDispatch.release(move dispatch)
+        let cancelled = std.sync.Atomic.new(false)
+        // Nothing in flight: nothing to cancel.
+        assert !preempts(dispatch, false, cancelled)
+        // A shortcut pressed during a background retile stops it rather than
+        // waiting out its Accessibility reads.
+        assert dispatch.send(retile())
+        assert preempts(dispatch, false, cancelled)
+        // The retile that binds a Space slide's windows before held input runs
+        // with that input queued; newer input leaves it be (#770).
+        assert !preempts(dispatch, true, cancelled)
+        dispatch.finish_command()
+        // A drag preview yields too.
+        let preview = WorkerCommand.Gesture(FinalGesture.drop(window(10), (50, 50)), true, outputs())
+        assert dispatch.send(preview)
+        assert preempts(dispatch, false, cancelled)
+        dispatch.finish_command()
+        // An explicit command, such as a workspace switch, always finishes.
+        assert dispatch.send(switch_two())
+        assert !preempts(dispatch, false, cancelled)
+        dispatch.finish_command()
+        // So does a restoration.
+        assert dispatch.send_restore()
+        assert !preempts(dispatch, false, cancelled)
+    }
 }
 
 priv fn preempts(dispatch: WorkerDispatch, queued_before: bool, cancelled: std.sync.Atomic<bool>) -> bool {
@@ -321,124 +327,128 @@ priv fn preempts(dispatch: WorkerDispatch, queued_before: bool, cancelled: std.s
 
 /// Every transition of the worker lifecycle, from every state it can leave.
 test "worker lifecycle transitions cover every legal state" {
-    let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move receiver)
-    let dispatch = WorkerDispatch.new(receiver.sink())
-    defer WorkerDispatch.release(move dispatch)
-    assert dispatch.lifecycle == .Idle
-    // Idle -> Running (interruptible follows the command) -> Idle.
-    assert dispatch.send(retile())
-    assert dispatch.lifecycle == .Running { interruptible: true, then: .Nothing }
-    dispatch.finish_command()
-    assert dispatch.lifecycle == .Idle
-    assert dispatch.send(switch_two())
-    assert dispatch.lifecycle == .Running { interruptible: false, then: .Nothing }
-    // A restoration requested mid-command waits for it; an undo merges in.
-    dispatch.request_restore(.Restore)
-    assert dispatch.lifecycle == .Running { interruptible: false, then: .StartRestore(.Restore) }
-    dispatch.request_restore(.Undo)
-    assert dispatch.lifecycle == .Running { interruptible: false, then: .StartRestore(.Undo) }
-    dispatch.finish_command()
-    assert dispatch.lifecycle == .RestorePending(.Undo)
-    assert dispatch.is_restoring_or_pending() && !dispatch.is_busy()
-    while receiver.try_recv().is_ok() {}
-    // RestorePending -> Restoring, and the worker receives the undo.
-    assert dispatch.start_pending_restore() == .Some(true)
-    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
-    assert receiver.try_recv() is .Ok(.UndoArrangement(_))
-    assert dispatch.start_pending_restore() == .None
-    // Restoring -> RestoreRetryDue keeps the undo for the retry.
-    dispatch.defer_restore_retry()
-    assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
-    assert dispatch.is_restoring() && !dispatch.is_busy()
-    // A command sent while the retry waits returns to it.
-    assert dispatch.send(retile())
-    assert dispatch.lifecycle == .Running { interruptible: true, then: .RetryRestore(.Undo) }
-    assert dispatch.is_restoring()
-    dispatch.finish_command()
-    assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
-    while receiver.try_recv().is_ok() {}
-    // The retry timer sends it again.
-    assert dispatch.send_restore()
-    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
-    assert receiver.try_recv() is .Ok(.UndoArrangement(_))
-    // A request during a restoration runs after it, then -> Idle.
-    dispatch.request_restore(.Restore)
-    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .Some(.Restore) }
-    dispatch.finish_restore()
-    assert dispatch.lifecycle == .RestorePending(.Restore)
-    assert dispatch.start_pending_restore() == .Some(true)
-    assert receiver.try_recv() is .Ok(.RestoreAll(_))
-    dispatch.finish_restore()
-    assert dispatch.lifecycle == .Idle
-    // A failed restoration with another owed goes straight back to pending.
-    dispatch.request_restore(.Restore)
-    dispatch.request_restore(.Undo)
-    assert dispatch.lifecycle == .Restoring { kind: .Restore, again: .Some(.Undo) }
-    dispatch.defer_restore_retry()
-    assert dispatch.lifecycle == .RestorePending(.Undo)
-    // A request while one waits for its retry sends now, merged.
-    let _ = dispatch.start_pending_restore()
-    dispatch.defer_restore_retry()
-    assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
-    dispatch.request_restore(.Restore)
-    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
-    // A status result does not finish a restoration.
-    dispatch.finish_command()
-    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
-    // Cancelling an in-flight restoration waits for its result without retrying,
-    // while cancelling a pending/retry-due restoration returns to Idle immediately.
-    dispatch.cancel_restore()
-    assert dispatch.lifecycle == .CancellingRestore
-    assert dispatch.is_busy() && dispatch.is_cancelling_restore()
-    assert !dispatch.is_restoring() && dispatch.is_restoring_or_pending()
-    dispatch.finish_restore()
-    assert dispatch.lifecycle == .Idle
-    dispatch.request_restore(.Restore)
-    dispatch.defer_restore_retry()
-    dispatch.cancel_restore()
-    assert dispatch.lifecycle == .Idle
-    dispatch.reset_disconnected()
-    assert dispatch.lifecycle == .Idle
-    // A worker that is gone takes nothing and owes nothing.
-    receiver.close()
-    dispatch.request_restore(.Undo)
-    assert dispatch.lifecycle == .Idle
-    assert !dispatch.send(retile())
-    assert dispatch.lifecycle == .Idle
+    provide { spaceman.macos.Native } {
+        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move receiver)
+        let dispatch = WorkerDispatch.new(receiver.sink())
+        defer WorkerDispatch.release(move dispatch)
+        assert dispatch.lifecycle == .Idle
+        // Idle -> Running (interruptible follows the command) -> Idle.
+        assert dispatch.send(retile())
+        assert dispatch.lifecycle == .Running { interruptible: true, then: .Nothing }
+        dispatch.finish_command()
+        assert dispatch.lifecycle == .Idle
+        assert dispatch.send(switch_two())
+        assert dispatch.lifecycle == .Running { interruptible: false, then: .Nothing }
+        // A restoration requested mid-command waits for it; an undo merges in.
+        dispatch.request_restore(.Restore)
+        assert dispatch.lifecycle == .Running { interruptible: false, then: .StartRestore(.Restore) }
+        dispatch.request_restore(.Undo)
+        assert dispatch.lifecycle == .Running { interruptible: false, then: .StartRestore(.Undo) }
+        dispatch.finish_command()
+        assert dispatch.lifecycle == .RestorePending(.Undo)
+        assert dispatch.is_restoring_or_pending() && !dispatch.is_busy()
+        while receiver.try_recv().is_ok() {}
+        // RestorePending -> Restoring, and the worker receives the undo.
+        assert dispatch.start_pending_restore() == .Some(true)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+        assert receiver.try_recv() is .Ok(.UndoArrangement(_))
+        assert dispatch.start_pending_restore() == .None
+        // Restoring -> RestoreRetryDue keeps the undo for the retry.
+        dispatch.defer_restore_retry()
+        assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
+        assert dispatch.is_restoring() && !dispatch.is_busy()
+        // A command sent while the retry waits returns to it.
+        assert dispatch.send(retile())
+        assert dispatch.lifecycle == .Running { interruptible: true, then: .RetryRestore(.Undo) }
+        assert dispatch.is_restoring()
+        dispatch.finish_command()
+        assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
+        while receiver.try_recv().is_ok() {}
+        // The retry timer sends it again.
+        assert dispatch.send_restore()
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+        assert receiver.try_recv() is .Ok(.UndoArrangement(_))
+        // A request during a restoration runs after it, then -> Idle.
+        dispatch.request_restore(.Restore)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .Some(.Restore) }
+        dispatch.finish_restore()
+        assert dispatch.lifecycle == .RestorePending(.Restore)
+        assert dispatch.start_pending_restore() == .Some(true)
+        assert receiver.try_recv() is .Ok(.RestoreAll(_))
+        dispatch.finish_restore()
+        assert dispatch.lifecycle == .Idle
+        // A failed restoration with another owed goes straight back to pending.
+        dispatch.request_restore(.Restore)
+        dispatch.request_restore(.Undo)
+        assert dispatch.lifecycle == .Restoring { kind: .Restore, again: .Some(.Undo) }
+        dispatch.defer_restore_retry()
+        assert dispatch.lifecycle == .RestorePending(.Undo)
+        // A request while one waits for its retry sends now, merged.
+        let _ = dispatch.start_pending_restore()
+        dispatch.defer_restore_retry()
+        assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
+        dispatch.request_restore(.Restore)
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+        // A status result does not finish a restoration.
+        dispatch.finish_command()
+        assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+        // Cancelling an in-flight restoration waits for its result without retrying,
+        // while cancelling a pending/retry-due restoration returns to Idle immediately.
+        dispatch.cancel_restore()
+        assert dispatch.lifecycle == .CancellingRestore
+        assert dispatch.is_busy() && dispatch.is_cancelling_restore()
+        assert !dispatch.is_restoring() && dispatch.is_restoring_or_pending()
+        dispatch.finish_restore()
+        assert dispatch.lifecycle == .Idle
+        dispatch.request_restore(.Restore)
+        dispatch.defer_restore_retry()
+        dispatch.cancel_restore()
+        assert dispatch.lifecycle == .Idle
+        dispatch.reset_disconnected()
+        assert dispatch.lifecycle == .Idle
+        // A worker that is gone takes nothing and owes nothing.
+        receiver.close()
+        dispatch.request_restore(.Undo)
+        assert dispatch.lifecycle == .Idle
+        assert !dispatch.send(retile())
+        assert dispatch.lifecycle == .Idle
+    }
 }
 
 /// The queries the app loop gates on, for every legal state.
 test "worker lifecycle queries match each state" {
-    let cases: Vec<(WorkerLifecycle, bool, bool, bool, bool)> = [
-        // state, busy, interruptible, restoring, restoring or pending
-        (.Idle, false, false, false, false),
-        (.Running { interruptible: true, then: .Nothing }, true, true, false, false),
-        (.Running { interruptible: false, then: .Nothing }, true, false, false, false),
-        (.Running { interruptible: true, then: .StartRestore(.Undo) }, true, true, false, true),
-        (.Running { interruptible: false, then: .RetryRestore(.Restore) }, true, false, true, true),
-        (.Restoring { kind: .Restore, again: .None }, true, false, true, true),
-        (.Restoring { kind: .Undo, again: .Some(.Restore) }, true, false, true, true),
-        (.RestoreRetryDue(.Restore), false, false, true, true),
-        (.RestorePending(.Undo), false, false, false, true),
-        (.CancellingRestore, true, false, false, true)
-    ]
-    for item in cases {
-        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move receiver)
-    let dispatch = WorkerDispatch.new(receiver.sink())
-    defer WorkerDispatch.release(move dispatch)
-        drive_to(mut dispatch, item.0)
-        assert dispatch.lifecycle == item.0
-        assert dispatch.is_busy() == item.1
-        assert dispatch.is_interruptible_busy() == item.2
-        assert dispatch.is_restoring() == item.3
-        assert dispatch.is_restoring_or_pending() == item.4
+    provide { spaceman.macos.Native } {
+        let cases: Vec<(WorkerLifecycle, bool, bool, bool, bool)> = [
+            // state, busy, interruptible, restoring, restoring or pending
+            (.Idle, false, false, false, false),
+            (.Running { interruptible: true, then: .Nothing }, true, true, false, false),
+            (.Running { interruptible: false, then: .Nothing }, true, false, false, false),
+            (.Running { interruptible: true, then: .StartRestore(.Undo) }, true, true, false, true),
+            (.Running { interruptible: false, then: .RetryRestore(.Restore) }, true, false, true, true),
+            (.Restoring { kind: .Restore, again: .None }, true, false, true, true),
+            (.Restoring { kind: .Undo, again: .Some(.Restore) }, true, false, true, true),
+            (.RestoreRetryDue(.Restore), false, false, true, true),
+            (.RestorePending(.Undo), false, false, false, true),
+            (.CancellingRestore, true, false, false, true)
+        ]
+        for item in cases {
+            let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move receiver)
+        let dispatch = WorkerDispatch.new(receiver.sink())
+        defer WorkerDispatch.release(move dispatch)
+            drive_to(mut dispatch, item.0)
+            assert dispatch.lifecycle == item.0
+            assert dispatch.is_busy() == item.1
+            assert dispatch.is_interruptible_busy() == item.2
+            assert dispatch.is_restoring() == item.3
+            assert dispatch.is_restoring_or_pending() == item.4
+        }
     }
 }
 
 /// Reaches `state` through the public transitions only.
-fn drive_to(mut dispatch: WorkerDispatch, state: WorkerLifecycle) {
+fn drive_to(mut dispatch: WorkerDispatch, state: WorkerLifecycle) needs { spaceman.macos.Native } {
     match state {
         .Idle => ()
         .Running { interruptible, then } => {
