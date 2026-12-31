@@ -1,0 +1,399 @@
+/// Activity pane: the last 24 hours of the arrangement journal (`journal.jsonl`), summarized
+/// with the same `Summary` as `spaceman doctor`, plus `procwatch` process vitals.
+namespace spaceman.agent.activity
+
+pub const WINDOW_24H_MS: u64 = 24 * 3_600 * 1_000
+
+pub const MAX_ROWS: u64 = 16
+
+pub const VITALS_POLL_INTERVAL: u64 = spaceman.seconds(1)
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Normal
+    Success
+    Warning
+}
+
+@derive(Eq, Show)
+pub struct ActivityRow {
+    pub title: str
+    pub detail: str
+    pub age: str
+    pub tone: Tone
+}
+
+@derive(Eq, Show, Default)
+pub struct DoctorReport {
+    pub total_events: u64 = 0
+    pub skipped_lines: u64 = 0
+    pub starts: u64 = 0
+    pub restores: u64 = 0
+    pub restore_failures: u64 = 0
+    pub recalled_windows: u64 = 0
+    pub wrong_placements: u64 = 0
+    pub anomalies: u64 = 0
+    pub open_anomalies: u64 = 0
+    pub top_anomaly: Option<(spaceman.journal.AnomalyKind, u64)> = .None
+    /// How long ago the last snapshot was saved by hand.
+    pub last_snapshot: Option<str> = .None
+    pub rows: Vec<ActivityRow> = []
+}
+
+pub fn DoctorReport.from_lines(
+    lines: [spaceman.journal.JournalLine],
+    now_ms: u64,
+    skipped_lines: u64
+) -> DoctorReport {
+    let summary = spaceman.journal.Summary.new(lines, now_ms.saturating_sub(WINDOW_24H_MS), now_ms)
+    let rows: Vec<ActivityRow> = []
+    let at = summary.lines.len()
+    while at > 0 && rows.len() < MAX_ROWS {
+        at -= 1
+        if activity_row(summary.lines[at], now_ms) is .Some(row) { rows.push(move row) }
+    }
+    DoctorReport {
+        total_events: summary.lines.len(),
+        skipped_lines,
+        starts: summary.starts.len(),
+        restores: summary.restores.len(),
+        restore_failures: summary.restore_failures,
+        recalled_windows: summary.recalled(),
+        wrong_placements: summary.wrong_placements(),
+        anomalies: summary.anomaly_count(),
+        open_anomalies: summary.open_anomalies(),
+        top_anomaly: summary.top_anomaly(),
+        last_snapshot: if spaceman.last(summary.marked) is .Some(t) {
+            .Some(spaceman.journal.human_age(now_ms, t))
+        } else { .None },
+        rows
+    }
+}
+
+/// The Recent activity row for `line`, or `None` for bookkeeping (snapshots, diffs, memory).
+pub fn activity_row(line: spaceman.journal.JournalLine, now_ms: u64) -> Option<ActivityRow> {
+    .Some(match line.event {
+        .Start { version, restored_state, slots, parked, remembered_apps, .. } => {
+            let state = if restored_state { "Resumed saved workspaces" } else { "Fresh workspace state" }
+            row(
+                "Agent started (v$version)",
+                "$state · $slots slots, $parked parked, $remembered_apps apps in memory",
+                .Normal,
+                now_ms,
+                line
+            )
+        }
+        .Stop => row("Agent stopped cleanly", "Parked windows restored before exit.", .Success, now_ms, line)
+        .Restore { reason, requested, failed: 0 } => row(
+            "Restored $requested parked window${plural(requested)}",
+            human_restore_reason(reason),
+            .Success,
+            now_ms,
+            line
+        )
+        .Restore { reason, failed, .. } => row(
+            "Window restore had $failed failure${plural(failed)}",
+            human_restore_reason(reason),
+            .Warning,
+            now_ms,
+            line
+        )
+        .Recall { bundle_id, workspace, floating, .. } => {
+            let mode = if floating { "floating" } else { "tiled" }
+            row(
+                "Recalled ${spaceman.journal.short_bundle_name(bundle_id)} to Workspace $workspace",
+                "Matched remembered $mode placement ($bundle_id)",
+                .Normal,
+                now_ms,
+                line
+            )
+        }
+        .WrongPlacement { bundle_id, source, placed, moved_to, .. } => row(
+            "Hand-moved ${spaceman.journal.short_bundle_name(bundle_id)} from $placed to $moved_to",
+            "Originally ${source.label()}",
+            .Warning,
+            now_ms,
+            line
+        )
+        .Anomaly { state: .Begin, anomaly, .. } => {
+            let workspace = if anomaly.workspace is .Some(ws) { " on Workspace $ws" } else { "" }
+            row(
+                "${anomaly.kind.display_label()}: ${spaceman.journal.short_bundle_name(anomaly.bundle_id)}$workspace",
+                spaceman.agent.apps.capitalized(anomaly.kind.meaning()),
+                .Warning,
+                now_ms,
+                line
+            )
+        }
+        .Anomaly { state: .End, anomaly, duration_ms } => row(
+            "Resolved ${std.text.ascii_lower_str(anomaly.kind.display_label())}: ${spaceman.journal.short_bundle_name(anomaly.bundle_id)}",
+            "Settled after ${spaceman.journal.human_duration(duration_ms ?? 0)}",
+            .Success,
+            now_ms,
+            line
+        )
+        .MarkedWrong => row(
+            "Snapshot saved",
+            "Recorded the full arrangement for spaceman doctor.",
+            .Normal,
+            now_ms,
+            line
+        )
+        .SecureInput { state: .Blocked, app, .. } => row(
+            "Secure Input paused ⌥ shortcuts",
+            match app {
+                .Some(app) => "Held by $app. ⌃⌥ and ⌘⌥ shortcuts keep working."
+                .None => "⌃⌥ and ⌘⌥ shortcuts keep working."
+            },
+            .Warning,
+            now_ms,
+            line
+        )
+        .EventTapDisabled { reason: .Timeout } => row(
+            "macOS turned off the key check",
+            "Spaceman was slow to answer and turned it back on.",
+            .Warning,
+            now_ms,
+            line
+        )
+        .Diff { .. }
+        | .SecureInput { .. }
+        | .EventTapDisabled { .. }
+        | .Snapshot { .. }
+        | .RecallExpired { .. }
+        | .Remembered { .. } => return .None
+    })
+}
+
+priv fn row(
+    move title: str,
+    move detail: str,
+    tone: Tone,
+    now_ms: u64,
+    line: spaceman.journal.JournalLine
+) -> ActivityRow { ActivityRow { title, detail, age: spaceman.journal.human_age(now_ms, line.t), tone } }
+
+@derive(Copy, Eq, Show)
+pub struct FileStamp {
+    pub modified: Option<u64>
+    pub len: u64
+    pub dev: u64
+    pub ino: u64
+}
+
+@derive(Default)
+pub struct ActivityPane {
+    pub live_stamp: Option<FileStamp> = .None
+    pub rotated_stamp: Option<FileStamp> = .None
+    pub live_offset: u64 = 0
+    pub lines: Vec<spaceman.journal.JournalLine> = []
+    pub skipped: u64 = 0
+    pub loaded: bool = false
+    pub vitals: str = ""
+    pub vitals_at: Option<u64> = .None
+    pub error: Option<str> = .None
+    pub report: DoctorReport = DoctorReport {}
+    pub fixture_vitals: Option<str> = .None
+}
+
+/// Primes vitals and journal state when entering the Activity pane so the
+/// initial instant frame renders populated data instead of blank defaults.
+pub fn ActivityPane.prepare_open(
+    mut me: ActivityPane,
+    fixture: bool,
+    vitals: () -> str
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if fixture { return }
+    me.vitals_at = .None
+    let _ = me.poll(true, false, vitals)
+}
+
+/// Polls the journal (incrementally tailing appends) and refreshes process vitals (what
+/// `vitals` reads: footprint and open files) at 1 Hz while the Activity pane is visible.
+pub fn ActivityPane.poll(
+    mut me: ActivityPane,
+    visible: bool,
+    fixture: bool,
+    vitals: () -> str
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !visible || fixture { return false }
+    let changed = false
+    let now = std.sys.Clock.now()
+    if !(me.vitals_at is .Some(at) && !(now.saturating_sub(at) >= VITALS_POLL_INTERVAL)) {
+        me.vitals_at = .Some(now)
+        let next = vitals()
+        if next != me.vitals {
+            me.vitals = next
+            changed = true
+        }
+    }
+    let .Some((live, rotated)) = spaceman.journal.default_paths() else {
+        if !me.loaded {
+            me.loaded = true
+            me.error = .Some("HOME is unavailable")
+            return true
+        }
+        return changed
+    }
+    if me.poll_paths(live, rotated, spaceman.journal.unix_millis()) { changed = true }
+    changed
+}
+
+/// Reads or incrementally tails `live` (with `rotated` fallback on first load or rotation).
+pub fn ActivityPane.poll_paths(
+    mut me: ActivityPane,
+    live: str,
+    rotated: str,
+    now_ms: u64
+) -> bool needs { std.sys.Fs } {
+    let live_stamp = file_stamp(live)
+    let rotated_stamp = file_stamp(rotated)
+    if me.loaded && me.live_stamp == live_stamp && me.rotated_stamp == rotated_stamp { return false }
+    let live_len = if live_stamp is .Some(stamp) { stamp.len } else { 0 }
+    let same_live_file = match (me.live_stamp, live_stamp) {
+        (.Some(prev), .Some(curr)) => prev.dev == curr.dev && prev.ino == curr.ino
+        _ => false
+    }
+    let can_tail = me.loaded
+        && me.error.is_none()
+        && me.rotated_stamp == rotated_stamp
+        && same_live_file
+        && live_len >= me.live_offset
+    if can_tail {
+        if live_len > me.live_offset {
+            match spaceman.journal.read_from(live, me.live_offset) {
+                .Ok((appended, skipped, next_offset)) => {
+                    me.live_offset = next_offset
+                    me.skipped += skipped
+                    spaceman.extend(mut me.lines, appended)
+                    let cutoff = now_ms.saturating_sub(WINDOW_24H_MS)
+                    me.lines.retain({ line => line.t >= cutoff })
+                    me.live_stamp = live_stamp
+                    me.report = DoctorReport.from_lines(me.lines, now_ms, me.skipped)
+                    return true
+                }
+                .Err(error) => {
+                    me.error = .Some(error)
+                    me.live_stamp = live_stamp
+                    return true
+                }
+            }
+        }
+        me.live_stamp = live_stamp
+        return false
+    }
+    me.reload_paths(live, rotated, live_stamp, rotated_stamp, now_ms)
+    true
+}
+
+pub fn ActivityPane.reload_paths(
+    mut me: ActivityPane,
+    live: str,
+    rotated: str,
+    live_stamp: Option<FileStamp>,
+    rotated_stamp: Option<FileStamp>,
+    now_ms: u64
+) needs { std.sys.Fs } {
+    me.loaded = true
+    me.live_stamp = live_stamp
+    me.rotated_stamp = rotated_stamp
+    match read_full(rotated, live) {
+        .Ok((lines, skipped, live_offset)) => {
+            let cutoff = now_ms.saturating_sub(WINDOW_24H_MS)
+            lines.retain({ line => line.t >= cutoff })
+            me.error = .None
+            me.lines = lines
+            me.skipped = skipped
+            me.live_offset = live_offset
+            me.report = DoctorReport.from_lines(me.lines, now_ms, skipped)
+        }
+        .Err(error) => {
+            me.error = .Some(error)
+            me.lines.clear()
+            me.skipped = 0
+            me.live_offset = 0
+            me.report = DoctorReport.from_lines([], now_ms, 0)
+        }
+    }
+}
+
+pub fn ActivityPane.fixture_healthy() -> ActivityPane {
+    let now_ms: u64 = 1_700_000_000_000
+    let lines: Vec<spaceman.journal.JournalLine> = [
+        spaceman.journal.JournalLine {
+            t: at(3_400, now_ms),
+            event: spaceman.journal.JournalEvent.Start {
+                version: spaceman.updater.build_version().clone(),
+                pid: 4120,
+                restored_state: true,
+                slots: 6,
+                parked: 3,
+                remembered_apps: 9
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: at(3_380, now_ms),
+            event: spaceman.journal.JournalEvent.Recall {
+                bundle_id: "com.apple.Safari",
+                window: 101,
+                workspace: spaceman.WorkspaceId.ONE,
+                floating: false
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: at(3_378, now_ms),
+            event: spaceman.journal.JournalEvent.Recall {
+                bundle_id: "com.apple.MobileSMS",
+                window: 108,
+                workspace: spaceman.WorkspaceId.TWO,
+                floating: false
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: at(420, now_ms),
+            event: spaceman.journal.JournalEvent.Restore { reason: "pause", requested: 3, failed: 0 }
+        }
+    ]
+    ActivityPane {
+        live_stamp: .None,
+        rotated_stamp: .None,
+        live_offset: 0,
+        lines: [],
+        skipped: 0,
+        loaded: true,
+        vitals: "",
+        vitals_at: .None,
+        error: .None,
+        report: DoctorReport.from_lines(lines, now_ms, 0),
+        fixture_vitals: .Some("28 MB · 34 fds")
+    }
+}
+
+priv fn at(secs_ago: u64, now_ms: u64) -> u64 { now_ms - secs_ago * 1_000 }
+
+pub fn file_stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let found = spaceman.files.stat(path).ok()?
+    .Some(FileStamp { modified: .Some(found.modified.ns.to_u64()), len: found.len, dev: found.dev, ino: found.inode })
+}
+
+pub fn read_full(
+    rotated: str,
+    live: str
+) -> Result<(Vec<spaceman.journal.JournalLine>, u64, u64), str> needs { std.sys.Fs } {
+    let (lines, skipped) = spaceman.journal.read([rotated.clone()])?
+    let (live_lines, live_skipped, live_offset) = spaceman.journal.read_from(live, 0)?
+    spaceman.extend(mut lines, live_lines)
+    skipped += live_skipped
+    .Ok((lines, skipped, live_offset))
+}
+
+pub fn plural(count: u64) -> str { if count == 1 { "" } else { "s" } }
+
+pub fn human_restore_reason(reason: str) -> str {
+    match reason {
+        "pause" => "Paused automatic tiling"
+        "restore all" => "Paused or quitting Spaceman"
+        "startup without saved workspaces" => "Startup recovery without saved workspaces"
+        other => other.clone()
+    }
+}

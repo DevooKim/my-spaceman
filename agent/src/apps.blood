@@ -1,0 +1,228 @@
+/// Apps by bundle ID: their names and Finder icons, and the apps running now.
+namespace spaceman.agent.apps
+
+/// Icons draw at this many pixels square, enough for every small icon (up to 32 pt) at 2x.
+pub const ICON_PX: u32 = 64
+
+/// The Desk Switcher's top row draws icons at up to 128 pt, so its icons are rasterized
+/// separately at this many pixels square (128 pt at 2x) instead of stretching `ICON_PX`.
+pub const LARGE_ICON_PX: u32 = 256
+
+/// An icon as straight-alpha RGBA rows.
+@derive(Eq)
+pub struct Pixels {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Eq)
+pub struct App {
+    pub name: str
+    /// `None` when the app isn't installed here; the view draws its initial.
+    pub icon: Option<Pixels>
+}
+
+/// An app macOS runs now. A field is `None` when macOS gives none.
+@derive(Eq, Show, Default)
+pub struct RunningApp {
+    pub pid: i32 = 0
+    pub bundle_id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub path: Option<str> = .None
+    /// The executable's file name.
+    pub executable: Option<str> = .None
+    pub policy: ActivationPolicy = .Prohibited
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActivationPolicy {
+    /// In the Dock.
+    Regular
+    /// A menu-bar app.
+    Accessory
+    Prohibited
+}
+
+/// What only macOS knows about apps.
+// macOS: the live layer asks NSWorkspace, NSFileManager and NSBundle on the main thread. An icon is
+// `iconForFile` drawn into a `px` square bitmap and un-premultiplied; one with no visible pixel (a
+// session without icon services) is `None`, so views draw their fallback. A name loses its `.app`.
+pub service AppKit {
+    /// The installed app's name and icon, or `None` when it isn't installed here.
+    fn installed(bundle_id: str, px: u32) -> Option<App>
+    /// The installed app's name, without drawing its icon.
+    fn name(bundle_id: str) -> Option<str>
+    /// The installed app's icon drawn `px` pixels square.
+    fn icon(bundle_id: str, px: u32) -> Option<Pixels>
+    /// The app's `LSApplicationCategoryType` from its `Info.plist`, such as
+    /// `public.app-category.developer-tools`. `None` when it isn't installed or declares none.
+    fn category(bundle_id: str) -> Option<str>
+    fn running() -> Vec<RunningApp>
+    /// Asks the app to quit; whether macOS sent the request.
+    fn terminate(pid: i32) -> bool
+}
+
+/// A Mac with nothing installed or running, for fixtures and tests.
+pub layer AppKit.Empty: AppKit {
+    fn installed(bundle_id: str, px: u32) -> Option<App> { .None }
+    fn name(bundle_id: str) -> Option<str> { .None }
+    fn icon(bundle_id: str, px: u32) -> Option<Pixels> { .None }
+    fn category(bundle_id: str) -> Option<str> { .None }
+    fn running() -> Vec<RunningApp> { [] }
+    fn terminate(pid: i32) -> bool { false }
+}
+
+/// App names and icons already looked up. Settings and every overlay share the one the app
+/// owns, so each bundle ID is asked about and drawn once.
+@derive(Default)
+pub struct Catalog {
+    pub apps: Map<str, App> = Map.new()
+    /// `LARGE_ICON_PX` icons, looked up only for the surfaces that draw them that big.
+    pub large: Map<str, Option<Pixels>> = Map.new()
+    /// Names looked up without drawing a small icon first.
+    pub names: Map<str, str> = Map.new()
+}
+
+/// Looks up the app's name and small icon, once.
+pub fn Catalog.look_up(mut me: Catalog, bundle_id: str) needs { AppKit } {
+    if me.apps.contains(bundle_id) { return }
+    let app = AppKit.installed(bundle_id, ICON_PX) ?? App { name: fallback_name(bundle_id), icon: .None }
+    me.apps.insert(bundle_id.clone(), move app)
+}
+
+/// Looks up the app's large icon and its name, each once, without drawing its small icon.
+pub fn Catalog.look_up_large(mut me: Catalog, bundle_id: str) needs { AppKit } {
+    let named = me.names.contains(bundle_id) || me.apps.contains(bundle_id)
+    let drawn = me.large.contains(bundle_id)
+    if !named && !drawn {
+        let app = AppKit.installed(bundle_id, LARGE_ICON_PX) ?? App { name: fallback_name(bundle_id), icon: .None }
+        let App { name, icon } = move app
+        me.names.insert(bundle_id.clone(), move name)
+        me.large.insert(bundle_id.clone(), move icon)
+    } else if !drawn {
+        me.large.insert(bundle_id.clone(), AppKit.icon(bundle_id, LARGE_ICON_PX))
+    } else if !named {
+        me.names.insert(bundle_id.clone(), AppKit.name(bundle_id) ?? fallback_name(bundle_id))
+    }
+}
+
+/// Already looked up, for the view (which can't look anything up).
+pub fn Catalog.cached(me: Catalog, bundle_id: str) -> Option<view App> { me.apps.get_view(bundle_id) }
+
+/// The app's name, as either lookup found it.
+pub fn Catalog.cached_name(me: Catalog, bundle_id: str) -> Option<view str> from { me } {
+    if me.names.get_view(bundle_id) is .Some(name) { return .Some(name) }
+    if me.apps.get_view(bundle_id) is .Some(app) { .Some(app.name) } else { .None }
+}
+
+/// The app's `LARGE_ICON_PX` icon, once looked up.
+pub fn Catalog.cached_large(me: Catalog, bundle_id: str) -> Option<view Pixels> from { me } {
+    let .Some(slot) = me.large.get_view(bundle_id) else { return .None }
+    if slot is .Some(icon) { .Some(icon) } else { .None }
+}
+
+/// A running app with a Dock icon, or (My Spaceman, MY-150) a menu-bar app the user installed.
+@derive(Eq, Show)
+pub struct Running {
+    pub bundle_id: str
+    pub name: str
+}
+
+/// The running apps Settings offers, by name, each once and never Spaceman itself.
+pub fn offered(running: [RunningApp]) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for app in running {
+        let theirs = match app.policy {
+            .Regular => true
+            .Accessory => if app.path is .Some(path) { is_user_app(path) } else { false }
+            .Prohibited => false
+        }
+        if !theirs { continue }
+        if app.bundle_id is .Some(bundle_id) && app.name is .Some(name) && !spaceman.fork.is_own_bundle_id(bundle_id) {
+            out.push(Running { bundle_id: bundle_id.clone(), name: name.clone() })
+        }
+    }
+    out.sort_by_key({ app => std.text.ascii_lower_str(app.name) })
+    out.dedup_by({ a, b => a.bundle_id == b.bundle_id })
+    out
+}
+
+/// The apps a fixture has running, so a still's Add menu doesn't list this Mac's.
+pub fn fixture_running() -> Vec<Running> {
+    [
+        Running { bundle_id: "com.anthropic.claudefordesktop", name: "Claude" },
+        Running { bundle_id: "com.apple.Notes", name: "Notes" },
+        Running { bundle_id: "com.apple.Safari", name: "Safari" },
+        Running { bundle_id: "com.tinyspeck.slackmacgap", name: "Slack" },
+        Running { bundle_id: "com.apple.Stickies", name: "Stickies" }
+    ]
+}
+
+const KNOWN_WINDOW_MANAGERS: [(str, str); 9] = [
+    ("bobko.aerospace", "AeroSpace"),
+    ("com.amethyst.Amethyst", "Amethyst"),
+    ("com.knollsoft.Rectangle", "Rectangle"),
+    ("com.knollsoft.Hookshot", "Rectangle Pro"),
+    ("com.crowdcafe.windowmagnet", "Magnet"),
+    ("com.hegenberg.BetterSnapTool", "BetterSnapTool"),
+    ("com.KaiMrgn.Loop", "Loop"),
+    ("co.soffes.Swish", "Swish"),
+    ("com.highlyopinionated.swish", "Swish")
+]
+
+/// The window manager `app` is, by its bundle ID or, for yabai, its executable.
+pub fn window_manager_name(app: RunningApp) -> Option<str> {
+    if app.bundle_id is .Some(bundle_id) {
+        for known in KNOWN_WINDOW_MANAGERS {
+            if std.text.eq_ignore_ascii_case(bundle_id, known.0) { return .Some(known.1.clone()) }
+        }
+    }
+    if app.executable is .Some(name) && std.text.eq_ignore_ascii_case(name, "yabai") { return .Some("yabai") }
+    .None
+}
+
+/// Other macOS window managers currently running alongside Spaceman.
+pub fn conflicting_window_managers(running: [RunningApp]) -> Vec<str> {
+    let names: Vec<str> = []
+    for app in running { if window_manager_name(app) is .Some(name) { names.push(name.clone()) } }
+    names.sort()
+    names.dedup()
+    names
+}
+
+/// Asks the running window manager called `name` to quit. Returns whether one was asked.
+pub fn quit_window_manager(name: str) -> bool needs { AppKit } {
+    let asked = false
+    // Every match is asked.
+    for app in AppKit.running() {
+        if window_manager_name(app) is .Some(found) && found == name && AppKit.terminate(app.pid) { asked = true }
+    }
+    asked
+}
+
+/// `com.tinyspeck.slackmacgap` → `Slackmacgap`: the last part of the ID, for apps not installed.
+pub fn fallback_name(bundle_id: str) -> str {
+    let from = if spaceman.rsplit_once(bundle_id, ".") is .Some(parts) { parts.1.clone() } else { bundle_id.clone() }
+    capitalized(from)
+}
+
+/// `text` with its first letter, when that is a Latin one, in upper case.
+pub fn capitalized(text: str) -> str {
+    if text.is_empty() || !spaceman.is_ascii_lowercase(text.byte(0).to_u32()) { return text.clone() }
+    let first = std.text.from_scalar(spaceman.to_ascii_uppercase(text.byte(0).to_u32()))
+    "$first${text[1..]}"
+}
+
+/// My Spaceman (MY-150): which menu-bar apps Settings offers beside the apps in the Dock, whose
+/// windows tile like any other's, so they need rules too. Whether the app at `path` is one the
+/// user installed: not part of macOS, a helper inside another app, or an agent kept in a
+/// `Library` or hidden folder.
+pub fn is_user_app(path: str) -> bool {
+    if !path.ends_with(".app") { return false }
+    let folders = path.split("/")
+    for folder in folders[..folders.len() - 1] {
+        if folder == "System" || folder == "Library" || folder.starts_with(".") || folder.ends_with(".app") { return false }
+    }
+    true
+}

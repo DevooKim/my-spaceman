@@ -1,0 +1,151 @@
+namespace spaceman.agent.activity
+
+test "summarizes empty journal without warnings" {
+    let report = DoctorReport.from_lines([], 100_000, 0)
+    assert report.total_events == 0
+    assert report.anomalies == 0
+    assert report.restore_failures == 0
+    assert report.rows.is_empty()
+}
+
+test "aggregates recalls restores wrong placements and open anomalies" {
+    let now: u64 = 500_000
+    let lines: Vec<spaceman.journal.JournalLine> = [
+        spaceman.journal.JournalLine {
+            t: 100_000,
+            event: spaceman.journal.JournalEvent.Start {
+                version: "0.1.6",
+                pid: 99,
+                restored_state: true,
+                slots: 4,
+                parked: 2,
+                remembered_apps: 5
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: 120_000,
+            event: spaceman.journal.JournalEvent.Recall {
+                bundle_id: "com.apple.Safari",
+                window: 10,
+                workspace: spaceman.WorkspaceId.ONE,
+                floating: false
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: 150_000,
+            event: spaceman.journal.JournalEvent.WrongPlacement {
+                bundle_id: "com.apple.Terminal",
+                window: 12,
+                source: .Active,
+                placed: spaceman.WorkspaceId.ONE,
+                moved_to: spaceman.WorkspaceId.THREE,
+                after_ms: 4_000
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: 200_000,
+            event: spaceman.journal.JournalEvent.Anomaly {
+                state: .Begin,
+                anomaly: spaceman.journal.Anomaly {
+                    kind: .Misplaced,
+                    window: 12,
+                    bundle_id: "com.apple.Terminal",
+                    workspace: .Some(spaceman.WorkspaceId.THREE),
+                    frame: .None,
+                    expected: .None
+                },
+                duration_ms: .None
+            }
+        },
+        spaceman.journal.JournalLine {
+            t: 300_000,
+            event: spaceman.journal.JournalEvent.Restore { reason: "pause", requested: 2, failed: 0 }
+        },
+        spaceman.journal.JournalLine { t: 499_500, event: .MarkedWrong }
+    ]
+    let report = DoctorReport.from_lines(lines, now, 1)
+    assert report.total_events == 6
+    assert report.skipped_lines == 1
+    assert report.starts == 1
+    assert report.recalled_windows == 1
+    assert report.wrong_placements == 1
+    assert report.anomalies == 1
+    assert report.open_anomalies == 1
+    assert report.top_anomaly == .Some((.Misplaced, 1))
+    assert report.restores == 1
+    assert report.restore_failures == 0
+    assert report.last_snapshot == .Some("just now")
+    assert report.rows[0].title == "Snapshot saved"
+    assert report.rows[0].age == "just now"
+    assert report.rows[0].tone == .Normal
+    assert report.rows[2].title == "Misplaced: Terminal on Workspace 3"
+}
+
+fn switch(t: u64) -> spaceman.journal.JournalLine {
+    spaceman.journal.JournalLine {
+        t,
+        event: .Diff { active: .Some([spaceman.WorkspaceId.TWO]), displays: .None, changes: [] }
+    }
+}
+
+test "workspace switch diffs stay out of recent activity" {
+    let lines: Vec<spaceman.journal.JournalLine> = [spaceman.journal.JournalLine { t: 1_000, event: .Stop }]
+    for i in 0..40 { lines.push(switch(2_000 + i)) }
+    let report = DoctorReport.from_lines(lines, 10_000, 0)
+    assert report.total_events == 41
+    assert report.rows.len() == 1
+    assert report.rows[0].title == "Agent stopped cleanly"
+}
+
+fn stop_line(t: u64) -> str { "{\"t\":$t,\"kind\":\"stop\"}\n" }
+fn marked_line(t: u64) -> str { "{\"t\":$t,\"kind\":\"marked_wrong\"}\n" }
+
+test "activity pane tails appends waits for partial lines and reloads on rotation" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "spaceman-activity-tail-${std.sys.Process.pid()}")
+        let _ = spaceman.files.remove_tree(dir)
+        spaceman.unwrap_ok(spaceman.files.make_dir_all(dir))
+        let live = std.path.join(dir, "journal.jsonl")
+        let rotated = std.path.join(dir, "journal.1.jsonl")
+        spaceman.unwrap_ok(spaceman.files.write(live, stop_line(10_000)))
+        let pane = ActivityPane.default()
+        assert pane.poll_paths(live, rotated, 20_000)
+        assert pane.report.total_events == 1
+        // Unchanged file is a no-op.
+        assert !pane.poll_paths(live, rotated, 20_000)
+        // Append a partial line without trailing newline: ignored until completed.
+        let second = marked_line(15_000)
+        let split = second.len() / 2
+        let first = stop_line(10_000)
+        spaceman.unwrap_ok(spaceman.files.write(live, "$first${second[..split]}"))
+        assert pane.poll_paths(live, rotated, 20_000)
+        assert pane.report.total_events == 1
+        assert pane.report.skipped_lines == 0
+        // Finish the line: incremental tail picks it up cleanly.
+        spaceman.unwrap_ok(spaceman.files.write(live, "$first$second"))
+        assert pane.poll_paths(live, rotated, 20_000)
+        assert pane.report.total_events == 2
+        assert pane.report.skipped_lines == 0
+        // Rotate live -> rotated and start a smaller live file: triggers full reload.
+        spaceman.unwrap_ok(spaceman.files.rename(live, rotated))
+        spaceman.unwrap_ok(spaceman.files.write(live, stop_line(18_000)))
+        assert pane.poll_paths(live, rotated, 20_000)
+        assert pane.report.total_events == 3
+        // Atomically replace live via rename with a larger file (len >= live_offset)
+        // whose first line has a different byte length than the prior live_offset (34 != 26),
+        // while leaving rotated untouched: (dev, ino) mismatch must force a full reload
+        // from byte 0 (without (dev, ino), seeking to byte 26 slices mid-JSON and skips a line).
+        let replacement = std.path.join(dir, "journal.jsonl.new")
+        let replaced_body = "${marked_line(18_500)}${marked_line(19_000)}${marked_line(19_500)}${marked_line(19_800)}"
+        assert replaced_body.len() >= spaceman.unwrap_ok(spaceman.files.stat(live)).len
+        spaceman.unwrap_ok(spaceman.files.write(replacement, replaced_body))
+        spaceman.unwrap_ok(spaceman.files.rename(replacement, live))
+        assert pane.poll_paths(live, rotated, 20_000)
+        // 2 events in rotated (1 Stop + 1 MarkedWrong) + 4 MarkedWrong in replaced live = 6 total,
+        // 0 skipped, and the stale 18_000 Stop row is gone (only 1 Stop remains from rotated).
+        assert pane.report.total_events == 6
+        assert pane.report.skipped_lines == 0
+        assert pane.report.rows.count({ row => row.title == "Agent stopped cleanly" }) == 1
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
