@@ -1,17 +1,24 @@
 namespace spaceman.app
 
-@derive(Show)
+@derive(Show, std.Json)
 pub struct RuntimeDebug {
     pub frontmost: Option<spaceman.AppInstanceId>
     pub focused: Option<spaceman.PhysicalWindowId>
     pub active_workspaces: Vec<spaceman.WorkspaceId>
     pub displays: Vec<DebugDisplay>
-    pub tiles: Vec<spaceman.NavigationTile>
+    pub tiles: Vec<DebugTile>
     pub floating: Vec<DebugFloatingWindow>
     /// Managed windows left visible across workspace switches because they
     /// repeatedly reject parking positions.
     pub parking_exempt: Vec<spaceman.PhysicalWindowId>
     pub targets: DebugTargets
+}
+
+@derive(Copy, Show, std.Json)
+pub struct DebugTile {
+    pub workspace: spaceman.WorkspaceId
+    pub window: spaceman.PhysicalWindowId
+    pub frame: spaceman.Rect
 }
 
 @derive(Copy, Show, std.Json)
@@ -43,9 +50,51 @@ pub struct DebugTargets {
 
 /// The result of a restore. `spaceman ctl debug` requests live debug state
 /// on demand via `WorkerCommand::Debug`.
-pub fn WorkspaceRuntime.restored(me: WorkspaceRuntime, failed: u64) -> WorkerResult { me.restored(failed) }
+pub fn WorkspaceRuntime.restored(me: WorkspaceRuntime, failed: u64) -> WorkerResult {
+    WorkerResult.Restored { failed }
+}
 
 pub fn WorkspaceRuntime.debug_state(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> RuntimeDebug needs { WorkspaceBackend } { me.debug_state(outputs) }
+) -> RuntimeDebug needs { WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    let tiles = [DebugTile { workspace: tile.workspace, window: tile.window, frame: tile.frame } for tile in me.navigation_tiles_for(visible)]
+    let focused = WorkspaceBackend.focused_window()
+    // The same resolver the focus command runs, from the same effective
+    // focus, so these never drift from what the keys do (#382).
+    let origin = if me.empty_choice_stands(focused) { Option<spaceman.PhysicalWindowId>.None } else { me.effective_focus(focused) }
+    let targets = DebugTargets {
+        left: me.focus_target(origin, .Left, outputs),
+        down: me.focus_target(origin, .Down, outputs),
+        up: me.focus_target(origin, .Up, outputs),
+        right: me.focus_target(origin, .Right, outputs)
+    }
+    let floating = [DebugFloatingWindow { window: entry.0, workspace: entry.1, parked_original_frame: me.parked.get(entry.0) }
+        for entry in me.workspaces.floating_entries()]
+    let displays: Vec<DebugDisplay> = []
+    for resolved in visible {
+        let .Some(display) = spaceman.find_view(outputs.displays(), { item => item.id == resolved.display_id }) else { continue }
+        displays.push(DebugDisplay {
+            id: display.id.clone(),
+            name: display.name.clone(),
+            frame: display.frame,
+            workspace: resolved.workspace,
+            axis: me.workspaces.engine(resolved.workspace).root_axis(),
+            fullscreen_layout: me.workspaces.deck(resolved.workspace).is_monocle(),
+            layout: me.preview_layout(resolved.workspace, HUD_PREVIEW_RECT)
+        })
+    }
+    let parking_exempt = me.parked.exempt_windows()
+    parking_exempt.sort_by_key({ window => (window.app.pid, window.window_id) })
+    RuntimeDebug {
+        frontmost: WorkspaceBackend.frontmost_application(),
+        focused,
+        active_workspaces: [resolved.workspace for resolved in visible],
+        displays,
+        tiles,
+        floating,
+        parking_exempt,
+        targets
+    }
+}

@@ -126,39 +126,292 @@ pub fn WorkspaceRuntime.new(
     move parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
     move config: spaceman.config.Config,
     move workspace_state: Option<spaceman.workspace.WorkspaceState>
-) -> WorkspaceRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.app.WorkspaceRuntime.new(scope, move parked, move config, move workspace_state) }
+) -> WorkspaceRuntime {
+    let restored_workspace_state = workspace_state.is_some()
+    let workspaces = spaceman.Workspaces.initial()
+    config.configure_workspaces(mut workspaces)
+    if move workspace_state is .Some(state) {
+        workspaces.restore(move state)
+        let named = config.named_workspaces()
+        workspaces.retain_named({ workspace => named.contains(workspace) })
+    }
+    let fullscreen_restore: Set<spaceman.WorkspaceId> = Set.new()
+    let known_apps: Vec<Map<spaceman.AppInstanceId, str>> = []
+    let frame_state: Vec<WorkspaceFrameState> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        if restored_workspace_state
+            && workspaces.deck(workspace).is_monocle()
+            && scope.manages_selector(workspaces.assignment(workspace)) { let _ = fullscreen_restore.insert(workspace) }
+        let apps: Map<spaceman.AppInstanceId, str> = Map.new()
+        for app in workspaces.app_instances(workspace) { apps.insert(app, "") }
+        known_apps.push(apps)
+        frame_state.push(WorkspaceFrameState {})
+    }
+    let persisted_workspace_state = workspaces.state()
+    let has_spacing = !config.spacing().is_none()
+    WorkspaceRuntime {
+        scope,
+        workspaces,
+        known_apps,
+        frame_state,
+        parked: ParkTable.from_rect(move parked),
+        recently_restored_apps: Map.new(),
+        parked_app_dialogs: Map.new(),
+        omitted_windows: Map.new(),
+        settled_omissions: Map.new(),
+        tab_handoffs: Map.new(),
+        departed_tiles: Map.new(),
+        inaccessible_since: Map.new(),
+        inaccessible_checked: Map.new(),
+        minimum_sizes: Map.new(),
+        float_frames: Map.new(),
+        unmovable_stale: UnmovableStale {},
+        config,
+        focus: FocusTracker.with_fullscreen_restore(fullscreen_restore),
+        gesture: .None,
+        fullscreen_left_at: Map.new(),
+        fullscreen_set_aside: Map.new(),
+        released_set_aside_tiles: Set.new(),
+        exact_spacing_workspaces: if has_spacing { spaceman.set_of(spaceman.WorkspaceId.all_slots()) } else { Set.new() },
+        last_slide: .None,
+        strip_overhang: StripOverhang {},
+        persisted_workspace_state,
+        last_state_error: .None,
+        pin_notice: .None,
+        memory: MemoryState {},
+        journal: JournalState {},
+        displays: DisplayWatch {},
+        tab_detach: .None,
+        last_tab_detach_handoff: .None,
+        arranging: ArrangeState {},
+        space_transition: SpaceTransitionState {},
+        pending_launches: Map.new(),
+        next_launch_seq: 1,
+        cycle_cues_cache: .None
+    }
+}
 
 /// Rules apply to windows from now on; named workspaces and display assignments update.
 /// New named workspaces get their hotkeys at the next restart.
 pub fn WorkspaceRuntime.replace_config(
     mut me: WorkspaceRuntime,
     move config: spaceman.config.Config
-) needs { spaceman.Log, WorkspaceBackend } { me.replace_config(move config) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    if config.spacing() != me.config.spacing() {
+        spaceman.extend_set(mut me.exact_spacing_workspaces, spaceman.WorkspaceId.all_slots())
+    }
+    // An edit that only renames the selector a display is known by (its
+    // UUID instead of secondary) keeps that display's workspace in front
+    // (#423). Only a workspace a display shows qualifies: a hidden one
+    // that is still its own selector's last workspace stays hidden (#542).
+    let known = me.displays.known_outputs().cloned()
+    if !config.per_display_workspaces() && me.workspaces.is_per_display() {
+        let named = config.named_workspaces()
+        me.workspaces.retain_named({ workspace => named.contains(workspace) })
+        me.disable_per_display_pools(spaceman.borrowed(known), config)
+    }
+    let homes_before: Vec<spaceman.Rect> = []
+    let shown: Vec<spaceman.WorkspaceId> = []
+    if known is .Some(outputs) {
+        homes_before = [output_for(me.workspaces, workspace, outputs) for workspace in spaceman.WorkspaceId.all_slots()]
+        shown = [resolved.workspace for resolved in me.visible_workspaces(outputs)]
+    }
+    config.configure_workspaces_with(
+        mut me.workspaces,
+        { workspace, a, b =>
+            shown.contains(workspace)
+                && known is .Some(outputs)
+                && outputs.resolve_exact(a) is .Some(before)
+                && outputs.resolve_exact(b) is .Some(after)
+                && before.id == after.id
+        }
+    )
+    me.config = config
+    me.unmovable_stale.forget_ignored()
+    if known is .Some(outputs) {
+        me.sync_display_pools(outputs)
+        me.carry_floats_to_new_homes(homes_before, outputs)
+    }
+}
 
 pub fn WorkspaceRuntime.execute(
     mut me: WorkspaceRuntime,
     move command: WorkerCommand,
     cancelled: std.sync.Atomic<bool>
-) -> Option<WorkerResult> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } { me.execute(move command, cancelled) }
+) -> Option<WorkerResult> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } {
+    if command is .Action(_, outputs) | .Gesture(_, _, outputs) {
+        me.follow_displays(outputs)
+        me.sync_display_pools(outputs)
+        me.settle_empty_choice(outputs)
+    }
+    // Once the button is up, a gesture whose mouse-up never arrived (an
+    // unreadable final frame, #395) is over: its previews are undone once
+    // no Space slide or Mission Control hold is active. While held, explicit
+    // actions restore previewed siblings first so switches never park a
+    // temporary preview frame, while keeping the gesture's release context.
+    if command is .Action(action, outputs) {
+        if !WorkspaceBackend.mouse_down() {
+            if !(action is .Retile)
+                && (!(action is .FocusHovered { .. }) || me.active_space_hold(outputs).is_none()) {
+                me.abandon_gesture(.Some(outputs), cancelled)
+            }
+        } else if !(action is .Retile | .FocusHovered { .. } | .MarkWrong(_)) {
+            me.suspend_gesture_preview(outputs, cancelled)
+        }
+    }
+    me.cycle_cues_cache = .None
+    let is_drag_preview = command is .Gesture(_, true, _)
+    let is_pure_retile = command is .Action(.Retile, _)
+    let (result, outputs) = match move command {
+        .Action(action, outputs) => (me.execute_action(move action, outputs.clone(), cancelled), outputs)
+        .Gesture(gesture, preview, outputs) => {
+            let result: Result<CycleStatus, WorkerError> = if me.mission_control_until(outputs) is .Some(until) {
+                .Ok(me.defer_for_space_transition(until, outputs))
+            } else {
+                let window = match gesture {
+                    .Drop { window, .. } | .Resize(window, _) => window
+                }
+                for state in mut me.frame_state { let _ = state.apply_attempts.remove(window) }
+                // Gestures never move the pointer: their moves run as passive.
+                match gesture {
+                    .Drop { window, point, bounds, pressed_at } => me.drop_window_tracked(
+                        window,
+                        point,
+                        bounds,
+                        pressed_at,
+                        preview,
+                        outputs.clone(),
+                        cancelled
+                    )
+                    .Resize(window, frame) => me.resize_window(window, frame, preview, outputs.clone(), cancelled)
+                }
+            }
+            (result, outputs)
+        }
+        .RestoreAll(outputs) => {
+            if outputs is .Some(outputs) { me.note_outputs(outputs) }
+            // Pausing mid-drag discards the gesture and its previews (#387, #389).
+            me.abandon_gesture(spaceman.borrowed(outputs), cancelled)
+            let requested = me.parked.len()
+            // Restored scratchpad windows are ordinary windows when tiling resumes.
+            me.clear_scratchpad()
+            me.clear_all_pending_launches()
+            me.space_transition.departed_layouts.clear()
+            // My Spaceman: Scroll tiles past a free display edge come wholly on screen.
+            me.bring_strip_overhang_on_screen()
+            let failed = me.restore_all()
+            me.journal_restore("restore all", requested, failed)
+            // Pause, quit and restart all restore first; the layout they
+            // resume from must be on disk before the process can exit.
+            me.flush_workspace_state()
+            return .Some(me.restored(failed))
+        }
+        .UndoArrangement(outputs) => return .Some(me.undo_arrangement(spaceman.borrowed(outputs), cancelled))
+        .Inventory(outputs) => return .Some(.Inventory(me.inventory(outputs)))
+        .Debug(outputs) => {
+            let .Some(outputs) = spaceman.or(outputs, me.displays.known_outputs().cloned()) else { return .Some(.Debug(.None)) }
+            return .Some(.Debug(.Some(me.debug_state(outputs))))
+        }
+        .Stop => {
+            me.journal_event(.Stop)
+            me.flush_workspace_state()
+            return .None
+        }
+    }
+    if !is_pure_retile { me.cycle_cues_cache = .None }
+    if me.sync_scratchpad(outputs) { me.cycle_cues_cache = .None }
+    me.check_arrangement(outputs)
+    me.reconcile_mru()
+    .Some(me.published_status(move result, outputs, !is_drag_preview))
+}
 
 pub fn WorkspaceRuntime.execute_action(
     mut me: WorkspaceRuntime,
     move action: WorkerAction,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } { me.execute_action(move action, move outputs, cancelled) }
-
-pub fn WorkspaceRuntime.with_backend_config_state(
-    scope: ManagementScope,
-    move parked: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
-    move config: spaceman.config.Config,
-    move workspace_state: Option<spaceman.workspace.WorkspaceState>
-) -> WorkspaceRuntime { spaceman.app.WorkspaceRuntime.with_backend_config_state(scope, move parked, move config, move workspace_state) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } {
+    let origin = CommandOrigin.of(action)
+    match move action {
+        .Retile => {
+            let status = me.cycle(outputs.clone(), cancelled)?
+            if !me.exact_spacing_workspaces.is_empty()
+                && !WorkspaceBackend.mouse_down()
+                && me.space_transition_until().is_none() {
+                for r in me.visible_workspaces(outputs) {
+                    if me.scope.manages_selector(r.selector) && me.exact_spacing_workspaces.contains(r.workspace) {
+                        if !me.workspaces.windows(r.workspace).is_empty() {
+                            me.cycle_cues_cache = .None
+                            status.failed += me.layout_workspace(r.workspace, r.output, cancelled).failed
+                        } else {
+                            let _ = me.exact_spacing_workspaces.remove(r.workspace)
+                        }
+                    }
+                }
+                status.ghost_displays = me.ghost_displays(me.visible_workspaces(outputs))
+            }
+            .Ok(status)
+        }
+        .SwitchWorkspace(workspace) => me.switch_workspace(workspace, move outputs, cancelled, origin)
+        // A menu-bar or HUD click on the workspace already up re-focuses it;
+        // clicking it again must not jump to another window.
+        .SelectWorkspace(workspace) => me.switch_target(workspace, .None, move outputs, cancelled, origin)
+        .SwitchTarget { workspace, target, from_control } => {
+            let workspace = me.resolve_switch_target(workspace, target, from_control, outputs)
+            me.switch_target(workspace, target, move outputs, cancelled, origin)
+        }
+        .SwitcherBring { workspace, target, to } => me.switcher_bring(workspace, target, to, move outputs, cancelled, origin)
+        .SwitcherPlace(place) => me.switcher_place(place, move outputs, cancelled)
+        .WorkspaceBackAndForth => me.workspace_back_and_forth(move outputs, cancelled)
+        .MoveWorkspaceToDisplay(target) => me.move_workspace_to_display(move target, move outputs, cancelled)
+        .Swipe(swipe, fingers, point) => me.swipe(swipe, fingers, point, move outputs, cancelled)
+        .MoveFocused(workspace) => {
+            let workspace = me.resolve_move_workspace(workspace, outputs, cancelled)
+            me.move_focused(workspace, move outputs, cancelled)
+        }
+        .StepWorkspace(step) => me.step_workspace(step, move outputs, cancelled)
+        .MoveFocusedStep { step, follow } => me.move_focused_step(step, follow, move outputs, cancelled)
+        .MoveFocusedFollow(workspace) => {
+            let workspace = me.resolve_move_workspace(workspace, outputs, cancelled)
+            me.move_focused_follow(workspace, move outputs, cancelled)
+        }
+        .MoveApp(bundle_id, workspace) => {
+            let workspace = me.resolve_switch_workspace(workspace, outputs)
+            me.move_app(bundle_id, workspace, move outputs, cancelled)
+        }
+        .MoveTab { target, follow } => {
+            let target = me.resolve_move_workspace(target, outputs, cancelled)
+            me.move_tab(target, follow, move outputs, cancelled)
+        }
+        .CycleFocus => me.cycle_focus(move outputs, cancelled)
+        .CycleFocusPrevious => me.cycle_focus_previous(move outputs, cancelled)
+        .FocusRecent => me.focus_recent(move outputs, cancelled)
+        .Focus(direction) => me.focus_relative(direction, move outputs, cancelled)
+        .Reorder(direction) => me.reorder_focused(direction, move outputs, cancelled)
+        .ToggleLayout => me.toggle_layout(move outputs, cancelled)
+        .Resize(direction) => me.resize_focused(direction, move outputs, cancelled)
+        .ResizeTo(axis, points) => me.resize_focused_to(axis, points, move outputs, cancelled)
+        .Balance => me.balance_focused(move outputs, cancelled)
+        .Column(command) => me.column_command(command, move outputs, cancelled)
+        .ColumnWidth(change) => me.column_width_focused(change, move outputs, cancelled)
+        .ToggleFullscreenLayout => me.toggle_fullscreen_layout(move outputs, cancelled)
+        .ToggleFloat => me.toggle_float(move outputs, cancelled)
+        .TogglePin => me.toggle_pin(move outputs, cancelled)
+        .Scratchpad(command) => me.scratchpad_command(command, move outputs, cancelled)
+        .MarkWrong(moment) => {
+            me.mark_wrong(move moment, outputs)
+            .Ok(me.status(0, outputs))
+        }
+        .Arrange(arrangement) => me.arrange(arrangement, move outputs, cancelled)
+        .FocusHovered { window_id, point } => me.focus_hovered(window_id, point, move outputs)
+        .WindowOverlay(command) => me.window_overlay_command(command, move outputs, cancelled)
+    }
+}
 
 pub fn WorkspaceRuntime.restore_window_memory(
     mut me: WorkspaceRuntime,
     move memory: spaceman.window_memory.WindowMemory
-) needs { WorkspaceBackend } { me.restore_window_memory(move memory) }
+) needs { WorkspaceBackend } { me.memory = MemoryState { memory, started_at: .Some(WorkspaceBackend.now()) } }
 
 /// What each connected display shows: the lane its own record (or the
 /// record of an unplugged display that falls back onto it) brought forward
@@ -166,36 +419,88 @@ pub fn WorkspaceRuntime.restore_window_memory(
 pub fn WorkspaceRuntime.visible_workspaces(
     me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<ResolvedWorkspace> { me.visible_workspaces(outputs) }
+) -> Vec<ResolvedWorkspace> {
+    let displays = outputs.displays()
+    let screens = outputs.screens()
+    let lanes = me.workspaces.active_lanes()
+    let fronts = me.workspaces.display_fronts()
+    let out: Vec<ResolvedWorkspace> = []
+    for at in 0..displays.len() {
+        let display = displays[at]
+        let front = spaceman.max_index(fronts, { front =>
+            if (front.display == display.id || !connected(front.display, outputs)) && lands_here(front.lane, outputs, display) {
+                .Some(front.at)
+            } else { .None }
+        })
+        let shown: Option<u64> = if front is .Some(front) { lanes.index_of_opt(fronts[front].lane) } else { .None }
+        // A lane whose selector names this display exactly goes before one that falls back onto it.
+        let lane = shown ?? spaceman.min_index(lanes.keys_view(), { selector =>
+            if !lands_here(selector, outputs, display) { .None } else {
+                let workspace = spaceman.at(lanes, selector)
+                Option.Some((!selector_available(selector, outputs), workspace.canonical(), workspace))
+            }
+        })
+        let .Some(lane) = lane else { continue }
+        out.push(ResolvedWorkspace {
+            workspace: lanes.values_view()[lane],
+            selector: lanes.keys_view()[lane].clone(),
+            display_id: display.id.clone(),
+            output: display.frame,
+            screen: screens[at]
+        })
+    }
+    out
+}
+
+priv fn connected(id: str, outputs: spaceman.macos.DisplayOutputs) -> bool {
+    outputs.displays().any({ item => item.id == id })
+}
+
+priv fn lands_here(
+    selector: spaceman.DisplaySelector,
+    outputs: spaceman.macos.DisplayOutputs,
+    display: spaceman.macos.DisplayOutput
+) -> bool { outputs.resolve(selector).id == display.id }
 
 pub fn WorkspaceRuntime.is_visible(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> bool { me.is_visible(workspace, outputs) }
+) -> bool { me.visible_workspaces(outputs).any({ item => item.workspace == workspace }) }
 
-pub fn WorkspaceRuntime.bundle_id(
-    me: WorkspaceRuntime,
-    app: spaceman.AppInstanceId
-) -> Option<view str> { me.bundle_id(app) }
+pub fn WorkspaceRuntime.bundle_id(me: WorkspaceRuntime, app: spaceman.AppInstanceId) -> Option<view str> {
+    if me.memory.bundles.get_view(app) is .Some(bundle) { return .Some(bundle) }
+    // The first workspace that knows the app decides, even with a bundle it never read.
+    for apps in me.known_apps {
+        if apps.get_view(app) is .Some(bundle) { return if bundle.is_empty() { .None } else { .Some(bundle) } }
+    }
+    .None
+}
 
 pub fn WorkspaceRuntime.ensure_managed_workspace(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId
-) -> Result<spaceman.DisplaySelector, str> { me.ensure_managed_workspace(workspace) }
+) -> Result<spaceman.DisplaySelector, str> {
+    if !me.workspaces.is_enabled(workspace) { return .Err("Workspace $workspace is not configured") }
+    let selector = me.workspaces.assignment(workspace).to_owned()
+    if !me.scope.manages_selector(selector) {
+        return .Err("Workspace $workspace is outside the managed display scope")
+    }
+    .Ok(selector)
+}
 
 /// Whether `workspace` is in Fullscreen Layout with more than one bound
 /// tile — the case where a newly arriving tile needs a HUD cue so it does
 /// not silently join a stack.
-pub fn WorkspaceRuntime.is_stacked_fullscreen(
-    me: WorkspaceRuntime,
-    workspace: spaceman.WorkspaceId
-) -> bool { me.is_stacked_fullscreen(workspace) }
+pub fn WorkspaceRuntime.is_stacked_fullscreen(me: WorkspaceRuntime, workspace: spaceman.WorkspaceId) -> bool {
+    me.workspaces.deck(workspace).is_monocle()
+        && me.workspaces.engine(workspace).model().workspace.slots.count({ slot => slot.bound_window().is_some() }) > 1
+}
 
 pub fn WorkspaceRuntime.navigation_tiles(
     me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.NavigationTile> { me.navigation_tiles(outputs) }
+) -> Vec<spaceman.NavigationTile> { me.navigation_tiles_for(me.visible_workspaces(outputs)) }
 
 /// My Spaceman: [`Self::navigation_tiles`] for directional focus and moves from `from`,
 /// where a Scroll workspace's tiles sit on its whole strip, columns out of view included,
@@ -204,25 +509,46 @@ pub fn WorkspaceRuntime.direction_tiles(
     me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     from: spaceman.PhysicalWindowId
-) -> Vec<spaceman.NavigationTile> { me.direction_tiles(outputs, from) }
+) -> Vec<spaceman.NavigationTile> { me.tiles_for(me.visible_workspaces(outputs), .Some(from)) }
 
 pub fn WorkspaceRuntime.navigation_tiles_for(
     me: WorkspaceRuntime,
     visible: [ResolvedWorkspace]
-) -> Vec<spaceman.NavigationTile> { me.navigation_tiles_for(visible) }
+) -> Vec<spaceman.NavigationTile> { me.tiles_for(visible, .None) }
 
 pub fn WorkspaceRuntime.tiles_for(
     me: WorkspaceRuntime,
     visible: [ResolvedWorkspace],
     strip_from: Option<spaceman.PhysicalWindowId>
-) -> Vec<spaceman.NavigationTile> { me.tiles_for(visible, strip_from) }
+) -> Vec<spaceman.NavigationTile> {
+    let tiles: Vec<spaceman.NavigationTile> = []
+    for resolved in visible {
+        let settings = me.layout_settings(resolved.workspace, resolved.output)
+        let engine = me.workspaces.engine(resolved.workspace)
+        let deck = me.workspaces.deck(resolved.workspace)
+        let strip: Option<Vec<spaceman.Placement>> = match strip_from {
+            .Some(from) if !deck.is_monocle() => engine.direction_placements(settings, from)
+            _ => .None
+        }
+        let placements = strip ?? engine.placements(settings)
+        deck.place(mut placements, settings.single())
+        let display = Option.Some(settings.usable())
+        for placement in placements {
+            let .Some(window) = placement.window else { continue }
+            tiles.push(spaceman.NavigationTile { workspace: resolved.workspace, window, frame: placement.frame, display })
+        }
+    }
+    tiles
+}
 
 pub fn WorkspaceRuntime.layout_workspace(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     output: spaceman.Rect,
     cancelled: std.sync.Atomic<bool>
-) -> LayoutStatus needs { spaceman.Log, WorkspaceBackend } { me.layout_workspace(workspace, output, cancelled) }
+) -> LayoutStatus needs { spaceman.Log, WorkspaceBackend } {
+    me.layout_workspace_during_drag(workspace, output, .None, cancelled)
+}
 
 pub fn WorkspaceRuntime.layout_workspace_during_drag(
     mut me: WorkspaceRuntime,
@@ -230,7 +556,19 @@ pub fn WorkspaceRuntime.layout_workspace_during_drag(
     output: spaceman.Rect,
     dragged: Option<spaceman.PhysicalWindowId>,
     cancelled: std.sync.Atomic<bool>
-) -> LayoutStatus needs { spaceman.Log, WorkspaceBackend } { me.layout_workspace_during_drag(workspace, output, dragged, cancelled) }
+) -> LayoutStatus needs { spaceman.Log, WorkspaceBackend } {
+    let (status, results) = me.apply_layout(workspace, output, dragged, cancelled)
+    if dragged.is_some() { return status }
+    // A layout run while the button is held (a toggle mid-drag) writes
+    // nothing, so the exact write a spacing change asked for is still owed
+    // after release (#614).
+    let deferred = results.any({ item => item.outcome is .Deferred })
+    let status = me.refit_minimum_sizes(workspace, output, move results, cancelled) ?? status
+    if !deferred && !cancelled.load(std.sync.Ordering.Acquire) {
+        let _ = me.exact_spacing_workspaces.remove(workspace)
+    }
+    status
+}
 
 pub fn WorkspaceRuntime.apply_layout(
     mut me: WorkspaceRuntime,
@@ -238,25 +576,91 @@ pub fn WorkspaceRuntime.apply_layout(
     output: spaceman.Rect,
     dragged: Option<spaceman.PhysicalWindowId>,
     cancelled: std.sync.Atomic<bool>
-) -> (LayoutStatus, Vec<spaceman.macos.ApplyResult>) needs { spaceman.Log, WorkspaceBackend } { me.apply_layout(workspace, output, dragged, cancelled) }
+) -> (LayoutStatus, Vec<spaceman.macos.ApplyResult>) needs { spaceman.Log, WorkspaceBackend } {
+    let settings = me.layout_settings(workspace, output)
+    if dragged.is_none() && me.exact_spacing_workspaces.contains(workspace) { settings.frame_tolerance = 0 }
+    let _ = me.claim_and_sync_ghost_stage(workspace, settings.canvas())
+    let _ = me.workspaces.engines[workspace.index()].fit_minimums(settings, me.minimum_sizes)
+    let placements = me.workspaces.engine(workspace).placements(settings)
+    // These frames are now each tile's target, as a cycle would record them: a native
+    // tab arriving before the next cycle (just after a resize release) at its tile's new
+    // frame still inherits the tile (#624).
+    for placement in placements {
+        me.workspaces.engines[workspace.index()].record_placement_target(placement.slot, placement.frame)
+    }
+    me.project_deck(workspace, mut placements, settings)
+    for placement in placements {
+        if placement.window is .Some(window) { let _ = me.frame_state[workspace.index()].apply_attempts.remove(window) }
+    }
+    let results = match dragged {
+        .Some(d) => WorkspaceBackend.apply_managed_during_drag(placements, settings, d, cancelled)
+        // My Spaceman: a Scroll workspace writes the tiles in view first.
+        .None => me.apply_in_view_first(workspace, placements, settings, { batch =>
+            WorkspaceBackend.apply_managed(batch, settings, cancelled)
+        })
+    }
+    // Managed layout runs without a fresh observation; the next cycle validates readback.
+    me.record_results(workspace, results)
+    me.retire_laid_out(results)
+    let failed = failed_results(results)
+    let expected = placements.count({ p => p.window.is_some() })
+    // Deferred means a drag is in progress and layout retries next cycle;
+    // it must not be treated as a failure that rolls back a switch.
+    let blocked = results.len() != expected
+        || results.any({ item => item.outcome is .Gone | .Unavailable })
+    let unavailable = [result.window for result in results if result.outcome == .Unavailable]
+    (LayoutStatus { failed, blocked, unavailable }, move results)
+}
 
 pub fn WorkspaceRuntime.forget_window(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId
-) { me.forget_window(workspace, window) }
+) {
+    let canvas = me.known_workspace_canvas(workspace)
+    me.forget_window_on(workspace, window, canvas)
+}
 
 pub fn WorkspaceRuntime.forget_window_on(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId,
     canvas: spaceman.Rect
-) { me.forget_window_on(workspace, window, canvas) }
+) {
+    me.workspaces.forget_window_with(workspace, window, me.config.layout_for(workspace), canvas)
+    me.clear_fullscreen_restore_if_inactive(workspace)
+    me.workspaces.forget_floating(window)
+    me.frame_state[workspace.index()].remove_window(window)
+    let _ = me.omitted_windows.remove(window)
+    me.parked.forget_heals(window)
+    let _ = me.inaccessible_since.remove(window)
+    let _ = me.minimum_sizes.remove(window)
+    let _ = me.float_frames.remove(window)
+    me.space_transition.departed_layouts.forget_window(window)
+}
 
-pub fn WorkspaceRuntime.flush_workspace_state(
-    mut me: WorkspaceRuntime
-) needs { spaceman.Log, WorkspaceBackend } { me.flush_workspace_state() }
+pub fn WorkspaceRuntime.flush_workspace_state(mut me: WorkspaceRuntime) needs { spaceman.Log, WorkspaceBackend } {
+    let _ = me.persist_workspace_state_if_changed()
+    WorkspaceBackend.flush_state()
+}
 
 pub fn WorkspaceRuntime.persist_workspace_state_if_changed(
     mut me: WorkspaceRuntime
-) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } { me.persist_workspace_state_if_changed() }
+) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } {
+    let state = me.workspaces.state()
+    if state == me.persisted_workspace_state { return .Ok(()) }
+    let persisted: Result<(), str> = match state.validate() {
+        .Ok(_) => WorkspaceBackend.persist_workspace_state(state)
+        .Err(error) => .Err("invalid workspace state: $error")
+    }
+    if persisted is .Err(message) {
+        if me.last_state_error != .Some(message.clone()) {
+            spaceman.Log.line("failed to persist workspace state: $message")
+            me.last_state_error = .Some(message.clone())
+        }
+        return .Err(message.clone())
+    }
+    me.last_state_error = .None
+    me.persisted_workspace_state = state
+    .Ok(())
+}

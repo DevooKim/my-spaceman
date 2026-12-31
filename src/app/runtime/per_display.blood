@@ -6,13 +6,26 @@ pub fn pool_for_display_in(
     workspaces: spaceman.Workspaces,
     display_id: str,
     outputs: spaceman.macos.DisplayOutputs
-) -> u64 { spaceman.app.pool_for_display_in(workspaces, display_id, outputs) }
+) -> u64 {
+    if display_id == outputs.main().id { return 0 }
+    let preferred = spaceman.DisplaySelector.Preferred(display_id.clone())
+    if workspaces.pool_for_selector(preferred) is .Some(pool) { return pool }
+    if outputs.secondary() is .Some(secondary) && secondary.id == display_id {
+        return workspaces.pool_for_selector(.Secondary) ?? 0
+    }
+    0
+}
 
 pub fn WorkspaceRuntime.disable_per_display_pools(
     mut me: WorkspaceRuntime,
     outputs: Option<view spaceman.macos.DisplayOutputs>,
     config: spaceman.config.Config
-) needs { spaceman.Log, WorkspaceBackend } { me.disable_per_display_pools(outputs, config) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    if !me.workspaces.is_per_display() { return }
+    let main_frame: Option<spaceman.Rect> = if outputs is .Some(known) { .Some(known.main().frame) } else { .None }
+    for pool in 1..=spaceman.WorkspaceId.EXTRA_DISPLAY_POOLS { me.rehome_pool(pool, main_frame) }
+    me.workspaces.set_per_display_with(false, { ws => config.workspace_monitor_or_default(ws) })
+}
 
 /// Synchronizes per-display workspace pools with `outputs`, rehoming windows from any
 /// unplugged secondary display (or a display that became `main`, such as clamshell mode)
@@ -20,32 +33,95 @@ pub fn WorkspaceRuntime.disable_per_display_pools(
 pub fn WorkspaceRuntime.sync_display_pools(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) needs { spaceman.Log, WorkspaceBackend } { me.sync_display_pools(outputs) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    if !me.config.per_display_workspaces() {
+        if me.workspaces.is_per_display() {
+            let named = me.config.named_workspaces()
+            me.workspaces.retain_named({ workspace => named.contains(workspace) })
+            let config = me.config.clone()
+            me.disable_per_display_pools(.Some(outputs), config)
+            config.configure_workspaces(mut me.workspaces)
+        }
+        return
+    }
+    if !me.workspaces.is_per_display() { me.workspaces.set_per_display(true) }
+    if spaceman.WorkspaceId.for_pool(1, 1) is .Some(first)
+        && me.workspaces.is_enabled(first)
+        && me.workspaces.assignment(first) == .Secondary {
+        if outputs.secondary() is .Some(secondary) {
+            let to = spaceman.DisplaySelector.Preferred(secondary.id.clone())
+            me.workspaces.upgrade_pool_selector(1, .Secondary, to.clone())
+            me.workspaces.seed_display_front(secondary.id, to)
+        } else { me.rehome_disconnected_pool(1, outputs) }
+    }
+    for pool in 1..=spaceman.WorkspaceId.EXTRA_DISPLAY_POOLS {
+        let .Some(first) = spaceman.WorkspaceId.for_pool(pool, 1) else { continue }
+        if !me.workspaces.is_enabled(first) { continue }
+        let selector = me.workspaces.assignment(first).to_owned()
+        let still_non_main = outputs.resolve_exact(selector) is .Some(display) && !display.is_main
+        if !still_non_main { me.rehome_disconnected_pool(pool, outputs) }
+    }
+    for display in outputs.displays() {
+        if display.is_main || !me.scope.manages_selector(outputs.selector_for(display)) { continue }
+        let selector = spaceman.DisplaySelector.Preferred(display.id.clone())
+        if me.workspaces.pool_for_selector(selector).is_none()
+            && me.workspaces.claim_free_pool(selector.clone()).is_some() {
+            me.workspaces.seed_display_front(display.id, selector)
+        }
+    }
+}
 
 pub fn WorkspaceRuntime.rehome_disconnected_pool(
     mut me: WorkspaceRuntime,
     pool: u64,
     outputs: spaceman.macos.DisplayOutputs
-) needs { spaceman.Log, WorkspaceBackend } { me.rehome_disconnected_pool(pool, outputs) }
+) needs { spaceman.Log, WorkspaceBackend } { me.rehome_pool(pool, .Some(outputs.main().frame)) }
 
 pub fn WorkspaceRuntime.rehome_pool(
     mut me: WorkspaceRuntime,
     pool: u64,
     main_output: Option<spaceman.Rect>
-) needs { spaceman.Log, WorkspaceBackend } { me.rehome_pool(pool, main_output) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let config = me.config
+    let moved = me.workspaces.rehome_pool_to_main(pool, { workspace => config.layout_for(workspace) })
+    for entry in moved {
+        let (window, source, target) = entry
+        me.clear_relocation_evidence(source, target, window)
+        if main_output is .Some(main_frame) && me.parked.get(window) is .Some(recovery) {
+            let _ = me.record_recovery(window, spaceman.geometry.onto_displays(recovery, [], main_frame))
+        }
+    }
+    for number in 1..=spaceman.WorkspaceId.NUMBERED_COUNT.to_u8() {
+        if spaceman.WorkspaceId.for_pool(pool, number) is .Some(source) && spaceman.WorkspaceId.new(number) is .Ok(target) {
+            let apps = std.mem.take(mut me.known_apps[source.index()])
+            spaceman.extend_map(mut me.known_apps[target.index()], apps.into_entries())
+            me.frame_state[source.index()].clear()
+            me.space_transition.departed_layouts.forget_workspace(source)
+            me.focus.rehome_workspace(source, target)
+        }
+    }
+    me.workspaces.disable_pool(pool)
+    me.reconcile_mru()
+}
 
 pub fn WorkspaceRuntime.pool_for_display(
     me: WorkspaceRuntime,
     display_id: str,
     outputs: spaceman.macos.DisplayOutputs
-) -> u64 { me.pool_for_display(display_id, outputs) }
+) -> u64 { pool_for_display_in(me.workspaces, display_id, outputs) }
 
 pub fn WorkspaceRuntime.workspace_for_display(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     display_id: str,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.WorkspaceId { me.workspace_for_display(workspace, display_id, outputs) }
+) -> spaceman.WorkspaceId {
+    if !me.config.per_display_workspaces() || workspace.pool() != .Some(0) { return workspace }
+    match workspace.number() {
+        .Some(number) => spaceman.WorkspaceId.for_pool(me.pool_for_display(display_id, outputs), number) ?? workspace
+        .None => workspace
+    }
+}
 
 pub fn WorkspaceRuntime.workspace_for_known_frame(
     per_display: bool,
@@ -53,13 +129,28 @@ pub fn WorkspaceRuntime.workspace_for_known_frame(
     outputs: Option<view spaceman.macos.DisplayOutputs>,
     workspace: spaceman.WorkspaceId,
     frame: spaceman.Rect
-) -> spaceman.WorkspaceId { spaceman.app.WorkspaceRuntime.workspace_for_known_frame(per_display, workspaces, outputs, workspace, frame) }
+) -> spaceman.WorkspaceId {
+    if !per_display || workspace.pool() != .Some(0) { return workspace }
+    let .Some(outputs) = outputs else { return workspace }
+    let .Some(number) = workspace.number() else { return workspace }
+    let center = rect_center(frame)
+    let display = outputs.display_at(center) ?? outputs.main()
+    let pool = pool_for_display_in(workspaces, display.id, outputs)
+    spaceman.WorkspaceId.for_pool(pool, number) ?? workspace
+}
 
 pub fn WorkspaceRuntime.resolve_switch_workspace(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.WorkspaceId needs { WorkspaceBackend } { me.resolve_switch_workspace(workspace, outputs) }
+) -> spaceman.WorkspaceId needs { WorkspaceBackend } {
+    if !me.config.per_display_workspaces() || workspace.pool() != .Some(0) { return workspace }
+    let visible = me.visible_workspaces(outputs)
+    match me.focused_visible_workspace(visible, outputs) {
+        .Ok((resolved, _)) => me.workspace_for_display(workspace, resolved.display_id, outputs)
+        .Err(_) => workspace
+    }
+}
 
 /// `ctl switch-target N`: N names the focused display's workspace, as `ctl switch N` does.
 /// With a window or slot, the display whose workspace N holds it wins, so a client can
@@ -70,14 +161,41 @@ pub fn WorkspaceRuntime.resolve_switch_target(
     target: Option<spaceman.window_mru.SwitchWindowTarget>,
     from_control: bool,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.WorkspaceId needs { WorkspaceBackend } { me.resolve_switch_target(workspace, target, from_control, outputs) }
+) -> spaceman.WorkspaceId needs { WorkspaceBackend } {
+    if !from_control || !me.config.per_display_workspaces() || workspace.pool() != .Some(0) { return workspace }
+    let focused = me.resolve_switch_workspace(workspace, outputs)
+    let .Some(target) = target else { return focused }
+    let .Some(number) = workspace.number() else { return focused }
+    if me.switch_target_window(focused, target).is_some() { return focused }
+    for pool in 0..=spaceman.WorkspaceId.EXTRA_DISPLAY_POOLS {
+        let .Some(candidate) = spaceman.WorkspaceId.for_pool(pool, number) else { continue }
+        if me.workspaces.is_enabled(candidate) && me.switch_target_window(candidate, target).is_some() { return candidate }
+    }
+    focused
+}
 
 pub fn WorkspaceRuntime.resolve_move_workspace(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> spaceman.WorkspaceId needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.resolve_move_workspace(workspace, outputs, cancelled) }
+) -> spaceman.WorkspaceId needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    if !me.config.per_display_workspaces() || workspace.pool() != .Some(0) { return workspace }
+    let .Some(window) = me.current_focus() else { return workspace }
+    if me.workspaces.workspace_of_any(window).is_none() && me.cycle(outputs.clone(), cancelled) is .Err(error) {
+        spaceman.Log.line("move: refresh before resolving failed: $error")
+    }
+    if me.workspaces.floating_workspace_of(window).is_some()
+        && me.window_display_output(window, outputs) is .Some(out)
+        && spaceman.find_view(outputs.displays(), { item => item.frame == out }) is .Some(display) {
+        return me.workspace_for_display(workspace, display.id, outputs)
+    }
+    if me.workspaces.workspace_of_any(window) is .Some(owner) {
+        let display_id = outputs.resolve(me.workspaces.assignment(owner)).id
+        return me.workspace_for_display(workspace, display_id, outputs)
+    }
+    me.resolve_switch_workspace(workspace, outputs)
+}
 
 pub fn WorkspaceRuntime.resolve_route_workspace(
     mut me: WorkspaceRuntime,
@@ -85,18 +203,58 @@ pub fn WorkspaceRuntime.resolve_route_workspace(
     window_frame: spaceman.Rect,
     visible: [ResolvedWorkspace],
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.WorkspaceId needs { WorkspaceBackend } { me.resolve_route_workspace(target, window_frame, visible, outputs) }
+) -> spaceman.WorkspaceId needs { WorkspaceBackend } {
+    if !me.config.per_display_workspaces() || target.pool() != .Some(0) { return target }
+    if me.focus.empty_choice() is .Some(choice)
+        && spaceman.find_view(visible, { item => item.workspace == choice.workspace }) is .Some(resolved) {
+        return me.workspace_for_display(target, resolved.display_id, outputs)
+    }
+    if me.focused_visible_workspace(visible, outputs) is .Ok((resolved, _)) {
+        return me.workspace_for_display(target, resolved.display_id, outputs)
+    }
+    if spaceman.find_view(visible, { item => item.screen.contains_center(window_frame) }) is .Some(resolved) {
+        return me.workspace_for_display(target, resolved.display_id, outputs)
+    }
+    target
+}
 
 pub fn WorkspaceRuntime.ordered_workspaces_for_display(
     me: WorkspaceRuntime,
     display_id: str,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.WorkspaceId> { me.ordered_workspaces_for_display(display_id, outputs) }
+) -> Vec<spaceman.WorkspaceId> {
+    if !me.config.per_display_workspaces() { return me.config.ordered_workspaces() }
+    let pool = me.pool_for_display(display_id, outputs)
+    let out: Vec<spaceman.WorkspaceId> = []
+    for workspace in me.config.ordered_workspaces() {
+        let scoped: Option<spaceman.WorkspaceId> = match workspace.number() {
+            .Some(number) => spaceman.WorkspaceId.for_pool(pool, number)
+            .None => .Some(workspace)
+        }
+        if scoped is .Some(scoped) { out.push(scoped) }
+    }
+    out
+}
 
 pub fn WorkspaceRuntime.all_ordered_workspaces(
     me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.WorkspaceId> { me.all_ordered_workspaces(outputs) }
+) -> Vec<spaceman.WorkspaceId> {
+    if !me.config.per_display_workspaces() { return me.config.ordered_workspaces() }
+    let out: Vec<spaceman.WorkspaceId> = []
+    for display in outputs.displays() {
+        let pool = me.pool_for_display(display.id, outputs)
+        for workspace in me.config.ordered_workspaces() {
+            if workspace.number() is .Some(number)
+                && spaceman.WorkspaceId.for_pool(pool, number) is .Some(scoped)
+                && !out.contains(scoped) { out.push(scoped) }
+        }
+    }
+    for workspace in me.config.ordered_workspaces() {
+        if workspace.letter().is_some() && !out.contains(workspace) { out.push(workspace) }
+    }
+    out
+}
 
 /// Under `per_display_workspaces`, `Option+Shift+Tab` moves the focused numbered workspace's
 /// windows across to the target display's matching workspace `1–10` and switches that display
@@ -106,7 +264,114 @@ pub fn WorkspaceRuntime.move_per_display_workspace(
     move target: spaceman.DisplayTarget,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Option<Result<CycleStatus, WorkerError>> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.move_per_display_workspace(move target, move outputs, cancelled) }
+) -> Option<Result<CycleStatus, WorkerError>> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    if !me.config.per_display_workspaces() { return .None }
+    if outputs.displays().len() <= 1 { return .Some(.Err(.Message("Only one display is connected"))) }
+    let visible = me.visible_workspaces(outputs)
+    let (source_resolved, focused_window) = match me.focused_visible_workspace(visible, outputs) {
+        .Ok(found) => found
+        .Err(error) => return .Some(.Err(.Message(error)))
+    }
+    let number = source_resolved.workspace.number()?
+    let ordered = outputs.ordered()
+    let .Some(source_index) = ordered.find_index({ item => item.id == source_resolved.display_id }) else {
+        return .Some(.Err(.Message("Focused display is unavailable")))
+    }
+    let target_display = match target {
+        .Next => ordered[(source_index + 1) % ordered.len()].clone()
+        .Prev => ordered[(source_index + ordered.len() - 1) % ordered.len()].clone()
+        .Selector(selector) => match outputs.resolve_exact(selector) {
+            .Some(display) => display.to_owned()
+            .None => return .Some(.Err(.Message("Display ${spaceman.quoted(selector.as_str())} is not connected")))
+        }
+    }
+    if target_display.id == source_resolved.display_id { return .Some(.Ok(me.status(0, outputs))) }
+    if !me.scope.manages_selector(outputs.selector_for(target_display)) {
+        return .Some(.Err(.Message("Display ${target_display.name} is outside the managed display scope")))
+    }
+    let target_frame = target_display.frame
+    let source_ws = source_resolved.workspace
+    let .Ok(base) = spaceman.WorkspaceId.new(number) else { return .None }
+    let target_ws = me.workspace_for_display(base, target_display.id, outputs)
+    let windows = me.workspaces.windows(source_ws)
+    if windows.is_empty() { return .Some(.Ok(me.status(0, outputs))) }
+    let was_monocle = me.workspaces.deck(source_ws).is_monocle()
+    let target_deck_before = me.workspaces.deck(target_ws)
+    let source_intent_before = me.workspaces.focus_intent(source_ws)
+    let target_intent_before = me.workspaces.focus_intent(target_ws)
+    let shown_on_target = spaceman.find_view(visible, { item => item.display_id == target_display.id })
+    let previous_target_ws: Option<spaceman.WorkspaceId> = if shown_on_target is .Some(shown) && shown.workspace != target_ws {
+        .Some(shown.workspace)
+    } else { .None }
+    let focused_on_source = focused_window.filter({ window => windows.contains(window) })
+    let failed = 0u64
+    // Switch the target display to target_ws first so outgoing windows move directly on-screen
+    // without parking and unparking.
+    let switched_target = false
+    if !me.is_visible(target_ws, outputs) {
+        match me.switch_with(target_ws, outputs.clone(), cancelled, .KeepFocus, .Passive) {
+            .Ok(switched) => {
+                failed += switched.failed
+                switched_target = true
+            }
+            .Err(error) => return .Some(.Err(error))
+        }
+    }
+    let moved_windows: Vec<spaceman.PhysicalWindowId> = Vec.with_capacity(windows.len())
+    for window in windows {
+        match me.move_window(window, target_ws, outputs.clone(), cancelled) {
+            .Ok(moved) => {
+                failed += moved.failed
+                if me.workspaces.workspace_of_any(window) == .Some(target_ws) { moved_windows.push(window) }
+            }
+            .Err(error) => {
+                if me.workspaces.workspace_of_any(window) == .Some(target_ws) { moved_windows.push(window) }
+                me.rollback_per_display_move(
+                    source_ws,
+                    target_ws,
+                    target_frame,
+                    moved_windows,
+                    if switched_target { previous_target_ws } else { .None },
+                    target_deck_before,
+                    source_intent_before,
+                    target_intent_before,
+                    outputs
+                )
+                return .Some(.Err(error))
+            }
+        }
+    }
+    if focused_on_source is .Some(focused) { me.workspaces.remember_focus(target_ws, focused) }
+    if was_monocle {
+        me.workspaces.set_deck(target_ws, .Monocle)
+        failed += me.layout_workspace(target_ws, target_frame, cancelled).failed
+    }
+    let status = match me.switch_with(target_ws, outputs.clone(), cancelled, .KeepFocus, .Explicit) {
+        .Ok(switched) => switched
+        .Err(error) => {
+            me.rollback_per_display_move(
+                source_ws,
+                target_ws,
+                target_frame,
+                moved_windows,
+                if switched_target { previous_target_ws } else { .None },
+                target_deck_before,
+                source_intent_before,
+                target_intent_before,
+                outputs
+            )
+            return .Some(.Err(error))
+        }
+    }
+    status.failed += failed
+    let had_choice = me.focus.empty_choice().is_some()
+    me.note_workspace_choice(target_ws, outputs, .None)
+    if me.focus.empty_choice().is_some() != had_choice {
+        let visible = me.visible_workspaces(outputs)
+        status.menu = me.workspace_menu(visible, outputs)
+    }
+    .Some(.Ok(status))
+}
 
 pub fn WorkspaceRuntime.rollback_per_display_move(
     mut me: WorkspaceRuntime,
@@ -119,7 +384,27 @@ pub fn WorkspaceRuntime.rollback_per_display_move(
     source_intent_before: spaceman.workspace.FocusIntent,
     target_intent_before: spaceman.workspace.FocusIntent,
     outputs: spaceman.macos.DisplayOutputs
-) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.rollback_per_display_move(source_ws, target_ws, target_frame, moved_windows, previous_target_ws, target_deck_before, source_intent_before, target_intent_before, outputs) }
+) needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let no_cancel = std.sync.Atomic.new(false)
+    me.guard_reported_focus()
+    for window in moved_windows {
+        if me.workspaces.workspace_of_any(window) == .Some(target_ws)
+            && me.move_window(window, source_ws, outputs.clone(), no_cancel) is .Err(error) {
+            spaceman.Log.line("per-display move rollback failed for $window: $error")
+        }
+    }
+    if me.workspaces.deck(target_ws) != target_deck_before {
+        me.workspaces.set_deck(target_ws, target_deck_before)
+        let _ = me.layout_workspace(target_ws, target_frame, no_cancel)
+    }
+    me.workspaces.restore_focus_intent(source_ws, source_intent_before)
+    me.workspaces.restore_focus_intent(target_ws, target_intent_before)
+    if previous_target_ws is .Some(previous)
+        && me.switch_with(previous, outputs.clone(), no_cancel, .KeepFocus, .Passive) is .Err(error) {
+        spaceman.Log.line("per-display move rollback switch to $previous failed: $error")
+    }
+    let _ = me.persist_workspace_state_if_changed()
+}
 
 /// Returns `Some((empty_workspace, optional_app))` when an empty display holds focus intent
 /// and a newly opened unrouted window should land on it.
@@ -127,4 +412,42 @@ pub fn WorkspaceRuntime.focused_empty_adoption_target(
     mut me: WorkspaceRuntime,
     observation: spaceman.NativeObservation,
     visible: [ResolvedWorkspace]
-) -> Option<(spaceman.WorkspaceId, Option<spaceman.AppInstanceId>)> needs { WorkspaceBackend } { me.focused_empty_adoption_target(observation, visible) }
+) -> Option<(spaceman.WorkspaceId, Option<spaceman.AppInstanceId>)> needs { WorkspaceBackend } {
+    let choice = me.focus.empty_choice()?.to_owned()
+    let workspace = choice.workspace
+    let visible_and_managed = visible.any({ item =>
+        item.workspace == workspace && me.scope.manages_selector(item.selector)
+    })
+    if me.focus.history().current != .Some(workspace)
+        || !visible_and_managed
+        || !me.workspaces.windows(workspace).is_empty() {
+        me.focus.set_empty_choice(.None)
+        return .None
+    }
+    let reported = WorkspaceBackend.focused_window()
+    if choice.explains(reported) { return .Some((workspace, .None)) }
+    let .Some(focused) = reported else { return .Some((workspace, .None)) }
+    if me.workspaces.workspace_of_any(focused).is_some() {
+        me.focus.set_empty_choice(.None)
+        return .None
+    }
+    let found_in_snapshot = false
+    let manageable = false
+    for application in observation.applications {
+        let .Complete { app, windows, .. } = application else { continue }
+        if spaceman.find_view(windows, { item => item.id == focused }) is .Some(window) {
+            found_in_snapshot = true
+            let patch = me.config.patch(app.bundle_id, window).over(
+                spaceman.config.DispositionPatch.traits(window.resizable, false)
+            )
+            manageable = !patch.is_ignored()
+            break
+        }
+    }
+    if manageable { return .Some((workspace, .Some(focused.app))) }
+    if found_in_snapshot {
+        // Transient ignored overlay (e.g. Spotlight / launcher): keep the empty monitor focused.
+        me.focus.add_stale_empty_choice(focused)
+    }
+    .None
+}

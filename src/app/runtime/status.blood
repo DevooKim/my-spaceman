@@ -4,27 +4,58 @@ pub fn WorkspaceRuntime.status(
     me: WorkspaceRuntime,
     failed: u64,
     outputs: spaceman.macos.DisplayOutputs
-) -> CycleStatus needs { WorkspaceBackend } { me.status(failed, outputs) }
+) -> CycleStatus needs { WorkspaceBackend } { me.status_for_visible(failed, me.visible_workspaces(outputs), outputs) }
 
 pub fn WorkspaceRuntime.preview_layout(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     output: spaceman.Rect
-) -> Vec<spaceman.Rect> { me.preview_layout(workspace, output) }
+) -> Vec<spaceman.Rect> {
+    let layout = me.workspaces.engine(workspace).preview(output)
+    if me.workspaces.deck(workspace).is_monocle() { Vec.filled(layout.len(), output) } else { layout }
+}
 
 pub fn WorkspaceRuntime.status_for_visible(
     me: WorkspaceRuntime,
     failed: u64,
     visible: [ResolvedWorkspace],
     outputs: spaceman.macos.DisplayOutputs
-) -> CycleStatus needs { WorkspaceBackend } { me.status_for_visible(failed, visible, outputs) }
+) -> CycleStatus needs { WorkspaceBackend } {
+    let active = [resolved.workspace for resolved in visible if me.scope.manages_selector(resolved.selector)]
+    let drag_outline: Option<UiDragOutline> = match me.gesture {
+        .Some(gesture) => gesture.active_drag_outline(visible, me.workspaces)
+        .None => .None
+    }
+    CycleStatus {
+        missing_frontmost_window: .None,
+        close_recheck: me.earliest_pending_launch_expiry(),
+        space_hold_until: .None,
+        layouts: me.status_layouts(visible, outputs),
+        menu: me.workspace_menu(visible, outputs),
+        active,
+        failed,
+        hud: .None,
+        window_overlay: .None,
+        drag_outline,
+        ghost_displays: me.ghost_displays(visible)
+    }
+}
 
 /// A display's managed, enabled workspaces in configured order.
 pub fn WorkspaceRuntime.managed_workspaces_for_display(
     me: WorkspaceRuntime,
     display_id: str,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.WorkspaceId> { me.managed_workspaces_for_display(display_id, outputs) }
+) -> Vec<spaceman.WorkspaceId> {
+    let workspaces = me.ordered_workspaces_for_display(display_id, outputs)
+    workspaces.retain({ workspace =>
+        let selector = me.workspaces.assignment(workspace)
+        me.workspaces.is_enabled(workspace)
+            && me.scope.manages_selector(selector)
+            && outputs.resolve(selector).id == display_id
+    })
+    workspaces
+}
 
 /// A display's visible workspace and every other one holding windows, in order:
 /// the rows of the HUD and the stops of a swipe.
@@ -33,7 +64,11 @@ pub fn WorkspaceRuntime.listed_workspaces(
     display_id: str,
     current: Option<spaceman.WorkspaceId>,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.WorkspaceId> { me.listed_workspaces(display_id, current, outputs) }
+) -> Vec<spaceman.WorkspaceId> {
+    let workspaces = me.managed_workspaces_for_display(display_id, outputs)
+    workspaces.retain({ workspace => current == .Some(workspace) || !me.workspaces.windows(workspace).is_empty() })
+    workspaces
+}
 
 /// A display's status-menu rows: its visible and occupied workspaces, plus its first empty
 /// enabled workspace (in configured order) when the visible workspace already holds windows,
@@ -43,11 +78,26 @@ pub fn WorkspaceRuntime.menu_workspaces(
     display_id: str,
     current: Option<spaceman.WorkspaceId>,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.WorkspaceId> { me.menu_workspaces(display_id, current, outputs) }
+) -> Vec<spaceman.WorkspaceId> {
+    let eligible = me.managed_workspaces_for_display(display_id, outputs)
+    let next_empty: Option<spaceman.WorkspaceId> = match current {
+        .Some(shown) if !eligible.contains(shown) || !me.workspaces.windows(shown).is_empty() =>
+            spaceman.find(eligible, { workspace => me.workspaces.windows(workspace).is_empty() })
+        _ => .None
+    }
+    eligible.retain({ workspace =>
+        current == .Some(workspace) || next_empty == .Some(workspace) || !me.workspaces.windows(workspace).is_empty()
+    })
+    eligible
+}
 
 /// `workspace`'s menu-bar glyph, its tiles in `preview` space.
 pub fn WorkspaceRuntime.workspace_preview(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     preview: spaceman.Rect
-) -> UiHudLayout { me.workspace_preview(workspace, preview) }
+) -> UiHudLayout {
+    if me.workspaces.deck(workspace).is_monocle() { .Fullscreen } else {
+        .Split(me.preview_layout(workspace, preview))
+    }
+}

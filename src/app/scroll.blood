@@ -15,8 +15,21 @@ pub fn WorkspaceRuntime.apply_in_view_first(
     workspace: spaceman.WorkspaceId,
     placements: [spaceman.Placement],
     settings: spaceman.Settings,
-    apply: (mut spaceman.Foreign, [spaceman.Placement]) -> Vec<spaceman.macos.ApplyResult>
-) -> Vec<spaceman.macos.ApplyResult> needs { WorkspaceBackend } { me.apply_in_view_first(workspace, placements, settings, apply) }
+    apply: ([spaceman.Placement]) -> Vec<spaceman.macos.ApplyResult>
+) -> Vec<spaceman.macos.ApplyResult> needs { WorkspaceBackend } {
+    me.note_strip_overhang(workspace, settings)
+    let shown: Vec<spaceman.Placement> = []
+    let hidden: Vec<spaceman.Placement> = []
+    if me.workspaces.engine(workspace).tiles_in_view(settings) is .Some(in_view) {
+        for placement in placements {
+            if in_view.contains(placement.slot) { shown.push(placement) } else { hidden.push(placement) }
+        }
+    }
+    if shown.is_empty() || hidden.is_empty() { return apply(placements) }
+    let results = apply(shown)
+    results.append_move(apply(hidden))
+    results
+}
 
 /// Where `workspace`'s tiles go on the display showing it, when it is a Scroll workspace
 /// on screen.
@@ -24,7 +37,12 @@ pub fn WorkspaceRuntime.scroll_frames(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<(spaceman.Rect, Vec<spaceman.Placement>)> { me.scroll_frames(workspace, outputs) }
+) -> Option<(spaceman.Rect, Vec<spaceman.Placement>)> {
+    if me.config.layout_for(workspace) != .Scroll || me.workspaces.deck(workspace).is_monocle() { return .None }
+    let output = spaceman.find_view(me.visible_workspaces(outputs), { item => item.workspace == workspace })?.output
+    let settings = me.layout_settings(workspace, output)
+    .Some((output, me.workspaces.engine(workspace).placements(settings)))
+}
 
 /// After a command focused `target`: scroll its strip now, without waiting for the cycle
 /// that Accessibility's focus report starts. `before` is [`Self::scroll_frames`] from before
@@ -34,4 +52,13 @@ pub fn WorkspaceRuntime.scroll_after_focus(
     target: spaceman.PhysicalWindowId,
     move before: Option<Vec<spaceman.Placement>>,
     outputs: spaceman.macos.DisplayOutputs
-) needs { spaceman.Log, WorkspaceBackend } { me.scroll_after_focus(target, move before, outputs) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(workspace) = me.workspaces.workspace_of(target) else { return }
+    let .Some((output, after)) = me.scroll_frames(workspace, outputs) else { return }
+    if before == .Some(after) { return }
+    // A window refusing its width is fitted in the same pass (MY-139).
+    let status = me.layout_workspace(workspace, output, std.sync.Atomic.new(false))
+    if status.failed > 0 {
+        spaceman.Log.line("scroll: ${status.failed} frame(s) of workspace $workspace wait for the next cycle")
+    }
+}

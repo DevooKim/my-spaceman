@@ -11,7 +11,7 @@ pub const MIN_REFITS: u64 = 3
 /// Maximum minimum-learning rounds for a workspace with `tiles` bound windows:
 /// each round learns at least one window's minimum, so a row settles within one
 /// round per tile (#413, #492).
-pub fn learning_rounds(tiles: u64) -> u64 { spaceman.app.learning_rounds(tiles) }
+pub fn learning_rounds(tiles: u64) -> u64 { std.num.max(MIN_REFITS, tiles + 1) }
 
 /// Refit and re-apply while writes keep revealing refused sizes. Returns
 /// the status of the last re-apply, or `None` when nothing was refitted.
@@ -21,7 +21,26 @@ pub fn WorkspaceRuntime.refit_minimum_sizes(
     output: spaceman.Rect,
     move results: Vec<spaceman.macos.ApplyResult>,
     cancelled: std.sync.Atomic<bool>
-) -> Option<LayoutStatus> needs { spaceman.Log, WorkspaceBackend } { me.refit_minimum_sizes(workspace, output, move results, cancelled) }
+) -> Option<LayoutStatus> needs { spaceman.Log, WorkspaceBackend } {
+    let status: Option<LayoutStatus> = .None
+    let tiles = me.workspaces.engine(workspace).bound_windows().len()
+    let was_exact = me.exact_spacing_workspaces.contains(workspace)
+    let deferred = false
+    for _ in 0..learning_rounds(tiles) {
+        if !me.fit_minimum_sizes(workspace, output, results) { break }
+        // A refit moves seams by a point or two, so a tile an earlier
+        // round already wrote can sit inside the write tolerance of its
+        // new target while its neighbor moves: write the refit exactly so
+        // seams meet (#629).
+        let _ = me.exact_spacing_workspaces.insert(workspace)
+        let (applied, next) = me.apply_layout(workspace, output, .None, cancelled)
+        deferred = next.any({ item => item.outcome is .Deferred })
+        status = .Some(applied)
+        results = next
+    }
+    if !was_exact && !deferred { let _ = me.exact_spacing_workspaces.remove(workspace) }
+    status
+}
 
 /// Grow the tiles of windows that refused to shrink to their target, so
 /// they stop overlapping their neighbors. A refused size is the window's
@@ -32,4 +51,37 @@ pub fn WorkspaceRuntime.fit_minimum_sizes(
     workspace: spaceman.WorkspaceId,
     output: spaceman.Rect,
     results: [spaceman.macos.ApplyResult]
-) -> bool needs { spaceman.Log } { me.fit_minimum_sizes(workspace, output, results) }
+) -> bool needs { spaceman.Log } {
+    if me.workspaces.deck(workspace).is_monocle() { return false }
+    // A minimum has to be a size the layout can actually give the window.
+    // A window clamped to the whole display (as an app that refuses to
+    // shrink reports) is not one: with gaps or padding, the tile that spans
+    // the layout canvas is already narrower, so recording the display width
+    // would leave an unfittable minimum behind.
+    let usable = me.layout_settings(workspace, output).usable()
+    let refused = false
+    for result in results {
+        if !(result.outcome is .Constrained) { continue }
+        let .Some(actual) = result.actual else { continue }
+        let target = result.target
+        let wider = actual.width > target.width + MINIMUM_TOLERANCE
+        let taller = actual.height > target.height + MINIMUM_TOLERANCE
+        if !wider && !taller { continue }
+        let at = me.minimum_sizes.ensure(result.window, (0, 0))
+        let slots = me.minimum_sizes.values_view_mut()
+        if wider { slots[at].0 = std.num.max(slots[at].0, std.num.min(actual.width, usable.width)) }
+        if taller { slots[at].1 = std.num.max(slots[at].1, std.num.min(actual.height, usable.height)) }
+        refused = true
+    }
+    if !refused { return false }
+    let settings = me.layout_settings(workspace, output)
+    if !me.workspaces.engines[workspace.index()].fit_minimums(settings, me.minimum_sizes) {
+        spaceman.Log.line("minimum size: workspace $workspace cannot fit its windows' minimum sizes")
+        return false
+    }
+    for placement in me.workspaces.engine(workspace).placements(settings) {
+        me.workspaces.engines[workspace.index()].record_placement_target(placement.slot, placement.frame)
+    }
+    spaceman.Log.line("minimum size: refit workspace $workspace around windows that refused their tile size")
+    true
+}
