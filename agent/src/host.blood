@@ -1,4 +1,203 @@
+/// The windows' side of the agent's one main thread: AppKit's events, the declared windows, and
+/// what the agent asks for. `host/agent.blood` runs the agent itself.
 namespace spaceman.agent.host
+
+/// While a window shows, `poll` runs at least this often.
+pub const POLL_MS: u64 = 250
+
+/// With nothing on screen there is nothing to poll: a wake or an event ends the wait.
+priv const IDLE_MS: u64 = 60_000
+
+/// A frame, while something moves.
+priv const FRAME_MS: u64 = 16
+
+/// What the loop keeps between turns that no window shows.
+pub struct Loop {
+    /// Settings opens hidden, takes the frame it had last time, and only then shows.
+    settings_placed: bool = false
+    /// Bring Settings to the front once it shows.
+    raise: bool = false
+    /// How each open panel's window was last tuned.
+    tuned: Vec<spaceman.agent.overlay.Panel> = []
+}
+
+/// Declares the windows `app` wants open.
+priv fn declare(app: spaceman.agent.Ui, host: Loop, mut shell: ui.app.Shell<spaceman.agent.Win, spaceman.agent.Msg>) {
+    let look = ui.app.WindowSpec {
+        kind: .OverlayHud { size: ui.Size { w: 10.0, h: 10.0 }, visible: false, ignores_mouse: true }
+        theme: if app.look.dark { .Dark } else { .Light }
+        motion: if app.look.reduce_motion { .Reduced } else { .Full }
+    }
+    shell.window_with(.Anchor, spaceman.agent.overlay.title(.Anchor), ui.app.WindowSpec { capacity: 8, ..look })
+    shell.on_quit(.Quit)
+    if app.open {
+        let kind = ui.app.WindowKind.Standard {
+            initial_size: spaceman.agent.controls.WINDOW
+            min: .Some(spaceman.agent.controls.WINDOW_MIN)
+            toolbar: .Unified {}
+            visible: host.settings_placed
+        }
+        shell.window_with(.Settings, spaceman.agent.overlay.title(.Settings), ui.app.WindowSpec { kind, ..look })
+        shell.on_close(.CloseSettings)
+    }
+    for panel in wanted_panels(app) {
+        let .Some(at) = panel_frame(app, panel) else { continue }
+        let kind = ui.app.WindowKind.OverlayHud {
+            size: ui.Size { w: at.w, h: at.h }
+            origin: .Some(ui.app.Point.new(at.x, at.y))
+            ignores_mouse: true
+            visible: panel.shown
+        }
+        shell.window_with(panel.win, spaceman.agent.overlay.title(panel.win), ui.app.WindowSpec { kind, ..look })
+    }
+}
+
+priv fn wanted_panels(app: spaceman.agent.Ui) -> Vec<spaceman.agent.overlay.Panel> {
+    let panels: Vec<spaceman.agent.overlay.Panel> = []
+    spaceman.agent.overlay.panels(app, mut panels)
+    panels
+}
+
+/// Where a panel's window goes; none while its display is unplugged.
+priv fn panel_frame(app: spaceman.agent.Ui, panel: spaceman.agent.overlay.Panel) -> Option<ui.Rect> {
+    let screen = spaceman.find(app.screens, { screen => screen.display == panel.display })?
+    .Some(spaceman.agent.overlay.frame(panel.place, screen))
+}
+
+/// Runs the windows until the application ends. `agent` is what runs behind them, if anything.
+pub fn run(mut app: spaceman.agent.Ui, mut agent: Agent) needs { spaceman.agent.World, ui.WindowHost } {
+    let host = Loop {}
+    let windows = ui.app.Runner.open<spaceman.agent.Win, spaceman.agent.Msg>()
+    defer windows.close()
+    windows.set_quit_policy(.Explicit)
+    look_again(mut app)
+    let started = false
+    loop {
+        // The wait is ours (`rest`), so a turn never sleeps.
+        windows.wake_now()
+        let alive = windows.next(
+            mut app,
+            { app, mut shell => declare(app, host, mut shell) },
+            { win, app, mut v => spaceman.agent.draw(win, app, mut v) },
+            { mut app, move msg, mut cmds => spaceman.agent.on(mut app, move msg, mut cmds) }
+        )
+        if !alive { break }
+        if !started {
+            // The first window has launched the application, and its delegate is in place.
+            started = true
+            Native.watch()
+            agent.start(mut app)
+        }
+        let was_open = app.open
+        let (settings, panels) = turn(mut app, mut agent, mut host)
+        if settings || app.open != was_open { windows.invalidate(.Settings) }
+        if panels { for panel in wanted_panels(app) { windows.invalidate(panel.win) } }
+        place_windows(app, mut host, windows)
+        if agent.ended { break }
+        let _ = Native.wait(rest(app, host, mut windows))
+    }
+    agent.stop()
+}
+
+/// Everything between two turns of the windows: the system's changes, the agent's news and
+/// requests, what the user asked for, and work due on a clock. Answers whether Settings and the
+/// panels changed.
+priv fn turn(mut app: spaceman.agent.Ui, mut agent: Agent, mut host: Loop) -> (bool, bool) needs { spaceman.agent.World } {
+    let now = std.sys.Clock.now()
+    let changes = Native.changes()
+    if changes != 0 { look_again(mut app) }
+    if changes & CHANGED_REOPEN != 0 { open(mut app, mut host) }
+    let (settings, panels) = agent.exchange(mut app, mut host, now)
+    panels = spaceman.agent.overlay.poll(mut app, now) || panels
+    settings = spaceman.agent.poll(mut app, now) || settings
+    (settings || changes != 0, panels || changes != 0)
+}
+
+priv const CHANGED_REOPEN: u32 = 2
+
+/// Reads the appearance, Reduce Motion, the language and the displays again.
+pub fn look_again(mut app: spaceman.agent.Ui) needs { Native, std.sys.Env } {
+    let tag: [u8; 64] = [0; 64]
+    let length = Native.language(mut tag)
+    app.look = spaceman.agent.Look {
+        dark: Native.is_dark() != 0
+        reduce_motion: Native.reduce_motion() != 0
+        korean: spaceman.agent.fork_i18n.is_korean_locale_tag(std.text.from_utf8_lossy(tag[0..length]))
+    }
+    app.language = spaceman.agent.fork_i18n.active_language(app.doc.language(), app.look.korean)
+    app.screens.clear()
+    loop {
+        let frame: [f32; 4] = [0.0; 4]
+        let display = Native.screen(app.screens.len(), mut frame)
+        if display == 0 { break }
+        app.screens.push(.{ display, x: frame[0], y: frame[1], w: frame[2], h: frame[3] })
+    }
+}
+
+/// Shows Settings, in front and on the desktop in use.
+pub fn open(mut app: spaceman.agent.Ui, mut host: Loop) needs { Native } {
+    Native.dock_icon(1)
+    app.open = true
+    host.raise = true
+}
+
+/// Finishes what a window's declaration cannot say, once it is open.
+priv fn place_windows(
+    app: spaceman.agent.Ui,
+    mut host: Loop,
+    windows: ui.app.Runner<spaceman.agent.Win, spaceman.agent.Msg>
+) needs { Native } {
+    let settings = std.bytes.of_str(spaceman.agent.overlay.title(.Settings))
+    if app.open {
+        if !host.settings_placed && windows.is_open(.Settings) {
+            Native.remember_frame(settings)
+            host.settings_placed = true
+            // Its first showing activates Spaceman by itself.
+            host.raise = false
+        } else if host.raise {
+            Native.bring_forward(settings)
+            host.raise = false
+        }
+        Native.float(settings, if spaceman.agent.onboarding.floating(app) { 1 } else { 0 })
+    } else if host.settings_placed {
+        host.settings_placed = false
+        Native.dock_icon(0)
+    }
+    let panels = wanted_panels(app)
+    host.tuned.retain({ done => windows.is_open(done.win) })
+    for panel in panels {
+        let known = spaceman.find_view(host.tuned, { done => done.win == panel.win })
+        if !windows.is_open(panel.win) || (known is .Some(done) && done.level == panel.level && done.takes == panel.takes) { continue }
+        let takes: Vec<f32> = []
+        for part in panel.takes { takes.push(part.x); takes.push(part.y); takes.push(part.w); takes.push(part.h) }
+        Native.tune_panel(std.bytes.of_str(spaceman.agent.overlay.title(panel.win)), panel.level, takes)
+        host.tuned.retain({ done => done.win != panel.win })
+        host.tuned.push(panel.clone())
+    }
+}
+
+/// How long until a window needs a turn without an event.
+priv fn rest(
+    app: spaceman.agent.Ui,
+    host: Loop,
+    mut windows: ui.app.Runner<spaceman.agent.Win, spaceman.agent.Msg>
+) -> u64 needs { ui.WindowHost } {
+    if app.open && !host.settings_placed { return 0 }
+    let shows = app.open || wanted_panels(app).any({ panel => panel.shown })
+    let wait = if shows { POLL_MS } else { IDLE_MS }
+    for i in 0..windows.open_count() {
+        if move windows.take_slot(i) is .Some(slot) {
+            let hidden = !app.open && slot.id == .Settings || slot.id == .Anchor
+            if slot.session.has_work() || slot.sh.has_pending_submit() { wait = 0 }
+            if !hidden && slot.session.scene.wants_frame_now() { wait = std.num.min(wait, FRAME_MS) }
+            if slot.session.scene.next_deadline_ns() is .Some(due) {
+                wait = std.num.min(wait, due.saturating_sub(ui.WindowHost.now_ns()) / 1_000_000 + 1)
+            }
+            windows.restore_slot(i, move slot)
+        }
+    }
+    wait
+}
 
 /// Writes `note` to standard error as it is.
 pub fn say(note: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(std.bytes.of_str(note)) ?? () }

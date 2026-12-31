@@ -1,9 +1,8 @@
 // The agent's AppKit ground that Blood's `ui` has no call for: the 25 ms pump and the fast wake
 // that keep running inside AppKit's nested loops (a tracking menu, a window being resized), the
 // wait between two turns of the UI loop, system appearance changes, and window attributes.
-// Everything runs on the main thread except `spaceman_host_wake`.
+// Everything runs on the main thread.
 #import <AppKit/AppKit.h>
-#include <stdatomic.h>
 
 // Runs one pump of the agent. The answer is one of PUMP_*.
 typedef uint32_t (*SpacemanPump)(uint64_t pump, uint32_t fast);
@@ -15,7 +14,7 @@ enum { CHANGED_LOOK = 1, CHANGED_REOPEN = 2, CHANGED_DISPLAYS = 4 };
 static SpacemanPump g_pump;
 static uint64_t g_pump_state;
 static CFRunLoopTimerRef g_timer;
-static _Atomic(CFRunLoopSourceRef) g_wake;
+static CFRunLoopSourceRef g_wake;
 static bool g_deferred;
 static uint32_t g_changes;
 
@@ -32,12 +31,9 @@ static void changed(uint32_t what) {
     end_wait();
 }
 
-void spaceman_host_wake(void) {
-    CFRunLoopSourceRef wake = atomic_load(&g_wake);
-    if (!wake) return;
-    CFRunLoopSourceSignal(wake);
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-}
+// Of the `spaceman` package's `native/main_wake.c`: the fast wake, from any thread.
+void spaceman_main_wake_install(CFRunLoopSourceRef source);
+void spaceman_main_wake(void);
 
 static void run_pump(uint32_t fast) {
     if (!g_pump) return;
@@ -52,7 +48,7 @@ static void run_pump(uint32_t fast) {
         if (fast || answer == PUMP_NEWS) end_wait();
         if (g_deferred) {
             g_deferred = false;
-            spaceman_host_wake();
+            spaceman_main_wake();
         }
     }
 }
@@ -69,9 +65,9 @@ void spaceman_host_start(SpacemanPump pump, uint64_t state, double interval, dou
     g_pump = pump;
     g_pump_state = state;
     CFRunLoopSourceContext source = { .perform = on_wake };
-    CFRunLoopSourceRef wake = CFRunLoopSourceCreate(NULL, 0, &source);
-    CFRunLoopAddSource(CFRunLoopGetMain(), wake, kCFRunLoopCommonModes);
-    atomic_store(&g_wake, wake);
+    g_wake = CFRunLoopSourceCreate(NULL, 0, &source);
+    CFRunLoopAddSource(CFRunLoopGetMain(), g_wake, kCFRunLoopCommonModes);
+    spaceman_main_wake_install(g_wake);
     g_timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + interval, interval, 0, 0, on_timer, NULL);
     CFRunLoopTimerSetTolerance(g_timer, tolerance);
     CFRunLoopAddTimer(CFRunLoopGetMain(), g_timer, kCFRunLoopCommonModes);
@@ -81,10 +77,9 @@ void spaceman_host_set_tolerance(double tolerance) {
     if (g_timer) CFRunLoopTimerSetTolerance(g_timer, tolerance);
 }
 
-// The source stays allocated: a wake from another thread may hold it, and the process is ending.
 void spaceman_host_stop(void) {
-    CFRunLoopSourceRef wake = atomic_exchange(&g_wake, NULL);
-    if (wake) CFRunLoopSourceInvalidate(wake);
+    spaceman_main_wake_install(NULL);
+    if (g_wake) CFRunLoopSourceInvalidate(g_wake);
     if (g_timer) {
         CFRunLoopTimerInvalidate(g_timer);
         CFRelease(g_timer);
