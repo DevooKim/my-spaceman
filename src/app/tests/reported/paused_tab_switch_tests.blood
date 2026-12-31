@@ -1,0 +1,187 @@
+/// #753: Pause restored a hidden workspace's native tab group, another tab was selected while
+/// paused, and Resume adopted that tab on the visible workspace as a new window. The hidden
+/// workspace kept the ordered-out tab, which could not be restored, so every switch to it
+/// rolled back and its other windows stayed parked. Reported by @coygeek.
+namespace spaceman.app
+
+pub const PAUSED_TAB_SWITCH_DOCUMENTS: str = "com.example.Documents"
+
+fn paused_tab_switch_one_output() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+}
+
+fn paused_tab_switch_observe(apps: [(view str, [spaceman.PhysicalWindowId])]) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [spaceman.AppObservation.Complete { app: spaceman.ObservedApplication { id: item.1[0].app, bundle_id: item.0.to_owned() }, focused: .None, windows: [spaceman.ObservedWindow { id: window, frame: spaceman.Rect.default(), resizable: true, title: .None, document: .None } for window in item.1] } for item in apps]
+    }
+}
+
+fn paused_tab_switch_first_tab() -> spaceman.PhysicalWindowId { reconciliation_app_window(1, 1, 10) }
+
+fn third_tab() -> spaceman.PhysicalWindowId { reconciliation_app_window(1, 1, 13) }
+
+fn other() -> spaceman.PhysicalWindowId { reconciliation_app_window(2, 1, 20) }
+
+fn paused_tab_switch_shown() -> spaceman.PhysicalWindowId { reconciliation_app_window(3, 1, 30) }
+
+/// Workspace 2 holds the first tab of a document group and another app's window; workspace
+/// 3 is shown. Both workspace 2 windows are parked.
+fn hidden_group() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let cancelled = std.sync.Atomic.new(false)
+    let runtime = runtime(
+        FakeBackend {
+            frames: spaceman.map_of([
+                (paused_tab_switch_first_tab(), frame(0)),
+                (other(), frame(500)),
+                (paused_tab_switch_shown(), frame(200))
+            ]),
+            observation: .Some(paused_tab_switch_observe(
+                [
+                    (PAUSED_TAB_SWITCH_DOCUMENTS, [paused_tab_switch_first_tab()]),
+                    ("com.example.Other", [other()]),
+                    ("com.example.Shown", [paused_tab_switch_shown()])
+                ]
+            ))
+        }
+    )
+    bind(mut runtime, spaceman.WorkspaceId.TWO, paused_tab_switch_first_tab())
+    bind(mut runtime, spaceman.WorkspaceId.TWO, other())
+    bind(mut runtime, spaceman.WorkspaceId.THREE, paused_tab_switch_shown())
+    let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.THREE, paused_tab_switch_one_output(), cancelled))
+    let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+    assert runtime.rt.parked.contains_key(paused_tab_switch_first_tab())
+    assert runtime.rt.parked.contains_key(other())
+    runtime
+}
+
+/// Pause restores the group, then another tab is selected: the first tab is ordered out and
+/// the group shows `incoming` at its frame. Accessibility still reaches the first tab when
+/// `reachable`, so the Resume cycle parks it before observing.
+fn select_tab_while_paused(
+    mut runtime: TestRuntime,
+    reachable: bool,
+    incoming: [spaceman.PhysicalWindowId]
+) needs { spaceman.Log } {
+    assert runtime.restore_all() == 0
+    let group = spaceman.at(runtime.backend.frames, paused_tab_switch_first_tab())
+    if !reachable { let _ = runtime.backend.frames.remove(paused_tab_switch_first_tab()) }
+    runtime.backend.server_frames.insert(paused_tab_switch_first_tab(), group)
+    let _ = runtime.backend.ordered_out.insert(paused_tab_switch_first_tab().window_id)
+    for window in incoming {
+        runtime.backend.frames.insert(window, group)
+    }
+    runtime.backend.observation = .Some(paused_tab_switch_observe(
+        [
+            (PAUSED_TAB_SWITCH_DOCUMENTS, incoming),
+            ("com.example.Other", [other()]),
+            ("com.example.Shown", [paused_tab_switch_shown()])
+        ]
+    ))
+}
+
+fn resume_keeps_the_group_on_workspace_2(reachable: bool) needs { spaceman.Log, std.sys.Clock } {
+    let cancelled = std.sync.Atomic.new(false)
+    let runtime = hidden_group()
+    let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.TWO).slot_for_window(paused_tab_switch_first_tab())
+    select_tab_while_paused(mut runtime, reachable, [third_tab()])
+    // Resume: the selected tab keeps the group's tile on workspace 2, and the first tab
+    // keeps no recovery entry of its own.
+    let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+    let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.TWO)
+    assert engine.slot_for_window(third_tab()) == slot
+    assert runtime.rt.workspaces.workspace_of_any(paused_tab_switch_first_tab()) == .None
+    assert !runtime.rt.parked.contains_key(paused_tab_switch_first_tab())
+    assert !runtime.backend.persisted.contains(paused_tab_switch_first_tab())
+    let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+    assert runtime.rt.parked.contains_key(third_tab())
+    assert runtime.rt.parked.contains_key(other())
+    // Workspace 2 opens with both of its windows, even with the first tab unreachable.
+    let _ = runtime.backend.frames.remove(paused_tab_switch_first_tab())
+    let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, paused_tab_switch_one_output(), cancelled))
+    assert !runtime.rt.parked.contains_key(third_tab())
+    assert !runtime.rt.parked.contains_key(other())
+    assert runtime.rt.workspaces.workspace_of(paused_tab_switch_shown()) == .Some(spaceman.WorkspaceId.THREE)
+}
+
+test "a tab selected while paused takes its tile on the hidden workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        resume_keeps_the_group_on_workspace_2(false)
+    }
+}
+
+test "a tab selected while paused takes its tile after resume parks the old tab" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        resume_keeps_the_group_on_workspace_2(true)
+    }
+}
+
+test "two new windows at the groups corner claim no tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let fourth_tab = reconciliation_app_window(1, 1, 14)
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = hidden_group()
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.TWO).slot_for_window(
+            paused_tab_switch_first_tab()
+        )
+        select_tab_while_paused(mut runtime, false, [third_tab(), fourth_tab])
+        let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+        let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.TWO)
+        assert engine.slot_for_window(paused_tab_switch_first_tab()) == slot
+        let items: Vec<spaceman.PhysicalWindowId> = [third_tab(), fourth_tab]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of_any(window) != .Some(spaceman.WorkspaceId.TWO)
+        }
+    }
+}
+
+test "a window parked before resume keeps its tile and recovery frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Parked on workspace 2 long ago, then out of reach on another macOS Space: the window
+        // server lists it ordered out and Accessibility cannot reach it. A new window of its app
+        // opening at its recovery frame's corner is a new window, not its tab.
+        let newer = reconciliation_app_window(1, 1, 14)
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = hidden_group()
+        let recovery = spaceman.unwrap(runtime.rt.parked.get(paused_tab_switch_first_tab()))
+        let parked_at = spaceman.unwrap(runtime.backend.frames.remove(paused_tab_switch_first_tab()))
+        runtime.backend.server_frames.insert(paused_tab_switch_first_tab(), parked_at)
+        let _ = runtime.backend.ordered_out.insert(paused_tab_switch_first_tab().window_id)
+        runtime.backend.frames.insert(newer, recovery)
+        runtime.backend.observation = .Some(paused_tab_switch_observe(
+            [
+                (PAUSED_TAB_SWITCH_DOCUMENTS, [newer]),
+                ("com.example.Other", [other()]),
+                ("com.example.Shown", [paused_tab_switch_shown()])
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(paused_tab_switch_first_tab()) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.parked.get(paused_tab_switch_first_tab()) == .Some(recovery)
+        assert runtime.rt.workspaces.workspace_of_any(newer) != .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+test "hidden tab claim requires positive tab evidence when tracking window ids" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = hidden_group()
+        runtime.backend.tracks_all_window_ids = true
+        select_tab_while_paused(mut runtime, false, [third_tab()])
+        let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(paused_tab_switch_first_tab()) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.workspace_of(third_tab()) == .Some(spaceman.WorkspaceId.THREE)
+        // Pre-existing inactive tab known to WindowServer before Pause claims the tile.
+        let runtime = hidden_group()
+        runtime.backend.tracks_all_window_ids = true
+        runtime.backend.server_frames.insert(third_tab(), frame(0))
+        let _ = runtime.backend.ordered_out.insert(third_tab().window_id)
+        let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+        let _ = runtime.backend.server_frames.remove(third_tab())
+        let _ = runtime.backend.ordered_out.remove(third_tab().window_id)
+        select_tab_while_paused(mut runtime, false, [third_tab()])
+        let _ = spaceman.unwrap_ok(runtime.cycle(paused_tab_switch_one_output(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(third_tab()) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}

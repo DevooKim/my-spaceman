@@ -1,0 +1,96 @@
+/// #749: one app with two native tab groups, tiled first and second in Fullscreen Layout with
+/// another app's window third. Selecting another tab in the second group ordered its tab out
+/// while focus passed through the first group, which sits at the same deck frame. The short
+/// wait for the incoming tab only covered an app's one tile, so the second group's slot was
+/// retired and the incoming tab became a new tile at the end. Reported by @coygeek.
+namespace spaceman.app
+
+pub const NATIVE_TAB_SECOND_GROUP_TABS: str = "com.example.Tabs"
+
+pub const NATIVE_TAB_SECOND_GROUP_OTHER: str = "com.example.Other"
+
+fn native_tab_second_group_app(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.PhysicalWindowId],
+    frame: spaceman.Rect
+) -> spaceman.AppObservation {
+    let id = spaceman.unwrap(if (if spaceman.nth(windows, 0) is .Some(found) { Option.Some(found) } else {
+        focused
+    }) is .Some(window) {
+        Option.Some(window.app)
+    } else { Option<spaceman.AppInstanceId>.None })
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: window, frame, resizable: true, title: .None, document: .None } for window in windows]
+    }
+}
+
+fn native_tab_second_group_observe(move applications: Vec<spaceman.AppObservation>) -> spaceman.NativeObservation {
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+test "a tab switch in an apps second tab group keeps its slot in fullscreen layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (first, second, next, other) = (
+            reconciliation_app_window(1, 1, 10),
+            reconciliation_app_window(1, 1, 13),
+            reconciliation_app_window(1, 1, 14),
+            reconciliation_app_window(2, 1, 20)
+        )
+        let deck = column(0, 2560)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(first, deck), (second, deck), (other, deck)]),
+                focused: .Some(second),
+                observation: .Some(native_tab_second_group_observe(
+                    [
+                        native_tab_second_group_app(
+                            NATIVE_TAB_SECOND_GROUP_TABS,
+                            .Some(second),
+                            [first, second],
+                            deck
+                        ),
+                        native_tab_second_group_app(NATIVE_TAB_SECOND_GROUP_OTHER, .None, [other], deck)
+                    ]
+                ))
+            }
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, other)
+        runtime.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+        let slots = [engine.slot_for_window(window) for window in [first, second, other]]
+        let frame = spaceman.at(runtime.backend.frames, second)
+        // Previous Tab: the second group's tab is ordered out, the incoming one is listed at the
+        // same frame, and focus is on the first group for a moment.
+        let _ = runtime.backend.frames.remove(second)
+        runtime.backend.server_frames.insert(second, frame)
+        let _ = runtime.backend.ordered_out.insert(second.window_id)
+        runtime.backend.frames.insert(next, frame)
+        runtime.backend.focused = .Some(first)
+        runtime.backend.observation = .Some(native_tab_second_group_observe(
+            [
+                native_tab_second_group_app(NATIVE_TAB_SECOND_GROUP_TABS, .Some(first), [first, next], frame),
+                native_tab_second_group_app(NATIVE_TAB_SECOND_GROUP_OTHER, .None, [other], frame)
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.ONE)
+        runtime.backend.advance(spaceman.millis(75))
+        runtime.backend.focused = .Some(next)
+        runtime.backend.observation = .Some(native_tab_second_group_observe(
+            [
+                native_tab_second_group_app(NATIVE_TAB_SECOND_GROUP_TABS, .Some(next), [first, next], frame),
+                native_tab_second_group_app(NATIVE_TAB_SECOND_GROUP_OTHER, .None, [other], frame)
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+        assert [engine.slot_for_window(window) for window in [first, next, other]] == slots
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    }
+}

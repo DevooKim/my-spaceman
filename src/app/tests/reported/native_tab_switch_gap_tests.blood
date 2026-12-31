@@ -1,0 +1,220 @@
+/// #707: an AppKit native tab switch can order the outgoing tab out before the window server
+/// shows the incoming one. A snapshot taken in between has no on-screen window of the app, so
+/// the app is missing from it; an empty AXWindows list then confirmed a close, retired the tile
+/// at once, and the incoming tab got a new tile beside its neighbor a cycle later, losing the
+/// tile's side and width. Reported by @coygeek.
+namespace spaceman.app
+
+pub const NATIVE_TAB_SWITCH_GAP_TABS: str = "com.example.Tabs"
+
+pub const NATIVE_TAB_SWITCH_GAP_OTHER: str = "com.example.Other"
+
+fn native_tab_switch_gap_app(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+    app: spaceman.AppInstanceId
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+fn native_tab_switch_gap_observe(move applications: Vec<spaceman.AppObservation>) -> spaceman.NativeObservation {
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+/// `tab` tiled beside `neighbor`, then ordered out: the snapshot omits its app, which has no
+/// window on screen, and the app's AXWindows list is empty. With `tab_group`, the window
+/// server still lists the group's other tab, `next_tab`, ordered out at the group's corner with
+/// the narrower size it had before the last resize.
+fn mid_switch(
+    tab_group: bool
+) -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let (tab, next_tab, neighbor) = (
+        reconciliation_app_window(1, 1, 10),
+        reconciliation_app_window(1, 1, 11),
+        reconciliation_app_window(2, 1, 20)
+    )
+    let (left, right) = (column(0, 1000), column(1000, 1560))
+    let runtime = runtime(
+        FakeBackend {
+            frames: spaceman.map_of([(tab, left), (neighbor, right)]),
+            focused: .Some(tab),
+            observation: .Some(native_tab_switch_gap_observe(
+                [
+                    native_tab_switch_gap_app(NATIVE_TAB_SWITCH_GAP_TABS, .Some(tab), [(tab, left)], tab.app),
+                    native_tab_switch_gap_app(NATIVE_TAB_SWITCH_GAP_OTHER, .None, [(neighbor, right)], neighbor.app)
+                ]
+            ))
+        }
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, tab)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, neighbor)
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+    let sized = spaceman.at(runtime.backend.frames, tab)
+    let _ = runtime.backend.frames.remove(tab)
+    runtime.backend.server_frames.insert(tab, sized)
+    let _ = runtime.backend.ordered_out.insert(tab.window_id)
+    if tab_group {
+        let stale = spaceman.Rect { width: sized.width - 76, ..sized }
+        runtime.backend.frames.insert(next_tab, stale)
+        let _ = runtime.backend.ordered_out.insert(next_tab.window_id)
+    }
+    let _ = runtime.backend.apps_confirming_no_windows.insert(tab.app)
+    runtime.backend.focused = .None
+    runtime.backend.observation = .Some(native_tab_switch_gap_observe(
+        [native_tab_switch_gap_app(NATIVE_TAB_SWITCH_GAP_OTHER, .None, [(neighbor, right)], neighbor.app)]
+    ))
+    (runtime, tab, next_tab, neighbor)
+}
+
+test "a native tab arriving after its predecessor left the screen keeps the tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = mid_switch(true)
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(tab)
+        let (tab_frame, neighbor_frame) = (
+            spaceman.at(runtime.backend.server_frames, tab),
+            spaceman.at(runtime.backend.frames, neighbor)
+        )
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.backend.close_probes.is_empty()
+        let recheck = spaceman.unwrap(status.close_recheck)
+        assert recheck <= runtime.backend.now() + spaceman.millis(75)
+        assert spaceman.at(runtime.backend.frames, neighbor) == neighbor_frame
+        // The incoming tab is on screen at the tile's frame and focused.
+        runtime.backend.advance(spaceman.millis(75))
+        runtime.backend.frames.insert(next_tab, tab_frame)
+        let _ = runtime.backend.ordered_out.remove(next_tab.window_id)
+        runtime.backend.focused = .Some(next_tab)
+        runtime.backend.observation = .Some(native_tab_switch_gap_observe(
+            [
+                native_tab_switch_gap_app(
+                    NATIVE_TAB_SWITCH_GAP_TABS,
+                    .Some(next_tab),
+                    [(next_tab, tab_frame)],
+                    tab.app
+                ),
+                native_tab_switch_gap_app(
+                    NATIVE_TAB_SWITCH_GAP_OTHER,
+                    .None,
+                    [(neighbor, neighbor_frame)],
+                    neighbor.app
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(next_tab) == slot
+        assert spaceman.at(runtime.backend.frames, next_tab) == tab_frame
+        assert spaceman.at(runtime.backend.frames, neighbor) == neighbor_frame
+    }
+}
+
+test "a tab group that never shows its next tab gives up the tile after the short wait" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, _, neighbor) = mid_switch(true)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.ONE)
+        runtime.backend.advance(spaceman.millis(300))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .None
+        assert spaceman.at(runtime.backend.frames, neighbor) == column(0, 2560)
+    }
+}
+
+test "a minimized tab gives up its tile at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, _, neighbor) = mid_switch(true)
+        let _ = runtime.backend.set_aside.insert(tab)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .None
+        assert spaceman.at(runtime.backend.frames, neighbor) == column(0, 2560)
+    }
+}
+
+/// A window its app closes by ordering it out (many SwiftUI and Electron apps) leaves no other
+/// surface of the app at its corner: the empty window list confirms the close, and the
+/// neighbor reflows, in the same cycle.
+test "a window closed by ordering it out gives up its tile at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, _, neighbor) = mid_switch(false)
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.backend.close_probes == [tab.app]
+        assert runtime.rt.workspaces.workspace_of(tab) == .None
+        assert spaceman.at(runtime.backend.frames, neighbor) == column(0, 2560)
+        assert status.close_recheck.is_none()
+    }
+}
+
+/// #719: the window server already shows the incoming tab at the tile's frame, so the snapshot
+/// still lists the app, but Accessibility lists neither tab yet and the outgoing one is ordered
+/// out. Retiring the tile there gave the incoming tab a new tile beside its neighbor a cycle
+/// later.
+fn listed_mid_switch() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let (runtime, tab, next_tab, neighbor) = mid_switch(true)
+    let tab_frame = spaceman.at(runtime.backend.server_frames, tab)
+    let right = spaceman.at(runtime.backend.frames, neighbor)
+    runtime.backend.frames.insert(next_tab, tab_frame)
+    let _ = runtime.backend.ordered_out.remove(next_tab.window_id)
+    runtime.backend.observation = .Some(native_tab_switch_gap_observe(
+        [
+            native_tab_switch_gap_app(NATIVE_TAB_SWITCH_GAP_TABS, .None, [], tab.app),
+            native_tab_switch_gap_app(NATIVE_TAB_SWITCH_GAP_OTHER, .None, [(neighbor, right)], neighbor.app)
+        ]
+    ))
+    (runtime, tab, next_tab, neighbor)
+}
+
+test "a native tab not yet listed while its app is keeps the tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = listed_mid_switch()
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(tab)
+        let (tab_frame, neighbor_frame) = (
+            spaceman.at(runtime.backend.server_frames, tab),
+            spaceman.at(runtime.backend.frames, neighbor)
+        )
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(next_tab) == .None
+        let recheck = spaceman.unwrap(status.close_recheck)
+        assert recheck <= runtime.backend.now() + spaceman.millis(75)
+        assert spaceman.at(runtime.backend.frames, neighbor) == neighbor_frame
+        runtime.backend.advance(spaceman.millis(75))
+        runtime.backend.focused = .Some(next_tab)
+        runtime.backend.observation = .Some(native_tab_switch_gap_observe(
+            [
+                native_tab_switch_gap_app(
+                    NATIVE_TAB_SWITCH_GAP_TABS,
+                    .Some(next_tab),
+                    [(next_tab, tab_frame)],
+                    tab.app
+                ),
+                native_tab_switch_gap_app(
+                    NATIVE_TAB_SWITCH_GAP_OTHER,
+                    .None,
+                    [(neighbor, neighbor_frame)],
+                    neighbor.app
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(next_tab) == slot
+        assert spaceman.at(runtime.backend.frames, next_tab) == tab_frame
+        assert spaceman.at(runtime.backend.frames, neighbor) == neighbor_frame
+    }
+}
+
+test "a listed app whose next tab never shows up gives up the tile after the short wait" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, _, neighbor) = listed_mid_switch()
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.ONE)
+        runtime.backend.advance(spaceman.millis(300))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tab) == .None
+        assert spaceman.at(runtime.backend.frames, neighbor) == column(0, 2560)
+    }
+}
