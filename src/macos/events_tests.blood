@@ -9,3 +9,132 @@ test "an inert monitor reports only what it is told" {
         monitor.drop()
     }
 }
+
+fn event_app(pid: i32) -> spaceman.AppInstanceId { spaceman.AppInstanceId { pid, launched_at: 1 } }
+
+test "failed observers back off and cap" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let first = Retry.after(.None, now)
+        assert first.delay == REGISTRATION_RETRY_MIN
+        let retry = first
+        for _ in 0..20 { retry = Retry.after(.Some(retry), now) }
+        assert retry.delay == REGISTRATION_RETRY_MAX
+        assert Retry.after(.Some(first), now).delay == REGISTRATION_RETRY_MIN * 2
+    }
+}
+
+test "sweeps do not retry failed observers before their backoff" {
+    provide { std.sys.Clock.Live } {
+        let stopped = std.sync.Atomic.new(false)
+        let subscriptions = Subscriptions.initial<i32>()
+        let both = [event_app(1), event_app(2)]
+        let attempts: Vec<i32> = []
+        assert subscriptions.sync(both.to_vec(), { app => attempt_all_but_two(mut attempts, app) }, { move _ => }, stopped)
+        // A second sweep with the same applications neither re-registers the
+        // live observer nor retries the failed one early.
+        assert !subscriptions.sync(both.to_vec(), { app => attempt_all_but_two(mut attempts, app) }, { move _ => }, stopped)
+        subscriptions.retry_due(std.sys.Clock.now(), { app => attempt_all_but_two(mut attempts, app) }, stopped)
+        let retry_at = spaceman.unwrap(subscriptions.next_retry())
+        subscriptions.retry_due(retry_at, { app => attempt_all_but_two(mut attempts, app) }, stopped)
+        attempts.sort()
+        assert attempts == [1, 2, 2]
+        assert spaceman.unwrap(subscriptions.next_retry()) > retry_at
+    }
+}
+
+fn attempt_all_but_two(mut attempts: Vec<i32>, app: spaceman.AppInstanceId) -> Option<i32> {
+    attempts.push(app.pid)
+    if app.pid != 2 { .Some(app.pid) } else { .None }
+}
+
+fn register_only_one(app: spaceman.AppInstanceId) -> Option<i32> { if app.pid == 1 { .Some(app.pid) } else { .None } }
+
+test "exited applications release observers and forget failures" {
+    provide { std.sys.Clock.Live } {
+        let stopped = std.sync.Atomic.new(false)
+        let subscriptions = Subscriptions.initial<i32>()
+        let both = [event_app(1), event_app(2)]
+        assert subscriptions.sync(both.to_vec(), { app => register_only_one(app) }, { move _ => }, stopped)
+        let released: Vec<i32> = []
+        assert subscriptions.sync([], { app => register_only_one(app) }, { move r => released.push(r) }, stopped)
+        assert released == [1]
+        assert subscriptions.next_retry() == .None
+    }
+}
+
+fn quiet_invalidation() -> EventInvalidation {
+    EventInvalidation {
+        dirty: std.sync.Atomic.new(false)
+        window_created: std.sync.Atomic.new(false)
+        title_changed: std.sync.Atomic.new(false)
+        frontmost_changed: std.sync.Atomic.new(false)
+        sweep_requested: std.sync.Atomic.new(false)
+    }
+}
+
+test "title spinners coalesce into one refresh per interval" {
+    provide { std.sys.Clock.Live } {
+        let invalidation = quiet_invalidation()
+        let last = Option<u64>.None
+        let start = std.sys.Clock.now()
+        invalidation.dirty.store(true, .Release)
+        assert invalidation.take_dirty(mut last, start)
+        // Ten spinner frames inside one interval refresh nothing yet...
+        for frame in 1..10 {
+            invalidation.title_changed.store(true, .Release)
+            let at = start + TITLE_REFRESH_INTERVAL * frame / 10
+            assert !invalidation.take_dirty(mut last, at)
+        }
+        // ...then once, and the pending change is consumed.
+        let due = start + TITLE_REFRESH_INTERVAL
+        assert invalidation.take_dirty(mut last, due)
+        assert !invalidation.take_dirty(mut last, due + TITLE_REFRESH_INTERVAL)
+        // A window event refreshes at once and covers pending titles.
+        invalidation.title_changed.store(true, .Release)
+        invalidation.dirty.store(true, .Release)
+        let soon = due + spaceman.millis(1)
+        assert invalidation.take_dirty(mut last, soon)
+        assert !invalidation.take_dirty(mut last, soon + TITLE_REFRESH_INTERVAL)
+    }
+}
+
+test "hiding an app refreshes on the next tick" {
+    provide { std.sys.Clock.Live } {
+        let invalidation = quiet_invalidation()
+        let last = Option<u64>.None
+        let now = std.sys.Clock.now()
+        assert !invalidation.take_dirty(mut last, now)
+        invalidation.app_visibility_changed()
+        // Not held back like a title change: the next tick refreshes.
+        assert invalidation.take_dirty(mut last, now + spaceman.millis(1))
+        assert !invalidation.take_dirty(mut last, now + spaceman.millis(2))
+    }
+}
+
+test "title changes refresh at most every interval" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        assert title_refresh_due(.None, now)
+        assert !title_refresh_due(.Some(now), now + TITLE_REFRESH_INTERVAL / 2)
+        assert title_refresh_due(.Some(now), now + TITLE_REFRESH_INTERVAL)
+    }
+}
+
+test "each callback marks what it is for" {
+    provide { Native, std.sys.Clock.Fixed } {
+        let monitor = WindowEventMonitor.inert()
+        let context = share_box(monitor.shared)
+        app_activated(context)
+        assert monitor.take_frontmost_changed() && !monitor.take_dirty()
+        windows_changed(context)
+        assert monitor.take_dirty()
+        app_unhidden(context)
+        assert monitor.take_dirty()
+        apps_changed(context)
+        assert !monitor.take_dirty()
+        assert monitor.shared.with { shared => shared.invalidation.sweep_requested.load(.Acquire) }
+        release_box(context)
+        monitor.drop()
+    }
+}

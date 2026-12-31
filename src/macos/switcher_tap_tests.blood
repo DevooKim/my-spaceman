@@ -1,0 +1,132 @@
+namespace spaceman.macos
+
+/// US ANSI: every letter where a US keycap shows it.
+fn us() -> spaceman.keyboard_layout.LayoutSnapshot {
+    spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (2, 'd', false, false),
+            (3, 'f', false, false),
+            (4, 'h', false, false),
+            (38, 'j', false, false),
+            (40, 'k', false, false),
+            (37, 'l', false, false),
+            (46, 'm', false, false),
+            (12, 'q', false, false),
+            (50, '`', false, false),
+            (50, '~', true, false)
+        ],
+        []
+    )
+}
+
+/// French AZERTY as `UCKeyTranslate` reports it: A and Q swap, M sits where US `;` is, the
+/// US M key types a comma, and the only grave is a dead key left of Return.
+fn azerty() -> spaceman.keyboard_layout.LayoutSnapshot {
+    spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (12, 'a', false, false),
+            (0, 'q', false, false),
+            (2, 'd', false, false),
+            (3, 'f', false, false),
+            (4, 'h', false, false),
+            (38, 'j', false, false),
+            (40, 'k', false, false),
+            (37, 'l', false, false),
+            (41, 'm', false, false),
+            (46, ',', false, false),
+            (50, '<', false, false),
+            (42, '`', false, true)
+        ],
+        []
+    )
+}
+
+test "the switcher s keys map from virtual key codes" {
+    let letters = LetterKeys.from_layout(us())
+    assert tap_key(letters, 48, true) == .Some((.Tab { backward: true }, true))
+    assert tap_key(letters, 53, false) == .Some((.Escape, false))
+    assert tap_key(letters, 4, false) == .Some((.Left, true))
+    assert tap_key(letters, 4, true) == .Some((.Hide, false))
+    assert tap_key(letters, 123, true) == .Some((.Left, true))
+    assert tap_key(letters, 38, false) == .Some((.Down, true))
+    assert tap_key(letters, 25, false) == .Some((.Workspace(9), false))
+    assert tap_key(letters, 46, false) == .Some((.Bring, false))
+    assert tap_key(letters, 12, false) == .Some((.Quit, false))
+    assert tap_key(letters, 50, true) == .Some((.Grave { backward: true }, true))
+    assert tap_key(letters, 2, false) == .Some((.ThisDesk, false))
+    assert tap_key(letters, 3, false) == .Some((.Float, false))
+    // Keys the switcher has no use for pass through to the focused app.
+    assert tap_key(letters, 0, false) == .None
+    assert tap_key(letters, 29, false) == .None
+    assert tap_key(letters, -1, false) == .None
+}
+
+fn tap_key(letters: LetterKeys, key_code: i64, shift: bool) -> Option<(spaceman.switcher.SwitcherKey, bool)> {
+    switcher_key(letters, key_code, shift)
+}
+
+test "azerty s a key never quits and its q key does" {
+    let letters = LetterKeys.from_layout(azerty())
+    assert plain_key(letters, 12) == .None
+    assert plain_key(letters, 0) == .Some(.Quit)
+    assert plain_key(letters, 46) == .None
+    assert plain_key(letters, 41) == .Some(.Bring)
+    assert plain_key(letters, 42) == .Some(.Grave { backward: false })
+    assert plain_key(letters, 50) == .None
+    assert plain_key(letters, 4) == .Some(.Left)
+    assert plain_key(letters, 37) == .Some(.Right)
+    // Physical keys stay put.
+    assert plain_key(letters, 48) == .Some(.Tab { backward: false })
+    assert plain_key(letters, 18) == .Some(.Workspace(1))
+}
+
+fn plain_key(letters: LetterKeys, key_code: i64) -> Option<spaceman.switcher.SwitcherKey> {
+    if switcher_key(letters, key_code, false) is .Some((key, _)) { .Some(key) } else { .None }
+}
+
+test "a layout without latin letters or one never read has no letter keys" {
+    // Russian with no ASCII-capable fallback: no letter is typeable, so none is mapped; the
+    // grave keeps only its physical ANSI position.
+    let russian = spaceman.keyboard_layout.LayoutSnapshot.for_test([(12, 'й', false, false)], [])
+    let letters = LetterKeys.from_layout(russian)
+    assert letters == LetterKeys { grave: .Some(50) }
+    assert switcher_key(letters, 12, false) == .None
+    let unread = LetterKeys.default()
+    assert switcher_key(unread, 12, false) == .None
+    assert switcher_key(unread, 48, false) == .Some((.Tab { backward: false }, true))
+}
+
+/// A key press that is only built here, never posted.
+fn switcher_key_event(key_code: u32, flags: u64, repeat: bool) -> Owned<CGEvent> needs { TestEvents, CoreGraphics } {
+    let event = TestEvents.key(.None, key_code.to_u16(), true)
+    CoreGraphics.set_event_flags(event.borrow(), flags)
+    CoreGraphics.set_event_i64(event.borrow(), FIELD_KEYBOARD_AUTOREPEAT, if repeat { 1 } else { 0 })
+    event
+}
+
+/// Whether the tap lets the press through to the focused app.
+fn passes(context: u64, key_code: u32, flags: u64, repeat: bool) -> bool needs { Native, TestEvents } {
+    let event = switcher_key_event(key_code, flags, repeat)
+    defer release(move event)
+    switcher_tap_callback(0, EVENT_KEY_DOWN, event.borrow(), context).is_some()
+}
+
+test "the switcher s tap swallows its keys only while it shows" {
+    provide { Native, TestEvents } {
+        let context = std.hot.box_new<SwitcherTapContext>(
+            SwitcherTapContext { heard: [], letters: LetterKeys.from_layout(us()), layout: .None, enabled: false }
+        )
+        assert passes(context, 12, FLAG_COMMAND, false)
+        std.hot.with_box_mut<SwitcherTapContext, ()>(context, { mut context => context.enabled = true })
+        assert !passes(context, 12, FLAG_COMMAND, false)
+        assert !passes(context, 12, FLAG_COMMAND, true) // swallowed, and Quit never repeats
+        assert !passes(context, 48, FLAG_COMMAND | FLAG_SHIFT, true)
+        assert passes(context, 12, 0, false) && passes(context, 12, FLAG_COMMAND | FLAG_ALTERNATE, false)
+        assert passes(context, 12, FLAG_COMMAND | FLAG_CONTROL, false) && passes(context, 0, FLAG_COMMAND, false)
+        let event = switcher_key_event(12, FLAG_COMMAND, false)
+        assert switcher_tap_callback(0, EVENT_TAP_DISABLED_BY_TIMEOUT, event.borrow(), context).is_some()
+        release(move event)
+        let heard = std.hot.box_into_inner<SwitcherTapContext>(context).heard
+        assert heard == [.Key(.Quit), .Key(.Tab { backward: true }), .Disabled]
+    }
+}

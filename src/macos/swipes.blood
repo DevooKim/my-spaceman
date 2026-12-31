@@ -44,42 +44,86 @@ pub fn SwipeGate.new(
     fingers: spaceman.swipe.Fingers,
     threshold: spaceman.swipe.SwipeThreshold,
     scrub_mode: bool
-) -> SwipeGate { spaceman.macos.SwipeGate.new(fingers, threshold, scrub_mode) }
+) -> SwipeGate {
+    SwipeGate {
+        tracker: spaceman.swipe.SwipeTracker.new(threshold),
+        scrub: spaceman.swipe.ScrubTracker.new(fingers, threshold),
+        scrub_mode,
+        scroll: spaceman.swipe.ScrollSuppressor.new(fingers)
+    }
+}
 
-pub fn SwipeGate.set_threshold(
-    mut me: SwipeGate,
-    threshold: spaceman.swipe.SwipeThreshold
-) { me.set_threshold(threshold) }
+pub fn SwipeGate.set_threshold(mut me: SwipeGate, threshold: spaceman.swipe.SwipeThreshold) {
+    me.tracker.set_threshold(threshold)
+    me.scrub.set_threshold(threshold)
+}
 
 pub fn SwipeGate.set_fingers(
     mut me: SwipeGate,
     fingers: spaceman.swipe.Fingers
-) -> Option<spaceman.swipe.ScrubEvent> { me.set_fingers(fingers) }
+) -> Option<spaceman.swipe.ScrubEvent> {
+    me.scroll.set_fingers(fingers)
+    me.scrub.set_fingers(fingers)
+}
 
-pub fn SwipeGate.set_scrub_mode(
-    mut me: SwipeGate,
-    scrub_mode: bool
-) -> Option<spaceman.swipe.ScrubEvent> { me.set_scrub_mode(scrub_mode) }
+pub fn SwipeGate.set_scrub_mode(mut me: SwipeGate, scrub_mode: bool) -> Option<spaceman.swipe.ScrubEvent> {
+    if me.scrub_mode != scrub_mode {
+        me.scrub_mode = scrub_mode
+        me.tracker.reset()
+        me.scroll.reset()
+        return me.scrub.reset()
+    }
+    .None
+}
 
-pub fn SwipeGate.is_scroll_armed(me: SwipeGate) -> bool { me.is_scroll_armed() }
+pub fn SwipeGate.is_scroll_armed(me: SwipeGate) -> bool { me.scroll.is_armed() }
 
-pub fn SwipeGate.should_suppress_scroll(
-    mut me: SwipeGate,
-    at: f64,
-    event: spaceman.swipe.ScrollEvent
-) -> bool { me.should_suppress_scroll(at, event) }
+pub fn SwipeGate.should_suppress_scroll(mut me: SwipeGate, at: f64, event: spaceman.swipe.ScrollEvent) -> bool {
+    me.scroll.should_suppress_scroll(at, event)
+}
 
-pub fn SwipeGate.reset(mut me: SwipeGate) -> Option<spaceman.swipe.ScrubEvent> { me.reset() }
+pub fn SwipeGate.reset(mut me: SwipeGate) -> Option<spaceman.swipe.ScrubEvent> {
+    me.touches.reset()
+    me.tracker.reset()
+    let cancelled = me.scrub.reset()
+    me.scroll.reset()
+    me.touching = false
+    me.suppressed = false
+    me.sliding_spaces = false
+    me.space_slide.reset()
+    me.last_frame = .None
+    me.last_space_note = .None
+    me.space_gesture_note_due = false
+    cancelled
+}
 
-pub fn SwipeGate.pointer_pressed(mut me: SwipeGate) -> Option<spaceman.swipe.ScrubEvent> { me.pointer_pressed() }
+pub fn SwipeGate.pointer_pressed(mut me: SwipeGate) -> Option<spaceman.swipe.ScrubEvent> {
+    me.scroll.pointer_pressed()
+    if me.touching {
+        me.suppressed = true
+        me.sliding_spaces = false
+        me.space_slide.reset()
+        me.last_space_note = .None
+        me.space_gesture_note_due = false
+        me.tracker.reset()
+        return me.scrub.cancel()
+    }
+    me.scrub.reset()
+}
+
+/// The longest gap between frames of one gesture: longer while a scrub holds the HUD open.
+priv fn SwipeGate.stale_limit(me: SwipeGate) -> f64 {
+    if me.scrub_mode && me.scrub.is_scrubbing() { spaceman.swipe.SCRUB_HOLD_STALE_SECONDS } else { STALE_SECONDS }
+}
 
 /// Whether `report` lands fingers on an idle trackpad, after a gap, or as
 /// a fresh set replacing the old fingers: the start of a new touch sequence.
-pub fn SwipeGate.starts_touch_sequence(
-    me: SwipeGate,
-    at: f64,
-    move report: spaceman.swipe.TouchReport
-) -> bool { me.starts_touch_sequence(at, move report) }
+pub fn SwipeGate.starts_touch_sequence(me: SwipeGate, at: f64, report: spaceman.swipe.TouchReport) -> bool {
+    !report.touching.is_empty()
+        && (!me.touching
+            || !(me.last_frame is .Some(last) && at >= last && at - last <= me.stale_limit())
+            || me.touches.are_all_new(report.identities))
+}
 
 /// Feeds one gesture event as AppKit reported it. Empty and partial
 /// reports made while the fingers stay down are skipped (#781). While
@@ -88,9 +132,60 @@ pub fn SwipeGate.starts_touch_sequence(
 pub fn SwipeGate.report_event(
     mut me: SwipeGate,
     at: f64,
-    move report: spaceman.swipe.TouchReport,
+    report: spaceman.swipe.TouchReport,
     pointer_down: bool
-) -> Option<GateOutput> { me.report_event(at, move report, pointer_down) }
+) -> Option<GateOutput> {
+    let all_new = me.touches.are_all_new(report.identities)
+    me.scroll.note_raw_report(report, all_new)
+    let count = report.touching.len()
+    // A fresh multi-finger gesture at a non-configured finger count (e.g. a brand-new
+    // two-finger scroll after a lost scrub lift) must cancel the scrub immediately and
+    // fail scroll open instead of being held as a partial report or committing as peel-off.
+    if me.scrub_mode
+        && me.scrub.is_scrubbing()
+        && count >= 2
+        && (report.began == count || all_new)
+        && spaceman.swipe.Fingers.of(count) != .Some(me.scrub.fingers()) {
+        let cancelled = me.scrub.reset()
+        me.touches.reset()
+        me.tracker.reset()
+        me.scroll.reset()
+        me.suppressed = false
+        me.sliding_spaces = false
+        me.space_slide.reset()
+        me.last_space_note = .None
+        me.space_gesture_note_due = false
+        let _ = me.touches.report(at, report)
+        let _ = me.frame_event_with_lift(at, report.touching, pointer_down, report.lifted)
+        return scrubbed(cancelled)
+    }
+    let .Some(accepted) = me.touches.report_with_stale(at, report, me.stale_limit()) else {
+        // Keep the stale timers in step: a skipped report is not a gap.
+        me.last_frame = .Some(at)
+        me.tracker.hold(at)
+        me.scrub.hold(at)
+        me.scroll.hold(at)
+        if me.sliding_spaces { me.space_gesture_note_due = true }
+        return .None
+    }
+    let cancelled: Option<spaceman.swipe.ScrubEvent> = .None
+    if accepted.restart {
+        // The old fingers' lift was missed: cancel any stale scrub and end that
+        // gesture before starting the fresh touch sequence.
+        if me.scrub_mode { cancelled = me.scrub.reset() }
+        let _ = me.frame_event_with_lift(at, [], pointer_down, false)
+    }
+    let output = me.frame_event_with_lift(at, accepted.touches, pointer_down, report.lifted)
+    if output.is_some() { output } else { scrubbed(cancelled) }
+}
+
+priv fn scrubbed(event: Option<spaceman.swipe.ScrubEvent>) -> Option<GateOutput> {
+    if event is .Some(event) { .Some(.Scrub(event)) } else { .None }
+}
+
+priv fn stepped(step: Option<(spaceman.swipe.Swipe, spaceman.swipe.Fingers)>) -> Option<GateOutput> {
+    if step is .Some((swipe, fingers)) { .Some(.Step(swipe, fingers)) } else { .None }
+}
 
 pub fn SwipeGate.frame_event_with_lift(
     mut me: SwipeGate,
@@ -98,37 +193,119 @@ pub fn SwipeGate.frame_event_with_lift(
     touches: [(f64, f64)],
     pointer_down: bool,
     lifted: bool
-) -> Option<GateOutput> { me.frame_event_with_lift(at, touches, pointer_down, lifted) }
+) -> Option<GateOutput> {
+    if me.last_frame is .Some(last) && !(at >= last && at - last <= me.stale_limit()) {
+        me.suppressed = false
+        me.touching = false
+        me.sliding_spaces = false
+        me.space_slide.reset()
+        me.scroll.reset()
+        me.last_space_note = .None
+        me.space_gesture_note_due = false
+    }
+    me.last_frame = .Some(at)
+    if touches.is_empty() {
+        let was_sliding = me.sliding_spaces
+        me.touching = false
+        me.suppressed = false
+        me.sliding_spaces = false
+        me.space_slide.reset()
+        me.last_space_note = .None
+        if was_sliding { me.space_gesture_note_due = true }
+        let (output, scrub_released) = if me.scrub_mode {
+            let (event, released) = me.scrub.frame_outcome(at, touches, lifted)
+            (scrubbed(event), released)
+        } else { (stepped(me.tracker.frame(at, touches)), false) }
+        me.scroll.on_frame(at, touches, false)
+        me.scroll.set_scrub_hold(false)
+        if scrub_released { me.scroll.note_scrub_committed(at, touches) }
+        return output
+    }
+    me.touching = true
+    if pointer_down {
+        me.suppressed = true
+        me.sliding_spaces = false
+        me.space_slide.reset()
+        me.scroll.pointer_pressed()
+        me.last_space_note = .None
+        me.space_gesture_note_due = false
+        me.tracker.reset()
+        return scrubbed(me.scrub.cancel())
+    }
+    if me.suppressed {
+        me.scroll.pointer_pressed()
+        return .None
+    }
+    let (output, recognized, scrub_released) = if me.scrub_mode {
+        let (event, released) = me.scrub.frame_outcome(at, touches, lifted)
+        (scrubbed(event), me.scrub.is_scrubbing(), released)
+    } else {
+        let step = me.tracker.frame(at, touches)
+        (stepped(step), step is .Some((_, count)) && count == me.scroll.fingers(), false)
+    }
+    me.scroll.on_frame(at, touches, recognized)
+    me.scroll.set_scrub_hold(recognized)
+    if scrub_released {
+        me.scroll.note_scrub_committed(at, touches)
+    } else if me.scrub_mode && output is .Some(.Scrub(.Cancel)) { me.scroll.reset() }
+    // Tracked apart from the workspace swipe, which a finger-count change
+    // spends while macOS goes on sliding between desktops (#677).
+    let slid = me.space_slide.frame(touches)
+    if !me.sliding_spaces && (output.is_some() || slid) {
+        me.sliding_spaces = true
+        me.last_space_note = .Some(at)
+        me.space_gesture_note_due = true
+    } else if me.sliding_spaces
+        && !(me.last_space_note is .Some(last) && at - last < SPACE_GESTURE_REFRESH_SECONDS) {
+        me.last_space_note = .Some(at)
+        me.space_gesture_note_due = true
+    }
+    output
+}
 
 /// Whether the frame just processed should publish a Space-gesture hold
 /// (on slide start, periodic refresh while held, and once on lift).
-pub fn SwipeGate.take_space_gesture_note(mut me: SwipeGate) -> bool { me.take_space_gesture_note() }
+pub fn SwipeGate.take_space_gesture_note(mut me: SwipeGate) -> bool { std.mem.take(mut me.space_gesture_note_due) }
 
 /// Extracts timestamp (in seconds) and pure [`ScrollEvent`] fields from a `CGEvent`.
 pub fn scroll_event_from_cg(
     cg_event: Ref<CGEvent>,
     raw_timestamp: u64
-) -> (f64, spaceman.swipe.ScrollEvent) needs { Native } { spaceman.macos.scroll_event_from_cg(cg_event, raw_timestamp) }
+) -> (f64, spaceman.swipe.ScrollEvent) needs { CoreGraphics } {
+    let phase = spaceman.fits_u32(CoreGraphics.event_i64(cg_event, FIELD_SCROLL_PHASE)) ?? 0
+    let momentum = spaceman.fits_u32(CoreGraphics.event_i64(cg_event, FIELD_SCROLL_MOMENTUM_PHASE)) ?? 0
+    let delta_x = CoreGraphics.event_f64(cg_event, FIELD_SCROLL_POINT_DELTA_AXIS_2)
+    let delta_y = CoreGraphics.event_f64(cg_event, FIELD_SCROLL_POINT_DELTA_AXIS_1)
+    if delta_x == 0.0 && delta_y == 0.0 {
+        delta_x = CoreGraphics.event_f64(cg_event, FIELD_SCROLL_FIXED_DELTA_AXIS_2)
+        delta_y = CoreGraphics.event_f64(cg_event, FIELD_SCROLL_FIXED_DELTA_AXIS_1)
+    }
+    (raw_timestamp.to_f64() * 1e-9, spaceman.swipe.ScrollEvent {
+        is_continuous: CoreGraphics.event_i64(cg_event, FIELD_SCROLL_IS_CONTINUOUS) != 0
+        phase: spaceman.swipe.ScrollPhase.from_raw(phase)
+        momentum: spaceman.swipe.MomentumPhase.from_raw(momentum)
+        delta_x
+        delta_y
+    })
+}
 
 /// Whether any pointer button is down in the login session, including synthetic
 /// left-button drags generated by macOS Accessibility "Three Finger Drag".
-pub fn pointer_button_down() -> bool needs { Native } { spaceman.macos.pointer_button_down() }
+pub fn pointer_button_down() -> bool needs { InputEvents, CoreGraphics } {
+    InputEvents.pressed_mouse_buttons() != 0
+        || CoreGraphics.button_state(COMBINED_SESSION_STATE, MOUSE_LEFT)
+        || CoreGraphics.button_state(HID_SYSTEM_STATE, MOUSE_LEFT)
+}
 
 /// Combines the left-button press cached from tap events with the live session
 /// state. At a lift or the start of a new touch sequence, a live "up" clears
 /// the cached press, so a release the tap never saw (e.g. across sleep) cannot
 /// suppress later swipes (#918). Presses and drags made while fingers touch
 /// still suppress the current sequence through [`SwipeGate::pointer_pressed`].
-pub fn pointer_held(
-    cached: bool,
-    live: bool,
-    sequence_boundary: bool
-) -> bool { spaceman.macos.pointer_held(cached, live, sequence_boundary) }
-
-/// Whether macOS Natural scrolling is on (`com.apple.swipescrolldirection` in the
-/// global domain). A missing value is the macOS default, on. Read on every swipe,
-/// so toggling the setting applies to the next one.
-pub fn natural_scrolling() -> bool needs { Native } { spaceman.macos.natural_scrolling() }
+pub fn pointer_held(mut cached: bool, live: bool, sequence_boundary: bool) -> bool {
+    if sequence_boundary && !live { cached = false }
+    cached || live
+}
 
 /// Watches three- and four-finger trackpad swipes while automatic tiling runs and
 /// reports each with the pointer's position. Gesture and pointer events are only
@@ -166,10 +343,38 @@ pub struct SwipesContext {
     pub taps: Vec<Ref<CFMachPort>>
 }
 
+pub fn SwipesContext.new(move gate: SwipeGate, suppress_scroll: bool) -> SwipesContext {
+    SwipesContext {
+        heard: [], gate, left_button_down: false, scrub_natural: .None, suppress_scroll, active: true, taps: []
+    }
+}
+
+/// Queues `event` for the main loop and wakes it.
+priv fn SwipesContext.report(mut me: SwipesContext, event: SwipeEvent) needs { RunLoops } {
+    me.heard.push(event)
+    RunLoops.wake_main()
+}
+
+/// Reports the end of a scrub that something other than the fingers ended.
+priv fn SwipesContext.report_cancelled(
+    mut me: SwipesContext,
+    cancelled: Option<spaceman.swipe.ScrubEvent>
+) needs { RunLoops } {
+    let .Some(event) = cancelled else { return }
+    me.scrub_natural = .None
+    me.report(.Scrub(event, (0, 0)))
+}
+
 /// The tap masks [`SwipeMonitor`] installs: a listen-only mask for gesture and
 /// pointer events, plus an active mask (only `ScrollWheel`) when it suppresses
 /// workspace-swipe scrolling. Gesture events never enter the active mask (#951).
-pub fn tap_masks(suppress_scroll: bool) -> (u64, Option<u64>) { spaceman.macos.tap_masks(suppress_scroll) }
+pub fn tap_masks(suppress_scroll: bool) -> (u64, Option<u64>) {
+    let listen = event_bit(EVENT_GESTURE)
+        | event_bit(EVENT_LEFT_MOUSE_DOWN) | event_bit(EVENT_LEFT_MOUSE_DRAGGED) | event_bit(EVENT_LEFT_MOUSE_UP)
+    if !suppress_scroll { return (listen, .None) }
+    listen |= event_bit(EVENT_RIGHT_MOUSE_DOWN) | event_bit(EVENT_OTHER_MOUSE_DOWN)
+    (listen, .Some(event_bit(EVENT_SCROLL_WHEEL)))
+}
 
 /// Installs on the main run loop. Fails without Accessibility.
 pub fn SwipeMonitor.install(
@@ -177,33 +382,169 @@ pub fn SwipeMonitor.install(
     threshold: spaceman.swipe.SwipeThreshold,
     scrub_mode: bool,
     suppress_scroll: bool
-) -> Result<SwipeMonitor, str> needs { Native, std.sys.Clock } {
-    spaceman.macos.SwipeMonitor.install(fingers, threshold, scrub_mode, suppress_scroll)
+) -> Result<SwipeMonitor, str> needs { Native } {
+    let context = std.hot.box_new<SwipesContext>(
+        SwipesContext.new(SwipeGate.new(fingers, threshold, scrub_mode), suppress_scroll)
+    )
+    let (listen, filter) = tap_masks(suppress_scroll)
+    let tap = match move install_swipes_tap(.ListenOnly, listen, context) {
+        .Ok(tap) => tap
+        .Err(error) => {
+            std.hot.box_drop<SwipesContext>(context)
+            return .Err(error)
+        }
+    }
+    let .Some(filter) = filter else { return .Ok(SwipeMonitor { tap, filter: .None, suppress_scroll, context }) }
+    match move install_swipes_tap(.Active, filter, context) {
+        .Ok(filter) => .Ok(SwipeMonitor { tap, filter: .Some(filter), suppress_scroll, context })
+        .Err(error) => {
+            SwipeMonitor { tap, filter: .None, suppress_scroll, context }.drop()
+            .Err(error)
+        }
+    }
 }
 
-/// What the monitor recognized since the last call, oldest first.
-pub fn SwipeMonitor.take_events(me: SwipeMonitor) -> Vec<SwipeEvent> { me.take_events() }
+priv fn install_swipes_tap(options: TapOptions, mask: u64, context: u64) -> Result<EventTap, str> needs { Native } {
+    match move EventTap.install(.Session, .Head, options, mask, InputEvents.swipes_tap(), context, true) {
+        .Ok(tap) => {
+            std.hot.with_box_mut<SwipesContext, ()>(context, { mut context => context.taps.push(tap.port()) })
+            .Ok(tap)
+        }
+        .Err(.Refused) => .Err("trackpad swipes need Accessibility")
+        .Err(.NoSource) => .Err("could not listen for trackpad swipes")
+        .Err(.NoMainLoop) => .Err("the main run loop is unavailable")
+    }
+}
+
+/// What the monitor recognized since the last call, oldest first. Ask once more before
+/// [[SwipeMonitor.drop]], which forgets the rest.
+pub fn SwipeMonitor.take_events(me: SwipeMonitor) -> Vec<SwipeEvent> {
+    std.hot.with_box_mut<SwipesContext, Vec<SwipeEvent>>(me.context, { mut context => std.mem.take(mut context.heard) })
+}
 
 /// Whether this monitor filters workspace-swipe `ScrollWheel` events.
-pub fn SwipeMonitor.suppresses_scroll(me: SwipeMonitor) -> bool { me.suppresses_scroll() }
+pub fn SwipeMonitor.suppresses_scroll(me: SwipeMonitor) -> bool { me.suppress_scroll }
 
 /// Updates the configured workspace-swipe finger count live without reinstalling.
-pub fn SwipeMonitor.set_fingers(me: SwipeMonitor, fingers: spaceman.swipe.Fingers) { me.set_fingers(fingers) }
+pub fn SwipeMonitor.set_fingers(me: SwipeMonitor, fingers: spaceman.swipe.Fingers) needs { Native } {
+    std.hot.with_box_mut<SwipesContext, ()>(me.context, { mut context =>
+        context.report_cancelled(context.gate.set_fingers(fingers))
+    })
+}
 
 /// Updates the horizontal travel threshold live without reinstalling the tap.
-pub fn SwipeMonitor.set_threshold(
-    me: SwipeMonitor,
-    threshold: spaceman.swipe.SwipeThreshold
-) { me.set_threshold(threshold) }
+pub fn SwipeMonitor.set_threshold(me: SwipeMonitor, threshold: spaceman.swipe.SwipeThreshold) {
+    std.hot.with_box_mut<SwipesContext, ()>(me.context, { mut context => context.gate.set_threshold(threshold) })
+}
 
 /// Switches between instant swipes and interactive HUD scrubbing live without reinstalling.
-pub fn SwipeMonitor.set_scrub_mode(me: SwipeMonitor, scrub_mode: bool) { me.set_scrub_mode(scrub_mode) }
+pub fn SwipeMonitor.set_scrub_mode(me: SwipeMonitor, scrub_mode: bool) needs { Native } {
+    std.hot.with_box_mut<SwipesContext, ()>(me.context, { mut context =>
+        context.report_cancelled(context.gate.set_scrub_mode(scrub_mode))
+    })
+}
 
-pub fn SwipeMonitor.drop(move me: SwipeMonitor) needs { Native } { spaceman.macos.SwipeMonitor.drop(move me) }
+pub fn SwipeMonitor.drop(move me: SwipeMonitor) needs { Native } {
+    let SwipeMonitor { tap, filter, context, .. } = me
+    std.hot.with_box_mut<SwipesContext, ()>(context, { mut context => context.active = false })
+    tap.set_enabled(false)
+    tap.remove()
+    if move filter is .Some(filter) {
+        filter.set_enabled(false)
+        filter.remove()
+    }
+    std.hot.box_drop<SwipesContext>(context)
+}
 
+/// Both taps' callback, on the main thread. Only a recognized swipe's scrolling is swallowed.
+@c_fn("spaceman_swipes_tap")
 pub fn swipes_tap_callback(
     _proxy: u64,
     event_type: u32,
     event: Ref<CGEvent>,
     context: u64
-) -> Option<Ref<CGEvent>> needs { Native, std.sys.Clock } { spaceman.macos.swipes_tap_callback(_proxy, event_type, event, context) }
+) -> Option<Ref<CGEvent>> needs { CoreGraphics, InputEvents, RunLoops, SpaceEvents } {
+    let swallow = std.hot.try_with_box_mut<SwipesContext, bool>(
+        context, { mut context => context.hear(event_type, event) }
+    )
+    if swallow == .Some(true) { .None } else { .Some(event) }
+}
+
+/// Handles one tapped event; true drops it.
+pub fn SwipesContext.hear(
+    mut me: SwipesContext,
+    event_type: u32,
+    event: Ref<CGEvent>
+) -> bool needs { CoreGraphics, InputEvents, RunLoops, SpaceEvents } {
+    match event_type {
+        EVENT_TAP_DISABLED_BY_TIMEOUT | EVENT_TAP_DISABLED_BY_USER_INPUT => {
+            if !me.active { return false }
+            me.left_button_down = false
+            me.report_cancelled(me.gate.reset())
+            for tap in me.taps { CoreGraphics.tap_enable(tap, true) }
+            false
+        }
+        EVENT_LEFT_MOUSE_DOWN | EVENT_LEFT_MOUSE_DRAGGED => {
+            me.left_button_down = true
+            me.report_cancelled(me.gate.pointer_pressed())
+            false
+        }
+        EVENT_LEFT_MOUSE_UP => {
+            me.left_button_down = false
+            false
+        }
+        EVENT_RIGHT_MOUSE_DOWN | EVENT_OTHER_MOUSE_DOWN => {
+            me.report_cancelled(me.gate.pointer_pressed())
+            false
+        }
+        EVENT_SCROLL_WHEEL => {
+            if !me.suppress_scroll || !me.active || !me.gate.is_scroll_armed() { return false }
+            let raw_timestamp = CoreGraphics.event_timestamp(event)
+            if raw_timestamp == 0 { return false }
+            let (at, scroll) = scroll_event_from_cg(event, raw_timestamp)
+            me.gate.should_suppress_scroll(at, scroll)
+        }
+        _ => {
+            me.hear_gesture(event)
+            false
+        }
+    }
+}
+
+priv fn SwipesContext.hear_gesture(
+    mut me: SwipesContext,
+    event: Ref<CGEvent>
+) needs { CoreGraphics, InputEvents, RunLoops, SpaceEvents } {
+    let touches = GestureTouches {}
+    // More than a trackpad reports.
+    let positions = [CGPoint {}; 32]
+    let identities = [0u64; 32]
+    if !InputEvents.gesture_touches(event, mut touches, mut positions, mut identities) { return }
+    let points: [(f64, f64); 32] = [(0.0, 0.0); 32]
+    for at in 0..touches.touching { points[at] = (positions[at].x, positions[at].y) }
+    let report = spaceman.swipe.TouchReport {
+        touching: points[..touches.touching]
+        began: touches.began
+        lifted: touches.lifted
+        identities: identities[..if touches.identified { touches.touching } else { 0 }]
+    }
+    let live_button_down = pointer_button_down()
+    // Self-heal in case a LeftMouseUp was missed outside the tap.
+    let boundary = touches.touching == 0 || me.gate.starts_touch_sequence(touches.at, report)
+    let button_down = pointer_held(mut me.left_button_down, live_button_down, boundary)
+    let output = me.gate.report_event(touches.at, report, button_down)
+    if me.gate.take_space_gesture_note() { note_space_gesture() }
+    let .Some(output) = output else { return }
+    let point = CoreGraphics.event_location(event)
+    let point = (point.x.round().to_i32(), point.y.round().to_i32())
+    match output {
+        .Step(swipe, fingers) => {
+            me.report(.Step(swipe.for_scroll_direction(InputEvents.natural_scrolling()), fingers, point))
+        }
+        .Scrub(scrub) => {
+            let natural = me.scrub_natural ?? InputEvents.natural_scrolling()
+            me.scrub_natural = if scrub is .Update { .. } { .Some(natural) } else { .None }
+            me.report(.Scrub(scrub.for_scroll_direction(natural), point))
+        }
+    }
+}

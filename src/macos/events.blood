@@ -1,7 +1,5 @@
 namespace spaceman.macos
 
-pub const FALLBACK_POLL_SECONDS: f64 = 0.1
-
 /// How often the AX thread re-reads the running applications with no launch or
 /// terminate notification. It catches processes that own windows without
 /// posting `NSWorkspaceDidLaunchApplicationNotification` (trampoline launches).
@@ -90,7 +88,48 @@ pub fn WindowEventMonitor.inert() -> WindowEventMonitor {
     }
 }
 
-pub fn WindowEventMonitor.new() -> WindowEventMonitor needs { Native, std.sys.Clock, std.sys.Threads } { spaceman.macos.WindowEventMonitor.new() }
+/// On the main thread, which macOS calls about applications and Spaces.
+pub fn WindowEventMonitor.new() -> WindowEventMonitor needs { Native, std.sys.Clock, std.sys.Threads } {
+    let shared = std.sync.Shared.new(EventShared {
+        invalidation: EventInvalidation {
+            dirty: std.sync.Atomic.new(true)
+            window_created: std.sync.Atomic.new(false)
+            title_changed: std.sync.Atomic.new(false)
+            frontmost_changed: std.sync.Atomic.new(false)
+            sweep_requested: std.sync.Atomic.new(true)
+        }
+        waker: RunLoopWaker.new()
+        stopped: std.sync.Atomic.new(false)
+    })
+    let options = std.sys.Thread.Options { name: .Some("spaceman-ax-events") }
+    let thread: Option<std.sys.Thread<()>> = match move std.sys.Thread.spawn(shared.share(), options, ax_events) {
+        .Ok(thread) => .Some(thread)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = failed
+            release_shared(move arg)
+            .None
+        }
+    }
+    let context = share_box(shared)
+    let workspace_observers = observe_workspace(context)
+    WindowEventMonitor { shared, thread, workspace_observers, context, last_title_refresh: .None }
+}
+
+/// A `std.hot` box, of the calling thread, that lets its callbacks reach `shared`; 0, which reaches
+/// nothing, when no box is left.
+priv fn share_box(shared: std.sync.Shared<EventShared>) -> u64 needs { Native } {
+    match move std.hot.try_box_new<std.sync.Shared<EventShared>>(shared.share()) {
+        .Ok(context) => context
+        .Err(share) => {
+            release_shared(move share)
+            0
+        }
+    }
+}
+
+priv fn release_box(context: u64) needs { Native } {
+    if context != 0 { release_shared(move std.hot.box_into_inner<std.sync.Shared<EventShared>>(context)) }
+}
 
 /// Whether windows changed since the last call. Title-only changes count
 /// at most once per `TITLE_REFRESH_INTERVAL`; the rest stay pending.
@@ -111,13 +150,20 @@ pub fn WindowEventMonitor.take_frontmost_changed(me: WindowEventMonitor) -> bool
     me.shared.with { shared => shared.invalidation.frontmost_changed.swap(false, .AcqRel) }
 }
 
-pub fn WindowEventMonitor.invalidate(me: WindowEventMonitor) { me.shared.with { shared => shared.invalidation.invalidate() } }
+pub fn WindowEventMonitor.invalidate(me: WindowEventMonitor) {
+    me.shared.with { shared => shared.invalidation.invalidate() }
+}
 
 /// Asks the AX thread to re-read the running applications. Launches and
 /// terminations already do this, so callers rarely need to.
-pub fn WindowEventMonitor.refresh_applications(me: WindowEventMonitor) needs { Native } { me.refresh_applications() }
+pub fn WindowEventMonitor.refresh_applications(me: WindowEventMonitor) needs { Native } {
+    me.shared.with { shared => shared.request_sweep() }
+}
 
-pub fn WindowEventMonitor.initial() -> WindowEventMonitor needs { Native, std.sys.Clock, std.sys.Threads } { spaceman.macos.WindowEventMonitor.initial() }
+priv fn EventShared.request_sweep(me: EventShared) needs { RunLoops } {
+    me.invalidation.sweep_requested.store(true, .Release)
+    me.waker.wake()
+}
 
 pub fn WindowEventMonitor.drop(move me: WindowEventMonitor) needs { Native } {
     let WindowEventMonitor { shared, thread, workspace_observers, context, .. } = me
@@ -130,7 +176,7 @@ pub fn WindowEventMonitor.drop(move me: WindowEventMonitor) needs { Native } {
         shared.waker.wake()
     }
     if move thread is .Some(thread) { thread.join() }
-    if context != 0 { release_shared(move std.hot.box_into_inner<std.sync.Shared<EventShared>>(context)) }
+    release_box(context)
     release_shared(move shared)
 }
 
@@ -148,14 +194,101 @@ pub fn title_refresh_due(last: Option<u64>, now: u64) -> bool {
 
 /// Subscribes to application activation, hiding, launch, termination, Space
 /// changes, and display wake. `NSWorkspace` posts these on the main thread;
-/// each block only sets a flag and, for launch and termination, wakes the AX
+/// each callback only sets a flag and, for launch and termination, wakes the AX
 /// thread to re-read the running applications.
-pub fn observe_workspace(context: u64) -> Vec<Ref<NotificationToken>> needs { Native } { spaceman.macos.observe_workspace(context) }
+pub fn observe_workspace(context: u64) -> Vec<Ref<NotificationToken>> needs { Native } {
+    let observers: Vec<Ref<NotificationToken>> = Vec.with_capacity(7)
+    observe_notice(mut observers, .DidActivateApplication, InputEvents.app_activated(), context)
+    // A Space slide shows both Spaces' windows at once; the worker holds
+    // layout until it settles (#334, #329).
+    observe_notice(mut observers, .ActiveSpaceDidChange, InputEvents.space_changed(), context)
+    // Periodic fallback refreshes pause while displays sleep; wake marks
+    // `dirty` so the next tick retiles immediately without waiting for the
+    // next fallback interval.
+    observe_notice(mut observers, .ScreensDidWake, InputEvents.windows_changed(), context)
+    // ⌘H posts no window notification (unlike ⌘M's `AXWindowMiniaturized`), so without
+    // these the siblings waited for the fallback refresh before re-filling the hole.
+    observe_notice(mut observers, .DidHideApplication, InputEvents.windows_changed(), context)
+    observe_notice(mut observers, .DidUnhideApplication, InputEvents.app_unhidden(), context)
+    observe_notice(mut observers, .DidLaunchApplication, InputEvents.apps_changed(), context)
+    observe_notice(mut observers, .DidTerminateApplication, InputEvents.apps_changed(), context)
+    observers
+}
 
-/// The AX thread's body, on a share of the monitor's state.
-pub fn run_event_loop(
-    shared: EventShared
-) needs { Sys, std.sys.Clock } { spaceman.macos.run_event_loop(shared) }
+priv fn observe_notice(
+    mut observers: Vec<Ref<NotificationToken>>,
+    notification: WorkspaceNotification,
+    callback: std.ffi.CFn<fn(u64) -> ()>,
+    context: u64
+) needs { Native } {
+    let token = observe_workspace_notification(notification, callback, context)
+    observers.push(retain_ref(token.borrow()))
+    release(move token)
+}
+
+/// Gives the monitor's state behind `context` to `act`.
+priv fn with_shared(context: u64, act: EventShared -> ()) {
+    let _ = std.hot.try_with_box<std.sync.Shared<EventShared>, ()>(context, { shared =>
+        shared.with { shared => act(shared) }
+    })
+}
+
+@c_fn("spaceman_app_activated")
+pub fn app_activated(context: u64) {
+    with_shared(context, { shared => shared.invalidation.frontmost_changed.store(true, .Release) })
+}
+
+@c_fn("spaceman_space_changed")
+pub fn space_changed(_context: u64) needs { SpaceEvents } { note_active_space_change() }
+
+@c_fn("spaceman_windows_changed")
+pub fn windows_changed(context: u64) { with_shared(context, { shared => shared.invalidation.invalidate() }) }
+
+@c_fn("spaceman_app_unhidden")
+pub fn app_unhidden(context: u64) needs { SpaceEvents } {
+    note_application_unhidden()
+    with_shared(context, { shared => shared.invalidation.app_visibility_changed() })
+}
+
+@c_fn("spaceman_apps_changed")
+pub fn apps_changed(context: u64) needs { RunLoops } { with_shared(context, { shared => shared.request_sweep() }) }
+
+/// The AX thread, on its own share of the monitor's state.
+fn ax_events(move shared: std.sync.Shared<EventShared>) needs { Sys, std.sys.Clock } {
+    provide { Memory } {
+        let context = share_box(shared)
+        shared.with { shared => run_event_loop(shared, context) }
+        release_box(context)
+        release_shared(move shared)
+    }
+}
+
+/// The AX thread's body. `context` is the box [[window_event_callback]] gets.
+pub fn run_event_loop(shared: EventShared, context: u64) needs { Native, std.sys.Clock } {
+    shared.waker.attach()
+    let subscriptions = Subscriptions.initial<EventRegistration>()
+    let next_sweep = std.sys.Clock.now()
+    while !shared.stopped.load(.Acquire) {
+        let pool = open_pool()
+        let now = std.sys.Clock.now()
+        if shared.invalidation.sweep_requested.swap(false, .AcqRel) || now >= next_sweep {
+            if subscriptions.sync(
+                running_application_instances(),
+                { app => EventRegistration.new(app.pid, context) },
+                { move registration => registration.drop() },
+                shared.stopped
+            ) { shared.invalidation.dirty.store(true, .Release) }
+            next_sweep = std.sys.Clock.now() + SAFETY_SWEEP_INTERVAL
+        }
+        subscriptions.retry_due(std.sys.Clock.now(), { app => EventRegistration.new(app.pid, context) }, shared.stopped)
+        let deadline = std.num.min(subscriptions.next_retry() ?? next_sweep, next_sweep)
+        run_loop_for(deadline.saturating_sub(std.sys.Clock.now()))
+        close_pool(move pool)
+    }
+    let pool = open_pool()
+    subscriptions.release_all({ move registration => registration.drop() })
+    close_pool(move pool)
+}
 
 /// When to try an application's observer again after it failed.
 @derive(Copy, Eq, Show)
@@ -164,7 +297,13 @@ pub struct Retry {
     pub delay: u64
 }
 
-pub fn Retry.after(previous: Option<Retry>, now: u64) -> Retry { spaceman.macos.Retry.after(previous, now) }
+pub fn Retry.after(previous: Option<Retry>, now: u64) -> Retry {
+    let delay = match previous {
+        .Some(retry) => std.num.min(retry.delay.saturating_mul(2), REGISTRATION_RETRY_MAX)
+        .None => REGISTRATION_RETRY_MIN
+    }
+    Retry { at: now + delay, delay }
+}
 
 /// Per-application observers on the AX thread. An application whose observer
 /// fails is retried with doubling backoff rather than on every sweep, and is
@@ -175,8 +314,9 @@ pub struct Subscriptions<R> {
     pub retries: Map<spaceman.AppInstanceId, Retry>
 }
 
-pub fn Subscriptions.initial<R>() -> Subscriptions<R> { spaceman.todo() }
-
+pub fn Subscriptions.initial<R>() -> Subscriptions<R> {
+    Subscriptions<R> { known: Set.new(), active: Map.new(), retries: Map.new() }
+}
 
 /// Matches observers to `applications`. Returns whether the set changed.
 pub fn Subscriptions.sync<R>(
@@ -185,7 +325,21 @@ pub fn Subscriptions.sync<R>(
     register: (spaceman.AppInstanceId) -> Option<R>,
     release: (move R) -> (),
     stopped: std.sync.Atomic<bool>
-) -> bool needs { std.sys.Clock } { spaceman.todo() }
+) -> bool needs { std.sys.Clock } {
+    let desired = spaceman.set_of(move applications)
+    let changed = desired != me.known
+    for app in [app for app in me.active.keys_view() if !desired.contains(app)] {
+        if me.active.remove(app) is .Some(registration) { release(move registration) }
+    }
+    me.retries.retain({ app, _ => desired.contains(app) })
+    let now = std.sys.Clock.now()
+    for app in desired.items_view() {
+        if stopped.load(.Acquire) { break }
+        if !me.active.contains(app) && !me.retries.contains(app) { me.attempt(app, now, register) }
+    }
+    me.known = desired
+    changed
+}
 
 /// Tries again every failed application whose backoff has passed.
 pub fn Subscriptions.retry_due<R>(
@@ -193,18 +347,38 @@ pub fn Subscriptions.retry_due<R>(
     now: u64,
     register: (spaceman.AppInstanceId) -> Option<R>,
     stopped: std.sync.Atomic<bool>
-) { spaceman.unwritten() }
+) {
+    let due: Vec<spaceman.AppInstanceId> = []
+    me.retries.for_each({ app, retry => if retry.at <= now { due.push(app) } })
+    for app in due {
+        if stopped.load(.Acquire) { break }
+        me.attempt(app, now, register)
+    }
+}
 
-pub fn Subscriptions.attempt<R>(
+priv fn Subscriptions.attempt<R>(
     mut me: Subscriptions<R>,
     app: spaceman.AppInstanceId,
     now: u64,
     register: (spaceman.AppInstanceId) -> Option<R>
-) { spaceman.unwritten() }
+) {
+    if register(app) is .Some(registration) {
+        me.retries.remove(app)
+        me.active.insert(app, registration)
+    } else { me.retries.insert(app, Retry.after(me.retries.get_cloned(app), now)) }
+}
 
-pub fn Subscriptions.next_retry<R>(me: Subscriptions<R>) -> Option<u64> { spaceman.todo() }
+pub fn Subscriptions.next_retry<R>(me: Subscriptions<R>) -> Option<u64> {
+    spaceman.min_of(me.retries.values_view(), { retry => .Some(retry.at) })
+}
 
-pub fn Subscriptions.release_all<R>(move me: Subscriptions<R>, release: (move R) -> ()) { spaceman.unwritten() }
+pub fn Subscriptions.release_all<R>(move me: Subscriptions<R>, release: (move R) -> ()) {
+    let Subscriptions { active, .. } = me
+    for entry in move active.into_entries() {
+        let (_, registration) = entry
+        release(move registration)
+    }
+}
 
 /// One application's observer on the AX thread. Holds one count of each object.
 pub struct EventRegistration {
@@ -213,32 +387,110 @@ pub struct EventRegistration {
     pub source: Ref<CFRunLoopSource>
 }
 
-/// `context` is the `std.hot` box, made on the AX thread, that [[window_event_callback]] gets.
-pub fn EventRegistration.new(
-    pid: i32,
-    context: u64
-) -> Option<EventRegistration> needs { Native } { spaceman.macos.EventRegistration.new(pid, context) }
+/// Observes the application on this thread's run loop. `context` is the `std.hot` box, made on the
+/// AX thread, that [[window_event_callback]] gets.
+pub fn EventRegistration.new(pid: i32, context: u64) -> Option<EventRegistration> needs { Native } {
+    let run_loop = RunLoops.current()?
+    let observer = ax_observer(pid, InputEvents.window_event())?
+    let application = application_element(pid)
+    let created = subscribe(observer.borrow(), application.borrow(), .WindowCreated, context)
+    if !(created is .Success | .NotificationAlreadyRegistered) {
+        release(move application)
+        release(move observer)
+        return .None
+    }
+    let _ = subscribe(observer.borrow(), application.borrow(), .FocusedWindowChanged, context)
+    subscribe_window_notifications(observer.borrow(), application.borrow(), context)
+    let source = Accessibility.observer_source(observer.borrow())
+    add_source(run_loop, source, .Default)
+    let registration = EventRegistration {
+        observer: retain_ref(observer.borrow())
+        application: retain_ref(application.borrow())
+        source: retain_ref(source)
+    }
+    release(move application)
+    release(move observer)
+    .Some(registration)
+}
 
-pub fn EventRegistration.drop(move me: EventRegistration) needs { Native } { spaceman.macos.EventRegistration.drop(move me) }
+pub fn EventRegistration.drop(move me: EventRegistration) needs { Native } {
+    if RunLoops.current() is .Some(run_loop) { remove_source(run_loop, me.source, .Default) }
+    release_ref(me.source)
+    release_ref(me.observer)
+    release_ref(me.application)
+}
 
 /// The `AXObserver` callback, on the AX thread.
+@c_fn("spaceman_window_event")
 pub fn window_event_callback(
     observer: Ref<AXObserver>,
     element: Ref<AXUIElement>,
     notification: Ref<CFString>,
     context: u64
-) needs { CoreFoundation, Accessibility } { spaceman.macos.window_event_callback(observer, element, notification, context) }
+) needs { CoreFoundation, Accessibility, InputEvents } {
+    let window_created = cf_equal(notification, AXNotification.WindowCreated.name())
+    let title_changed = cf_equal(notification, AXNotification.TitleChanged.name())
+    with_shared(context, { shared =>
+        if window_created { shared.invalidation.window_created.store(true, .Release) }
+        // Spinners retitle windows many times a second; `take_dirty` coalesces these.
+        if title_changed {
+            shared.invalidation.title_changed.store(true, .Release)
+        } else { shared.invalidation.dirty.store(true, .Release) }
+    })
+    if window_created { subscribe_one_window(observer, element, context) }
+}
+
+priv fn subscribe(
+    observer: Ref<AXObserver>,
+    element: Ref<AXUIElement>,
+    notification: AXNotification,
+    context: u64
+) -> AXError needs { Accessibility, InputEvents } {
+    AXError.from_code(Accessibility.add_notification(observer, element, notification.name(), context))
+}
 
 pub fn subscribe_window_notifications(
     observer: Ref<AXObserver>,
     application: Ref<AXUIElement>,
     context: u64
-) needs { CoreFoundation, Accessibility } { spaceman.macos.subscribe_window_notifications(observer, application, context) }
+) needs { Native } {
+    let .Ok(windows) = attribute<CFArray>(application, "AXWindows") else { return }
+    defer release(move windows)
+    for window in cf_array_items<AXUIElement>(windows.borrow()) { subscribe_one_window(observer, window, context) }
+}
+
+const AX_WINDOW_NOTIFICATIONS: [AXNotification; 6] = [
+    .ElementDestroyed, .Moved, .Resized, .WindowMiniaturized, .WindowDeminiaturized, .TitleChanged
+]
 
 pub fn subscribe_one_window(
     observer: Ref<AXObserver>,
     window: Ref<AXUIElement>,
     context: u64
-) needs { CoreFoundation, Accessibility } { spaceman.macos.subscribe_one_window(observer, window, context) }
+) needs { Accessibility, InputEvents } {
+    set_ax_timeout(window)
+    for notification in AX_WINDOW_NOTIFICATIONS { let _ = subscribe(observer, window, notification, context) }
+}
 
-pub fn running_application_instances() -> Vec<spaceman.AppInstanceId> needs { Native } { spaceman.macos.running_application_instances() }
+pub fn running_application_instances() -> Vec<spaceman.AppInstanceId> needs { Native } {
+    let own_pid = AppKit.own_pid()
+    let applications = AppKit.running_apps()
+    defer release(move applications)
+    let seen_pids: Set<i32> = Set.new()
+    let instances: Vec<spaceman.AppInstanceId> = []
+    for application in running_application_items(applications.borrow()) {
+        let pid = AppKit.app_pid(application)
+        if pid > 0 && pid != own_pid && app_policy(application) != .Prohibited && !is_own_application(application)
+            && seen_pids.insert(pid) { instances.push(app_instance_with_pid(application, pid)) }
+    }
+    let .Some(windows) = window_server_windows(WINDOWS_ALL) else { return instances }
+    for window in windows {
+        if window.pid <= 0 || window.pid == own_pid || !seen_pids.insert(window.pid) { continue }
+        let .Some(application) = AppKit.app_with_pid(window.pid) else { continue }
+        defer release(move application)
+        if !is_own_application(application.borrow()) {
+            instances.push(app_instance_with_pid(application.borrow(), window.pid))
+        }
+    }
+    instances
+}

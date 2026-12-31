@@ -20,16 +20,41 @@ pub struct OptionClickContext {
 }
 
 /// Installs on the main run loop. Fails without Accessibility permission.
-pub fn OptionClickGuard.install() -> Result<OptionClickGuard, str> needs { Native } { spaceman.macos.OptionClickGuard.install() }
+pub fn OptionClickGuard.install() -> Result<OptionClickGuard, str> needs { Native } {
+    let context = std.hot.box_new<OptionClickContext>(OptionClickContext { tap: .None, self_pid: AppKit.own_pid() })
+    let mask = event_bit(EVENT_LEFT_MOUSE_DOWN)
+    match move EventTap.install(.Session, .Head, .Active, mask, InputEvents.option_click_tap(), context, true) {
+        .Ok(tap) => {
+            std.hot.with_box_mut<OptionClickContext, ()>(context, { mut context => context.tap = .Some(tap.port()) })
+            .Ok(OptionClickGuard { tap, context })
+        }
+        .Err(error) => {
+            std.hot.box_drop<OptionClickContext>(context)
+            .Err(match error {
+                .Refused => "Option-click guard needs Accessibility"
+                .NoSource => "could not create Option-click run loop source"
+                .NoMainLoop => "the main run loop is unavailable"
+            })
+        }
+    }
+}
 
-pub fn OptionClickGuard.drop(move me: OptionClickGuard) needs { Native } { spaceman.macos.OptionClickGuard.drop(move me) }
+pub fn OptionClickGuard.drop(move me: OptionClickGuard) needs { Native } {
+    let OptionClickGuard { tap, context } = me
+    tap.remove()
+    std.hot.box_drop<OptionClickContext>(context)
+}
 
 /// Clears only `MaskAlternate`, preserving Command, Shift, Control, and all other flags.
-pub fn strip_option_flag(
-    flags: u64
-) -> u64 { spaceman.macos.strip_option_flag(flags) }
+pub fn strip_option_flag(flags: u64) -> u64 { flags & ~FLAG_ALTERNATE }
 
-pub fn frontmost_pid() -> Option<i32> needs { Native } { spaceman.macos.frontmost_pid() }
+pub fn frontmost_pid() -> Option<i32> needs { Sys } {
+    let application = AppKit.frontmost_app()?
+    defer release(move application)
+    if is_lock_screen(application.borrow()) { return .None }
+    let pid = AppKit.app_pid(application.borrow())
+    if pid > 0 { .Some(pid) } else { .None }
+}
 
 pub struct OwnedHitWindow {
     pub owner_pid: i32
@@ -45,16 +70,83 @@ pub struct OwnedHitWindow {
 /// events (Settings, Setup Tour, and overlay panels whose pointer is inside a
 /// hit region such as a Window Overlay card). Runs on the main thread with zero
 /// Accessibility or WindowServer IPC.
-pub fn own_interactive_windows() -> Vec<u32> needs { Native } { spaceman.macos.own_interactive_windows() }
+pub fn own_interactive_windows() -> Vec<u32> needs { InputEvents } {
+    let numbers = [0u32; 256]
+    let count = InputEvents.own_interactive_windows(mut numbers)
+    numbers[..std.num.min(count, numbers.len())].to_vec()
+}
 
-pub fn windows_containing(
-    point: (i32, i32),
-    self_pid: i32
-) -> Option<Vec<OwnedHitWindow>> needs { Native } { spaceman.macos.windows_containing(point, self_pid) }
+pub fn windows_containing(point: (i32, i32), self_pid: i32) -> Option<Vec<OwnedHitWindow>> needs { Sys } {
+    let list = CoreGraphics.window_info(WINDOWS_ON_SCREEN | WINDOWS_EXCLUDE_DESKTOP, 0)?
+    defer release(move list)
+    let own_interactive: Option<Vec<u32>> = .None
+    let windows: Vec<OwnedHitWindow> = []
+    for entry in cf_array_items<CFDictionary>(list.borrow()) {
+        let .Some(frame) = window_server_bounds(entry) else { continue }
+        if !frame.contains(point.0, point.1) { continue }
+        let alpha = window_server_alpha(entry)
+        if !is_visible_alpha(alpha) { continue }
+        let .Some((owner_pid, window_id, layer)) = window_server_entry(entry) else { continue }
+        if owner_pid == self_pid && own_interactive.is_none() { own_interactive = .Some(own_interactive_windows()) }
+        let ignores_mouse_events = owner_pid == self_pid
+            && !(own_interactive is .Some(interactive) && interactive.contains(window_id))
+        let is_app_layer = layer >= 0 && layer < spaceman.option_click.DOCK_LAYER
+        let bundle_id = if owner_pid > 0 && owner_pid != self_pid && is_app_layer {
+            bundle_id_of(owner_pid)
+        } else { Option<str>.None }
+        windows.push(OwnedHitWindow {
+            owner_pid, layer, alpha, frame, ignores_mouse_events, owner_name: window_server_owner_name(entry), bundle_id
+        })
+    }
+    .Some(windows)
+}
 
+priv fn bundle_id_of(pid: i32) -> Option<str> needs { AppKit, CoreFoundation } {
+    let application = AppKit.app_with_pid(pid)?
+    defer release(move application)
+    app_bundle_id(application.borrow())
+}
+
+/// The tap's callback, on the main thread. It never swallows a click.
+@c_fn("spaceman_option_click_tap")
 pub fn option_click_tap_callback(
     _proxy: u64,
     event_type: u32,
     event: Ref<CGEvent>,
     context: u64
-) -> Option<Ref<CGEvent>> needs { Native } { spaceman.macos.option_click_tap_callback(_proxy, event_type, event, context) }
+) -> Option<Ref<CGEvent>> needs { Sys } {
+    let _ = std.hot.try_with_box<OptionClickContext, ()>(context, { context =>
+        if event_type == EVENT_TAP_DISABLED_BY_TIMEOUT || event_type == EVENT_TAP_DISABLED_BY_USER_INPUT {
+            if context.tap is .Some(tap) { CoreGraphics.tap_enable(tap, true) }
+        } else if event_type == EVENT_LEFT_MOUSE_DOWN {
+            let flags = CoreGraphics.event_flags(event)
+            if flags & FLAG_ALTERNATE != 0 && lands_on_another_app(CoreGraphics.event_location(event), context.self_pid) {
+                CoreGraphics.set_event_flags(event, strip_option_flag(flags))
+            }
+        }
+    })
+    .Some(event)
+}
+
+/// Whether an Option-click at `location` would hide the current app by going to another one's window.
+priv fn lands_on_another_app(location: CGPoint, self_pid: i32) -> bool needs { Sys } {
+    let pool = open_pool()
+    defer close_pool(move pool)
+    let point = (location.x.round().to_i32(), location.y.round().to_i32())
+    let menu_bar_strips = menu_bar_strips()
+    if menu_bar_strips.any({ strip => strip.contains(point.0, point.1) }) { return false }
+    let frontmost_pid = frontmost_pid()
+    let .Some(found) = windows_containing(point, self_pid) else { return false }
+    let windows: Vec<spaceman.option_click.HitWindow> = [spaceman.option_click.HitWindow {
+        owner_pid: found[at].owner_pid
+        layer: found[at].layer
+        alpha: found[at].alpha
+        frame: found[at].frame
+        ignores_mouse_events: found[at].ignores_mouse_events
+        owner_name: spaceman.borrowed(found[at].owner_name)
+        bundle_id: spaceman.borrowed(found[at].bundle_id)
+    } for at in 0..found.len()]
+    spaceman.option_click.should_strip_option(spaceman.option_click.OptionClickContext {
+        enabled: true, option_held: true, point, frontmost_pid, self_pid, menu_bar_strips, windows
+    })
+}
