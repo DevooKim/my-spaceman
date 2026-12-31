@@ -1,0 +1,584 @@
+/// #202: moving a workspace there and back shows the display's previous
+/// workspace even when two selectors (a UUID and `secondary`) name it.
+namespace spaceman.app
+
+fn nine_returns(nine: str) -> bool needs { spaceman.Log, std.sys.Clock } {
+    let displays = three_outputs().displays().to_vec()
+    let without_secondary = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [displays[0].clone(), displays[2].clone()]
+    ))
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = '$nine'"
+    ))
+    let windows: Vec<(u8, spaceman.PhysicalWindowId, i32)> = [
+        (1, window(10), 50),
+        (6, window(60), 1050),
+        (9, window(90), 2050)
+    ]
+    let focused = windows[0].1
+    let backend = FakeBackend { focused: .Some(focused), frontmost: .Some(focused.app) }
+    for item in windows {
+        backend.frames.insert(item.1, frame(item.2))
+    }
+    let rt = runtime_with_config(backend, config)
+    for item in windows {
+        bind(mut rt, ws(item.0), item.1)
+    }
+    let cancelled = std.sync.Atomic.new(false)
+    let items: Vec<spaceman.macos.DisplayOutputs> = [three_outputs(), without_secondary.clone()]
+    for outputs in items {
+        let items: Vec<u8> = [6, 9, 1]
+        for n in items {
+            let _ = spaceman.unwrap_ok(rt.switch(ws(n), outputs.clone(), cancelled))
+        }
+    }
+    assert rt.is_visible(ws(9), without_secondary)
+    for _ in 0..2 {
+        let _ = spaceman.unwrap_ok(rt.move_workspace_to_display(.Next, without_secondary.clone(), cancelled))
+    }
+    assert rt.is_visible(ws(1), without_secondary)
+    rt.is_visible(ws(9), without_secondary)
+}
+
+test "previous workspace returns when assigned by uuid" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert nine_returns("third-id")
+    }
+}
+
+test "control previous workspace returns when assigned as secondary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert nine_returns("secondary")
+    }
+}
+
+test "disabling per display workspaces preserves and promotes named workspaces" {
+    provide { spaceman.Log.Null } {
+        let outs = three_outputs()
+        let ext = outs.displays()[1].id.clone()
+        let third = outs.displays()[2].id.clone()
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let named_b = spaceman.unwrap_ok(spaceman.WorkspaceId.named('B'))
+        let on_cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n"
+        ))
+        let off_cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), on_cfg)
+        rt.sync_display_pools(outs)
+        // Show A on ext, while third stays on its numbered pool workspace.
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        rt.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        rt.replace_config(off_cfg)
+        rt.sync_display_pools(outs)
+        let visible = rt.visible_workspaces(outs)
+        assert (if spaceman.find_view(visible, { item => item.display_id == ext }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(named_a)
+        assert (if spaceman.find_view(visible, { item => item.display_id == third }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(named_b)
+        assert !(rt.rt.workspaces.previous_for(.Preferred(ext.clone())) is .Some(ws) && !(ws.pool().is_none()))
+        assert !(rt.rt.workspaces.previous_for(.Secondary) is .Some(ws) && !(ws.pool().is_none()))
+        // Turning per_display_workspaces off AND deleting an unused named workspace in one reload
+        // must disable that named workspace instead of promoting/resurrecting it, and must not leave
+        // an orphaned previous entry on the removed pool lane keeping a deleted workspace alive.
+        let on_with_z = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'Z'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n"
+        ))
+        let rt2 = runtime_with_config(FakeBackend.default(), on_with_z)
+        rt2.sync_display_pools(outs)
+        let named_z = spaceman.unwrap_ok(spaceman.WorkspaceId.named('Z'))
+        let pool1_ws2 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 2))
+        // Record A strictly in Preferred(ext)'s previous history (not active on any lane).
+        rt2.rt.workspaces.switch_on(ext, pool1_ws2, .Some(named_a))
+        rt2.replace_config(spaceman.config.Config.default())
+        rt2.sync_display_pools(outs)
+        assert !rt2.rt.workspaces.is_enabled(named_z)
+        assert !rt2.rt.workspaces.is_enabled(named_a)
+        assert rt2.rt.workspaces.previous_for(.Preferred(ext.clone())) == .None
+        // Bug 1a + 1b: keeping B on ext while deleting A (which was in Preferred(ext)'s previous)
+        // must clear previous[Preferred(ext)] and disable A; deleting Z (which was in Preferred(ext)'s
+        // previous and assigned to ext) must also disable Z after reassignment.
+        let on_ab = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n"
+        ))
+        let off_b_only = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n"
+        ))
+        let rt3 = runtime_with_config(FakeBackend.default(), on_ab)
+        rt3.sync_display_pools(outs)
+        rt3.rt.workspaces.switch_on(ext, pool1_ws2, .Some(named_a))
+        rt3.replace_config(off_b_only)
+        rt3.sync_display_pools(outs)
+        assert !rt3.rt.workspaces.is_enabled(named_a)
+        assert rt3.rt.workspaces.previous_for(.Preferred(ext.clone())) == .None
+        let on_z_only = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'Z'\nmonitor = '$ext'\n"
+        ))
+        let rt4 = runtime_with_config(FakeBackend.default(), on_z_only)
+        rt4.sync_display_pools(outs)
+        rt4.rt.workspaces.switch_on(ext, pool1_ws2, .Some(named_z))
+        rt4.replace_config(spaceman.config.Config.default())
+        rt4.sync_display_pools(outs)
+        assert !rt4.rt.workspaces.is_enabled(named_z)
+        // Unvisited named workspace on monitor='secondary' must not be fabricated into lanes[Secondary]
+        // across restart or hijack Secondary away from workspace 6 when per_display_workspaces turns off.
+        let on_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        let off_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        let rt5 = runtime_with_config(FakeBackend.default(), on_sec_a.clone())
+        rt5.sync_display_pools(outs)
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        rt5.rt.workspaces.switch_on(ext, pool1_ws3, .None)
+        let saved = rt5.rt.workspaces.state()
+        let restarted5 = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            on_sec_a.clone(),
+            .Some(saved)
+        )
+        assert restarted5.rt.workspaces.active_for(.Secondary) == .None
+        restarted5.sync_display_pools(outs)
+        assert (if spaceman.find_view(restarted5.visible_workspaces(outs), { item =>
+            item.display_id == ext
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(pool1_ws3)
+        restarted5.replace_config(off_sec_a.clone())
+        restarted5.sync_display_pools(outs)
+        assert (if spaceman.find_view(restarted5.visible_workspaces(outs), { item =>
+            item.display_id == ext
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "per display secondary named workspace transitions cleanly live and offline" {
+    provide { spaceman.Log.Null } {
+        let outs = three_outputs()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        let on_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        let off_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        // Visited-then-left monitor='secondary' named workspace + Main on SIX when turning per_display off
+        // (both live and across offline restart): Main lands on ONE (no duplicate SIX) and ext lands on SIX.
+        let rt6 = runtime_with_config(FakeBackend.default(), on_sec_a.clone())
+        rt6.sync_display_pools(outs)
+        rt6.rt.workspaces.switch_on(outs.main().id, spaceman.WorkspaceId.SIX, .None)
+        rt6.rt.workspaces.switch_on(ext, named_a, .None)
+        rt6.rt.workspaces.switch_on(ext, pool1_ws3, .Some(named_a))
+        let saved_vis = rt6.rt.workspaces.state()
+        // Offline restart with per_display_workspaces = false (both with saved display_pools and after unplug):
+        let offline = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            off_sec_a.clone(),
+            .Some(saved_vis)
+        )
+        offline.sync_display_pools(outs)
+        let vis_off = offline.visible_workspaces(outs)
+        assert (if spaceman.find_view(vis_off, { item => item.display_id == outs.main().id }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.ONE)
+        assert (if spaceman.find_view(vis_off, { item => item.display_id == ext }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.SIX)
+        let main_only = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outs.main().to_owned()]))
+        let rt6_unplug = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            on_sec_a.clone(),
+            .Some(rt6.rt.workspaces.state())
+        )
+        rt6_unplug.sync_display_pools(main_only)
+        let saved_empty_pools = rt6_unplug.rt.workspaces.state()
+        let offline_empty = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            off_sec_a.clone(),
+            .Some(saved_empty_pools)
+        )
+        offline_empty.sync_display_pools(outs)
+        assert (if spaceman.find_view(offline_empty.visible_workspaces(outs), { item =>
+            item.display_id == ext
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.SIX)
+        // Live toggle-off:
+        rt6.replace_config(off_sec_a)
+        rt6.sync_display_pools(outs)
+        let vis6 = rt6.visible_workspaces(outs)
+        assert (if spaceman.find_view(vis6, { item => item.display_id == outs.main().id }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.ONE)
+        assert (if spaceman.find_view(vis6, { item => item.display_id == ext }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "per display custom monitor overrides and removed lanes transition cleanly" {
+    provide { spaceman.Log.Null } {
+        let outs = three_outputs()
+        let third = outs.displays()[2].id.clone()
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let on_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        // Custom monitor overrides (7 -> main, 9 + B -> third):
+        // - Live toggle-off keeps 7 on Main and gives third workspace 9 (not unvisited B).
+        // - Offline false -> true restart boots third onto pool2_ws1 (not unvisited B).
+        let custom_on = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 7\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 9\nmonitor = '$third'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n"
+        ))
+        let custom_off = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 7\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 9\nmonitor = '$third'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n"
+        ))
+        let rt7 = runtime_with_config(FakeBackend.default(), custom_on.clone())
+        rt7.sync_display_pools(outs)
+        rt7.rt.workspaces.switch_on(outs.main().id, spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)), .None)
+        rt7.replace_config(custom_off.clone())
+        rt7.sync_display_pools(outs)
+        let vis7 = rt7.visible_workspaces(outs)
+        assert (if spaceman.find_view(vis7, { item => item.display_id == outs.main().id }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)))
+        assert (if spaceman.find_view(vis7, { item => item.display_id == third }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(9)))
+        // Seed front for third while showing 9, then restart offline with per_display_workspaces = true:
+        rt7.rt.workspaces.switch_on(third, spaceman.unwrap_ok(spaceman.WorkspaceId.new(9)), .None)
+        let saved_nine = rt7.rt.workspaces.state()
+        let restarted_on = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            custom_on.clone(),
+            .Some(saved_nine)
+        )
+        restarted_on.sync_display_pools(outs)
+        let vis_on = restarted_on.visible_workspaces(outs)
+        assert (if spaceman.find_view(vis_on, { item => item.display_id == third }) is .Some(r) {
+            r.workspace.pool()
+        } else { Option<u64>.None }) == .Some(2)
+        // Bug 1: Main showing named A (monitor = 'main'), then offline restart with per_display = true
+        // and A moved to 'secondary': Main must stay visible on WorkspaceId::ONE (never deleted).
+        let a_main_cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n"
+        ))
+        let rt_main = runtime_with_config(FakeBackend.default(), a_main_cfg)
+        rt_main.rt.workspaces.switch_on(outs.main().id, named_a, .Some(spaceman.WorkspaceId.ONE))
+        let saved_main_a = rt_main.rt.workspaces.state()
+        let restarted_main = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            on_sec_a.clone(),
+            .Some(saved_main_a)
+        )
+        restarted_main.sync_display_pools(outs)
+        assert (if spaceman.find_view(restarted_main.visible_workspaces(outs), { item =>
+            item.display_id == outs.main().id
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.ONE)
+        // Bug 3: custom_on -> custom_off while third is disconnected (two_outputs), both live and offline,
+        // plus direct configure_workspaces: third must get 9 (not unvisited B) when connected.
+        let two_outs = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [outs.displays()[0].clone(), outs.displays()[1].clone()]
+        ))
+        let rt_unplugged = runtime_with_config(FakeBackend.default(), custom_on.clone())
+        rt_unplugged.sync_display_pools(two_outs)
+        let saved_unplugged = rt_unplugged.rt.workspaces.state()
+        rt_unplugged.replace_config(custom_off.clone())
+        rt_unplugged.sync_display_pools(outs)
+        assert (if spaceman.find_view(rt_unplugged.visible_workspaces(outs), { item =>
+            item.display_id == third
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(9)))
+        let offline_unplugged = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            custom_off.clone(),
+            .Some(saved_unplugged)
+        )
+        offline_unplugged.sync_display_pools(outs)
+        assert (if spaceman.find_view(offline_unplugged.visible_workspaces(outs), { item =>
+            item.display_id == third
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(9)))
+        // Undocked single-display (main_only) boot in per_display_workspaces = true must not seed
+        // unvisited B into state.active or clobber 9 on offline per_display = false restart.
+        let main_only = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outs.main().to_owned()]))
+        let rt_undocked = runtime_with_config(FakeBackend.default(), custom_on)
+        rt_undocked.sync_display_pools(main_only)
+        let saved_undocked = rt_undocked.rt.workspaces.state()
+        let offline_undocked = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            custom_off,
+            .Some(saved_undocked)
+        )
+        offline_undocked.sync_display_pools(outs)
+        assert (if spaceman.find_view(offline_undocked.visible_workspaces(outs), { item =>
+            item.display_id == third
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(9)))
+    }
+}
+
+test "removing preferred lane before enabling per display does not leak front to named workspace" {
+    provide { spaceman.Log.Null } {
+        let outs = three_outputs()
+        let third = outs.displays()[2].id.clone()
+        // Bug 4: removing 9 -> third in per_display = false (after third showed 9) and then enabling
+        // per_display = true with B -> third (live and offline) must boot third onto pool2, not unvisited B.
+        let nine_only = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = '$third'\n"
+        ))
+        let b_on_per_disp = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$third'\n"
+        ))
+        let rt_orph = runtime_with_config(FakeBackend.default(), nine_only)
+        rt_orph.rt.workspaces.switch_on(third, spaceman.unwrap_ok(spaceman.WorkspaceId.new(9)), .None)
+        rt_orph.replace_config(spaceman.config.Config.default())
+        let saved_after_remove = rt_orph.rt.workspaces.state()
+        rt_orph.replace_config(b_on_per_disp.clone())
+        rt_orph.sync_display_pools(outs)
+        assert (if spaceman.find_view(rt_orph.visible_workspaces(outs), { item =>
+            item.display_id == third
+        }) is .Some(r) {
+            r.workspace.pool()
+        } else { Option<u64>.None }) == .Some(2)
+        let offline_orph = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            b_on_per_disp,
+            .Some(saved_after_remove)
+        )
+        offline_orph.sync_display_pools(outs)
+        assert (if spaceman.find_view(offline_orph.visible_workspaces(outs), { item =>
+            item.display_id == third
+        }) is .Some(r) {
+            r.workspace.pool()
+        } else { Option<u64>.None }) == .Some(2)
+    }
+}
+
+test "per display reassign and move workspace fall back to pool not unvisited named" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let outs = outputs()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        // 1. Live replace_config moving shown named A off Preferred(ext) while unvisited B shares Preferred(ext):
+        //    ext must return to its pool workspace (pool1_ws3), not unvisited B.
+        let cfg_ab_uuid = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n"
+        ))
+        let cfg_a_main_b_uuid = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = '$ext'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), cfg_ab_uuid)
+        rt.sync_display_pools(outs)
+        rt.rt.workspaces.switch_on(ext, pool1_ws3, .None)
+        rt.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        assert visible_on_ext(rt, outs, ext) == .Some(named_a)
+        rt.replace_config(cfg_a_main_b_uuid)
+        rt.sync_display_pools(outs)
+        assert visible_on_ext(rt, outs, ext) == .Some(pool1_ws3)
+        // 2. Same when A and unvisited B are on monitor = 'secondary': moving A to 'main' removes Secondary
+        //    rather than fabricating Secondary -> B, so ext reveals pool1_ws3.
+        let cfg_ab_sec = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = 'secondary'\n"
+        ))
+        let cfg_a_main_b_sec = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'main'\n\n[[workspaces]]\nworkspace = 'B'\nmonitor = 'secondary'\n"
+        ))
+        let rt_sec = runtime_with_config(FakeBackend.default(), cfg_ab_sec.clone())
+        rt_sec.sync_display_pools(outs)
+        rt_sec.rt.workspaces.switch_on(ext, pool1_ws3, .None)
+        rt_sec.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        rt_sec.replace_config(cfg_a_main_b_sec)
+        rt_sec.sync_display_pools(outs)
+        assert rt_sec.rt.workspaces.active_for(.Secondary) == .None
+        assert visible_on_ext(rt_sec, outs, ext) == .Some(pool1_ws3)
+        // 3. After restart with A (monitor = 'secondary') shown on ext and pool 1 at pool1_ws3 (plus unvisited B),
+        //    moving A off ext via move_workspace_to_display must reveal pool1_ws3 (not B or pool1_ws1).
+        let pre_restart = runtime_with_config(FakeBackend.default(), cfg_ab_sec.clone())
+        pre_restart.sync_display_pools(outs)
+        pre_restart.rt.workspaces.switch_on(ext, pool1_ws3, .None)
+        pre_restart.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        let saved = pre_restart.rt.workspaces.state()
+        let a_win = window(401)
+        let backend = FakeBackend { focused: .Some(a_win), frontmost: .Some(a_win.app) }
+        backend.frames.insert(a_win, frame(1050))
+        let restarted = TestRuntime.with_backend_config_state(.Both, backend, Map.new(), cfg_ab_sec, .Some(saved))
+        restarted.sync_display_pools(outs)
+        bind(mut restarted, named_a, a_win)
+        assert visible_on_ext(restarted, outs, ext) == .Some(named_a)
+        let _ = spaceman.unwrap_ok(restarted.move_workspace_to_display(
+            .Next,
+            outs.clone(),
+            std.sync.Atomic.new(false)
+        ))
+        assert visible_on_ext(restarted, outs, ext) == .Some(pool1_ws3)
+    }
+}
+
+priv fn visible_on_ext(
+    rt: TestRuntime,
+    outs: spaceman.macos.DisplayOutputs,
+    ext: str
+) -> Option<spaceman.WorkspaceId> {
+    if spaceman.find_view(rt.visible_workspaces(outs), { item => item.display_id == ext }) is .Some(r) {
+        .Some(r.workspace)
+    } else { .None }
+}
+
+test "move workspace prefers own selector over unplugged or cold preferred lanes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let outs = outputs()
+        let ext = outs.displays()[1].id.clone()
+        // 1. Unplugged monitor workspace must not hijack Main when moving workspace 1 off Main.
+        let cfg_unplugged = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'unplugged-id'\n"
+        ))
+        let w1 = window(501)
+        let backend1 = FakeBackend { focused: .Some(w1), frontmost: .Some(w1.app) }
+        backend1.frames.insert(w1, frame(50))
+        let rt1 = runtime_with_config(backend1, cfg_unplugged)
+        bind(mut rt1, spaceman.WorkspaceId.ONE, w1)
+        let _ = spaceman.unwrap_ok(rt1.move_workspace_to_display(.Next, outs.clone(), std.sync.Atomic.new(false)))
+        assert (if spaceman.find_view(rt1.visible_workspaces(outs), { item =>
+            item.display_id == outs.main().id
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.TWO)
+        // 2. Cold-boot-seeded Preferred(<ext>) named workspace must not hijack Secondary when moving 6 off Secondary.
+        let cfg_cold_pref = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n"
+        ))
+        let w6 = window(502)
+        let backend2 = FakeBackend { focused: .Some(w6), frontmost: .Some(w6.app) }
+        backend2.frames.insert(w6, frame(1050))
+        let rt2 = runtime_with_config(backend2, cfg_cold_pref)
+        bind(mut rt2, spaceman.WorkspaceId.SIX, w6)
+        let _ = spaceman.unwrap_ok(rt2.move_workspace_to_display(.Next, outs.clone(), std.sync.Atomic.new(false)))
+        assert (if spaceman.find_view(rt2.visible_workspaces(outs), { item => item.display_id == ext }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)))
+    }
+}
+
+test "unplugging only fronted display prunes abandoned secondary named lane" {
+    provide { spaceman.Log.Null } {
+        let outs = outputs()
+        let ext = outs.displays()[1].id.clone()
+        let main_only = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outs.main().to_owned()]))
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        let on_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        let off_sec_a = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = false\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        // Never switch on Main: only ext has a front. Visit A on Secondary, return to pool1_ws3, then unplug ext.
+        let rt = runtime_with_config(FakeBackend.default(), on_sec_a)
+        rt.sync_display_pools(outs)
+        rt.rt.workspaces.switch_on(ext, named_a, .None)
+        rt.rt.workspaces.switch_on(ext, pool1_ws3, .Some(named_a))
+        rt.sync_display_pools(main_only)
+        assert rt.rt.workspaces.active_for(.Secondary) == .None
+        // Offline restart with per_display_workspaces = false lands ext on WorkspaceId::SIX (not A).
+        let saved = rt.rt.workspaces.state()
+        let offline = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            off_sec_a,
+            .Some(saved)
+        )
+        offline.sync_display_pools(outs)
+        assert (if spaceman.find_view(offline.visible_workspaces(outs), { item =>
+            item.display_id == ext
+        }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.SIX)
+        // Live deletion of A while undocked disables A cleanly.
+        rt.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[settings]\nper_display_workspaces = true\n"
+            ))
+        )
+        assert !rt.rt.workspaces.is_enabled(named_a)
+    }
+}
+
+test "move named workspace to secondary and switch to secondary named preserve target and pool" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let outs = outputs()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let named_d = spaceman.unwrap_ok(spaceman.WorkspaceId.named('D'))
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        // 1. Moving named workspace A from unplugged-uuid (shown on Main) to ext (Secondary)
+        //    must not self-prune the newly staged Secondary -> A target lane.
+        let cfg_unplugged = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'unplugged-uuid'\n"
+        ))
+        let win_a = window(601)
+        let backend = FakeBackend { focused: .Some(win_a), frontmost: .Some(win_a.app) }
+        backend.frames.insert(win_a, frame(50))
+        let rt = runtime_with_config(backend, cfg_unplugged)
+        rt.sync_display_pools(outs)
+        bind(mut rt, named_a, win_a)
+        rt.rt.workspaces.switch_on(outs.main().id, named_a, .Some(spaceman.WorkspaceId.ONE))
+        let _ = spaceman.unwrap_ok(rt.move_workspace_to_display(.Next, outs.clone(), std.sync.Atomic.new(false)))
+        assert (if spaceman.find_view(rt.visible_workspaces(outs), { item => item.display_id == ext }) is .Some(r) {
+            Option.Some(r.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(named_a)
+        // 2. Switching pool1_ws3 -> A (Preferred(ext)) -> D (Secondary) prunes unfronted Preferred(ext) -> A
+        //    back to pool1_ws3 so restart preserves pool1_ws3 instead of demoting to pool1_ws1.
+        let cfg_ad = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n\n[[workspaces]]\nworkspace = 'D'\nmonitor = 'secondary'\n"
+        ))
+        let rt2 = runtime_with_config(FakeBackend.default(), cfg_ad.clone())
+        rt2.sync_display_pools(outs)
+        rt2.rt.workspaces.switch_on(ext, pool1_ws3, .None)
+        rt2.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        rt2.rt.workspaces.switch_on(ext, named_d, .Some(named_a))
+        assert rt2.rt.workspaces.active_for(.Preferred(ext.clone())) == .Some(pool1_ws3)
+        let saved = rt2.rt.workspaces.state()
+        let restarted = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            cfg_ad,
+            .Some(saved)
+        )
+        assert restarted.rt.workspaces.active_for(.Preferred(ext)) == .Some(pool1_ws3)
+    }
+}

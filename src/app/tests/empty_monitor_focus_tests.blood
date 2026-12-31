@@ -1,0 +1,418 @@
+/// Issue #824 Part A (Always On): directional focus (`⌥H/J/K/L`) crosses onto a neighboring
+/// connected display even when its visible workspace is empty, shows its Workspace HUD, warps
+/// the pointer when `mouse_follows_focus` is enabled, and makes subsequent `⌥1–0` switches or
+/// newly opened windows (`⌘N` / Spotlight) act on that empty monitor without touching the mouse.
+namespace spaceman.app
+
+fn empty_monitor_focus_act(
+    mut rt: TestRuntime,
+    move outputs: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, outputs), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    spaceman.unwrap_ok(result)
+}
+
+fn warp_calls(rt: TestRuntime) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for call in rt.backend.calls {
+        let .Some(found) = (match call {
+            .WarpPointer(point) => Option.Some(point)
+            _ => Option<(i32, i32)>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+fn focus_calls(rt: TestRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for call in rt.backend.calls {
+        let .Some(found) = (match call {
+            .Focus(window) => Option.Some(window.window_id)
+            _ => Option<u32>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+test "directional focus crosses onto empty monitor shows hud and switches it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let backend = FakeBackend {
+            focused: .Some(main_win),
+            frontmost: .Some(main_win.app),
+            pointer: .Some((200, 200))
+        }
+        backend.frames.insert(main_win, frame(50))
+        // Default config: zero [labs] flags required.
+        let rt = runtime(backend)
+        bind(mut rt, ws(1), main_win)
+        // debug target stays None because no AXWindow is focused on the empty display.
+        assert rt.focus_target(.Some(main_win), .Right, outputs()) == .None
+        let status = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        assert rt.rt.focus.history().previous == .Some(ws(1))
+        let hud = spaceman.unwrap(status.hud)
+        assert hud.workspace == ws(6)
+        assert hud.kind == .Workspace
+        assert warp_calls(rt).is_empty()
+        // Pressing ⌥7 switches Secondary to 7 and keeps focus intent on Secondary.
+        let switched = empty_monitor_focus_act(mut rt, outputs(), .SwitchWorkspace(ws(7)))
+        assert rt.rt.workspaces.active_for(.Secondary) == .Some(ws(7))
+        assert rt.rt.focus.history().current == .Some(ws(7))
+        assert spaceman.unwrap(switched.hud).workspace == ws(7)
+        // Pressing ⌥H (Left) crosses back to Main's window cleanly.
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Left))
+        assert rt.rt.focus.history().current == .Some(ws(1))
+        assert focus_calls(rt) == [10]
+    }
+}
+
+test "mouse follows focus warps pointer to center of empty monitor" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<str> = ["display", "window"]
+        for mode in items {
+            let main_win = window(10)
+            let backend = FakeBackend {
+                focused: .Some(main_win),
+                frontmost: .Some(main_win.app),
+                pointer: .Some((200, 200))
+            }
+            backend.frames.insert(main_win, frame(50))
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[settings]\nmouse_follows_focus = ${spaceman.quoted(mode)}\n"
+            ))
+            let rt = runtime_with_config(backend, config)
+            bind(mut rt, ws(1), main_win)
+            let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+            // Secondary sits at x=1000..2000, y=0..800 -> center is (1500, 400).
+            assert warp_calls(rt) == [(1500, 400)]
+        }
+    }
+}
+
+test "new window opened after focusing empty monitor tiles there without mouse warp" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Even with mouse_follows_focus = "off" (so macOS opens ⌘N on Main's coordinates),
+        // focusing the empty monitor via ⌥L adopts and tiles the new window onto Secondary.
+        let main_win = window(10)
+        let new_win = window(20)
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        let rt = runtime(backend)
+        bind(mut rt, ws(1), main_win)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            main_win,
+            [(main_win, frame(50))]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        // 1. Focus right onto empty Secondary (Workspace 6).
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        // 2. Press ⌘N: Ghostty opens new_win with an initial macOS frame on Main (x=120),
+        //    and macOS reports new_win as focused.
+        let initial_main_frame = frame(120)
+        rt.backend.frames.insert(new_win, initial_main_frame)
+        rt.backend.focused = .Some(new_win)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            new_win,
+            [(main_win, spaceman.at(rt.backend.frames, main_win)), (new_win, initial_main_frame)]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(ws(1))
+        assert rt.rt.workspaces.workspace_of(new_win) == .Some(ws(6))
+        assert spaceman.at(rt.backend.frames, new_win).x >= 1000
+        assert rt.rt.focus.empty_choice().is_none()
+    }
+}
+
+test "spotlight launcher keeps empty monitor focus for launched app" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let launcher_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 50, launched_at: 1 },
+            window_id: 500
+        }
+        let launched_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 60, launched_at: 1 },
+            window_id: 600
+        }
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = \"com.apple.Spotlight\"\naction = \"ignore\"\n"
+        ))
+        let rt = runtime_with_config(backend, config)
+        bind(mut rt, ws(1), main_win)
+        // Focus empty Secondary.
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        // Spotlight opens on Main and takes focus: ignored overlay must NOT cancel empty monitor focus.
+        rt.backend.frames.insert(launcher_win, frame(300))
+        rt.backend.focused = .Some(launcher_win)
+        rt.backend.frontmost = .Some(launcher_win.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.mitchellh.ghostty" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: launcher_win.app, bundle_id: "com.apple.Spotlight" },
+                    focused: .Some(launcher_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: launcher_win,
+                            frame: frame(300),
+                            resizable: false,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.focus.empty_choice().is_some()
+        // Spotlight closes and Safari launches with an initial frame on Main.
+        let _ = rt.backend.frames.remove(launcher_win)
+        rt.backend.frames.insert(launched_win, frame(100))
+        rt.backend.focused = .Some(launched_win)
+        rt.backend.frontmost = .Some(launched_win.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.mitchellh.ghostty" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: launched_win.app, bundle_id: "com.apple.Safari" },
+                    focused: .Some(launched_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: launched_win,
+                            frame: frame(100),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(launched_win) == .Some(ws(6))
+        assert spaceman.at(rt.backend.frames, launched_win).x >= 1000
+    }
+}
+
+test "quick presses across columns onto empty monitor and back tolerate lagging ax" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let windows: [spaceman.PhysicalWindowId; 3] = [window(10), window(20), window(30)]
+        let backend = FakeBackend { focused: .Some(windows[0]), frontmost: .Some(windows[0].app) }
+        let rt = runtime(backend)
+        for w in windows {
+            bind(mut rt, ws(1), w)
+        }
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        // 10 -> 20
+        rt.backend.focused = .Some(windows[0])
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        // 20 -> 30
+        rt.backend.focused = .Some(windows[0])
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        // 30 -> empty Secondary (ws 6)
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        assert focus_calls(rt) == [20, 30]
+        // AX catches up mid-stream to 20; empty_choice still recognizes 20 from the in-flight chain!
+        rt.backend.focused = .Some(windows[1])
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Left))
+        // Secondary -> 30
+        assert focus_calls(rt) == [20, 30, 30]
+    }
+}
+
+test "vertical focus reaches empty monitor above or below" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let stacked_displays = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput {
+                    id: "bottom-main",
+                    name: "Bottom",
+                    frame: spaceman.Rect { x: 0, y: 800, width: 1000, height: 800 },
+                    is_main: true
+                },
+                spaceman.macos.DisplayOutput {
+                    id: "top-ext",
+                    name: "Top",
+                    frame: spaceman.Rect { x: 0, y: 0, width: 1000, height: 800 },
+                    is_main: false
+                }
+            ]
+        ))
+        let bottom_win = window(10)
+        let backend = FakeBackend { focused: .Some(bottom_win), frontmost: .Some(bottom_win.app) }
+        backend.frames.insert(bottom_win, spaceman.Rect { x: 50, y: 850, width: 900, height: 700 })
+        let rt = runtime(backend)
+        bind(mut rt, ws(1), bottom_win)
+        let status = empty_monitor_focus_act(mut rt, stacked_displays.clone(), .Focus(.Up))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        assert spaceman.unwrap(status.hud).workspace == ws(6)
+    }
+}
+
+test "pressing focus outward again on outer empty monitor does not ping pong back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        let rt = runtime(backend)
+        bind(mut rt, ws(1), main_win)
+        // 1st ⌥L: crosses onto rightmost empty Secondary (Workspace 6).
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        assert focus_calls(rt).is_empty()
+        // 2nd ⌥L: Secondary is the rightmost display, so pressing Right again is a no-op (no wrap back to Main).
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        assert rt.rt.focus.empty_choice().is_some()
+        assert focus_calls(rt).is_empty()
+    }
+}
+
+test "clicking back on already focused window clears empty monitor choice" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let new_win = window(20)
+        let backend = FakeBackend {
+            focused: .Some(main_win),
+            frontmost: .Some(main_win.app),
+            pointer: .Some((200, 200))
+        }
+        backend.frames.insert(main_win, frame(50))
+        let rt = runtime(backend)
+        bind(mut rt, ws(1), main_win)
+        // Focus right onto empty Secondary (Workspace 6).
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        // Advance clock 500 ms. A click BEFORE ⌥L (5.0 s ago >= 0.5 s elapsed) keeps empty_choice alive.
+        rt.backend.advance(spaceman.millis(500))
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 0.1,
+            mouse_down: 5.0,
+            modifiers_changed: 0.1,
+            command_held: false
+        })
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            main_win,
+            [(main_win, frame(50))]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.focus.empty_choice().is_some()
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        // Now the user clicks back on main_win on Display 1 (0.1 s ago < 0.5 s elapsed).
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 1.0,
+            mouse_down: 0.1,
+            modifiers_changed: 1.0,
+            command_held: false
+        })
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            main_win,
+            [(main_win, frame(50))]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.focus.empty_choice().is_none()
+        assert rt.rt.focus.history().current == .Some(ws(1))
+        // Subsequent ⌘N opens on Display 1 (Workspace 1), not Display 2.
+        rt.backend.frames.insert(new_win, frame(120))
+        rt.backend.focused = .Some(new_win)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            new_win,
+            [(main_win, spaceman.at(rt.backend.frames, main_win)), (new_win, frame(120))]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(new_win) == .Some(ws(1))
+    }
+}
+
+test "routed apps second window adopts onto focused empty monitor while off display window stays out" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let off_screen_win = window(15)
+        let second_win = window(20)
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        // Bundle-level route rule (windows = "first" by default): first window routed to 1,
+        // second window opens on the active/focused workspace.
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = \"com.mitchellh.ghostty\"\naction = \"route\"\nworkspace = 1\n"
+        ))
+        let rt = runtime_with_config(backend, config)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            main_win,
+            [(main_win, frame(50))]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(ws(1))
+        // Focus empty Secondary (ws 6).
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(ws(6))
+        // A window centered outside every managed display (x = -800) must NOT be adopted.
+        let off_frame = frame(-800)
+        rt.backend.frames.insert(off_screen_win, off_frame)
+        rt.backend.focused = .Some(off_screen_win)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            off_screen_win,
+            [(main_win, spaceman.at(rt.backend.frames, main_win)), (off_screen_win, off_frame)]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(off_screen_win) == .None
+        assert rt.rt.focus.empty_choice().is_some()
+        // Now Ghostty opens a real second window on Main (⌘N): adopts onto empty Secondary (ws 6)!
+        let _ = rt.backend.frames.remove(off_screen_win)
+        rt.backend.frames.insert(second_win, frame(120))
+        rt.backend.focused = .Some(second_win)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.mitchellh.ghostty",
+            second_win,
+            [(main_win, spaceman.at(rt.backend.frames, main_win)), (second_win, frame(120))]
+        ))
+        let _ = empty_monitor_focus_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(second_win) == .Some(ws(6))
+        assert spaceman.at(rt.backend.frames, second_win).x >= 1000
+    }
+}

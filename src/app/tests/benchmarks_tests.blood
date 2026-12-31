@@ -1,0 +1,121 @@
+namespace spaceman.app
+
+test "dual display cycle call budget is explicit" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = runtime(benchmark_backend(2))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.backend.snapshot_count == 2
+        assert runtime.backend.observed_apply_count == 2
+    }
+}
+
+@tag("bench")
+test "benchmark dual display steady state 256 windows" {
+    provide { spaceman.Log.Null, std.sys.Host } {
+        let runtime = runtime(benchmark_backend(256))
+        let cancelled = std.sync.Atomic.new(false)
+        for _ in 0..10 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        }
+        let samples: Vec<f64> = []
+        for _ in 0..9 {
+            let start = std.sys.Clock.now()
+            for _ in 0..100 {
+                let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            }
+            samples.push(((std.sys.Clock.now() - start).to_f64() / 1e9) * 10000.0)
+        }
+        samples.sort()
+        let median = samples[samples.len() / 2]
+        spaceman.print_line("METRIC steady_state_cycle_us=${spaceman.fixed(median, 3)}")
+        spaceman.print_line("METRIC snapshot_calls=${runtime.backend.snapshot_count}")
+        spaceman.print_line("METRIC observed_apply_calls=${runtime.backend.observed_apply_count}")
+    }
+}
+
+@tag("bench")
+test "benchmark new window event to correct frame" {
+    provide { spaceman.Log.Null, std.sys.Host } {
+        let existing = window(10)
+        let created = window(11)
+        let main_frame = frame(50)
+        let secondary_frame = frame(1050)
+        let samples: Vec<f64> = []
+        // One warmup followed by nine measured event-loop phases. The AX dirty bit
+        // remains set until the production dispatch predicate accepts the refresh.
+        let items: Vec<u64> = [1, 1, 4, 7, 10, 13, 16, 19, 22, 25]
+        for first_tick_ms in items {
+            let backend = FakeBackend {
+                focused: .Some(existing),
+                frontmost: .Some(existing.app),
+                observation: .Some(observation_for_windows(
+                    "com.mitchellh.ghostty",
+                    existing,
+                    [(existing, main_frame)]
+                ))
+            }
+            backend.frames.insert(existing, main_frame)
+            let runtime = runtime(backend)
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+            runtime.backend.focused = .Some(created)
+            runtime.backend.frontmost = .Some(created.app)
+            runtime.backend.frames.insert(created, secondary_frame)
+            runtime.backend.observation = .Some(observation_for_windows(
+                "com.mitchellh.ghostty",
+                created,
+                [(existing, main_frame), (created, secondary_frame)]
+            ))
+            let dispatch_ms = first_tick_ms
+            let activation_ready_ms = first_tick_ms + APPLICATION_ACTIVATION_SETTLE / 1_000_000
+            while !refresh_due(true, true, false, dispatch_ms >= activation_ready_ms) {
+                dispatch_ms += TICK_INTERVAL / 1_000_000
+            }
+            let apply_started = std.sys.Clock.now()
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+            let latency_ms = dispatch_ms.to_f64() + ((std.sys.Clock.now() - apply_started).to_f64() / 1e9) * 1000.0
+            assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.ONE)
+            assert spaceman.at(runtime.backend.frames, created).x < 1000
+            samples.push(latency_ms)
+        }
+        let _ = spaceman.remove_at(mut samples, 0)
+        samples.sort()
+        let median = samples[samples.len() / 2]
+        let spread = samples[samples.len() - 1] - samples[0]
+        spaceman.print_line("METRIC new_window_correct_frame_ms=${spaceman.fixed(median, 3)}")
+        spaceman.print_line("METRIC new_window_correct_frame_spread_ms=${spaceman.fixed(spread, 3)}")
+        spaceman.print_line("METRIC new_window_correct_frame_best_ms=${spaceman.fixed(samples[0], 3)}")
+        spaceman.print_line("METRIC new_window_correct_frame_worst_ms=${spaceman.fixed(samples[samples.len() - 1], 3)}")
+    }
+}
+
+fn benchmark_backend(window_count: u32) -> FakeBackend {
+    let app = spaceman.AppInstanceId { pid: 1, launched_at: 1 }
+    let frames = Map.new()
+    let windows = []
+    for id in 1..=window_count {
+        let window = spaceman.PhysicalWindowId { app, window_id: id }
+        let frame = spaceman.Rect {
+            x: if id <= window_count / 2 { 50 } else { 1050 },
+            y: 20,
+            width: 400,
+            height: 300
+        }
+        frames.insert(window, frame)
+        windows.push(spaceman.ObservedWindow { id: window, frame, resizable: true, title: .None, document: .None })
+    }
+    FakeBackend {
+        frames,
+        observation: .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: app, bundle_id: "com.example.Benchmark" },
+                    focused: .None,
+                    windows
+                }
+            ]
+        })
+    }
+}

@@ -1,0 +1,131 @@
+/// #201: after switching to an empty workspace on a display other than main,
+/// moving the focused workspace moves that empty workspace, not main's.
+namespace spaceman.app
+
+fn moved_first(
+    occupied: u8,
+    empty: u8,
+    x: i32
+) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, std.sys.Clock } {
+    let (main, other) = (window(10), window(60))
+    let backend = FakeBackend { focused: .Some(other), frontmost: .Some(other.app) }
+    backend.frames.insert(main, frame(50))
+    backend.frames.insert(other, frame(x))
+    let rt = runtime(backend)
+    bind(mut rt, ws(1), main)
+    bind(mut rt, ws(occupied), other)
+    let cancelled = std.sync.Atomic.new(false)
+    let items: Vec<u8> = [occupied, empty]
+    for n in items {
+        let _ = spaceman.unwrap_ok(rt.switch(ws(n), three_outputs(), cancelled))
+    }
+    assert rt.rt.focus.history().current == .Some(ws(empty))
+    let _ = spaceman.unwrap_ok(rt.move_workspace_to_display(.Next, three_outputs(), cancelled))
+    if rt.backend.persisted_monitors.get_view(0) is .Some(moved) { .Some(moved.0) } else { .None }
+}
+
+test "moves the empty workspace on secondary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert moved_first(6, 7, 1050) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)))
+    }
+}
+
+test "control moves the empty workspace on main" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert moved_first(2, 3, 60) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(3)))
+    }
+}
+
+test "a focused window on a visible workspace still wins" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (main, other) = (window(10), window(60))
+        let backend = FakeBackend { focused: .Some(main), frontmost: .Some(main.app) }
+        backend.frames.insert(main, frame(50))
+        backend.frames.insert(other, frame(1050))
+        let rt = runtime(backend)
+        bind(mut rt, ws(1), main)
+        bind(mut rt, ws(6), other)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.switch(ws(6), three_outputs(), cancelled))
+        // Simulate focus settling on ws(6) before the user clicks main on ws(1).
+        rt.rt.focus.age_request(FOCUS_SETTLE)
+        rt.backend.focused = .Some(main)
+        let _ = spaceman.unwrap_ok(rt.move_workspace_to_display(.Next, three_outputs(), cancelled))
+        assert (if rt.backend.persisted_monitors.get_view(0) is .Some(moved) {
+            Option.Some(moved.0)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(ws(1))
+    }
+}
+
+test "moving with follow switches and focuses the moved window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moved = window(10)
+        let existing = window(20)
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let backend = FakeBackend { focused: .Some(moved), observation: .Some(observation(moved, frame(50))) }
+        backend.frames.insert(moved, frame(50))
+        backend.frames.insert(existing, main_parked_frame(frame(100)))
+        let runtime = runtime_with_parked(backend, [(existing, frame(100))])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moved)
+        bind(mut runtime, target, existing)
+        runtime.rt.workspaces.remember_focus(target, existing)
+        let _ = spaceman.unwrap_ok(runtime.move_focused_follow(target, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(target)
+        assert runtime.rt.workspaces.workspace_of(moved) == .Some(target)
+        assert !runtime.rt.parked.contains_key(moved)
+        assert runtime.backend.focused == .Some(moved)
+    }
+}
+
+test "per display move workspace on empty workspace is a no op" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\nmouse_follows_focus = 'window'\n"
+        ))
+        let main_win = window(10)
+        let sec_ws2 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 2))
+        let backend = FakeBackend.default()
+        backend.frames.insert(main_win, frame(50))
+        let rt = runtime_with_config(backend, config)
+        rt.note_outputs(outputs())
+        bind(mut rt, spaceman.WorkspaceId.ONE, main_win)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.switch(sec_ws2, outputs(), cancelled))
+        rt.backend.calls.clear()
+        let status = spaceman.unwrap_ok(rt.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert status.active == [spaceman.WorkspaceId.ONE, sec_ws2]
+        assert status.hud.is_none()
+        assert !rt.backend.calls.any({ item => item is .WarpPointer(_) })
+    }
+}
+
+test "per display move workspace rolls back on mid loop failure" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n"
+        ))
+        let w1 = window(10)
+        let w2 = window(11)
+        let sec_ws4 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 4))
+        let main_ws2 = spaceman.WorkspaceId.TWO
+        let sec_ws2 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 2))
+        let backend = FakeBackend { focused: .Some(w1), frontmost: .Some(w1.app) }
+        backend.frames.insert(w1, frame(50))
+        backend.frames.insert(w2, frame(300))
+        let rt = runtime_with_config(backend, config)
+        rt.note_outputs(outputs())
+        rt.rt.workspaces.show_on("main-id", main_ws2)
+        rt.rt.workspaces.show_on("secondary-id", sec_ws4)
+        rt.rt.workspaces.own_floating(w1, main_ws2)
+        rt.rt.workspaces.own_floating(w2, main_ws2)
+        // Call 1: passive switch of Secondary to sec_ws2; Call 2: moving w1; Call 3: moving w2.
+        rt.backend.fail_state_persist_on = 3
+        let err = rt.move_workspace_to_display(.Next, outputs(), std.sync.Atomic.new(false))
+        assert err.is_err()
+        assert rt.rt.workspaces.workspace_of_any(w1) == .Some(main_ws2)
+        assert rt.rt.workspaces.workspace_of_any(w2) == .Some(main_ws2)
+        assert rt.rt.workspaces.windows(sec_ws2).is_empty()
+        let visible = [resolved.workspace for resolved in move rt.visible_workspaces(outputs())]
+        assert visible == [main_ws2, sec_ws4]
+    }
+}

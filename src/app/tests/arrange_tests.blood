@@ -1,0 +1,256 @@
+namespace spaceman.app
+
+pub const CHROME: str = "com.google.Chrome"
+
+pub const TERMINAL: str = "com.apple.Terminal"
+
+pub const STICKIES: str = "com.apple.Stickies"
+
+pub const TITLE: str = "Quarterly numbers, do not share"
+
+fn app_window(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id: id }
+}
+
+/// A desktop of several apps, every window titled, as the first-run tour finds it.
+fn desktop(apps: [(view str, i32, [(u32, spaceman.Rect)])]) -> FakeBackend {
+    let backend = FakeBackend.default()
+    let applications = []
+    for item in apps {
+        let (bundle_id, pid, windows) = item
+        let observed: Vec<spaceman.ObservedWindow> = []
+        for item in windows {
+            let window = app_window(pid, item.0)
+            backend.frames.insert(window, item.1)
+            observed.push(spaceman.ObservedWindow {
+                id: window,
+                frame: item.1,
+                resizable: true,
+                title: .Some(TITLE.clone()),
+                document: .None
+            })
+        }
+        applications.push(spaceman.AppObservation.Complete {
+            app: spaceman.ObservedApplication {
+                id: spaceman.AppInstanceId { pid, launched_at: 1 },
+                bundle_id: bundle_id.to_owned()
+            },
+            focused: .None,
+            windows: observed
+        })
+    }
+    backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+    backend
+}
+
+fn tiles(bundle_id: str, workspaces: [spaceman.WorkspaceId]) -> spaceman.onboarding_plan.ArrangedApp {
+    spaceman.onboarding_plan.ArrangedApp {
+        bundle_id: bundle_id.clone(),
+        slots: [spaceman.onboarding_plan.ArrangedSlot.Tile(workspace) for workspace in workspaces]
+    }
+}
+
+/// Four browser windows, a terminal and a sticky note, all on the main display.
+fn first_run() -> (FakeBackend, spaceman.onboarding_plan.Arrangement) {
+    let backend = desktop(
+        [
+            (CHROME, 10, [(1, frame(40)), (2, frame(80)), (3, frame(120)), (4, frame(160))]),
+            (TERMINAL, 11, [(5, frame(200))]),
+            (STICKIES, 12, [(6, spaceman.Rect { x: 600, y: 400, width: 200, height: 180 })])
+        ]
+    )
+    let arrangement = spaceman.onboarding_plan.Arrangement {
+        apps: [
+            tiles(
+                CHROME,
+                [
+                    spaceman.WorkspaceId.ONE,
+                    spaceman.WorkspaceId.ONE,
+                    spaceman.WorkspaceId.TWO,
+                    spaceman.WorkspaceId.TWO
+                ]
+            ),
+            tiles(TERMINAL, [spaceman.WorkspaceId.TWO]),
+            spaceman.onboarding_plan.ArrangedApp { bundle_id: STICKIES.clone(), slots: [.Float] }
+        ]
+    }
+    (backend, arrangement)
+}
+
+test "an arrangement spreads open windows over workspaces without cramming one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (backend, arrangement) = first_run()
+        let runtime = runtime(backend)
+        let status = spaceman.unwrap_ok(runtime.arrange(arrangement, outputs(), std.sync.Atomic.new(false)))
+        assert status.failed == 0
+        let items: Vec<u32> = [1, 2]
+        for id in items {
+            assert runtime.rt.workspaces.workspace_of(app_window(10, id)) == .Some(spaceman.WorkspaceId.ONE)
+        }
+        let items: Vec<spaceman.PhysicalWindowId> = [app_window(10, 3), app_window(10, 4), app_window(11, 5)]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.TWO)
+            // Workspace 2 isn't on screen: its windows are parked, never laid out on workspace 1.
+            assert runtime.rt.parked.contains_key(window)
+            assert !runtime.backend.calls.any({ item => item is .Apply(applied, _) && applied == window })
+        }
+        // Workspace 1 holds two tiles side by side on the main display.
+        let left = spaceman.at(runtime.backend.frames, app_window(10, 1))
+        let right = spaceman.at(runtime.backend.frames, app_window(10, 2))
+        assert left.width + right.width == 1000
+        assert (left.height, right.height) == (800, 800)
+        // The sticky note floats where it was, on the workspace it was showing on. Stickies
+        // floats by default, so the default (not a hand float) keeps it floating.
+        let note = app_window(12, 6)
+        assert runtime.rt.workspaces.workspace_of(note) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(note) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.workspaces.is_manual_float(note)
+        assert spaceman.at(runtime.backend.frames, note).width == 200
+        // The arrangement was for these windows once. A window opened later is adopted as usual.
+        assert runtime.arranged_target(app_window(10, 3)) == .None
+    }
+}
+
+test "undoing an arrangement puts every window back and forgets it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (backend, arrangement) = first_run()
+        let originals = backend.frames.clone()
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.arrange(arrangement, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.backend.frames != originals
+        let result = runtime.execute(.UndoArrangement(.Some(outputs())), std.sync.Atomic.new(false))
+        assert result is .Some(.Restored { failed: 0, .. })
+        assert runtime.backend.frames == originals
+        assert runtime.rt.parked.is_empty()
+        assert runtime.backend.persisted.is_empty()
+        assert !runtime.rt.workspaces.floating_entries().any({ item =>
+            runtime.rt.workspaces.is_manual_float(item.0)
+        })
+        for window in originals.keys_view() {
+            assert runtime.rt.workspaces.workspace_of_any(window) == .None
+        }
+        let items: Vec<spaceman.WorkspaceId> = [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.TWO]
+        for workspace in items {
+            assert runtime.rt.workspaces.windows(workspace).is_empty()
+        }
+        assert runtime.take_undo_kept() == .None
+        // A second undo has nothing left to put back.
+        let again = runtime.execute(.UndoArrangement(.Some(outputs())), std.sync.Atomic.new(false))
+        assert again is .Some(.Restored { failed: 0, .. })
+        assert runtime.backend.frames == originals
+        assert runtime.take_undo_kept() == .None
+    }
+}
+
+test "undo arrangement reports windows that kept their tiled size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (backend, arrangement) = first_run()
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.arrange(arrangement, outputs(), std.sync.Atomic.new(false)))
+        // Simulate windows rejecting their pre-arrangement frames on undo.
+        runtime.backend.managed_outcome = .Some(.Constrained)
+        let result = runtime.execute(.UndoArrangement(.Some(outputs())), std.sync.Atomic.new(false))
+        assert result is .Some(.Restored { failed: 0, .. })
+        let kept = runtime.take_undo_kept()
+        assert kept is .Some(count) && count > 0
+        assert runtime.take_undo_kept() == .None
+        assert undo_partial_restore_message(0) == .None
+        assert undo_partial_restore_message(1) == .Some("1 window kept its tiled size")
+        assert undo_partial_restore_message(3) == .Some("3 windows kept their tiled size")
+    }
+}
+
+test "arranging again moves windows a workspace already owns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (backend, _) = first_run()
+        let runtime = runtime(backend)
+        // Tiling was already on: everything was adopted onto workspace 1, the note floating.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let terminal = app_window(11, 5)
+        let note = app_window(12, 6)
+        assert runtime.rt.workspaces.workspace_of(terminal) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(note) == .Some(spaceman.WorkspaceId.ONE)
+        let arrangement = spaceman.onboarding_plan.Arrangement {
+            apps: [
+                tiles(TERMINAL, [spaceman.WorkspaceId.THREE]),
+                spaceman.onboarding_plan.ArrangedApp { bundle_id: STICKIES.clone(), slots: [.Float] }
+            ]
+        }
+        let _ = spaceman.unwrap_ok(runtime.arrange(arrangement, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(terminal) == .Some(spaceman.WorkspaceId.THREE)
+        assert runtime.rt.parked.contains_key(terminal)
+        assert runtime.rt.workspaces.floating_workspace_of(note) == .Some(spaceman.WorkspaceId.ONE)
+        // An app the plan doesn't mention stays where it was.
+        assert runtime.rt.workspaces.workspace_of(app_window(10, 1)) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "an arrangement leaves ignored windows and unmanaged workspaces alone" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (backend, _) = first_run()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$TERMINAL'\naction = 'ignore'"
+        ))
+        let runtime = TestRuntime.with_backend_and_config(.Main, backend, Map.new(), config)
+        let arrangement = spaceman.onboarding_plan.Arrangement {
+            apps: [tiles(CHROME, [spaceman.WorkspaceId.SIX]), tiles(TERMINAL, [spaceman.WorkspaceId.TWO])]
+        }
+        // Workspace 6 lives on the secondary display, which this run doesn't manage.
+        let _ = spaceman.unwrap_ok(runtime.arrange(arrangement, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(app_window(10, 1)) == .Some(spaceman.WorkspaceId.ONE)
+        let terminal = app_window(11, 5)
+        assert runtime.rt.workspaces.workspace_of_any(terminal) == .None
+        assert spaceman.at(runtime.backend.frames, terminal) == frame(200)
+    }
+}
+
+test "the setup inventory carries no titles and counts parked windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (backend, arrangement) = first_run()
+        let runtime = runtime(backend)
+        let fresh = runtime.inventory(outputs())
+        assert [(app.bundle_id.clone(), app.windows.len()) for app in fresh.apps] == [
+            (CHROME.clone(), 4),
+            (TERMINAL.clone(), 1),
+            (STICKIES.clone(), 1)
+        ]
+        assert fresh.main.width == 1000
+        assert fresh.main.workspaces == [spaceman.unwrap_ok(spaceman.WorkspaceId.new(number)) for number in 1u8..=5]
+        assert (if fresh.secondary is .Some(lane) {
+            Option.Some(lane.workspaces.len())
+        } else { Option<u64>.None }) == .Some(5)
+        let text = "$fresh"
+        assert !text.contains(TITLE) && !text.contains("title")
+        // Once windows are parked on a hidden workspace they still count as open.
+        let _ = spaceman.unwrap_ok(runtime.arrange(arrangement, outputs(), std.sync.Atomic.new(false)))
+        let tiling = runtime.inventory(outputs())
+        assert (count(CHROME, tiling), count(TERMINAL, tiling), count(STICKIES, tiling)) == (4, 1, 1)
+        // Without a readable desktop the tour still gets its displays.
+        runtime.backend.observation = .None
+        let unreadable = runtime.inventory(outputs())
+        assert unreadable.apps.is_empty()
+        assert unreadable.main.workspaces.len() == 5
+    }
+}
+
+priv fn count(bundle_id: str, tiling: spaceman.onboarding_plan.Inventory) -> u64 {
+    if spaceman.find_view(tiling.apps, { item => item.bundle_id == bundle_id }) is .Some(app) {
+        app.windows.len()
+    } else {
+        0
+    }
+}
+
+test "toggle float on spacemans own window does nothing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // The setup tour asks for the float shortcut while its own window has focus.
+        let own = app_window(spaceman.unwrap(spaceman.fits_i32(std.sys.Process.pid().to_i64())), 1)
+        let backend = FakeBackend { focused: .Some(own), frontmost: .Some(own.app) }
+        backend.frames.insert(own, frame(50))
+        let runtime = runtime(backend)
+        let status = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+        assert status.failed == 0
+        assert runtime.rt.workspaces.workspace_of_any(own) == .None
+        assert runtime.backend.snapshot_count == 0
+    }
+}

@@ -1,0 +1,95 @@
+/// `ctl switch-target` with `settings.per_display_workspaces` (#908): a number names the
+/// focused display's workspace, as `ctl switch`'s does, and `--window`/`--slot` reach the
+/// display whose workspace of that number holds the window. The Desk Switcher, which names
+/// its exact workspace, is not remapped.
+namespace spaceman.app
+
+pub const PER_DISPLAY: str = "version = 1\n[settings]\nper_display_workspaces = true\n"
+
+fn sec_ws(n: u8) -> spaceman.WorkspaceId { spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, n)) }
+
+fn sec_window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 2, launched_at: 1 }, window_id: id }
+}
+
+fn ctl(workspace: spaceman.WorkspaceId, target: Option<spaceman.window_mru.SwitchWindowTarget>) -> WorkerAction {
+    WorkerAction.SwitchTarget { workspace, target, from_control: true }
+}
+
+fn act(
+    mut rt: TestRuntime,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, outputs()), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    spaceman.unwrap_ok(result)
+}
+
+/// Main shows its 1 (window 10), Secondary shows its 1 (window 20) and hides window 30 on its
+/// own Workspace 3, parked. Focus is on `focused`.
+fn desks(focused: spaceman.PhysicalWindowId) -> TestRuntime needs { spaceman.Log } {
+    let hidden = sec_window(30)
+    let backend = FakeBackend { focused: .Some(focused), frontmost: .Some(focused.app) }
+    backend.frames.insert(window(10), frame(50))
+    backend.frames.insert(sec_window(20), frame(1050))
+    backend.frames.insert(hidden, main_parked_frame(frame(1100)))
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(PER_DISPLAY))
+    let rt = TestRuntime.with_backend_and_config(
+        .Both,
+        backend,
+        {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for item in [(hidden, frame(1100))] {
+                out.insert(item.0, item.1)
+            }
+            out
+        },
+        config
+    )
+    rt.note_outputs(outputs())
+    bind(mut rt, ws(1), window(10))
+    bind(mut rt, sec_ws(1), sec_window(20))
+    bind(mut rt, sec_ws(3), hidden)
+    rt
+}
+
+test "switch target window reaches its own display workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = desks(window(10))
+        let status = act(mut rt, ctl(ws(3), .Some(.Window(30))))
+        assert status.active == [ws(1), sec_ws(3)]
+        assert rt.backend.focused == .Some(sec_window(30))
+        assert !rt.rt.parked.contains_key(sec_window(30))
+    }
+}
+
+test "switch target number means the focused display and the switcher stays exact" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = desks(sec_window(20))
+        let status = act(mut rt, ctl(ws(3), .None))
+        assert status.active == [ws(1), sec_ws(3)]
+        // The Desk Switcher's own Workspace 2 of Main stays Main's.
+        let status = act(mut rt, WorkerAction.SwitchTarget { workspace: ws(2), target: .None, from_control: false })
+        assert status.active == [ws(2), sec_ws(3)]
+    }
+}
+
+test "switch target focus failure returns err and restores focus intent" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = desks(window(10))
+        let other = sec_window(31)
+        rt.backend.frames.insert(other, main_parked_frame(frame(1200)))
+        let _ = rt.mark_parked(other, frame(1200))
+        bind(mut rt, sec_ws(3), other)
+        rt.rt.workspaces.remember_focus(sec_ws(3), sec_window(30))
+        let intent_before = rt.rt.workspaces.focus_intent(sec_ws(3))
+        rt.backend.focus_outcome = .Some(false)
+        let .Some(.Status { result, .. }) = rt.execute(
+            .Action(ctl(ws(3), .Some(.Window(31))), outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert result.is_err()
+        assert rt.rt.workspaces.focus_intent(sec_ws(3)) == intent_before
+    }
+}

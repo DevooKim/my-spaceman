@@ -1,0 +1,275 @@
+/// Top and bottom display edge drop bands on portrait displays (#366).
+namespace spaceman.app
+
+// A portrait main display with a 25-point menu bar, and a landscape display above it.
+fn drag_rows_displays() -> spaceman.macos.DisplayOutputs { displays_with_main(support_rect(0, 25, 1440, 2535)) }
+
+/// A display whose name is its ID.
+fn drag_display(id: str, frame: spaceman.Rect, is_main: bool) -> spaceman.macos.DisplayOutput {
+    spaceman.macos.DisplayOutput { id: id.clone(), name: id.clone(), frame, is_main }
+}
+
+// The same, with the main display's tiled area `main` inside its full 1440x2560 bounds.
+fn displays_with_main(main: spaceman.Rect) -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.with_bounds(
+        [drag_display("main", main, true), drag_display("above", support_rect(-560, -1440, 2560, 1440), false)],
+        [support_rect(0, 0, 1440, 2560), support_rect(-560, -1440, 2560, 1440)]
+    ))
+}
+
+// `ids` side by side as columns on workspace 1 of the portrait display.
+fn columns(ids: [u32], move config: spaceman.config.Config) -> TestRuntime needs { spaceman.Log } {
+    columns_on(ids, config, drag_rows_displays())
+}
+
+fn columns_on(
+    ids: [u32],
+    move config: spaceman.config.Config,
+    outputs: spaceman.macos.DisplayOutputs
+) -> TestRuntime needs { spaceman.Log } {
+    let backend = FakeBackend { focused: .Some(window(ids[0])) }
+    for id in ids {
+        backend.frames.insert(window(id), frame(50))
+    }
+    let rt = runtime_with_config(backend, config)
+    for id in ids {
+        bind(mut rt, spaceman.WorkspaceId.ONE, window(id))
+    }
+    let at = spaceman.WorkspaceId.ONE.index()
+    for at in 1..ids.len() {
+        let pair = ids[at - 1..at + 1]
+        assert rt.rt.workspaces.engines[at].move_window_relative(window(pair[1]), window(pair[0]), .Right)
+    }
+    let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, outputs.main().frame, std.sync.Atomic.new(false))
+    rt
+}
+
+fn drag_rows_drag(
+    mut rt: TestRuntime,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32)
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    drag_on(mut rt, drag_rows_displays(), id, start, previews, end)
+}
+
+fn drag_on(
+    mut rt: TestRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32)
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let bounds = PointerBounds.point(start)
+    for i in 0..=previews.len() {
+        let preview = i < previews.len()
+        let point = if preview { previews[i] } else { end }
+        bounds.extend(point)
+        let command = WorkerCommand.Gesture(
+            FinalGesture.Drop { window: window(id), point, bounds: .Some(bounds), pressed_at: .None },
+            preview,
+            outputs.clone()
+        )
+        let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+    }
+}
+
+fn drag_rows_layout(rt: TestRuntime) -> Vec<(u32, (i32, i32, i32, i32))> { layout_on(rt, drag_rows_displays()) }
+
+fn layout_on(rt: TestRuntime, outputs: spaceman.macos.DisplayOutputs) -> Vec<(u32, (i32, i32, i32, i32))> {
+    let settings = rt.layout_settings(spaceman.WorkspaceId.ONE, outputs.main().frame)
+    [(spaceman.unwrap(p.window).window_id, (p.frame.x, p.frame.y, p.frame.width, p.frame.height)) for p in rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(settings)]
+}
+
+pub const COLUMNS: [(u32, (i32, i32, i32, i32)); 2] = [(10, (0, 25, 720, 2535)), (20, (720, 25, 720, 2535))]
+
+// `upper` in a full-width top row over `lower`.
+fn rows(upper: u32, lower: u32) -> [(u32, (i32, i32, i32, i32)); 2] {
+    [(upper, (0, 25, 1440, 1267)), (lower, (0, 1292, 1440, 1268))]
+}
+
+test "either column dropped at the top or bottom edge becomes that row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<u32> = [10, 20]
+        for dragged in items {
+            let other = 30 - dragged
+            let start: (i32, i32) = if dragged == 10 { (360, 1200) } else { (1080, 1200) }
+            // Every tenth point across the width between the side bands: in the menu bar, in the
+            // top band, and in the bottom band.
+            let x = DISPLAY_EDGE_DROP_BAND
+            while x < 1440 - DISPLAY_EDGE_DROP_BAND {
+                let items: Vec<(i32, [(u32, (i32, i32, i32, i32)); 2])> = [
+                    (5, rows(dragged, other)),
+                    (28, rows(dragged, other)),
+                    (2557, rows(other, dragged))
+                ]
+                for item in items {
+                    let rt = columns([10, 20], spaceman.config.Config.default())
+                    assert drag_rows_layout(rt) == COLUMNS
+                    drag_rows_drag(mut rt, dragged, start, [], (x, item.0))
+                    assert drag_rows_layout(rt) == item.1
+                }
+                x += 10
+            }
+        }
+    }
+}
+
+test "rows need a portrait display" {
+    // A landscape or square tiled area has no row bands.
+    let landscape = support_rect(0, 25, 2560, 1415)
+    assert display_row_bands(landscape, landscape, support_rect(0, 0, 2560, 1440)).is_none()
+    let square = support_rect(0, 0, 1000, 1000)
+    assert display_row_bands(square, square, square).is_none()
+}
+
+test "a nudge that never leaves the top band changes nothing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        drag_rows_drag(mut rt, 10, (360, 35), [(380, 40)], (400, 45))
+        assert drag_rows_layout(rt) == COLUMNS
+    }
+}
+
+test "entering and leaving the band before release keeps the columns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        let previews: Vec<(i32, i32)> = [(360, 30), (360, 1200)]
+        drag_rows_drag(mut rt, 10, (360, 1200), previews, (360, 1210))
+        assert drag_rows_layout(rt) == COLUMNS
+    }
+}
+
+test "the side band wins in a corner" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        // 20 dropped in the top-left corner docks into the left column, not the top row.
+        drag_rows_drag(mut rt, 20, (1080, 1200), [], (10, 30))
+        assert drag_rows_layout(rt) == [(20, (0, 25, 720, 2535)), (10, (720, 25, 720, 2535))]
+    }
+}
+
+test "the side band wins in a menu bar corner" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 20 dropped in the menu bar 20 points from the left edge docks into the left column,
+        // like a drop at the same x just below the menu bar (#504).
+        let items: Vec<(i32, i32)> = [(20, 5), (20, 28)]
+        for end in items {
+            let rt = columns([10, 20], spaceman.config.Config.default())
+            drag_rows_drag(mut rt, 20, (1080, 1200), [], end)
+            assert drag_rows_layout(rt) == [(20, (0, 25, 720, 2535)), (10, (720, 25, 720, 2535))]
+        }
+        // And on the right: 10 dropped in the menu bar near the right edge docks on the right.
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        drag_rows_drag(mut rt, 10, (360, 1200), [], (1420, 5))
+        assert drag_rows_layout(rt) == [(20, (0, 25, 720, 2535)), (10, (720, 25, 720, 2535))]
+        // The middle of the menu bar is still a top row.
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        drag_rows_drag(mut rt, 20, (1080, 1200), [], (720, 5))
+        assert drag_rows_layout(rt) == rows(20, 10)
+    }
+}
+
+test "a side dock strip is a band only in its corners" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // An 80-point Dock on the left of the portrait display, below the menu bar.
+        let outputs = displays_with_main(support_rect(80, 25, 1360, 2535))
+        let columns: Vec<(u32, (i32, i32, i32, i32))> = [(10, (80, 25, 680, 2535)), (20, (760, 25, 680, 2535))]
+        // The middle of the Dock strip is no band: the columns stay as they were.
+        let rt = columns_on([10, 20], spaceman.config.Config.default(), outputs)
+        assert layout_on(rt, outputs) == columns
+        drag_on(mut rt, outputs, 20, (1100, 1200), [], (40, 1200))
+        assert layout_on(rt, outputs) == columns
+        // Its top corner, under the menu bar, docks 20 into the left column.
+        let rt = columns_on([10, 20], spaceman.config.Config.default(), outputs)
+        drag_on(mut rt, outputs, 20, (1100, 1200), [], (40, 5))
+        assert layout_on(rt, outputs) == [(20, (80, 25, 680, 2535)), (10, (760, 25, 680, 2535))]
+    }
+}
+
+test "an unarmed side band keeps its menu bar corner" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Never out of the left band, up into its menu bar corner: neither a column nor a row.
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        drag_rows_drag(mut rt, 10, (20, 1200), [(20, 600)], (20, 5))
+        assert drag_rows_layout(rt) == COLUMNS
+    }
+}
+
+test "an unarmed side band still keeps its corner" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        // Grabbed inside the left band and moved up into the top-left corner without leaving the
+        // left band: the side band is not armed yet, and the corner is not a top row either.
+        drag_rows_drag(mut rt, 10, (20, 1200), [(20, 600)], (20, 30))
+        assert drag_rows_layout(rt) == COLUMNS
+    }
+}
+
+test "crossing onto the display above still moves the window there" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        drag_rows_drag(mut rt, 10, (360, 1200), [(360, 10)], (360, -100))
+        assert rt.rt.workspaces.workspace_of(window(10)) == .Some(spaceman.WorkspaceId.SIX)
+        assert drag_rows_layout(rt) == [(20, (0, 25, 1440, 2535))]
+    }
+}
+
+test "three tiles keep their nesting below a top row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 10 | 20 | 30 as columns; dock 30 on top, 10 | 20 keep their columns beneath.
+        let rt = columns([10, 20, 30], spaceman.config.Config.default())
+        drag_rows_drag(mut rt, 30, (1200, 1200), [], (720, 30))
+        assert drag_rows_layout(rt) == [(30, (0, 25, 1440, 1267)), (10, (0, 1292, 720, 1268)), (20, (720, 1292, 720, 1268))]
+    }
+}
+
+test "toggling split mid drag after starting in fullscreen does not drop" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = columns([10, 20], spaceman.config.Config.default())
+        let displays = drag_rows_displays()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = rt.execute(.Action(.ToggleFullscreenLayout, displays.clone()), cancelled)
+        assert rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        // Begin dragging window 10 while Fullscreen Layout is active (button held).
+        rt.backend.mouse_down = true
+        let _ = rt.execute(.Gesture(FinalGesture.drop(window(10), (1080, 1200)), true, displays.clone()), cancelled)
+        // Toggle back to Split mid-drag, then release over window 20's slot.
+        let _ = rt.execute(.Action(.ToggleFullscreenLayout, displays.clone()), cancelled)
+        assert !rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        rt.backend.mouse_down = false
+        let _ = rt.execute(.Gesture(FinalGesture.drop(window(10), (1080, 1200)), false, displays), cancelled)
+        assert drag_rows_layout(rt) == COLUMNS
+        assert rt.rt.gesture.is_none()
+    }
+}
+
+/// 20 on top of 10 as rows.
+fn rows_first() -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let rt = columns([10, 20], spaceman.config.Config.default())
+    drag_rows_drag(mut rt, 20, (1080, 1200), [], (720, 5))
+    assert drag_rows_layout(rt) == rows(20, 10)
+    rt
+}
+
+test "a side band crossing its menu bar strip stays unarmed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 20 on top of 10 as rows, then dragged by a point inside the right band.
+        let docked_right: Vec<(u32, (i32, i32, i32, i32))> = [(10, (0, 25, 720, 2535)), (20, (720, 25, 720, 2535))]
+        // Up into the menu bar strip above the band and back: never out of the side band (#612).
+        let rt = rows_first()
+        drag_rows_drag(mut rt, 20, (1420, 600), [(1420, 700), (1420, 5)], (1420, 650))
+        assert drag_rows_layout(rt) == rows(20, 10)
+        // The control that stays below the menu bar holds the rows too.
+        let rt = rows_first()
+        drag_rows_drag(mut rt, 20, (1420, 600), [(1420, 700), (1420, 40)], (1420, 650))
+        assert drag_rows_layout(rt) == rows(20, 10)
+        // Leaving the band sideways still arms it.
+        let rt = rows_first()
+        drag_rows_drag(mut rt, 20, (1420, 600), [(1000, 600)], (1420, 650))
+        assert drag_rows_layout(rt) == docked_right
+    }
+}

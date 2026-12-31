@@ -1,0 +1,195 @@
+/// #360: an empty workspace chosen on another
+/// display is the focused one for commands until another window takes focus.
+namespace spaceman.app
+
+pub const MAIN_WINDOW: u32 = 10
+
+pub const OTHER_MAIN_WINDOW: u32 = 11
+
+fn empty_workspace_choice_act(
+    mut rt: TestRuntime,
+    move action: WorkerAction
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, outputs()), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    result
+}
+
+/// Workspace 1 on Main holds two windows, the first focused; workspace 6 on
+/// Secondary holds one. Then empty workspace 7 is chosen on Secondary with a key.
+fn chosen() -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    chosen_with(.SwitchWorkspace(ws(7)))
+}
+
+fn chosen_with(move choose: WorkerAction) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let (focused, other, secondary) = (window(MAIN_WINDOW), window(OTHER_MAIN_WINDOW), window(60))
+    let backend = FakeBackend { focused: .Some(focused), frontmost: .Some(focused.app) }
+    backend.frames.insert(focused, frame(50))
+    backend.frames.insert(other, frame(500))
+    backend.frames.insert(secondary, frame(1050))
+    let rt = runtime_with_config(backend, spaceman.config.Config.default())
+    bind(mut rt, ws(1), focused)
+    bind(mut rt, ws(1), other)
+    bind(mut rt, ws(6), secondary)
+    let _ = rt.rt.workspaces.switch(ws(6))
+    let _ = rt.rt.workspaces.switch(ws(1))
+    let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, choose))
+    assert rt.rt.focus.history().current == .Some(ws(7))
+    // Showing an empty workspace focuses nothing: Main's window keeps focus.
+    assert rt.backend.focused == .Some(window(MAIN_WINDOW))
+    rt
+}
+
+fn moved(mut rt: TestRuntime) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .MoveWorkspaceToDisplay(.Next)))
+    if rt.backend.persisted_monitors.get_view(0) is .Some(moved) { .Some(moved.0) } else { .None }
+}
+
+test "moving the focused workspace moves the empty one chosen" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        assert moved(mut rt) == .Some(ws(7))
+    }
+}
+
+test "choosing it from the menu or hud counts too" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen_with(.SelectWorkspace(ws(7)))
+        assert rt.rt.focus.empty_choice().is_some()
+        assert moved(mut rt) == .Some(ws(7))
+    }
+}
+
+test "another window taking focus ends the choice" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        rt.backend.focused = .Some(window(OTHER_MAIN_WINDOW))
+        assert moved(mut rt) == .Some(ws(1))
+        assert rt.rt.focus.empty_choice().is_none()
+    }
+}
+
+test "commands that need a window find none" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        assert empty_workspace_choice_act(mut rt, .ToggleFullscreenLayout).is_err()
+        assert !rt.rt.workspaces.deck(ws(1)).is_monocle()
+        assert rt.rt.focus.empty_choice().is_some()
+    }
+}
+
+test "focusing toward main reaches its window and ends the choice" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .Focus(.Left)))
+        assert rt.rt.focus.history().current == .Some(ws(1))
+        assert rt.rt.focus.empty_choice().is_none()
+        let on_main: [u32; 2] = [MAIN_WINDOW, OTHER_MAIN_WINDOW]
+        assert rt.backend.calls.any({ item =>
+            item is .Focus(window) && spaceman.contains(on_main, window.window_id)
+        })
+    }
+}
+
+test "choosing a workspace with focus on main ends the choice" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .SwitchWorkspace(ws(1))))
+        assert rt.rt.focus.empty_choice().is_none()
+        assert moved(mut rt) == .Some(ws(1))
+    }
+}
+
+fn last_focus_call(rt: TestRuntime) -> Option<u32> {
+    let hit: Option<u32> = .None
+    for back in 0..rt.backend.calls.len() {
+        if ({
+            let call = rt.backend.calls[rt.backend.calls.len() - 1 - back]
+            match call {
+                .Focus(window) => Option.Some(window.window_id)
+                _ => Option<u32>.None
+            }
+        }) is .Some(value) {
+            hit = .Some(value)
+            break
+        }
+    }
+    hit
+}
+
+test "a lagging report of the window that kept focus stands for the new target" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .Focus(.Left)))
+        // From Secondary, the nearest tile to the left is Main's right-hand one.
+        assert last_focus_call(rt) == .Some(OTHER_MAIN_WINDOW)
+        // Accessibility still reports the window that kept focus.
+        rt.backend.focused = .Some(window(MAIN_WINDOW))
+        rt.backend.frontmost = .Some(window(MAIN_WINDOW).app)
+        let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .Focus(.Left)))
+        // The second press steps from the window just focused, not the stale one
+        // (from which there is nothing further left).
+        assert last_focus_call(rt) == .Some(MAIN_WINDOW)
+    }
+}
+
+fn main_only() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+}
+
+test "unplugging the chosen workspace display ends the choice" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        // Main keeps showing workspace 1 once Secondary is gone.
+        rt.rt.workspaces.show_on("main-id", ws(1))
+        let .Some(.Status { result, .. }) = rt.execute(
+            .Action(.ToggleFullscreenLayout, main_only()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+        assert rt.rt.focus.empty_choice().is_none()
+        assert rt.rt.workspaces.deck(ws(1)).is_monocle()
+    }
+}
+
+test "an observation cycle keeps the choice" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = chosen()
+        let seen = {
+            let out: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+            let items: Vec<u32> = [MAIN_WINDOW, OTHER_MAIN_WINDOW, 60]
+            for id in items {
+                out.push((window(id), spaceman.at(rt.backend.frames, window(id))))
+            }
+            out
+        }
+        rt.backend.observation = .Some(observation_for_windows("com.example.Test", window(MAIN_WINDOW), seen))
+        let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .Retile))
+        assert rt.rt.focus.empty_choice().is_some()
+        assert moved(mut rt) == .Some(ws(7))
+    }
+}
+
+test "an unmanaged window keeping focus counts by its display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #532: the window that keeps focus belongs to no workspace (an `ignore`
+        // rule), so the display it is on decides where it is.
+        let (unmanaged, tile, secondary) = (window(12), window(MAIN_WINDOW), window(60))
+        let backend = FakeBackend { focused: .Some(unmanaged), frontmost: .Some(unmanaged.app) }
+        backend.frames.insert(unmanaged, frame(300))
+        backend.frames.insert(tile, frame(50))
+        backend.frames.insert(secondary, frame(1050))
+        let config = spaceman.config.Config.default()
+        let rt = runtime_with_config(backend, config)
+        bind(mut rt, ws(1), tile)
+        bind(mut rt, ws(6), secondary)
+        let _ = rt.rt.workspaces.switch(ws(6))
+        let _ = rt.rt.workspaces.switch(ws(1))
+        assert rt.rt.workspaces.workspace_of_any(unmanaged) == .None
+        let _ = spaceman.unwrap_ok(empty_workspace_choice_act(mut rt, .SwitchWorkspace(ws(7))))
+        assert rt.backend.focused == .Some(unmanaged)
+        assert rt.rt.focus.empty_choice().is_some()
+        assert moved(mut rt) == .Some(ws(7))
+    }
+}

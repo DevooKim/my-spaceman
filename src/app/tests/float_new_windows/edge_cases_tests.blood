@@ -1,0 +1,563 @@
+namespace spaceman.app
+
+test "ambiguous frame mismatched native tab reserves slot then replaces tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let tab_a = float_new_windows_app_window(34, 340)
+        let tab_b = float_new_windows_app_window(34, 341)
+        let mismatched = support_rect(220, 180, 620, 420)
+        let backend = FakeBackend.default()
+        backend.frames.insert(tab_a, frame(1))
+        backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete_app(tab_a.app, "com.mitchellh.ghostty", .Some(tab_a), [obs(tab_a, frame(1))])]
+        })
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        bind(mut rt, spaceman.WorkspaceId.ONE, tab_a)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let tile_rect = spaceman.at(rt.backend.frames, tab_a)
+        // `tab_a` disappears and `tab_b` appears with a temporarily mismatched AX frame.
+        // Must NOT float `tab_b`; reconciliation reserves `tab_a`'s slot as `Unresolved`!
+        let _ = rt.backend.frames.remove(tab_a)
+        rt.backend.frames.insert(tab_b, mismatched)
+        rt.backend.focused = .Some(tab_b)
+        rt.backend.frontmost = .Some(tab_b.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [complete_app(tab_b.app, "com.mitchellh.ghostty", .Some(tab_b), [obs(tab_b, mismatched)])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert !rt.rt.workspaces.is_manual_float(tab_b)
+        // Next cycle: `tab_b`'s frame settles to match the tile -> binds into the tiled slot!
+        rt.backend.frames.insert(tab_b, tile_rect)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 3,
+            mouse_down: false,
+            applications: [complete_app(tab_b.app, "com.mitchellh.ghostty", .Some(tab_b), [obs(tab_b, tile_rect)])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(tab_b) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.workspaces.is_manual_float(tab_b)
+    }
+}
+
+test "minimized tile returns tiled and resumes monocle under float new windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let tile = float_new_windows_app_window(35, 350)
+        let backend = FakeBackend.default()
+        backend.frames.insert(tile, frame(1))
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        bind(mut rt, spaceman.WorkspaceId.ONE, tile)
+        rt.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .Some(tile), [obs(tile, frame(1))])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let tile_rect = spaceman.at(rt.backend.frames, tile)
+        // User minimizes `tile` (Cmd+M): slot is released while server frame still lists it.
+        let _ = rt.backend.set_aside.insert(tile)
+        let _ = rt.backend.ordered_out.insert(tile.window_id)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .None, [])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(tile) == .None
+        // User unminimizes `tile`: returns TILED and resumes Monocle instead of floating!
+        let _ = rt.backend.set_aside.remove(tile)
+        let _ = rt.backend.ordered_out.remove(tile.window_id)
+        rt.backend.focused = .Some(tile)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 3,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .Some(tile), [obs(tile, tile_rect)])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(tile) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.workspaces.is_manual_float(tile)
+        assert rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    }
+}
+
+test "setup tour arrange tiles previously default floated windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let win = float_new_windows_app_window(36, 360)
+        let native = support_rect(140, 100, 600, 420)
+        let backend = FakeBackend.default()
+        backend.frames.insert(win, native)
+        backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete_app(win.app, "com.example.Editor", .Some(win), [obs(win, native)])]
+        })
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        // Initial cycle adopts `win` as a manual float under `float_new_windows = true`.
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.is_manual_float(win)
+        // Setup tour arranges `com.example.Editor` as a tile on Workspace 1.
+        let plan = spaceman.onboarding_plan.Arrangement {
+            apps: [
+                spaceman.onboarding_plan.ArrangedApp { bundle_id: "com.example.Editor", slots: [spaceman.onboarding_plan.ArrangedSlot.Tile(spaceman.WorkspaceId.ONE)] }
+            ]
+        }
+        let _ = spaceman.unwrap_ok(rt.arrange(plan, outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(win) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.workspaces.is_manual_float(win)
+    }
+}
+
+test "desktop space round trip restores saved tiles while brand new window floats" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let left = float_new_windows_app_window(40, 400)
+        let right = float_new_windows_app_window(41, 401)
+        let extra = float_new_windows_app_window(42, 402)
+        let extra_native = support_rect(200, 150, 460, 320)
+        let backend = FakeBackend.default()
+        backend.frames.insert(left, support_rect(0, 0, 500, 800))
+        backend.frames.insert(right, support_rect(500, 0, 500, 800))
+        backend.focused = .Some(left)
+        backend.frontmost = .Some(left.app)
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        bind(mut rt, spaceman.WorkspaceId.ONE, left)
+        bind(mut rt, spaceman.WorkspaceId.ONE, right)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [
+                complete_app(left.app, "com.example.Left", .Some(left), [obs(left, support_rect(0, 0, 500, 800))]),
+                complete_app(right.app, "com.example.Right", .None, [obs(right, support_rect(500, 0, 500, 800))])
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        // Swipe away to an empty macOS Desktop Space: both tiles stay in `server_frames` (ordered out)
+        // while disappearing from `onscreen_window_frames` and `observation`.
+        let _ = rt.backend.ordered_out.insert(left.window_id)
+        let _ = rt.backend.ordered_out.insert(right.window_id)
+        rt.backend.focused = .None
+        rt.backend.frontmost = .None
+        rt.backend.space_changed_at = .Some(rt.backend.now())
+        rt.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(20))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [
+                complete_app(left.app, "com.example.Left", .None, []),
+                complete_app(right.app, "com.example.Right", .None, [])
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.space_transition.departed_layouts.contains_window(left)
+        assert rt.rt.space_transition.departed_layouts.contains_window(right)
+        // Return to original Desktop Space WITH a brand-new third window arriving alongside them:
+        // `left` and `right` MUST restore tiled (not float!), while `extra` floats!
+        let _ = rt.backend.ordered_out.remove(left.window_id)
+        let _ = rt.backend.ordered_out.remove(right.window_id)
+        rt.backend.frames.insert(extra, extra_native)
+        rt.backend.focused = .Some(extra)
+        rt.backend.frontmost = .Some(extra.app)
+        rt.backend.space_changed_at = .Some(rt.backend.now())
+        rt.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(20))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 3,
+            mouse_down: false,
+            applications: [
+                complete_app(left.app, "com.example.Left", .None, [obs(left, support_rect(0, 0, 500, 800))]),
+                complete_app(right.app, "com.example.Right", .None, [obs(right, support_rect(500, 0, 500, 800))]),
+                complete_app(extra.app, "com.example.Extra", .Some(extra), [obs(extra, extra_native)])
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.workspace_of(right) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.is_manual_float(extra)
+        assert spaceman.at(rt.backend.frames, extra) == extra_native
+    }
+}
+
+test "unresolved ghostty candidate expiry floats at native frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let tab_a = float_new_windows_app_window(43, 430)
+        let other = float_new_windows_app_window(44, 440)
+        let win_b = float_new_windows_app_window(43, 431)
+        let native = support_rect(220, 180, 520, 360)
+        let backend = FakeBackend.default()
+        backend.frames.insert(tab_a, support_rect(0, 0, 500, 800))
+        backend.frames.insert(other, support_rect(500, 0, 500, 800))
+        backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [
+                complete_app(
+                    tab_a.app,
+                    "com.mitchellh.ghostty",
+                    .Some(tab_a),
+                    [obs(tab_a, support_rect(0, 0, 500, 800))]
+                ),
+                complete_app(other.app, "com.example.Other", .None, [obs(other, support_rect(500, 0, 500, 800))])
+            ]
+        })
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        bind(mut rt, spaceman.WorkspaceId.ONE, tab_a)
+        bind(mut rt, spaceman.WorkspaceId.ONE, other)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        // `tab_a` disappears while genuinely new `win_b` stays at its mismatched native frame past
+        // `GHOSTTY_REPLACEMENT_SETTLE_CYCLES` (`3`).
+        let _ = rt.backend.frames.remove(tab_a)
+        rt.backend.frames.insert(win_b, native)
+        rt.backend.focused = .Some(win_b)
+        rt.backend.frontmost = .Some(win_b.app)
+        for cycle in 2..=6 {
+            let other_frame = spaceman.at(rt.backend.frames, other)
+            rt.backend.observation = .Some(spaceman.NativeObservation {
+                cycle,
+                mouse_down: false,
+                applications: [
+                    complete_app(win_b.app, "com.mitchellh.ghostty", .Some(win_b), [obs(win_b, native)]),
+                    complete_app(other.app, "com.example.Other", .None, [obs(other, other_frame)])
+                ]
+            })
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        }
+        assert rt.rt.workspaces.is_manual_float(win_b)
+        assert rt.rt.workspaces.workspace_of(win_b) == .None
+        assert spaceman.at(rt.backend.frames, win_b) == native
+        assert rt.rt.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "transient non resizable new window stays floating while former tile retiles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let fresh = float_new_windows_app_window(45, 450)
+        let tiled = float_new_windows_app_window(46, 460)
+        let native = support_rect(150, 120, 540, 380)
+        let fresh_obs = obs(fresh, native)
+        fresh_obs.resizable = false
+        let backend = FakeBackend.default()
+        backend.frames.insert(fresh, native)
+        backend.frames.insert(tiled, frame(1))
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        bind(mut rt, spaceman.WorkspaceId.ONE, tiled)
+        // Cycle 1: `fresh` opens non-resizable (modal sheet), `tiled` is tiled.
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [
+                complete_app(fresh.app, "com.example.Fresh", .Some(fresh), [fresh_obs]),
+                complete_app(tiled.app, "com.example.Tiled", .None, [obs(tiled, frame(1))])
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert !rt.rt.workspaces.is_manual_float(fresh)
+        assert rt.rt.workspaces.floating_workspace_of(fresh) == .Some(spaceman.WorkspaceId.ONE)
+        // Cycle 2: `fresh`'s sheet closes -> upgrades to manual float; an explicit float rule floats
+        // both existing tile `tiled` (marking `former_tile`) and brand-new `rule_born` (not former).
+        let rule_born = float_new_windows_app_window(46, 461)
+        rt.backend.frames.insert(rule_born, native)
+        rt.rt.config = float_default_config("\n[[rules]]\nbundle_id = \"com.example.Tiled\"\naction = \"float\"\n")
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [
+                complete_app(fresh.app, "com.example.Fresh", .Some(fresh), [obs(fresh, native)]),
+                complete_app(
+                    tiled.app,
+                    "com.example.Tiled",
+                    .None,
+                    [obs(tiled, spaceman.at(rt.backend.frames, tiled)), obs(rule_born, native)]
+                )
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.is_manual_float(fresh)
+        assert rt.rt.workspaces.floating_workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.workspaces.is_manual_float(tiled)
+        assert rt.rt.workspaces.is_former_tile(tiled)
+        assert rt.rt.workspaces.floating_workspace_of(rule_born) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.workspaces.is_manual_float(rule_born)
+        assert !rt.rt.workspaces.is_former_tile(rule_born)
+        // Cycle 3: removing the float rule re-tiles former tile `tiled` while upgrading `rule_born`
+        // to a manual float under `float_new_windows = true`.
+        rt.rt.config = float_default_config("")
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 3,
+            mouse_down: false,
+            applications: [
+                complete_app(fresh.app, "com.example.Fresh", .None, [obs(fresh, native)]),
+                complete_app(
+                    tiled.app,
+                    "com.example.Tiled",
+                    .Some(tiled),
+                    [obs(tiled, spaceman.at(rt.backend.frames, tiled)), obs(rule_born, native)]
+                )
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.is_manual_float(rule_born)
+        assert rt.rt.workspaces.is_manual_float(fresh)
+    }
+}
+
+test "recalled float keeps splash automatic and updates same snapshot route ownership" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let v1 = float_new_windows_app_window(47, 470)
+        let v2_splash = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 48, launched_at: 2 },
+            window_id: 471
+        }
+        let v2_main = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 48, launched_at: 2 },
+            window_id: 472
+        }
+        let v3_recalled = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 49, launched_at: 3 },
+            window_id: 473
+        }
+        let v3_extra = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 49, launched_at: 3 },
+            window_id: 474
+        }
+        let native = support_rect(140, 100, 500, 380)
+        let backend = FakeBackend.default()
+        backend.frames.insert(v1, native)
+        backend.running_apps = .Some(spaceman.set_of([v1.app]))
+        let rt = runtime(backend)
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.config = float_default_config(
+            "\n[[rules]]\nbundle_id = \"com.example.Ide\"\naction = \"route\"\nworkspace = 2\n"
+        )
+        for c in 1..=2 {
+            rt.backend.observation = .Some(spaceman.NativeObservation {
+                cycle: c,
+                mouse_down: false,
+                applications: [complete_app(v1.app, "com.example.Ide", .Some(v1), [obs(v1, native)])]
+            })
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        }
+        rt.backend.advance(MEMORY_SETTLE)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 3,
+            mouse_down: false,
+            applications: [complete_app(v1.app, "com.example.Ide", .Some(v1), [obs(v1, native)])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        // Quit v1, relaunch v2 with non-resizable splash first -> stays Automatic, does not consume route.
+        rt.backend.running_apps = .Some(spaceman.set_of([v2_splash.app]))
+        rt.backend.frames.clear()
+        rt.backend.frames.insert(v2_splash, support_rect(300, 260, 300, 180))
+        let splash_obs = obs(v2_splash, support_rect(300, 260, 300, 180))
+        splash_obs.resizable = false
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 4,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Terminated { app: v1.app },
+                complete_app(v2_splash.app, "com.example.Ide", .Some(v2_splash), [splash_obs.clone()])
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert !rt.rt.workspaces.is_manual_float(v2_splash)
+        rt.backend.frames.insert(v2_main, native)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 5,
+            mouse_down: false,
+            applications: [
+                complete_app(v2_splash.app, "com.example.Ide", .Some(v2_main), [splash_obs, obs(v2_main, native)])
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.floating_workspace_of(v2_main) == .Some(spaceman.WorkspaceId.TWO)
+        // Quit v2, relaunch v3 with recalled resizable float + brand-new sibling in the SAME snapshot:
+        // sibling stays on active workspace 1 because v3_recalled took manual route ownership.
+        rt.backend.running_apps = .Some(spaceman.set_of([v3_recalled.app]))
+        rt.backend.frames.clear()
+        rt.backend.frames.insert(v3_recalled, native)
+        rt.backend.frames.insert(v3_extra, support_rect(180, 140, 480, 340))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 6,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Terminated { app: v2_splash.app },
+                complete_app(
+                    v3_recalled.app,
+                    "com.example.Ide",
+                    .Some(v3_extra),
+                    [obs(v3_recalled, native), obs(v3_extra, support_rect(180, 140, 480, 340))]
+                )
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.floating_workspace_of(v3_recalled) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.floating_workspace_of(v3_extra) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "setup tour arrange preserves manual float when off and scratchpad when on" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let manual = float_new_windows_app_window(50, 500)
+        let pad = float_new_windows_app_window(51, 510)
+        let native = support_rect(140, 100, 600, 420)
+        let backend = FakeBackend.default()
+        backend.frames.insert(manual, native)
+        backend.frames.insert(pad, native)
+        backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [
+                complete_app(manual.app, "com.example.Manual", .Some(manual), [obs(manual, native)]),
+                complete_app(pad.app, "com.example.Pad", .None, [obs(pad, native)])
+            ]
+        })
+        let rt = runtime(backend)
+        rt.rt.workspaces.float(manual, spaceman.WorkspaceId.ONE, .Manual)
+        let _ = rt.rt.workspaces.stash(pad, .None)
+        rt.rt.workspaces.show_scratchpad(pad, spaceman.WorkspaceId.ONE)
+        let plan = spaceman.onboarding_plan.Arrangement {
+            apps: [
+                spaceman.onboarding_plan.ArrangedApp { bundle_id: "com.example.Manual", slots: [spaceman.onboarding_plan.ArrangedSlot.Tile(spaceman.WorkspaceId.ONE)] },
+                spaceman.onboarding_plan.ArrangedApp { bundle_id: "com.example.Pad", slots: [spaceman.onboarding_plan.ArrangedSlot.Tile(spaceman.WorkspaceId.ONE)] }
+            ]
+        }
+        let _ = spaceman.unwrap_ok(rt.arrange(plan, outputs(), cancelled))
+        assert rt.rt.workspaces.is_manual_float(manual)
+        assert rt.rt.workspaces.workspace_of(manual) == .None
+        rt.rt.config = float_default_config("")
+        let _ = spaceman.unwrap_ok(rt.arrange(plan, outputs(), cancelled))
+        assert rt.rt.workspaces.residency(pad) is .Some(.Scratchpad { .. })
+    }
+}
+
+test "minimized tile returning briefly non resizable retiles and resumes monocle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let tile = float_new_windows_app_window(52, 520)
+        let backend = FakeBackend.default()
+        backend.frames.insert(tile, frame(1))
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        bind(mut rt, spaceman.WorkspaceId.ONE, tile)
+        rt.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .Some(tile), [obs(tile, frame(1))])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let tile_rect = spaceman.at(rt.backend.frames, tile)
+        // Minimize `tile` (Cmd+M).
+        let _ = rt.backend.set_aside.insert(tile)
+        let _ = rt.backend.ordered_out.insert(tile.window_id)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .None, [])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(tile) == .None
+        // Unminimize with a transient `resizable = false` snapshot (automatic float).
+        let _ = rt.backend.set_aside.remove(tile)
+        let _ = rt.backend.ordered_out.remove(tile.window_id)
+        let returning_obs = obs(tile, tile_rect)
+        returning_obs.resizable = false
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 3,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .Some(tile), [returning_obs])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.is_former_tile(tile)
+        assert !rt.rt.workspaces.is_manual_float(tile)
+        // Next cycle: `resizable` settles back to `true` -> must re-tile and resume Monocle!
+        rt.backend.focused = .Some(tile)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 4,
+            mouse_down: false,
+            applications: [complete_app(tile.app, "com.example.Term", .Some(tile), [obs(tile, tile_rect)])]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(tile) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.workspaces.is_manual_float(tile)
+        assert rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    }
+}
+
+test "detached tab floats on target under float new windows and respects tile rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let source = float_new_windows_app_window(53, 530)
+        let detached = float_new_windows_app_window(53, 531)
+        let native = support_rect(160, 120, 560, 400)
+        let backend = FakeBackend.default()
+        backend.frames.insert(source, native)
+        backend.focused = .Some(source)
+        backend.frontmost = .Some(source.app)
+        backend.tab_detach = .Some(.NewWindow(detached, native))
+        backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete_app(source.app, "com.example.Browser", .Some(source), [obs(source, native)])]
+        })
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.is_manual_float(source)
+        let _ = spaceman.unwrap_ok(rt.move_tab(spaceman.WorkspaceId.TWO, false, outputs(), cancelled))
+        assert rt.rt.workspaces.floating_workspace_of(detached) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.is_manual_float(detached)
+        assert rt.rt.parked.contains_key(detached)
+        // With an explicit `action = "tile"` rule, a newly detached tab tiles on the target.
+        let detached2 = float_new_windows_app_window(53, 532)
+        rt.rt.config = float_default_config("\n[[rules]]\nbundle_id = \"com.example.Browser\"\naction = \"tile\"\n")
+        rt.backend.focused = .Some(source)
+        rt.backend.tab_detach = .Some(.NewWindow(detached2, native))
+        let _ = spaceman.unwrap_ok(rt.move_tab(spaceman.WorkspaceId.THREE, false, outputs(), cancelled))
+        assert rt.rt.workspaces.workspace_of(detached2) == .Some(spaceman.WorkspaceId.THREE)
+    }
+}
+
+test "setup tour arrange keeps off center float owned under float new windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let win = float_new_windows_app_window(54, 540)
+        // Center at x = -150 lies outside the managed display [0, 1000).
+        let off_center = support_rect(-400, 100, 500, 360)
+        let backend = FakeBackend.default()
+        backend.frames.insert(win, off_center)
+        backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete_app(win.app, "com.example.OffCenter", .Some(win), [obs(win, off_center)])]
+        })
+        let rt = runtime(backend)
+        rt.rt.config = float_default_config("")
+        rt.rt.workspaces.float(win, spaceman.WorkspaceId.ONE, .Manual)
+        let plan = spaceman.onboarding_plan.Arrangement {
+            apps: [
+                spaceman.onboarding_plan.ArrangedApp {
+                    bundle_id: "com.example.OffCenter",
+                    slots: [spaceman.onboarding_plan.ArrangedSlot.Tile(spaceman.WorkspaceId.ONE)]
+                }
+            ]
+        }
+        let _ = spaceman.unwrap_ok(rt.arrange(plan, outputs(), cancelled))
+        assert rt.rt.workspaces.floating_workspace_of(win) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}

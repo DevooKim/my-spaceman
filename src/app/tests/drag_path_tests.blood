@@ -1,0 +1,431 @@
+/// Regression tests for non-destructive drag previews (#340) and outer
+/// left/right display edge drop bands (#341).
+namespace spaceman.app
+
+// A landscape main display and a portrait display to its left.
+fn displays() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            drag_display("main", support_rect(0, 30, 2560, 1410), true),
+            drag_display("left", support_rect(-1440, -583, 1440, 2530), false)
+        ]
+    ))
+}
+
+fn setup_with_config(windows: [u32], move config: spaceman.config.Config) -> TestRuntime {
+    let backend = FakeBackend { focused: .Some(window(windows[0])) }
+    for id in windows {
+        backend.frames.insert(window(id), frame(50))
+    }
+    let rt = runtime_with_config(backend, config)
+    for id in windows {
+        bind(mut rt, spaceman.WorkspaceId.ONE, window(id))
+    }
+    rt
+}
+
+fn setup(windows: [u32]) -> TestRuntime { setup_with_config(windows, spaceman.config.Config.default()) }
+
+// Sends optional previews, then mouse-up, through the worker command the app uses.
+fn drag(
+    mut rt: TestRuntime,
+    id: u32,
+    previews: [(i32, i32)],
+    end: (i32, i32)
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    for i in 0..=previews.len() {
+        let preview = i < previews.len()
+        let point = if preview { previews[i] } else { end }
+        let command = WorkerCommand.Gesture(FinalGesture.drop(window(id), point), preview, displays())
+        let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+    }
+}
+
+fn drag_tracked(
+    mut rt: TestRuntime,
+    id: u32,
+    start: (i32, i32),
+    previews: [(i32, i32)],
+    end: (i32, i32)
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let bounds = PointerBounds.point(start)
+    for i in 0..=previews.len() {
+        let preview = i < previews.len()
+        let point = if preview { previews[i] } else { end }
+        bounds.extend(point)
+        let command = WorkerCommand.Gesture(
+            FinalGesture.Drop { window: window(id), point, bounds: .Some(bounds), pressed_at: .None },
+            preview,
+            displays()
+        )
+        let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+    }
+}
+
+fn layout(rt: TestRuntime) -> Vec<(u32, (i32, i32, i32, i32))> {
+    let settings = rt.layout_settings(spaceman.WorkspaceId.ONE, displays().main().frame)
+    [(spaceman.unwrap(p.window).window_id, (p.frame.x, p.frame.y, p.frame.width, p.frame.height)) for p in rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(settings)]
+}
+
+// 10 over 20, both full width.
+fn stacked() -> TestRuntime needs { spaceman.Log } { stacked_with_config(spaceman.config.Config.default()) }
+
+fn stacked_with_config(move config: spaceman.config.Config) -> TestRuntime needs { spaceman.Log } {
+    let rt = setup_with_config([10, 20], config)
+    let at = spaceman.WorkspaceId.ONE.index()
+    assert rt.rt.workspaces.engines[at].move_window_relative(window(20), window(10), .Down)
+    let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, displays().main().frame, std.sync.Atomic.new(false))
+    rt
+}
+
+// 10 on the left, 20 over 30 on the right.
+fn one_beside_two() -> TestRuntime {
+    let rt = setup([10, 20, 30])
+    let at = spaceman.WorkspaceId.ONE.index()
+    assert rt.rt.workspaces.engines[at].move_window_relative(window(30), window(20), .Down)
+    assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 705)), (30, (1280, 735, 1280, 705))]
+    rt
+}
+
+pub const SIDE_BY_SIDE: [(u32, (i32, i32, i32, i32)); 2] = [(20, (0, 30, 1280, 1410)), (10, (1280, 30, 1280, 1410))]
+
+// --- #340: non-destructive drag previews ---
+test "control drop on left edge without previews" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        drag(mut rt, 20, [], (100, 380))
+        assert layout(rt) == SIDE_BY_SIDE
+    }
+}
+
+test "drop on left edge after a preview over the middle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        drag(mut rt, 20, [(1280, 380)], (100, 380))
+        assert layout(rt) == SIDE_BY_SIDE
+    }
+}
+
+test "dense drag through the middle to the left edge" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        let path: Vec<(i32, i32)> = [(1280, 735 - step * 20) for step in 0i32..18]
+        spaceman.extend(mut path, [(1280 - step * 40, 380) for step in 0i32..30])
+        drag(mut rt, 20, path, (100, 380))
+        assert layout(rt) == SIDE_BY_SIDE
+    }
+}
+
+test "drop on right edge after a preview over the middle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        drag(mut rt, 20, [(1280, 380)], (2460, 380))
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "control drop on other display without previews" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = one_beside_two()
+        drag(mut rt, 30, [], (-700, 1300))
+        assert rt.rt.workspaces.workspace_of(window(30)) == .Some(spaceman.WorkspaceId.SIX)
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "control slow drag to other display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = one_beside_two()
+        let path: Vec<(i32, i32)> = [(1900 - step * 50, 735) for step in 0i32..38]
+        drag(mut rt, 30, path, (-700, 1300))
+        assert rt.rt.workspaces.workspace_of(window(30)) == .Some(spaceman.WorkspaceId.SIX)
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "control entering through the left quarter" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        let path: Vec<(i32, i32)> = [(300, 700 - step * 40) for step in 0i32..8]
+        drag(mut rt, 20, path, (100, 380))
+        assert layout(rt) == SIDE_BY_SIDE
+    }
+}
+
+test "drop on other display after a preview over a sibling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = one_beside_two()
+        drag(mut rt, 30, [(640, 735)], (-700, 1300))
+        assert rt.rt.workspaces.workspace_of(window(30)) == .Some(spaceman.WorkspaceId.SIX)
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "control layout toggle restores side by side" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        let command = WorkerCommand.Action(.ToggleLayout, displays())
+        let _ = rt.execute(command, std.sync.Atomic.new(false))
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "preview crossing to another display or cancelling restores siblings" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = one_beside_two()
+        let before = layout(rt)
+        // Preview over A's middle slides A into C's slot on screen, without mutating layout.
+        let swap_preview = WorkerCommand.Gesture(FinalGesture.drop(window(30), (640, 735)), true, displays())
+        let _ = rt.execute(swap_preview, std.sync.Atomic.new(false))
+        assert spaceman.at(rt.backend.frames, window(10)) == support_rect(1280, 735, 1280, 705)
+        assert layout(rt) == before
+        // Preview moving onto the left display immediately restores A to its pre-drag frame.
+        let leave_preview = WorkerCommand.Gesture(FinalGesture.drop(window(30), (-700, 735)), true, displays())
+        let _ = rt.execute(leave_preview, std.sync.Atomic.new(false))
+        assert spaceman.at(rt.backend.frames, window(10)) == support_rect(0, 30, 1280, 1410)
+        assert layout(rt) == before
+        // Cancelling the drag (another command arrives without mouse-up) leaves no ghost swap.
+        let swap_again = WorkerCommand.Gesture(FinalGesture.drop(window(30), (640, 735)), true, displays())
+        let _ = rt.execute(swap_again, std.sync.Atomic.new(false))
+        assert spaceman.at(rt.backend.frames, window(10)) == support_rect(1280, 735, 1280, 705)
+        let _ = rt.execute(.Action(.CycleFocus, displays()), std.sync.Atomic.new(false))
+        assert spaceman.at(rt.backend.frames, window(10)) == support_rect(0, 30, 1280, 1410)
+        assert layout(rt) == before
+    }
+}
+
+// --- #341: outer left/right display edge drop bands ---
+test "full left and right edge bands dock either row into columns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let output = displays().main().frame
+        let items: Vec<u32> = [10, 20]
+        for dragged_id in items {
+            let other_id: u32 = if dragged_id == 10 { 20 } else { 10 }
+            let ends: Vec<(i32, Vec<(u32, (i32, i32, i32, i32))>)> = [(output.x + 1, [(dragged_id, (0, 30, 1280, 1410)), (other_id, (1280, 30, 1280, 1410))]), (output.x + output.width - 1, [(other_id, (0, 30, 1280, 1410)), (dragged_id, (1280, 30, 1280, 1410))])]
+            for item in ends {
+                let y = output.y
+                while y < output.y + output.height {
+                    let rt = stacked()
+                    drag_tracked(mut rt, dragged_id, (1280, 45), [], (item.0, y))
+                    assert layout(rt) == item.1
+                    y += 5
+                }
+            }
+        }
+    }
+}
+
+test "edge band with three tiles keeps remaining nesting and relative weights" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = one_beside_two()
+        let settings = rt.layout_settings(spaceman.WorkspaceId.ONE, displays().main().frame)
+        // Give 20 and 30 unequal vertical weights (305 vs 1105 -> ~22% vs 78%) before docking 10
+        // on the right edge, and also test docking 30 on the left edge.
+        assert rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].resize_window(
+            window(20),
+            support_rect(1280, 30, 1280, 405),
+            settings,
+            Map.new()
+        )
+        let before_20 = spaceman.unwrap(spaceman.find(rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(settings), { item =>
+            item.window == .Some(window(20))
+        })).frame
+        assert before_20.height == 405
+        // Dock 10 on the right edge -> 10 gets full-height right half, 20/30 keep vertical nesting
+        // and their 405:1005 height ratio in the left half.
+        drag_tracked(mut rt, 10, (640, 45), [], (2550, 100))
+        assert layout(rt) == [(20, (0, 30, 1280, 405)), (30, (0, 435, 1280, 1005)), (10, (1280, 30, 1280, 1410))]
+        // Dock 30 on the left edge -> 30 gets full-height left half (1280), 20 | 10 keep their
+        // horizontal arrangement in the right half.
+        drag_tracked(mut rt, 30, (640, 800), [], (10, 100))
+        assert layout(rt) == [(30, (0, 30, 1280, 1410)), (20, (1280, 30, 640, 1410)), (10, (1920, 30, 640, 1410))]
+    }
+}
+
+test "existing left or right column dropped in its own edge band becomes half width" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = setup([10, 20])
+        let settings = rt.layout_settings(spaceman.WorkspaceId.ONE, displays().main().frame)
+        // Resize 10 narrow (700px) and 20 wide (1860px).
+        assert rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].resize_window(
+            window(10),
+            support_rect(0, 30, 700, 1410),
+            settings,
+            Map.new()
+        )
+        assert layout(rt) == [(10, (0, 30, 700, 1410)), (20, (700, 30, 1860, 1410))]
+        // Dropping 10 in the left edge band resets it to half width (1280).
+        drag_tracked(mut rt, 10, (350, 45), [], (10, 45))
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+        // Resize 20 narrow (600px) on the right, then drop 20 in the right edge band -> 1280.
+        assert rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].resize_window(
+            window(20),
+            support_rect(1960, 30, 600, 1410),
+            settings,
+            Map.new()
+        )
+        assert layout(rt) == [(10, (0, 30, 1960, 1410)), (20, (1960, 30, 600, 1410))]
+        drag_tracked(mut rt, 20, (2200, 45), [], (2550, 45))
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "edge band counts only after pointer has been outside it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        let before = layout(rt)
+        // Grabbed inside the left edge band and nudged inside it -> does NOT snap.
+        drag_tracked(mut rt, 10, (10, 45), [(16, 45)], (20, 45))
+        assert layout(rt) == before
+        // Same via GestureTracker: nudging inside the band stays unarmed; leaving the band
+        // while the worker is busy and returning arms it.
+        let start_frame = support_rect(0, 30, 2560, 705)
+        let nudged = support_rect(10, 30, 2560, 705)
+        let tracker = GestureTracker.default()
+        tracker.begin_at([(window(10), start_frame)], .Some((10, 45)))
+        tracker.observe_point((20, 45))
+        let nudge_gesture = spaceman.unwrap(tracker.finish({ _ => Option.Some(nudged) }, .Some((20, 45))))
+        let _ = rt.execute(.Gesture(nudge_gesture, false, displays()), std.sync.Atomic.new(false))
+        assert layout(rt) == before
+        // Now grab at (10, 45), leave the left band to (300, 45), and return to (20, 45) -> snaps!
+        let tracker = GestureTracker.default()
+        tracker.begin_at([(window(10), start_frame)], .Some((10, 45)))
+        tracker.observe_point((DISPLAY_EDGE_DROP_BAND + 40, 45))
+        tracker.observe_point((20, 45))
+        let armed_gesture = spaceman.unwrap(tracker.finish({ _ => Option.Some(nudged) }, .Some((20, 45))))
+        let _ = rt.execute(.Gesture(armed_gesture, false, displays()), std.sync.Atomic.new(false))
+        assert layout(rt) == [(10, (0, 30, 1280, 1410)), (20, (1280, 30, 1280, 1410))]
+    }
+}
+
+test "entering and leaving an edge band before release restores original layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = stacked()
+        let before = layout(rt)
+        // Preview enters left edge band -> sibling 20 slides to the right half.
+        let bounds = PointerBounds.point((1280, 45))
+        bounds.extend((10, 45))
+        let _ = rt.execute(
+            .Gesture(
+                FinalGesture.Drop { window: window(10), point: (10, 45), bounds: .Some(bounds), pressed_at: .None },
+                true,
+                displays()
+            ),
+            std.sync.Atomic.new(false)
+        )
+        assert spaceman.at(rt.backend.frames, window(20)) == support_rect(1280, 30, 1280, 1410)
+        assert layout(rt) == before
+        // Leaving the band back over 10's own tile undoes the preview; releasing keeps stacked rows.
+        bounds.extend((1280, 100))
+        let _ = rt.execute(
+            .Gesture(
+                FinalGesture.Drop {
+                    window: window(10),
+                    point: (1280, 100),
+                    bounds: .Some(bounds),
+                    pressed_at: .None
+                },
+                true,
+                displays()
+            ),
+            std.sync.Atomic.new(false)
+        )
+        assert spaceman.at(rt.backend.frames, window(20)) == support_rect(0, 735, 2560, 705)
+        let _ = rt.execute(
+            .Gesture(
+                FinalGesture.Drop {
+                    window: window(10),
+                    point: (1280, 100),
+                    bounds: .Some(bounds),
+                    pressed_at: .None
+                },
+                false,
+                displays()
+            ),
+            std.sync.Atomic.new(false)
+        )
+        assert layout(rt) == before
+    }
+}
+
+test "edge band includes outer gaps and stops at adjacent display boundary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings.gaps]\nouter = 24\n"))
+        let rt = stacked_with_config(config.clone())
+        let output = displays().main().frame
+        let usable = rt.layout_settings(spaceman.WorkspaceId.ONE, output).usable()
+        let (left_band, right_band) = display_edge_bands(output, usable)
+        assert left_band.x == output.x
+        assert left_band.width == 24 + DISPLAY_EDGE_DROP_BAND
+        assert right_band.x + right_band.width == output.x + output.width
+        assert right_band.width == 24 + DISPLAY_EDGE_DROP_BAND
+        // Dropping inside the outer left gap (x = 4, still inside main display) snaps here.
+        drag_tracked(mut rt, 10, (1280, 100), [], (4, 100))
+        let docked = layout(rt)
+        assert docked[0].0 == 10
+        assert docked[1].0 == 20
+        assert docked[0].1.2 == docked[1].1.2
+        assert docked[0].1.3 == usable.height
+        // Crossing onto the adjacent left display (x = -1) moves the window there instead.
+        let rt = stacked_with_config(config)
+        drag_tracked(mut rt, 10, (1280, 100), [(4, 100)], (-1, 100))
+        assert rt.rt.workspaces.workspace_of(window(10)) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "edge band leaves lone tile and fullscreen layout unchanged" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 1. Lone tile is unchanged.
+        let rt = setup([10])
+        let before = layout(rt)
+        drag_tracked(mut rt, 10, (1280, 45), [], (10, 45))
+        assert layout(rt) == before
+        // 2. Fullscreen Layout still ignores drags, including edge bands.
+        let rt = stacked()
+        let before = layout(rt)
+        rt.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        drag_tracked(mut rt, 10, (1280, 45), [], (10, 45))
+        assert rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        rt.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Split)
+        assert layout(rt) == before
+    }
+}
+
+test "edge band drop while temporarily stacked edits saved layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let windows: [spaceman.PhysicalWindowId; 3] = [window(10), window(20), window(30)]
+        let backend = FakeBackend { focused: .Some(windows[0]) }
+        let others: Vec<i32> = [400, 250, 450]
+        for index in 0..std.num.min(windows.len(), others.len()) {
+            backend.frames.insert(windows[index], frame(0))
+            backend.minimum_widths.insert(windows[index], others[index])
+        }
+        let rt = runtime(backend)
+        for w in windows {
+            bind(mut rt, spaceman.WorkspaceId.ONE, w)
+        }
+        for _ in 0..2 {
+            let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        }
+        assert spaceman.at(rt.backend.frames, windows[1]).x == spaceman.at(rt.backend.frames, windows[2]).x
+        // Drop C in the left edge band of the 1000x800 display.
+        let bounds = PointerBounds.point((750, 600))
+        bounds.extend((10, 600))
+        let _ = rt.execute(
+            .Gesture(
+                FinalGesture.Drop { window: windows[2], point: (10, 600), bounds: .Some(bounds), pressed_at: .None },
+                false,
+                outputs()
+            ),
+            std.sync.Atomic.new(false)
+        )
+        // On a wide display where the saved layout fits, C fills the left half and A | B share the right.
+        let wide = support_rect(0, 0, 1600, 800)
+        let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, wide, std.sync.Atomic.new(false))
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 800, 800)
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(800, 0, 400, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(1200, 0, 400, 800)
+    }
+}

@@ -1,0 +1,470 @@
+namespace spaceman.app
+
+fn actions() -> Vec<WorkerAction> {
+    [
+        .Retile,
+        .SwitchWorkspace(spaceman.WorkspaceId.TWO),
+        .WorkspaceBackAndForth,
+        .MoveWorkspaceToDisplay(.Next),
+        .MoveFocused(spaceman.WorkspaceId.SIX),
+        .MoveApp("com.example.Test", spaceman.WorkspaceId.SIX),
+        .CycleFocus,
+        .CycleFocusPrevious,
+        .FocusRecent,
+        .Focus(.Right),
+        .Reorder(.Down),
+        .ToggleLayout,
+        .Resize(.Grow),
+        .ResizeTo(.Horizontal, 600),
+        .Balance,
+        .ToggleFullscreenLayout,
+        .ToggleFloat
+    ]
+}
+
+/// What the worker must do for each of `actions()`, by a direct call.
+fn act_directly(
+    mut r: TestRuntime,
+    action: WorkerAction
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let c = std.sync.Atomic.new(false)
+    match action {
+        .Retile => r.cycle(outputs(), c)
+        .SwitchWorkspace(_) => r.switch(spaceman.WorkspaceId.TWO, outputs(), c)
+        .WorkspaceBackAndForth => r.workspace_back_and_forth(outputs(), c)
+        .MoveWorkspaceToDisplay(_) => r.move_workspace_to_display(.Next, outputs(), c)
+        .MoveFocused(_) => r.move_focused(spaceman.WorkspaceId.SIX, outputs(), c)
+        .MoveApp(_, _) => r.move_app("com.example.Test", spaceman.WorkspaceId.SIX, outputs(), c)
+        .CycleFocus => r.cycle_focus(outputs(), c)
+        .CycleFocusPrevious => r.cycle_focus_previous(outputs(), c)
+        .FocusRecent => r.focus_recent(outputs(), c)
+        .Focus(_) => r.focus_relative(.Right, outputs(), c)
+        .Reorder(_) => r.reorder_focused(.Down, outputs(), c)
+        .ToggleLayout => r.toggle_layout(outputs(), c)
+        .Resize(_) => r.resize_focused(.Grow, outputs(), c)
+        .ResizeTo(_, _) => r.resize_focused_to(.Horizontal, 600, outputs(), c)
+        .Balance => r.balance_focused(outputs(), c)
+        .ToggleFullscreenLayout => r.toggle_fullscreen_layout(outputs(), c)
+        .ToggleFloat => r.toggle_float(outputs(), c)
+        _ => { assert false; r.cycle(outputs(), c) }
+    }
+}
+
+fn fixture() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (window(10), frame(50)),
+        (window(20), frame(500)),
+        (window(30), frame(1050))
+    ]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(windows.clone()),
+        focused: .Some(window(10)),
+        frontmost: .Some(window(10).app),
+        observation: .Some(observation_for_windows("com.example.Test", window(10), windows))
+    }
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(20))
+    bind(mut runtime, spaceman.WorkspaceId.SIX, window(30))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    runtime.backend.calls.clear()
+    runtime
+}
+
+fn compare_dispatch(
+    move command: WorkerCommand,
+    direct: (mut TestRuntime) -> Result<CycleStatus, WorkerError>
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let dispatched = fixture()
+    let expected = fixture()
+    let expected_result = direct(mut expected)
+    let .Some(.Status { result, .. }) = dispatched.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    match (result, expected_result) {
+        (.Ok(actual), .Ok(wanted)) => {
+            assert actual.failed == wanted.failed
+            assert actual.active == wanted.active
+        }
+        (.Err(actual), .Err(wanted)) => assert actual == wanted
+        _ => assert false
+    }
+    assert dispatched.rt.workspaces.state() == expected.rt.workspaces.state()
+    assert dispatched.backend.frames == expected.backend.frames
+    assert dispatched.backend.workspace_state == expected.backend.workspace_state
+    assert dispatched.backend.calls == expected.backend.calls
+    let .Some(.Debug(.Some(debug))) = dispatched.execute(.Debug(.Some(outputs())), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    assert spaceman.encode(debug) == spaceman.encode(expected.debug_state(outputs()))
+}
+
+test "action dispatch preserves parameters results and post operation debug" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        for action in actions() { compare_dispatch(.Action(action.clone(), outputs()), { mut r => act_directly(mut r, action) }) }
+    }
+}
+
+test "gesture dispatch preserves preview and final semantics" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [true, false]
+        for preview in items {
+            compare_dispatch(
+                .Gesture(FinalGesture.drop(window(10), (1500, 100)), preview, outputs()),
+                { mut r => r.drop_window(window(10), (1500, 100), preview, outputs(), std.sync.Atomic.new(false)) }
+            )
+            let resized = spaceman.Rect { width: 600, ..outputs().main().frame }
+            compare_dispatch(
+                .Gesture(.Resize(window(10), resized), preview, outputs()),
+                { mut r => r.resize_window(window(10), resized, preview, outputs(), std.sync.Atomic.new(false)) }
+            )
+        }
+    }
+}
+
+test "control acknowledgements name each queued action" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let acknowledgements = [action.queued_acknowledgement() for action in actions()]
+        assert acknowledgements == [
+            "retile queued",
+            "switch to workspace 2 queued",
+            "workspace back-and-forth queued",
+            "move workspace to display queued",
+            "move to workspace 6 queued",
+            "move app to workspace 6 queued",
+            "focus cycle queued",
+            "reverse focus cycle queued",
+            "focus recent queued",
+            "focus queued",
+            "directional move queued",
+            "layout toggle queued",
+            "resize queued",
+            "resize queued",
+            "balance queued",
+            "fullscreen layout toggle queued",
+            "float toggle queued"
+        ]
+    }
+}
+
+test "restoration and stop do not require display outputs" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = fixture()
+        assert runtime.execute(.RestoreAll(.None), std.sync.Atomic.new(false)) is .Some(.Restored { failed: 0, .. })
+        assert runtime.execute(.Stop, std.sync.Atomic.new(false)).is_none()
+    }
+}
+
+test "failure count keeps all non applied outcomes" {
+    let items: Vec<spaceman.macos.ApplyOutcome> = [.Applied, .Constrained, .Gone, .Unavailable, .Deferred]
+    for outcome in items {
+        let results: [spaceman.macos.ApplyResult; 1] = [
+            spaceman.macos.ApplyResult { window: window(10), target: frame(50), actual: .None, outcome }
+        ]
+        assert failed_results(results) == (if outcome != .Applied { 1 } else { 0 })
+    }
+}
+
+test "dispatch classifies cancellation before worker receipt" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move receiver)
+        let dispatch = WorkerDispatch.new(receiver.sink())
+        defer WorkerDispatch.release(move dispatch)
+        let commands: Vec<(WorkerCommand, bool)> = []
+        for action in move actions() {
+            let expected = action == .Retile
+            commands.push((.Action(action, outputs()), expected))
+        }
+        let items: Vec<bool> = [true, false]
+        for preview in items {
+            commands.push((.Gesture(FinalGesture.drop(window(10), (50, 50)), preview, outputs()), preview))
+            commands.push((.Gesture(.Resize(window(10), frame(50)), preview, outputs()), preview))
+        }
+        commands.push((.RestoreAll(.None), false))
+        commands.push((.Action(.Retile, outputs()), true))
+        commands.push((.Stop, false))
+        for item in move commands {
+            let (command, expected) = item
+            assert dispatch.send(command)
+            assert dispatch.is_busy()
+            assert dispatch.is_interruptible_busy() == expected
+            assert receiver.try_recv().is_ok()
+            dispatch.finish_command()
+        }
+        receiver.close()
+        assert !dispatch.send(.Action(.Retile, outputs()))
+        assert !dispatch.is_busy()
+        assert !dispatch.is_interruptible_busy()
+    }
+}
+
+test "restoration request sends now or waits for the current worker" {
+    let items: Vec<bool> = [false, true]
+    for was_busy in items {
+        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move receiver)
+        let dispatch = WorkerDispatch.new(receiver.sink())
+        defer WorkerDispatch.release(move dispatch)
+        if was_busy {
+            assert dispatch.send(.Action(.Retile, outputs()))
+            assert receiver.try_recv().is_ok()
+        }
+        dispatch.request_restore(.Restore)
+        assert dispatch.is_busy()
+        assert dispatch.is_restoring() == !was_busy
+        assert dispatch.is_restoring_or_pending()
+        assert dispatch.is_interruptible_busy() == was_busy
+        if was_busy {
+            assert receiver.try_recv() is .Err(.Empty)
+            dispatch.finish_command()
+            assert dispatch.start_pending_restore() == .Some(true)
+            assert dispatch.is_restoring()
+        }
+        assert receiver.try_recv() is .Ok(.RestoreAll(_))
+    }
+}
+
+test "disconnected worker does not claim restoration is running" {
+    let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move receiver)
+    let dispatch = WorkerDispatch.new(receiver.sink())
+    defer WorkerDispatch.release(move dispatch)
+    receiver.close()
+    dispatch.request_restore(.Restore)
+    assert !dispatch.is_busy() && !dispatch.is_restoring_or_pending()
+}
+
+/// What the HUD shows after a command.
+fn hud_of(result: Result<CycleStatus, WorkerError>) -> UiHudEvent {
+    let .Ok(status) = result else { return spaceman.unreachable() }
+    spaceman.unwrap(status.hud.clone())
+}
+
+fn tiles_on(row: UiHudDisplay, workspace: spaceman.WorkspaceId) -> u64 {
+    if spaceman.find_view(row.workspaces, { entry => entry.workspace == workspace }) is .Some(entry) { entry.tiles.len() } else { 0 }
+}
+
+test "hud emits only for workspace move and layout actions" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = fixture()
+        assert spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled)).hud == .None
+        assert spaceman.unwrap_ok(runtime.cycle_focus(outputs(), cancelled)).hud == .None
+        let toggled = hud_of(runtime.toggle_layout(outputs(), cancelled))
+        assert toggled.workspace == spaceman.WorkspaceId.ONE
+        assert toggled.kind == UiHudKind.Layout { axis: .Vertical }
+        let row = toggled.displays[0]
+        assert row.visible == .Some(spaceman.WorkspaceId.ONE)
+        assert row.from == .None
+        assert row.workspaces[0].workspace == spaceman.WorkspaceId.ONE
+        assert row.workspaces[0].tiles.len() == 2
+        assert !row.workspaces[0].fullscreen
+        let fullscreen = hud_of(runtime.toggle_fullscreen_layout(outputs(), cancelled))
+        assert fullscreen.workspace == spaceman.WorkspaceId.ONE
+        assert fullscreen.kind == UiHudKind.Fullscreen { enabled: true }
+        assert fullscreen.displays[0].workspaces[0].fullscreen
+        let moved = hud_of(runtime.move_focused(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert moved.workspace == spaceman.WorkspaceId.TWO
+        assert moved.kind == .Moved
+        let row = moved.displays[0]
+        // The marker stays with the user: moving a window never changes the visible workspace.
+        assert row.visible == .Some(spaceman.WorkspaceId.ONE)
+        assert (tiles_on(row, spaceman.WorkspaceId.ONE), tiles_on(row, spaceman.WorkspaceId.TWO)) == (1, 1)
+        let switched = hud_of(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert switched.workspace == spaceman.WorkspaceId.TWO
+        assert switched.kind == .Workspace
+        let row = switched.displays[0]
+        assert row.visible == .Some(spaceman.WorkspaceId.TWO)
+        assert row.from == .Some(spaceman.WorkspaceId.ONE)
+        assert [entry.workspace for entry in row.workspaces] == [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.TWO]
+    }
+}
+
+fn retile() -> WorkerCommand { .Action(.Retile, outputs()) }
+
+fn switch_two() -> WorkerCommand { .Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO), outputs()) }
+
+test "queued input cancels only background work in flight" {
+    let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move receiver)
+    let dispatch = WorkerDispatch.new(receiver.sink())
+    defer WorkerDispatch.release(move dispatch)
+    let cancelled = std.sync.Atomic.new(false)
+    // Nothing in flight: nothing to cancel.
+    assert !preempts(dispatch, false, cancelled)
+    // A shortcut pressed during a background retile stops it rather than
+    // waiting out its Accessibility reads.
+    assert dispatch.send(retile())
+    assert preempts(dispatch, false, cancelled)
+    // The retile that binds a Space slide's windows before held input runs
+    // with that input queued; newer input leaves it be (#770).
+    assert !preempts(dispatch, true, cancelled)
+    dispatch.finish_command()
+    // A drag preview yields too.
+    let preview = WorkerCommand.Gesture(FinalGesture.drop(window(10), (50, 50)), true, outputs())
+    assert dispatch.send(preview)
+    assert preempts(dispatch, false, cancelled)
+    dispatch.finish_command()
+    // An explicit command, such as a workspace switch, always finishes.
+    assert dispatch.send(switch_two())
+    assert !preempts(dispatch, false, cancelled)
+    dispatch.finish_command()
+    // So does a restoration.
+    assert dispatch.send_restore()
+    assert !preempts(dispatch, false, cancelled)
+}
+
+priv fn preempts(dispatch: WorkerDispatch, queued_before: bool, cancelled: std.sync.Atomic<bool>) -> bool {
+    cancelled.store(false, std.sync.Ordering.Release)
+    dispatch.preempt_for_input(queued_before, cancelled)
+    cancelled.load(std.sync.Ordering.Acquire)
+}
+
+/// Every transition of the worker lifecycle, from every state it can leave.
+test "worker lifecycle transitions cover every legal state" {
+    let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move receiver)
+    let dispatch = WorkerDispatch.new(receiver.sink())
+    defer WorkerDispatch.release(move dispatch)
+    assert dispatch.lifecycle == .Idle
+    // Idle -> Running (interruptible follows the command) -> Idle.
+    assert dispatch.send(retile())
+    assert dispatch.lifecycle == .Running { interruptible: true, then: .Nothing }
+    dispatch.finish_command()
+    assert dispatch.lifecycle == .Idle
+    assert dispatch.send(switch_two())
+    assert dispatch.lifecycle == .Running { interruptible: false, then: .Nothing }
+    // A restoration requested mid-command waits for it; an undo merges in.
+    dispatch.request_restore(.Restore)
+    assert dispatch.lifecycle == .Running { interruptible: false, then: .StartRestore(.Restore) }
+    dispatch.request_restore(.Undo)
+    assert dispatch.lifecycle == .Running { interruptible: false, then: .StartRestore(.Undo) }
+    dispatch.finish_command()
+    assert dispatch.lifecycle == .RestorePending(.Undo)
+    assert dispatch.is_restoring_or_pending() && !dispatch.is_busy()
+    while receiver.try_recv().is_ok() {}
+    // RestorePending -> Restoring, and the worker receives the undo.
+    assert dispatch.start_pending_restore() == .Some(true)
+    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+    assert receiver.try_recv() is .Ok(.UndoArrangement(_))
+    assert dispatch.start_pending_restore() == .None
+    // Restoring -> RestoreRetryDue keeps the undo for the retry.
+    dispatch.defer_restore_retry()
+    assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
+    assert dispatch.is_restoring() && !dispatch.is_busy()
+    // A command sent while the retry waits returns to it.
+    assert dispatch.send(retile())
+    assert dispatch.lifecycle == .Running { interruptible: true, then: .RetryRestore(.Undo) }
+    assert dispatch.is_restoring()
+    dispatch.finish_command()
+    assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
+    while receiver.try_recv().is_ok() {}
+    // The retry timer sends it again.
+    assert dispatch.send_restore()
+    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+    assert receiver.try_recv() is .Ok(.UndoArrangement(_))
+    // A request during a restoration runs after it, then -> Idle.
+    dispatch.request_restore(.Restore)
+    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .Some(.Restore) }
+    dispatch.finish_restore()
+    assert dispatch.lifecycle == .RestorePending(.Restore)
+    assert dispatch.start_pending_restore() == .Some(true)
+    assert receiver.try_recv() is .Ok(.RestoreAll(_))
+    dispatch.finish_restore()
+    assert dispatch.lifecycle == .Idle
+    // A failed restoration with another owed goes straight back to pending.
+    dispatch.request_restore(.Restore)
+    dispatch.request_restore(.Undo)
+    assert dispatch.lifecycle == .Restoring { kind: .Restore, again: .Some(.Undo) }
+    dispatch.defer_restore_retry()
+    assert dispatch.lifecycle == .RestorePending(.Undo)
+    // A request while one waits for its retry sends now, merged.
+    let _ = dispatch.start_pending_restore()
+    dispatch.defer_restore_retry()
+    assert dispatch.lifecycle == .RestoreRetryDue(.Undo)
+    dispatch.request_restore(.Restore)
+    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+    // A status result does not finish a restoration.
+    dispatch.finish_command()
+    assert dispatch.lifecycle == .Restoring { kind: .Undo, again: .None }
+    // Cancelling an in-flight restoration waits for its result without retrying,
+    // while cancelling a pending/retry-due restoration returns to Idle immediately.
+    dispatch.cancel_restore()
+    assert dispatch.lifecycle == .CancellingRestore
+    assert dispatch.is_busy() && dispatch.is_cancelling_restore()
+    assert !dispatch.is_restoring() && dispatch.is_restoring_or_pending()
+    dispatch.finish_restore()
+    assert dispatch.lifecycle == .Idle
+    dispatch.request_restore(.Restore)
+    dispatch.defer_restore_retry()
+    dispatch.cancel_restore()
+    assert dispatch.lifecycle == .Idle
+    dispatch.reset_disconnected()
+    assert dispatch.lifecycle == .Idle
+    // A worker that is gone takes nothing and owes nothing.
+    receiver.close()
+    dispatch.request_restore(.Undo)
+    assert dispatch.lifecycle == .Idle
+    assert !dispatch.send(retile())
+    assert dispatch.lifecycle == .Idle
+}
+
+/// The queries the app loop gates on, for every legal state.
+test "worker lifecycle queries match each state" {
+    let cases: Vec<(WorkerLifecycle, bool, bool, bool, bool)> = [
+        // state, busy, interruptible, restoring, restoring or pending
+        (.Idle, false, false, false, false),
+        (.Running { interruptible: true, then: .Nothing }, true, true, false, false),
+        (.Running { interruptible: false, then: .Nothing }, true, false, false, false),
+        (.Running { interruptible: true, then: .StartRestore(.Undo) }, true, true, false, true),
+        (.Running { interruptible: false, then: .RetryRestore(.Restore) }, true, false, true, true),
+        (.Restoring { kind: .Restore, again: .None }, true, false, true, true),
+        (.Restoring { kind: .Undo, again: .Some(.Restore) }, true, false, true, true),
+        (.RestoreRetryDue(.Restore), false, false, true, true),
+        (.RestorePending(.Undo), false, false, false, true),
+        (.CancellingRestore, true, false, false, true)
+    ]
+    for item in cases {
+        let receiver: std.sync.Channel<WorkerCommand> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move receiver)
+    let dispatch = WorkerDispatch.new(receiver.sink())
+    defer WorkerDispatch.release(move dispatch)
+        drive_to(mut dispatch, item.0)
+        assert dispatch.lifecycle == item.0
+        assert dispatch.is_busy() == item.1
+        assert dispatch.is_interruptible_busy() == item.2
+        assert dispatch.is_restoring() == item.3
+        assert dispatch.is_restoring_or_pending() == item.4
+    }
+}
+
+/// Reaches `state` through the public transitions only.
+fn drive_to(mut dispatch: WorkerDispatch, state: WorkerLifecycle) {
+    match state {
+        .Idle => ()
+        .Running { interruptible, then } => {
+            match then {
+                .Nothing => ()
+                .StartRestore(kind) => drive_to(mut dispatch, .RestorePending(kind))
+                .RetryRestore(kind) => drive_to(mut dispatch, .RestoreRetryDue(kind))
+            }
+            assert dispatch.send(if interruptible { retile() } else { switch_two() })
+        }
+        .Restoring { kind, again } => {
+            dispatch.request_restore(kind)
+            if again is .Some(again) { dispatch.request_restore(again) }
+        }
+        .RestoreRetryDue(kind) => {
+            dispatch.request_restore(kind)
+            dispatch.defer_restore_retry()
+        }
+        .RestorePending(kind) => {
+            assert dispatch.send(retile())
+            dispatch.request_restore(kind)
+            dispatch.finish_command()
+        }
+        .CancellingRestore => {
+            dispatch.request_restore(.Restore)
+            dispatch.cancel_restore()
+        }
+    }
+}

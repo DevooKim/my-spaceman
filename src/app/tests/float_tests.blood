@@ -1,0 +1,626 @@
+namespace spaceman.app
+
+fn two_tiled_windows() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [(window(10), frame(50)), (window(20), frame(500))]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(windows.to_vec()),
+        focused: .Some(window(10)),
+        frontmost: .Some(window(10).app),
+        observation: .Some(observation_for_windows("com.example.Test", window(10), windows))
+    }
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(20))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    runtime.backend.calls.clear()
+    runtime
+}
+
+fn applied_to(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    runtime.backend.calls.any({ item => item is .Apply(applied, _) && applied == window })
+}
+
+test "toggling a tiled window floats it and retiles the rest" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let cancelled = std.sync.Atomic.new(false)
+        let floated = window(10)
+        // Where tiling had put it; floating must not move it.
+        let original = spaceman.at(runtime.backend.frames, floated)
+        let status = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert status.failed == 0
+        assert runtime.rt.workspaces.workspace_of(floated) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.is_manual_float(floated)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [window(20)]
+        // The remaining tile fills the freed space, and the float lifts to the
+        // centered card a first float gets.
+        assert spaceman.at(runtime.backend.frames, window(20)) == outputs().main().frame
+        let lifted = spaceman.geometry.centered_float(outputs().main().frame, original)
+        assert spaceman.at(runtime.backend.frames, floated) == lifted
+        assert lifted != original
+        assert runtime.backend.calls.any({ item =>
+            item is .SetPosition(window, target) && (window == floated && target == lifted)
+        })
+        assert runtime.backend.workspace_state.is_some()
+    }
+}
+
+/// One window tiled full-screen on the main display, focused.
+fn one_tiled_window(outputs: spaceman.macos.DisplayOutputs) -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let tiled = window(10)
+    let backend = FakeBackend {
+        frames: spaceman.map_of([(tiled, frame(50))]),
+        focused: .Some(tiled),
+        frontmost: .Some(tiled.app),
+        observation: .Some(observation(tiled, frame(50)))
+    }
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), std.sync.Atomic.new(false)))
+    assert spaceman.at(runtime.backend.frames, tiled) == outputs.main().frame
+    runtime
+}
+
+fn positioned_to(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> spaceman.Rect {
+    spaceman.unwrap({
+        let hit: Option<spaceman.Rect> = .None
+        for back in 0..runtime.backend.calls.len() {
+            if ({
+                let call = runtime.backend.calls[runtime.backend.calls.len() - 1 - back]
+                match call {
+                    .SetPosition(written, target) if written == window => Option.Some(target)
+                    _ => Option<spaceman.Rect>.None
+                }
+            }) is .Some(value) {
+                hit = .Some(value)
+                break
+            }
+        }
+        hit
+    })
+}
+
+test "a first float lifts a full screen tile to a centered card" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = one_tiled_window(outputs())
+        let tiled = window(10)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+        // 72% × 78% of the 1000 × 800 work area, centered on it.
+        let card = spaceman.Rect { x: 140, y: 88, width: 720, height: 624 }
+        assert spaceman.at(runtime.backend.frames, tiled) == card
+        assert positioned_to(runtime, tiled) == card
+        assert runtime.rt.workspaces.floating_workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "a first float from a narrow tile takes the full card" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let narrow = window(10)
+        // A narrow column: 300 points of a 1000-point display.
+        runtime.backend.frames.insert(narrow, spaceman.Rect { x: 0, y: 0, width: 300, height: 800 })
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+        // My Spaceman: the lift no longer clamps to the tile by default
+        // (`float_clamp_to_tile`), so a narrow column floats at the full card.
+        assert spaceman.at(runtime.backend.frames, narrow) == spaceman.Rect { x: 140, y: 88, width: 720, height: 624 }
+    }
+}
+
+test "floating again restores the frame it last floated at" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let floated = window(10)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        // The user moves and resizes the float, then tiles it again.
+        let moved = spaceman.Rect { x: 600, y: 500, width: 340, height: 280 }
+        runtime.backend.frames.insert(floated, moved)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(floated) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, floated) == moved
+        // The same float tiled on the big display, then floated on a display that
+        // shrank: the remembered frame is clamped into its work area.
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        let small = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput {
+                    id: "main-id",
+                    name: "Main",
+                    frame: spaceman.Rect { width: 600, height: 500 },
+                    is_main: true
+                },
+                spaceman.macos.DisplayOutput {
+                    id: "secondary-id",
+                    name: "Secondary",
+                    frame: spaceman.Rect { x: 1000, width: 1000, height: 800 },
+                    is_main: false
+                }
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(small, cancelled))
+        assert spaceman.at(runtime.backend.frames, floated) == spaceman.Rect {
+            x: 260,
+            y: 220,
+            width: 340,
+            height: 280
+        }
+    }
+}
+
+test "an ultrawide first float stays within the card cap" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let wide = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput {
+                    id: "main-id",
+                    name: "Main",
+                    frame: spaceman.Rect { width: 5120, height: 1440 },
+                    is_main: true
+                }
+            ]
+        ))
+        let runtime = one_tiled_window(wide)
+        let tiled = window(10)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(wide, std.sync.Atomic.new(false)))
+        // 72% × 78% would be 3686 × 1123; the card cap holds it at 1600 × 1000.
+        assert spaceman.at(runtime.backend.frames, tiled) == spaceman.Rect {
+            x: 1760,
+            y: 220,
+            width: 1600,
+            height: 1000
+        }
+    }
+}
+
+test "closing a float forgets its remembered frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let floated = window(10)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert runtime.rt.float_frames.contains(floated)
+        // The app closes it: the observation and the window server both drop it.
+        let _ = runtime.backend.frames.remove(floated)
+        runtime.backend.observation = .Some(observation_for_windows(
+            "com.example.Test",
+            window(20),
+            [(window(20), frame(500))]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        runtime.backend.advance(OMISSION_SETTLE * 5)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(floated) == .None
+        assert !runtime.rt.float_frames.contains(floated)
+    }
+}
+
+test "a floating window survives later cycles without being retiled" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let cancelled = std.sync.Atomic.new(false)
+        let floated = window(10)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        let original = spaceman.at(runtime.backend.frames, floated)
+        runtime.backend.calls.clear()
+        for _ in 0..4 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert runtime.rt.workspaces.workspace_of(floated) == .None
+            assert runtime.rt.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.ONE)
+        }
+        assert !applied_to(runtime, floated)
+        assert spaceman.at(runtime.backend.frames, floated) == original
+        assert spaceman.at(runtime.backend.frames, window(20)) == outputs().main().frame
+    }
+}
+
+/// The recovery frame `debug` lists for a float that must be there.
+fn debug_parked_frame(debug: RuntimeDebug, floating: spaceman.PhysicalWindowId) -> Option<spaceman.Rect> {
+    spaceman.unwrap(spaceman.find(debug.floating, { entry => entry.window == floating })).parked_original_frame
+}
+
+test "pause reports debug without the restored floats recovery frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #548: paused `debug` kept the last tiling snapshot, so a float Pause had
+        // put back still showed its parked recovery frame.
+        let runtime = two_tiled_windows()
+        let cancelled = std.sync.Atomic.new(false)
+        let floated = window(10)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        let parked = runtime.debug_state(outputs())
+        assert debug_parked_frame(parked, floated).is_some()
+        let .Some(.Restored { failed: 0 }) = runtime.execute(.RestoreAll(.Some(outputs())), cancelled) else {
+            assert false
+        }
+        let .Some(.Debug(.Some(debug))) = runtime.execute(.Debug(.None), cancelled) else { assert false }
+        assert runtime.rt.parked.is_empty()
+        assert debug_parked_frame(debug, floated).is_none()
+    }
+}
+
+test "a floating window parks and restores with its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let cancelled = std.sync.Atomic.new(false)
+        let floated = window(10)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        let original = spaceman.at(runtime.backend.frames, floated)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(floated)
+        assert !outputs().main().frame.contains_center(spaceman.at(runtime.backend.frames, floated))
+        assert runtime.rt.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(floated)
+        assert spaceman.at(runtime.backend.frames, floated) == original
+        assert runtime.rt.workspaces.workspace_of(floated) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "toggling a floating window tiles it again" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiled_windows()
+        let cancelled = std.sync.Atomic.new(false)
+        let tiled = window(10)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        runtime.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(tiled) == .None
+        assert !runtime.rt.workspaces.is_manual_float(tiled)
+        let bound = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows()
+        assert bound.len() == 2
+        assert bound.contains(tiled)
+        assert bound.contains(window(20))
+        let first = spaceman.at(runtime.backend.frames, tiled)
+        let second = spaceman.at(runtime.backend.frames, window(20))
+        let main = outputs().main().frame
+        let split_side_by_side = first.height == main.height
+            && second.height == main.height
+            && first.width + second.width == main.width
+        let split_stacked = first.width == main.width
+            && second.width == main.width
+            && first.height + second.height == main.height
+        assert split_side_by_side || split_stacked
+        // A cycle keeps it tiled: the floating override is gone for good.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(tiled) == .None
+    }
+}
+
+test "a float rule window stays floating and says so" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let floating = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(floating, normal)]),
+            focused: .Some(floating),
+            frontmost: .Some(floating.app),
+            observation: .Some(observation(floating, normal))
+        }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(floating) == .Some(spaceman.WorkspaceId.ONE)
+        let error = spaceman.unwrap(runtime.toggle_float(outputs(), cancelled).err())
+        assert error.contains("rule")
+        assert runtime.rt.workspaces.workspace_of(floating) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(floating) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.workspaces.is_manual_float(floating)
+    }
+}
+
+test "an unmanaged focused window is rejected clearly" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let managed = window(10)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(managed, frame(50))]),
+            focused: .Some(window(99)),
+            frontmost: .Some(window(99).app),
+            observation: .Some(observation(managed, frame(50)))
+        }
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, managed)
+        let error = spaceman.unwrap(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)).err())
+        assert error == .Message("Focused window is not managed by Spaceman")
+    }
+}
+
+/// Runs `edit` on each window the first app reports.
+fn edit_observed(mut observation: spaceman.NativeObservation, edit: (mut spaceman.ObservedWindow) -> () from {}) {
+    let .Complete { app, focused, windows } = spaceman.remove_at(mut observation.applications, 0) else { return }
+    for window in mut windows { edit(mut window) }
+    spaceman.insert_at(mut observation.applications, 0, .Complete { app, focused, windows })
+}
+
+/// Makes the first app's `window` report whether it can be resized.
+fn set_resizable(mut observation: spaceman.NativeObservation, window: spaceman.PhysicalWindowId, resizable: bool) {
+    edit_observed(mut observation, { mut seen => if seen.id == window { seen.resizable = resizable } })
+}
+
+/// A tile and a non-resizable dialog on workspace 1, the dialog focused.
+fn tile_and_focused_dialog() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let (tile, dialog) = (window(10), window(20))
+    let frames: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [(tile, frame(50)), (dialog, frame(500))]
+    let observed = observation_for_windows("com.example.Test", dialog, frames)
+    set_resizable(mut observed, dialog, false)
+    let backend = FakeBackend {
+        frames: spaceman.map_of(frames.to_vec()),
+        focused: .Some(dialog),
+        frontmost: .Some(dialog.app),
+        observation: .Some(observed)
+    }
+    let runtime = runtime(backend)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.workspaces.workspace_of(tile) == .Some(spaceman.WorkspaceId.ONE)
+    assert runtime.rt.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.ONE)
+    runtime
+}
+
+/// #135: Fullscreen Layout and the axis toggle act on the workspace that owns
+/// a focused floating window, not only on a focused tile's workspace.
+test "workspace layout commands accept a focused floating window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let dialog = window(20)
+        let runtime = tile_and_focused_dialog()
+        let dialog_frame = spaceman.at(runtime.backend.frames, dialog)
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs(), cancelled))
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert runtime.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) != .Some(dialog)
+        assert spaceman.at(runtime.backend.frames, dialog) == dialog_frame
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs(), cancelled))
+        assert !runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs(), cancelled))
+        let axis = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).root_axis()
+        let _ = spaceman.unwrap_ok(runtime.toggle_layout(outputs(), cancelled))
+        assert !runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).root_axis() != axis
+        assert spaceman.at(runtime.backend.frames, dialog) == dialog_frame
+    }
+}
+
+/// #138 & #240: leaving a workspace while one of its floats has focus
+/// remembers that float for returning AND preserves the remembered tile as a
+/// fallback once the float closes, moves, or tiles.
+test "leaving with a float focused refocuses it and keeps the remembered tile" {
+    provide { spaceman.Log.Null } {
+        let (first, remembered, floating) = (window(10), window(20), window(30))
+        let backend = FakeBackend.default()
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(remembered, frame(500))
+        backend.frames.insert(floating, frame(100))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, remembered)
+        runtime.rt.workspaces.own_floating(floating, spaceman.WorkspaceId.ONE)
+        runtime.rt.workspaces.remember_focus(spaceman.WorkspaceId.ONE, remembered)
+        let cancelled = std.sync.Atomic.new(false)
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        runtime.backend.focused = .Some(floating)
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        assert runtime.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(remembered)
+        assert runtime.rt.workspaces.preferred_float_focus(spaceman.WorkspaceId.ONE) == .Some(floating)
+        // Coming back refocuses the floating window that had focus when leaving (#240).
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(floating)
+        // Once that float leaves the workspace, coming back falls back to the
+        // remembered tile rather than the first tile (#138).
+        runtime.backend.focused = .Some(floating)
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        runtime.rt.workspaces.forget_floating(floating)
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(remembered)
+    }
+}
+
+test "floats only workspace refocuses the float that had focus before leaving" {
+    provide { spaceman.Log.Null } {
+        let (first, second) = (window(10), window(20))
+        let backend = FakeBackend.default()
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(300))
+        let runtime = runtime(backend)
+        runtime.rt.workspaces.own_floating(first, spaceman.WorkspaceId.ONE)
+        runtime.rt.workspaces.own_floating(second, spaceman.WorkspaceId.ONE)
+        let cancelled = std.sync.Atomic.new(false)
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        runtime.backend.focused = .Some(second)
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(second)
+    }
+}
+
+/// #527: workspace 1 on Main and 6 on Secondary, both on screen. Focus sits
+/// on workspace 6's float, whose tile is remembered from an earlier visit.
+fn float_focused_beside_a_visible_workspace() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log } {
+    let (main, tile, floating) = (window(10), window(20), window(30))
+    let backend = FakeBackend { focused: .Some(main) }
+    backend.frames.insert(main, frame(50))
+    backend.frames.insert(tile, frame(1050))
+    backend.frames.insert(floating, frame(1100))
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, main)
+    bind(mut runtime, spaceman.WorkspaceId.SIX, tile)
+    runtime.rt.workspaces.own_floating(floating, spaceman.WorkspaceId.SIX)
+    let cancelled = std.sync.Atomic.new(false)
+    let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+    let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+    assert runtime.backend.focused == .Some(tile)
+    // Seed the tile memory as an earlier hide/show of workspace 6 would.
+    runtime.rt.workspaces.remember_focus(spaceman.WorkspaceId.SIX, tile)
+    assert runtime.rt.workspaces.preferred_focus(spaceman.WorkspaceId.SIX) == .Some(tile)
+    assert runtime.rt.workspaces.preferred_float_focus(spaceman.WorkspaceId.SIX) == .None
+    // Option+Backtick moved focus to the float.
+    runtime.backend.focused = .Some(floating)
+    (runtime, main, floating)
+}
+
+fn assert_both_workspaces_stayed(runtime: TestRuntime) {
+    assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+    assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+}
+
+/// #527: Option+Tab away from a float to a workspace already on another
+/// display, then back, refocuses that float rather than the remembered tile.
+test "visible back and forth returns to the float it left" {
+    provide { spaceman.Log.Null } {
+        let (runtime, main, floating) = float_focused_beside_a_visible_workspace()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(main)
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(floating)
+        assert_both_workspaces_stayed(runtime)
+    }
+}
+
+/// #527: the same round trip through the workspace shortcuts of two visible
+/// workspaces (Option+1, then Option+6) also comes back to the float.
+test "visible workspace shortcuts return to the float they left" {
+    provide { spaceman.Log.Null } {
+        let (runtime, main, floating) = float_focused_beside_a_visible_workspace()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(main)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(floating)
+        assert_both_workspaces_stayed(runtime)
+    }
+}
+
+/// #639: directional focus from the float to the other display's workspace,
+/// then Option+Tab back, refocuses that float rather than the remembered tile.
+test "directional focus then back and forth returns to the float it left" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, main, floating) = float_focused_beside_a_visible_workspace()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.focus_relative(.Left, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(main)
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(floating)
+        assert_both_workspaces_stayed(runtime)
+    }
+}
+
+/// #633: the remembered float of a workspace still on screen was minimized
+/// (⌘M) or its app hidden (⌘H) after focus left it. Its shortcut focuses the
+/// workspace's tile and leaves the float set aside.
+test "visible workspace shortcut skips a minimized remembered float" {
+    provide { spaceman.Log.Null } {
+        let (runtime, main, floating) = float_focused_beside_a_visible_workspace()
+        let tile = spaceman.unwrap(runtime.rt.workspaces.preferred_focus(spaceman.WorkspaceId.SIX))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(main)
+        assert runtime.rt.workspaces.preferred_float_focus(spaceman.WorkspaceId.SIX) == .Some(floating)
+        let _ = runtime.backend.set_aside.insert(floating)
+        let _ = runtime.backend.ordered_out.insert(floating.window_id)
+        runtime.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(tile)
+        assert runtime.backend.calls.all({ item => !(item is .Focus(window) | .Raise(window) && window == floating) })
+        assert_both_workspaces_stayed(runtime)
+    }
+}
+
+/// Floats `window(10)` of [`two_tiled_windows`] under `config` and returns where it lifted.
+fn lifted_under(config: str) -> spaceman.Rect needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    lifted_from_tile(config).1
+}
+
+/// The tile `window(10)` of [`two_tiled_windows`] leaves and where it lifts under `config`.
+fn lifted_from_tile(
+    config: str
+) -> (spaceman.Rect, spaceman.Rect) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let runtime = two_tiled_windows()
+    runtime.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse(config))
+    let tile = spaceman.at(runtime.backend.frames, window(10))
+    let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+    (tile, spaceman.at(runtime.backend.frames, window(10)))
+}
+
+test "an apps float size lifts its first float to that size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let points = lifted_under("version = 1\n[[float_sizes]]\nbundle_id = 'com.example.Test'\nsize = [600, 400]")
+        assert points == spaceman.Rect { x: 200, y: 200, width: 600, height: 400 }
+        let percent = lifted_under(
+            "version = 1\n[[float_sizes]]\nbundle_id = 'com.example.Test'\nsize = ['50%', '25%']"
+        )
+        assert percent == spaceman.Rect { x: 250, y: 300, width: 500, height: 200 }
+        // Another app's entry leaves this one at the default lift.
+        let other = lifted_under("version = 1\n[[float_sizes]]\nbundle_id = 'com.example.Other'\nsize = [600, 400]")
+        assert other == spaceman.geometry.centered_float(outputs().main().frame, frame(50))
+    }
+}
+
+test "settings change the default first float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let area = outputs().main().frame
+        let lifted = lifted_under(
+            "version = 1\n[settings]\nfloat_size_percent = [50, 50]\nfloat_max_size = [400, 1000]"
+        )
+        assert lifted == spaceman.Rect { x: 300, y: 200, width: 400, height: 400 }
+        let (tile, clamped) = lifted_from_tile("version = 1\n[settings]\nfloat_clamp_to_tile = true")
+        assert clamped.width <= tile.width && clamped.height <= tile.height
+        let (_, unclamped) = lifted_from_tile("version = 1")
+        assert unclamped.width > tile.width
+        assert area.contains_center(clamped)
+    }
+}
+
+/// My Spaceman: a new window of `com.example.Test` under `config`, after one cycle: its
+/// frame and whether it floats.
+fn new_window_under(config: str, resizable: bool) -> (spaceman.Rect, bool) needs { spaceman.Log, std.sys.Clock } {
+    let w = window(10)
+    let observation = observation(w, frame(50))
+    set_resizable(mut observation, w, resizable)
+    let backend = FakeBackend {
+        focused: .Some(w),
+        frontmost: .Some(w.app),
+        frames: spaceman.map_of([(w, frame(50))]),
+        observation: .Some(observation)
+    }
+    let runtime = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(config)))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    (spaceman.at(runtime.backend.frames, w), runtime.rt.workspaces.floating_workspace_of(w).is_some())
+}
+
+pub const SIZED: str = "\n[[float_sizes]]\nbundle_id = 'com.example.Test'\nsize = [600, 400]"
+
+pub const CENTERED_600_400: spaceman.Rect = spaceman.Rect { x: 200, y: 200, width: 600, height: 400 }
+
+test "a rule floated new window takes its apps float size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let rule = "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'"
+        assert new_window_under("$rule$SIZED", true) == (CENTERED_600_400, true)
+        // Without an entry, a rule float keeps the size it opened at.
+        assert new_window_under(rule, true) == (frame(50), true)
+    }
+}
+
+test "a float new windows window takes its apps float size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let config = "version = 1\n[settings]\nfloat_new_windows = true$SIZED"
+        assert new_window_under(config, true) == (CENTERED_600_400, true)
+    }
+}
+
+test "a fixed size window is never sized" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // A non-resizable window floats by default; its app's entry leaves it alone.
+        let config = "version = 1$SIZED"
+        assert new_window_under(config, false) == (frame(50), true)
+    }
+}
