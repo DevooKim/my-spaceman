@@ -1,0 +1,216 @@
+/// #526: Option+Tab from a focused pin counts the workspace its display shows,
+/// never the pin's hidden home. Reported by @coygeek.
+namespace spaceman.app
+
+test "back and forth from a pin skips its hidden home" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let applications: Vec<spaceman.AppObservation> = []
+        // Pin 70 lives on workspace 7; workspaces 6 and 7 share the left display.
+        let items: Vec<(u32, u8)> = [(10, 1), (60, 6), (61, 6), (90, 9), (70, 7)]
+        for item in items {
+            let window = lone_window(item.0)
+            let display = match item.1 {
+                6 | 7 => 1
+                9 => 2
+                _ => 0
+            }
+            let output = displays.displays()[display].frame
+            let frame = support_rect(output.x + 200, output.y + 800, 500, 340)
+            rt.backend.frames.insert(window, frame)
+            if item.0 == 70 {
+                rt.rt.workspaces.float(window, ws(7), .Manual)
+                assert rt.rt.workspaces.pin(window)
+            } else {
+                bind(mut rt, ws(item.1), window)
+            }
+            spaceman.extend(mut applications, move observation_for(
+                "com.example.Test${item.0}",
+                window,
+                frame
+            ).applications)
+        }
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+        report_lone_focus(mut rt, 10)
+        run_placed(mut rt, displays, .Retile)
+        let items: Vec<u8> = [7, 1, 6]
+        for workspace in items {
+            run_placed(mut rt, displays, .SwitchWorkspace(ws(workspace)))
+        }
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        // The pin, focused on its display while 6 shows there.
+        report_lone_focus(mut rt, 70)
+        run_placed(mut rt, displays, .Retile)
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(lone_window(10))
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(lone_window(70))
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        assert !rt.rt.parked.contains_key(lone_window(70))
+    }
+}
+
+test "back and forth from a dragged pin counts its current display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let applications: Vec<spaceman.AppObservation> = []
+        // Pin 70 lives on workspace 7 (left display); workspaces 1 (main), 6 (left), 9 (right).
+        let items: Vec<(u32, u8)> = [(10, 1), (60, 6), (90, 9), (70, 7)]
+        for item in items {
+            let window = lone_window(item.0)
+            let display = match item.1 {
+                6 | 7 => 1
+                9 => 2
+                _ => 0
+            }
+            let output = displays.displays()[display].frame
+            let frame = support_rect(output.x + 200, output.y + 800, 500, 340)
+            rt.backend.frames.insert(window, frame)
+            if item.0 == 70 {
+                rt.rt.workspaces.float(window, ws(7), .Manual)
+                assert rt.rt.workspaces.pin(window)
+            } else {
+                bind(mut rt, ws(item.1), window)
+            }
+            spaceman.extend(mut applications, move observation_for(
+                "com.example.Test${item.0}",
+                window,
+                frame
+            ).applications)
+        }
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+        report_lone_focus(mut rt, 10)
+        run_placed(mut rt, displays, .Retile)
+        let items: Vec<u8> = [7, 1, 6]
+        for workspace in items {
+            run_placed(mut rt, displays, .SwitchWorkspace(ws(workspace)))
+        }
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        // Drag pin 70 from its home (left display) onto main (showing 1) and focus it.
+        let main_frame = support_rect(400, 300, 500, 340)
+        rt.backend.frames.insert(lone_window(70), main_frame)
+        rt.backend.server_frames.insert(lone_window(70), main_frame)
+        report_lone_focus(mut rt, 70)
+        // Pin 70 is seen on main (workspace 1), so Option+Tab jumps directly to 6
+        // rather than focusing a tile on 1 where the pin already sits.
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(lone_window(60))
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(lone_window(70))
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+    }
+}
+
+/// #676: the return press refocuses a pin dragged onto another display, not
+/// that display's tile, while the pin's home stays hidden.
+test "back and forth returns to a dragged pin on another display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let applications: Vec<spaceman.AppObservation> = []
+        // Pin 70 lives on workspace 7; workspaces 6 and 7 share the left display.
+        let items: Vec<(u32, u8)> = [(10, 1), (60, 6), (90, 9), (70, 7)]
+        for item in items {
+            let window = lone_window(item.0)
+            let display = match item.1 {
+                6 | 7 => 1
+                9 => 2
+                _ => 0
+            }
+            let output = displays.displays()[display].frame
+            let frame = support_rect(output.x + 200, output.y + 800, 500, 340)
+            rt.backend.frames.insert(window, frame)
+            if item.0 == 70 {
+                rt.rt.workspaces.float(window, ws(7), .Manual)
+                assert rt.rt.workspaces.pin(window)
+            } else {
+                bind(mut rt, ws(item.1), window)
+            }
+            spaceman.extend(mut applications, move observation_for(
+                "com.example.Test${item.0}",
+                window,
+                frame
+            ).applications)
+        }
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+        report_lone_focus(mut rt, 10)
+        run_placed(mut rt, displays, .Retile)
+        let items: Vec<u8> = [7, 6, 1]
+        for workspace in items {
+            run_placed(mut rt, displays, .SwitchWorkspace(ws(workspace)))
+        }
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        // Drag pin 70 onto the right display (showing 9) and focus it there.
+        let right_frame = support_rect(2840, 144, 560, 380)
+        rt.backend.frames.insert(lone_window(70), right_frame)
+        rt.backend.server_frames.insert(lone_window(70), right_frame)
+        report_lone_focus(mut rt, 70)
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(lone_window(10))
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(lone_window(70))
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        assert rt.rt.workspaces.workspace_of_any(lone_window(70)) == .Some(ws(7))
+        assert !rt.rt.parked.contains_key(lone_window(70))
+    }
+}
+
+test "empty workspace focus engages behind a focused pin" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let main_frame = support_rect(200, 200, 500, 340)
+        let left_frame = support_rect(-1200, 200, 500, 340)
+        let pin_frame = support_rect(400, 400, 400, 300)
+        let items: Vec<(u32, spaceman.Rect)> = [(10, main_frame), (60, left_frame), (50, pin_frame)]
+        for item in items {
+            rt.backend.frames.insert(lone_window(item.0), item.1)
+        }
+        bind(mut rt, ws(1), lone_window(10))
+        bind(mut rt, ws(6), lone_window(60))
+        // Pin 50's home is hidden workspace 5, but it shows on main (workspace 1).
+        rt.rt.workspaces.float(lone_window(50), ws(5), .Manual)
+        assert rt.rt.workspaces.pin(lone_window(50))
+        let applications: Vec<spaceman.AppObservation> = []
+        let items: Vec<(u32, spaceman.Rect)> = [(10, main_frame), (60, left_frame), (50, pin_frame)]
+        for item in items {
+            spaceman.extend(mut applications, move observation_for(
+                "com.example.Test${item.0}",
+                lone_window(item.0),
+                item.1
+            ).applications)
+        }
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+        report_lone_focus(mut rt, 50)
+        run_placed(mut rt, displays, .Retile)
+        // Switch to empty workspace 4 on secondary while pin 50 keeps focus on main.
+        run_placed(mut rt, displays, .SwitchWorkspace(ws(4)))
+        assert (if rt.rt.focus.empty_choice() is .Some(choice) {
+            Option.Some(choice.workspace)
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(ws(4))
+        // Commands must see no focused window instead of acting on the pin.
+        let .Some(.Status { result, .. }) = rt.execute(
+            .Action(.MoveFocused(ws(2)), displays.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert result.is_err()
+        assert rt.rt.workspaces.workspace_of_any(lone_window(50)) == .Some(ws(5))
+    }
+}

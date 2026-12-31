@@ -1,0 +1,101 @@
+/// #750: an app's native next-tab action while a tile's title-bar drag was held over its
+/// neighbor handed the incoming tab a new tile on release, so the committed swap lost its
+/// split sizes. No cycle runs while the button is down, so the incoming tab, where the drag
+/// left the group, matched neither the tile's new target nor its last observed frame.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+pub const NATIVE_TAB_DURING_DRAG_BUNDLE: str = "com.example.Tabs"
+
+fn native_tab_during_drag_one_output() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+}
+
+fn native_tab_during_drag_dispatch(
+    mut rt: TestRuntime,
+    move command: WorkerCommand
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+fn native_tab_during_drag_span(frame: spaceman.Rect) -> (i32, i32) { (frame.x, frame.width) }
+
+fn native_tab_during_drag_column(x: i32, width: i32) -> spaceman.Rect {
+    spaceman.Rect { x, y: 0, width, height: 800 }
+}
+
+test "a native tab switch during a held swap keeps the split sizes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (tab, neighbor, next_tab) = (window(10), window(20), window(11))
+        let frames: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [
+            (tab, native_tab_during_drag_column(0, 500)),
+            (neighbor, native_tab_during_drag_column(500, 500))
+        ]
+        let backend = FakeBackend {
+            frames: {
+                let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+                for item in frames {
+                    out.insert(item.0, item.1)
+                }
+                out
+            },
+            focused: .Some(tab),
+            observation: .Some(observation_for_windows(NATIVE_TAB_DURING_DRAG_BUNDLE, tab, frames))
+        }
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, tab)
+        bind(mut rt, spaceman.WorkspaceId.ONE, neighbor)
+        native_tab_during_drag_dispatch(mut rt, .Action(.Retile, native_tab_during_drag_one_output()))
+        let start = spaceman.at(rt.backend.frames, tab)
+        // Resize the tab's tile to 400 wide, leaving its neighbor 600.
+        rt.backend.mouse_down = true
+        rt.backend.frames.insert(tab, sized_2(380, start))
+        native_tab_during_drag_dispatch(
+            mut rt,
+            .Gesture(.Resize(tab, sized_2(380, start)), true, native_tab_during_drag_one_output())
+        )
+        rt.backend.mouse_down = false
+        rt.backend.frames.insert(tab, sized_2(400, start))
+        native_tab_during_drag_dispatch(
+            mut rt,
+            .Gesture(.Resize(tab, sized_2(400, start)), false, native_tab_during_drag_one_output())
+        )
+        assert native_tab_during_drag_span(spaceman.at(rt.backend.frames, neighbor)) == (400, 600)
+        let slot = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(tab)
+        // Drag the tab over its neighbor and hold: the preview shows the swap.
+        let point: (i32, i32) = (700, 400)
+        let dragged = spaceman.Rect { x: 550, ..sized_2(400, start) }
+        rt.backend.mouse_down = true
+        rt.backend.frames.insert(tab, dragged)
+        native_tab_during_drag_dispatch(
+            mut rt,
+            .Gesture(FinalGesture.drop(tab, point), true, native_tab_during_drag_one_output())
+        )
+        assert native_tab_during_drag_span(spaceman.at(rt.backend.frames, neighbor)) == (0, 400)
+        // Still held, the app selects its next tab, which takes the dragged frame.
+        let _ = rt.backend.frames.remove(tab)
+        rt.backend.frames.insert(next_tab, dragged)
+        rt.backend.focused = .Some(next_tab)
+        rt.backend.mouse_down = false
+        native_tab_during_drag_dispatch(
+            mut rt,
+            .Gesture(FinalGesture.drop(tab, point), false, native_tab_during_drag_one_output())
+        )
+        let swapped_neighbor = spaceman.at(rt.backend.frames, neighbor)
+        assert native_tab_during_drag_span(swapped_neighbor) == (0, 400)
+        // The release's write went to the outgoing tab, now off screen with the group's other tabs.
+        let _ = rt.backend.frames.remove(tab)
+        rt.backend.observation = .Some(observation_for_windows(
+            NATIVE_TAB_DURING_DRAG_BUNDLE,
+            next_tab,
+            [(next_tab, dragged), (neighbor, swapped_neighbor)]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(native_tab_during_drag_one_output(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(next_tab) == slot
+        assert native_tab_during_drag_span(spaceman.at(rt.backend.frames, neighbor)) == (0, 400)
+        assert native_tab_during_drag_span(spaceman.at(rt.backend.frames, next_tab)) == (400, 600)
+    }
+}
+
+priv fn sized_2(width: i32, start: spaceman.Rect) -> spaceman.Rect { spaceman.Rect { width, ..start } }

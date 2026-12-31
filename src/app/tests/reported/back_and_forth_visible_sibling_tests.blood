@@ -1,0 +1,192 @@
+/// #591: Option+Tab from a pin focuses the previous workspace's window even
+/// when its app hands focus to its other window, which another display
+/// already shows. Reported by @coygeek.
+namespace spaceman.app
+
+/// B1 (10) and B2 (61) are windows of one app; every other window has its own.
+fn sibling_window(n: u32) -> spaceman.PhysicalWindowId {
+    let window = window(n)
+    window.app.pid = if n == 61 { 10 } else { n.to_i32() }
+    window
+}
+
+/// macOS reports `window` focused and its app frontmost.
+fn report_window(mut rt: TestRuntime, window: spaceman.PhysicalWindowId) {
+    rt.backend.focused = .Some(window)
+    rt.backend.frontmost = .Some(window.app)
+}
+
+fn focus_calls_to(rt: TestRuntime, id: u32) -> u64 {
+    rt.backend.calls.count({ call => (call is .Focus(window) && window == sibling_window(id)) })
+}
+
+test "back and forth from a pin reclaims focus from a visible sibling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let applications: Vec<spaceman.AppObservation> = []
+        let app_b: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+        // B1 on 1 and B2 on 6; pin 70 lives on workspace 7, which shares the
+        // left display with 6.
+        let items: Vec<(u32, u8)> = [(10, 1), (60, 6), (61, 6), (90, 9), (70, 7)]
+        for item in items {
+            let window = sibling_window(item.0)
+            let display = match item.1 {
+                6 | 7 => 1
+                9 => 2
+                _ => 0
+            }
+            let output = displays.displays()[display].frame
+            let frame = support_rect(output.x + 200, output.y + 800, 500, 340)
+            rt.backend.frames.insert(window, frame)
+            if item.0 == 70 {
+                rt.rt.workspaces.float(window, ws(7), .Manual)
+                assert rt.rt.workspaces.pin(window)
+            } else {
+                bind(mut rt, ws(item.1), window)
+            }
+            if item.0 is 10 | 61 { app_b.push((window, frame)) } else {
+                spaceman.extend(mut applications, move observation_for(
+                    "com.example.Test${item.0}",
+                    window,
+                    frame
+                ).applications)
+            }
+        }
+        spaceman.extend(mut applications, move observation_for_windows(
+            "com.example.TestB",
+            sibling_window(10),
+            app_b
+        ).applications)
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+        report_window(mut rt, sibling_window(10))
+        run_placed(mut rt, displays, .Retile)
+        let items: Vec<u8> = [7, 1, 6]
+        for workspace in items {
+            run_placed(mut rt, displays, .SwitchWorkspace(ws(workspace)))
+        }
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        report_window(mut rt, sibling_window(70))
+        run_placed(mut rt, displays, .Retile)
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(sibling_window(10))
+        rt.backend.calls.clear()
+        // The app activates with B2, its last key window, on the left display.
+        report_window(mut rt, sibling_window(61))
+        rt.backend.advance(spaceman.millis(50))
+        run_placed(mut rt, displays, .Retile)
+        assert rt.backend.focused == .Some(sibling_window(10))
+        assert focus_calls_to(rt, 10) == 1
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+        rt.backend.advance(FOCUS_SETTLE)
+        run_placed(mut rt, displays, .Retile)
+        run_placed(mut rt, displays, .WorkspaceBackAndForth)
+        assert rt.backend.focused == .Some(sibling_window(70))
+        assert shown_numbers(rt, displays) == [1, 6, 9]
+    }
+}
+
+/// Clicking the visible sibling once the request has settled still moves focus there.
+test "settled click on a visible sibling keeps focus" {
+    provide { spaceman.Log.Null } {
+        let displays = side_by_side()
+        let rt = runtime(FakeBackend.default())
+        let items: Vec<(u32, u8)> = [(10, 1), (61, 6)]
+        for item in items {
+            bind(mut rt, ws(item.1), sibling_window(item.0))
+        }
+        let _ = rt.rt.workspaces.switch(ws(6))
+        let _ = rt.rt.workspaces.switch(ws(1))
+        assert rt.request_focus(sibling_window(10), [.None])
+        rt.backend.advance(FOCUS_SETTLE)
+        rt.backend.calls.clear()
+        report_window(mut rt, sibling_window(61))
+        let shown = rt.visible_workspaces(displays)
+        rt.reclaim_from_sibling(sibling_window(61), shown)
+        assert focus_calls_to(rt, 10) == 0
+        assert rt.backend.focused == .Some(sibling_window(61))
+    }
+}
+
+/// #657: the sibling the app hands focus to is itself pinned on another
+/// display. It counts as the workspace that display shows, so the requested
+/// window is focused again; a pin on the target's own display keeps focus.
+test "a pinned sibling on another display is reclaimed once" {
+    provide { spaceman.Log.Null } {
+        let displays = side_by_side()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let items: Vec<(u64, u64)> = [(2, 1), (0, 0)]
+        for item in items {
+            let rt = runtime_with_config(FakeBackend.default(), config.clone())
+            bind(mut rt, ws(1), sibling_window(10))
+            rt.rt.workspaces.float(sibling_window(61), ws(9), .Manual)
+            assert rt.rt.workspaces.pin(sibling_window(61))
+            let output = displays.displays()[item.0].frame
+            rt.backend.frames.insert(sibling_window(61), support_rect(
+                output.x + 260,
+                output.y + 100,
+                560,
+                400
+            ))
+            let _ = rt.rt.workspaces.switch(ws(9))
+            let _ = rt.rt.workspaces.switch(ws(1))
+            let shown = rt.visible_workspaces(displays)
+            assert shown.any({ item => item.workspace == ws(9) })
+            assert rt.request_focus(sibling_window(10), [.None])
+            rt.backend.calls.clear()
+            report_window(mut rt, sibling_window(61))
+            rt.backend.advance(spaceman.millis(50))
+            rt.reclaim_from_sibling(sibling_window(61), shown)
+            rt.reclaim_from_sibling(sibling_window(61), shown)
+            assert focus_calls_to(rt, 10) == item.1
+        }
+    }
+}
+
+/// Clicking a visible sibling of the same app while a focus request is still
+/// in flight (< 250 ms) is the user's choice and must not be stolen back.
+test "in flight click on visible sibling is not reclaimed" {
+    provide { spaceman.Log.Null } {
+        let displays = side_by_side()
+        let rt = runtime(FakeBackend.default())
+        let items: Vec<(u32, u8)> = [(10, 1), (61, 6)]
+        for item in items {
+            bind(mut rt, ws(item.1), sibling_window(item.0))
+        }
+        let _ = rt.rt.workspaces.switch(ws(6))
+        let _ = rt.rt.workspaces.switch(ws(1))
+        let shown = rt.visible_workspaces(displays)
+        assert rt.request_focus(sibling_window(10), [.None])
+        rt.backend.calls.clear()
+        rt.backend.advance(spaceman.millis(80))
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 60.0,
+            mouse_down: 0.02,
+            modifiers_changed: 60.0,
+            command_held: false
+        })
+        report_window(mut rt, sibling_window(61))
+        rt.reclaim_from_sibling(sibling_window(61), shown)
+        assert focus_calls_to(rt, 10) == 0
+        assert rt.backend.focused == .Some(sibling_window(61))
+        // Without input since the request, the in-flight sibling is still reclaimed once.
+        assert rt.request_focus(sibling_window(10), [.None])
+        rt.backend.calls.clear()
+        rt.backend.advance(spaceman.millis(80))
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 60.0,
+            mouse_down: 60.0,
+            modifiers_changed: 60.0,
+            command_held: false
+        })
+        report_window(mut rt, sibling_window(61))
+        rt.reclaim_from_sibling(sibling_window(61), shown)
+        assert focus_calls_to(rt, 10) == 1
+        assert rt.backend.focused == .Some(sibling_window(10))
+    }
+}

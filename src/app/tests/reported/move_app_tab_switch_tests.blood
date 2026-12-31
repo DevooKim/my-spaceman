@@ -1,0 +1,118 @@
+/// #759: another tab of an AppKit document group was selected just as Move App ran. The
+/// group's tile moved to the destination still bound to the tab shown before, which the
+/// switch had ordered out, and the group showed the incoming tab where the tile had been.
+/// The source workspace adopted that tab as a new window, so the group stayed behind while
+/// the app's other window moved. Reported by @coygeek.
+namespace spaceman.app
+
+pub const DOCUMENTS: str = "com.example.Documents"
+
+fn move_app_tab_switch_observe(apps: [(str, [spaceman.PhysicalWindowId])]) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [spaceman.AppObservation.Complete { app: spaceman.ObservedApplication { id: item.1[0].app, bundle_id: item.0.clone() }, focused: .None, windows: [spaceman.ObservedWindow { id: window, frame: spaceman.Rect.default(), resizable: true, title: .None, document: .None } for window in item.1] } for item in apps]
+    }
+}
+
+fn first_tab() -> spaceman.PhysicalWindowId { reconciliation_app_window(1, 1, 10) }
+
+fn next_tab() -> spaceman.PhysicalWindowId { reconciliation_app_window(1, 1, 13) }
+
+fn move_app_tab_switch_neighbor() -> spaceman.PhysicalWindowId { reconciliation_app_window(2, 1, 20) }
+
+fn destination() -> spaceman.PhysicalWindowId { reconciliation_app_window(3, 1, 30) }
+
+/// Workspace 1 on Main holds the group's first tab beside another app's window; workspace
+/// 6 on Secondary holds a third app's window. One cycle has tiled both.
+fn tiled_group() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let runtime = runtime(
+        FakeBackend {
+            frames: spaceman.map_of([
+                (first_tab(), frame(0)),
+                (move_app_tab_switch_neighbor(), frame(500)),
+                (destination(), frame(1200))
+            ]),
+            focused: .Some(first_tab()),
+            observation: .Some(move_app_tab_switch_observe(
+                [
+                    (DOCUMENTS, [first_tab()]),
+                    ("com.example.Neighbor", [move_app_tab_switch_neighbor()]),
+                    ("com.example.Destination", [destination()])
+                ]
+            ))
+        }
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, first_tab())
+    bind(mut runtime, spaceman.WorkspaceId.ONE, move_app_tab_switch_neighbor())
+    bind(mut runtime, spaceman.WorkspaceId.SIX, destination())
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    runtime
+}
+
+/// The group's next tab is selected: the first tab is ordered out where it was and the
+/// incoming one shows at the group's frame. `rival` opens a second window of the app there.
+fn move_app_tab_switch_select_next_tab(mut runtime: TestRuntime, rival: bool) {
+    let group = spaceman.at(runtime.backend.frames, first_tab())
+    runtime.backend.server_frames.insert(first_tab(), group)
+    let _ = runtime.backend.ordered_out.insert(first_tab().window_id)
+    runtime.backend.frames.insert(next_tab(), group)
+    let documents: Vec<spaceman.PhysicalWindowId> = [next_tab()]
+    if rival {
+        let fourth = reconciliation_app_window(1, 1, 14)
+        runtime.backend.frames.insert(fourth, group)
+        documents.push(fourth)
+    }
+    let documents: Vec<spaceman.PhysicalWindowId> = [item for item in documents]
+    runtime.backend.focused = .Some(next_tab())
+    runtime.backend.observation = .Some(move_app_tab_switch_observe(
+        [
+            (DOCUMENTS, documents),
+            ("com.example.Neighbor", [move_app_tab_switch_neighbor()]),
+            ("com.example.Destination", [destination()])
+        ]
+    ))
+}
+
+test "a tab selected during move app takes the moved tile to the destination" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = tiled_group()
+        move_app_tab_switch_select_next_tab(mut runtime, false)
+        let _ = spaceman.unwrap_ok(runtime.move_app(DOCUMENTS, spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.SIX).slot_for_window(first_tab())
+        assert slot.is_some()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // The incoming tab holds the group's tile on workspace 6, on Secondary; workspace 1
+        // keeps only its neighbor.
+        assert runtime.rt.workspaces.workspace_of(next_tab()) == .Some(spaceman.WorkspaceId.SIX)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.SIX).slot_for_window(next_tab()) == slot
+        assert runtime.rt.workspaces.workspace_of_any(first_tab()) == .None
+        assert runtime.rt.workspaces.workspace_of(move_app_tab_switch_neighbor()) == .Some(spaceman.WorkspaceId.ONE)
+        let secondary = outputs().displays()[1].frame
+        assert secondary.contains_center(spaceman.at(runtime.backend.frames, next_tab()))
+    }
+}
+
+test "two windows where the moved tile was claim nothing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = tiled_group()
+        move_app_tab_switch_select_next_tab(mut runtime, true)
+        let _ = spaceman.unwrap_ok(runtime.move_app(DOCUMENTS, spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(next_tab()) != .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "a tab selected long after the move is a new window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let runtime = tiled_group()
+        move_app_tab_switch_select_next_tab(mut runtime, false)
+        let _ = spaceman.unwrap_ok(runtime.move_app(DOCUMENTS, spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        runtime.backend.advance(MOVED_TAB_SETTLE + spaceman.millis(1))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(next_tab()) != .Some(spaceman.WorkspaceId.SIX)
+    }
+}

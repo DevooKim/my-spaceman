@@ -1,0 +1,78 @@
+/// #400: moving a workspace back reveals the workspace its display showed last.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn move_back_reveals_last_shown_ws(value: str) -> spaceman.WorkspaceId {
+    spaceman.unwrap_ok(spaceman.WorkspaceId.parse(value))
+}
+
+fn move_back_reveals_last_shown_action(
+    mut rt: TestRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(action, outputs.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    result
+}
+
+fn move_back_reveals_last_shown_run(
+    mut rt: TestRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    move action_id: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    assert spaceman.unwrap_ok(move_back_reveals_last_shown_action(mut rt, outputs, action_id)).failed == 0
+}
+
+test "move back reveals the workspace just left" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let outputs = three_outputs()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary-id'"
+        ))
+        let (one, six, a) = (
+            move_back_reveals_last_shown_ws("1"),
+            move_back_reveals_last_shown_ws("6"),
+            move_back_reveals_last_shown_ws("A")
+        )
+        let items: Vec<bool> = [false, true]
+        for intervening_switches in items {
+            let rt = runtime_with_config(FakeBackend.default(), config.clone())
+            let items: Vec<(spaceman.WorkspaceId, spaceman.PhysicalWindowId, i32)> = [
+                (one, window(10), 50),
+                (six, window(60), 1050)
+            ]
+            for item in items {
+                rt.backend.frames.insert(item.1, frame(item.2))
+                bind(mut rt, item.0, item.1)
+            }
+            move_back_reveals_last_shown_run(mut rt, outputs, .SwitchWorkspace(a))
+            let named = window(70)
+            rt.backend.frames.insert(named, frame(1050))
+            bind(mut rt, a, named)
+            move_back_reveals_last_shown_run(mut rt, outputs, .SwitchWorkspace(six))
+            move_back_reveals_last_shown_run(mut rt, outputs, .SwitchWorkspace(one))
+            move_back_reveals_last_shown_run(mut rt, outputs, .MoveWorkspaceToDisplay(.Next))
+            if intervening_switches {
+                move_back_reveals_last_shown_run(mut rt, outputs, .SwitchWorkspace(a))
+                move_back_reveals_last_shown_run(mut rt, outputs, .SwitchWorkspace(one))
+            }
+            move_back_reveals_last_shown_run(mut rt, outputs, .MoveWorkspaceToDisplay(.Prev))
+            let expected = if intervening_switches { a } else { six }
+            let active = spaceman.unwrap(spaceman.find_view(rt.visible_workspaces(outputs), { item =>
+                item.display_id == "secondary-id"
+            }))
+            let named_parked = rt.rt.parked.contains_key(named)
+            let six_parked = rt.rt.parked.contains_key(window(60))
+            let six_on_screen = active.output.contains_center(spaceman.at(rt.backend.frames, window(60)))
+            assert active.workspace == expected
+            assert (named_parked, six_parked, six_on_screen) == (
+                !intervening_switches,
+                intervening_switches,
+                !intervening_switches
+            )
+        }
+    }
+}

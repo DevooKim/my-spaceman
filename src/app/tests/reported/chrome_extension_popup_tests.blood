@@ -1,0 +1,288 @@
+/// #485: Chromium browser extension pop-out windows (such as Bitwarden's prompt window in
+/// Google Chrome or Brave) expose enabled fullscreen and zoom buttons and a settable size, so
+/// title-bar buttons alone classify them as primary windows and split the main browser tile.
+/// Spaceman distinguishes them structurally via `AXTitleUIElement` (present on Chromium
+/// `TYPE_POPUP` / `TYPE_APP_POPUP` windows, absent on `NSWindowTitleHidden` tabbed browser and
+/// PWA windows, with undocked `devtools://` windows excluded) so extension popups float at their
+/// native size by default, normal browser windows and extension tabs continue to tile cleanly,
+/// explicit `action = "tile"` rules can still override, and no window title or `AXDocument` URL
+/// leaks into state, debug, or serialized observations.
+namespace spaceman.app
+
+pub const CHROME_EXTENSION_POPUP_CHROME: str = "com.google.Chrome"
+
+pub const BRAVE: str = "com.brave.Browser"
+
+pub const BITWARDEN_TITLE: str = "Extension: (Bitwarden Password Manager) - Bitwarden — Google Chrome"
+
+pub const BITWARDEN_DOC: str = "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout"
+
+/// Builds an [`ObservedWindow`] classified through [`is_dialog`] and [`is_chromium_popup`],
+/// matching [`crate::macos::observe_window`] for a Chromium `AXStandardWindow` with enabled
+/// close, fullscreen, and zoom buttons and settable `AXSize`.
+fn chromium_window(
+    bundle_id: str,
+    id: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    title_ui_element: bool,
+    move title: Option<str>,
+    move document: Option<str>
+) -> spaceman.ObservedWindow {
+    let bar = spaceman.macos.TitleBar { fullscreen: .Enabled, zoom: .Enabled, close: .Enabled }
+    let address: Option<view str> = if document is .Some(text) { .Some(text) } else { .None }
+    let hint = spaceman.macos.DialogHint {
+        browser_popup: spaceman.macos.is_chromium_popup(bundle_id, title_ui_element, address)
+    }
+    let dialog = spaceman.macos.is_dialog(false, .Standard, false, bar, hint)
+    spaceman.ObservedWindow {
+        id,
+        frame,
+        resizable: !dialog,
+        title,
+        document
+    }
+}
+
+fn app_observation(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    move windows: Vec<spaceman.ObservedWindow>
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+                focused,
+                windows
+            }
+        ]
+    }
+}
+
+test "bitwarden extension popup floats by default leaving main browser tiled" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_win = window(10)
+        let popup_win = window(11)
+        let main_initial = frame(40)
+        let popup_frame = spaceman.Rect { x: 420, y: 120, width: 480, height: 570 }
+        let cancelled = std.sync.Atomic.new(false)
+        // Step 1: One normal Chrome window tiled alone on Workspace 1.
+        let main_obs = chromium_window(
+            CHROME_EXTENSION_POPUP_CHROME,
+            main_win,
+            main_initial,
+            false,
+            .Some("Login — Example - Google Chrome"),
+            .Some("https://example.com/login")
+        )
+        assert main_obs.resizable
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(main_win, main_initial)]),
+                focused: .Some(main_win),
+                frontmost: .Some(main_win.app),
+                running_apps: .Some(spaceman.set_of([main_win.app])),
+                observation: .Some(app_observation(
+                    CHROME_EXTENSION_POPUP_CHROME,
+                    main_win.app,
+                    .Some(main_win),
+                    [main_obs]
+                ))
+            }
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let full_screen = outputs().main().frame
+        assert runtime.rt.workspaces.workspace_of(main_win) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, main_win) == full_screen
+        // Step 2: Bitwarden triggers its 480x570 extension popup window in Chrome.
+        runtime.backend.calls.clear()
+        runtime.backend.frames.insert(popup_win, popup_frame)
+        runtime.backend.focused = .Some(popup_win)
+        let main_tiled_obs = chromium_window(
+            CHROME_EXTENSION_POPUP_CHROME,
+            main_win,
+            full_screen,
+            false,
+            .Some("Login — Example - Google Chrome"),
+            .Some("https://example.com/login")
+        )
+        let popup_obs = chromium_window(
+            CHROME_EXTENSION_POPUP_CHROME,
+            popup_win,
+            popup_frame,
+            true,
+            .Some(BITWARDEN_TITLE),
+            .Some(BITWARDEN_DOC)
+        )
+        assert !popup_obs.resizable
+        let snapshot = app_observation(
+            CHROME_EXTENSION_POPUP_CHROME,
+            main_win.app,
+            .Some(popup_win),
+            [main_tiled_obs.clone(), popup_obs.clone()]
+        )
+        runtime.backend.observation = .Some(snapshot.clone())
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // Main Chrome window remains tiled at full display height; popup floats untouched at 480x570.
+        assert runtime.rt.workspaces.workspace_of(main_win) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(main_win) == .None
+        assert spaceman.at(runtime.backend.frames, main_win) == full_screen
+        assert runtime.rt.workspaces.workspace_of(popup_win) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(popup_win) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, popup_win) == popup_frame
+        assert !runtime.backend.calls.any({ item => item is .Apply(win, _) && win == popup_win })
+        // Step 3: Switching workspaces parks and restores both windows cleanly, keeping popup size.
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(main_win)
+        assert runtime.rt.parked.contains_key(popup_win)
+        // Privacy check: neither title nor `chrome-extension://` document leaks into debug,
+        // serialized observations, workspace state, or parked-window recovery metadata.
+        let artifacts: Vec<str> = [
+            "$popup_obs",
+            "$snapshot",
+            spaceman.encode(popup_obs),
+            spaceman.encode(snapshot),
+            spaceman.encode(runtime.backend.workspace_state),
+            spaceman.encode(spaceman.Pairs { map: runtime.backend.persisted.clone() }),
+            "${runtime.backend.persisted}"
+        ]
+        for artifact in artifacts {
+            assert !artifact.contains("Bitwarden")
+            assert !artifact.contains("nngceckbapebfimnlniiiahkandclblb")
+            assert !artifact.contains("chrome-extension://")
+        }
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(popup_win)
+        assert spaceman.at(runtime.backend.frames, popup_win) == popup_frame
+        assert spaceman.at(runtime.backend.frames, main_win) == full_screen
+        // Step 4: Popup closes ~8 seconds later; float retires cleanly with zero layout churn.
+        runtime.backend.advance(spaceman.seconds(8))
+        let _ = runtime.backend.frames.remove(popup_win)
+        runtime.backend.focused = .Some(main_win)
+        runtime.backend.observation = .Some(app_observation(
+            CHROME_EXTENSION_POPUP_CHROME,
+            main_win.app,
+            .Some(main_win),
+            [main_tiled_obs]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(popup_win) == .None
+        assert spaceman.at(runtime.backend.frames, main_win) == full_screen
+    }
+}
+
+test "normal chrome and brave windows and extension tabs still tile cleanly" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cancelled = std.sync.Atomic.new(false)
+        let items: Vec<str> = [CHROME_EXTENSION_POPUP_CHROME, BRAVE]
+        for bundle_id in items {
+            let first = window(20)
+            let second = window(21)
+            let devtools = window(22)
+            // Even when the second normal browser window's active tab is an extension page
+            // (`chrome-extension://...`), `title_ui_element` is false on `TYPE_NORMAL` windows,
+            // and undocked DevTools (`devtools://`) is excluded, so all three tile cleanly.
+            let obs_first = chromium_window(
+                bundle_id,
+                first,
+                frame(40),
+                false,
+                .Some("Docs"),
+                .Some("https://example.com/docs")
+            )
+            let obs_second = chromium_window(
+                bundle_id,
+                second,
+                frame(520),
+                false,
+                .Some("Bitwarden Vault Tab"),
+                .Some(BITWARDEN_DOC)
+            )
+            let obs_devtools = chromium_window(
+                bundle_id,
+                devtools,
+                frame(760),
+                true,
+                .Some("DevTools - example.com/docs"),
+                .Some("devtools://devtools/bundled/devtools_app.html")
+            )
+            let runtime = runtime(
+                FakeBackend {
+                    frames: spaceman.map_of([(first, frame(40)), (second, frame(520)), (devtools, frame(760))]),
+                    focused: .Some(devtools),
+                    frontmost: .Some(first.app),
+                    observation: .Some(app_observation(
+                        bundle_id,
+                        first.app,
+                        .Some(devtools),
+                        [obs_first, obs_second, obs_devtools]
+                    ))
+                }
+            )
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            let items: Vec<spaceman.PhysicalWindowId> = [first, second, devtools]
+            for tiled_win in items {
+                assert runtime.rt.workspaces.workspace_of(tiled_win) == .Some(spaceman.WorkspaceId.ONE)
+                assert runtime.rt.workspaces.floating_workspace_of(tiled_win) == .None
+            }
+        }
+    }
+}
+
+test "explicit tile rule overrides default popup float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let cancelled = std.sync.Atomic.new(false)
+        let main_win = window(30)
+        let popup_win = window(31)
+        let popup_frame = spaceman.Rect { x: 420, y: 120, width: 480, height: 570 }
+        let items: Vec<str> = [
+            "version = 1\n[[rules]]\nbundle_id = 'com.google.Chrome'\ntitle_contains = 'Bitwarden'\naction = 'tile'\n",
+            "version = 1\n[[rules]]\nbundle_id = 'com.google.Chrome'\naction = 'tile'\n"
+        ]
+        for rule_toml in items {
+            let obs_main = chromium_window(
+                CHROME_EXTENSION_POPUP_CHROME,
+                main_win,
+                frame(40),
+                false,
+                .Some("Main - Google Chrome"),
+                .Some("https://example.com")
+            )
+            let obs_popup = chromium_window(
+                CHROME_EXTENSION_POPUP_CHROME,
+                popup_win,
+                popup_frame,
+                true,
+                .Some(BITWARDEN_TITLE),
+                .Some(BITWARDEN_DOC)
+            )
+            assert !obs_popup.resizable
+            let runtime = runtime_with_config(
+                FakeBackend {
+                    frames: spaceman.map_of([(main_win, frame(40)), (popup_win, popup_frame)]),
+                    focused: .Some(popup_win),
+                    frontmost: .Some(popup_win.app),
+                    observation: .Some(app_observation(
+                        CHROME_EXTENSION_POPUP_CHROME,
+                        main_win.app,
+                        .Some(popup_win),
+                        [obs_main, obs_popup]
+                    ))
+                },
+                spaceman.unwrap_ok(spaceman.config.Config.parse(rule_toml))
+            )
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert runtime.rt.workspaces.workspace_of(main_win) == .Some(spaceman.WorkspaceId.ONE)
+            assert runtime.rt.workspaces.workspace_of(popup_win) == .Some(spaceman.WorkspaceId.ONE)
+            assert runtime.rt.workspaces.floating_workspace_of(popup_win) == .None
+            assert runtime.backend.calls.any({ item => item is .Apply(win, _) && win == popup_win })
+            // Toggle Float still floats it by hand when requested.
+            let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+            assert runtime.rt.workspaces.workspace_of(popup_win) == .None
+            assert runtime.rt.workspaces.floating_workspace_of(popup_win) == .Some(spaceman.WorkspaceId.ONE)
+        }
+    }
+}

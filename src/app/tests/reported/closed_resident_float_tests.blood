@@ -1,0 +1,469 @@
+/// Closing the last floating window of a resident / menu-bar app (such as 1Password)
+/// drops the app out of `observation.applications` while `is_process_running` stays true.
+/// Spaceman schedules a prompt close recheck during the close animation, retires unparked
+/// floats once WindowServer drops them from `OptionAll`, preserves `off_desktop` (#768) and
+/// incarnation-glitch (#735) floats, and cleans up parked/remembered state on real exits.
+namespace spaceman.app
+
+fn closed_resident_float_act(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> Result<(), WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    match runtime.execute(.Action(action, outputs()), std.sync.Atomic.new(false)) {
+        .Some(.Status { result, .. }) => match result { .Ok(_) => .Ok(()), .Err(error) => .Err(error), }
+        _ => assert false
+    }
+}
+
+fn resident_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn app_snapshot(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+test "closed floating window of resident app schedules recheck and retires from workspace and hud" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let vault = resident_app_window(41, 410)
+        let vault_frame = frame(120)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[labs]\ncommand_tab = true\n[[rules]]\nbundle_id = 'com.1password.1password'\naction = 'route'\nworkspace = 2\n"
+        ))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(vault, vault_frame)]),
+            focused: .Some(vault),
+            frontmost: .Some(vault.app),
+            running_apps: .Some(spaceman.set_of([vault.app])),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    app_snapshot("com.1password.1password", vault.app, .Some(vault), [(vault, vault_frame)])
+                ]
+            })
+        }
+        let runtime = runtime_with_config(backend, config)
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(vault) == .Some(spaceman.WorkspaceId.TWO)
+        let hud_before = runtime.hud_for(spaceman.WorkspaceId.TWO, .Workspace, .None, outputs())
+        let ws_two_before = spaceman.unwrap(spaceman.find_view(hud_before.displays[0].workspaces, { item =>
+            item.workspace == spaceman.WorkspaceId.TWO
+        }))
+        assert ws_two_before.floating == ["com.1password.1password"]
+        // Step 1: AX drops the closing window while WindowServer still animates it on screen.
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [app_snapshot("com.1password.1password", vault.app, .None, [])]
+        })
+        let before = runtime.backend.now()
+        let closing = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.floating_workspace_of(vault) == .Some(spaceman.WorkspaceId.TWO)
+        let recheck = spaceman.unwrap(closing.close_recheck)
+        assert recheck <= before + spaceman.millis(200)
+        // Step 2: WindowServer destroys the closed window; 1Password stays running with 0
+        // on-screen windows, so `snapshot` no longer includes 1Password in `applications`.
+        runtime.backend.advance(spaceman.millis(75))
+        let _ = runtime.backend.frames.remove(vault)
+        let _ = runtime.backend.server_frames.remove(vault)
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        let .Some(.Status { result, switcher, .. }) = runtime.execute(
+            .Action(.Retile, outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        let settled = spaceman.unwrap_ok(result)
+        assert settled.close_recheck == .None
+        assert runtime.rt.workspaces.floating_workspace_of(vault) == .None
+        assert runtime.rt.workspaces.windows(spaceman.WorkspaceId.TWO).is_empty()
+        assert !runtime.rt.omitted_windows.contains(vault)
+        let saved = spaceman.unwrap(runtime.backend.workspace_state.clone())
+        let restored = spaceman.Workspaces.default()
+        restored.restore(saved)
+        assert spaceman.nth(restored.floating_entries(), 0).is_none()
+        // Switching back to Workspace 1 leaves Workspace 2 absent from the HUD and switcher.
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.ONE)))
+        let hud_after = runtime.hud_for(spaceman.WorkspaceId.ONE, .Workspace, .None, outputs())
+        assert !hud_after.displays[0].workspaces.any({ item =>
+            (item.workspace == spaceman.WorkspaceId.TWO
+                || !item.floating.is_empty())
+        })
+        assert spaceman.unwrap(switcher).displays[0].workspaces.all({ item => item.floating.is_empty() })
+        // Reopening a new 1Password window on Workspace 1 fires its first-window route to
+        // Workspace 2 again because no ghost window keeps `app_owns_windows` true.
+        let reopened = resident_app_window(41, 411)
+        runtime.backend.frames.insert(reopened, vault_frame)
+        runtime.backend.focused = .Some(reopened)
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                app_snapshot("com.1password.1password", reopened.app, .Some(reopened), [(reopened, vault_frame)])
+            ]
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(reopened) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+test "closed pinned or shown scratchpad float of resident app is retired" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Hand-pinned float closed while its home workspace (1) is hidden and Workspace 2 shows.
+        let pinned = resident_app_window(51, 510)
+        let pinned_frame = frame(140)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(pinned, pinned_frame)]),
+                focused: .Some(pinned),
+                frontmost: .Some(pinned.app),
+                running_apps: .Some(spaceman.set_of([pinned.app])),
+                observation: .Some(spaceman.NativeObservation {
+                    cycle: 0,
+                    mouse_down: false,
+                    applications: [
+                        app_snapshot("com.1password.1password", pinned.app, .Some(pinned), [(pinned, pinned_frame)])
+                    ]
+                })
+            }
+        )
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .TogglePin))
+        assert runtime.rt.workspaces.is_pinned(pinned)
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        assert !runtime.rt.parked.contains_key(pinned)
+        let _ = runtime.backend.frames.remove(pinned)
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(pinned) == .None
+        assert !runtime.rt.workspaces.is_pinned(pinned)
+        // Shown Scratchpad window of a resident app closed while shown.
+        let pad_win = resident_app_window(52, 520)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        let runtime = runtime_with_config(
+            FakeBackend {
+                frames: spaceman.map_of([(pad_win, pinned_frame)]),
+                focused: .Some(pad_win),
+                frontmost: .Some(pad_win.app),
+                running_apps: .Some(spaceman.set_of([pad_win.app])),
+                observation: .Some(spaceman.NativeObservation {
+                    cycle: 0,
+                    mouse_down: false,
+                    applications: [
+                        app_snapshot(
+                            "com.1password.1password",
+                            pad_win.app,
+                            .Some(pad_win),
+                            [(pad_win, pinned_frame)]
+                        )
+                    ]
+                })
+            },
+            config
+        )
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Scratchpad(.Mark)))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Scratchpad(.Toggle)))
+        assert runtime.rt.workspaces.floating_workspace_of(pad_win) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(pad_win)
+        let _ = runtime.backend.frames.remove(pad_win)
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert !runtime.rt.workspaces.scratchpad().contains(pad_win)
+        assert runtime.rt.workspaces.floating_workspace_of(pad_win) == .None
+    }
+}
+
+test "live absent or unverified floats keep residency" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let float = resident_app_window(61, 610)
+        let float_frame = frame(160)
+        // 1. Minimized (⌘M) or hidden (⌘H) solo float: absent from observation, still in OptionAll.
+        let minimized = make_runtime(float, float_frame)
+        let _ = minimized.backend.frames.remove(float)
+        minimized.backend.server_frames.insert(float, float_frame)
+        let _ = minimized.backend.ordered_out.insert(float.window_id)
+        let _ = minimized.backend.set_aside.insert(float)
+        minimized.backend.focused = .None
+        minimized.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        minimized.backend.advance(OMISSION_SETTLE * 5)
+        spaceman.unwrap_ok(closed_resident_float_act(mut minimized, .Retile))
+        assert minimized.rt.workspaces.floating_workspace_of(float) == .Some(spaceman.WorkspaceId.ONE)
+        // 2. Solo float on another macOS Space (#768): absent from observation, still in OptionAll.
+        let other_space = make_runtime(float, float_frame)
+        let _ = other_space.backend.frames.remove(float)
+        other_space.backend.server_frames.insert(float, float_frame)
+        let _ = other_space.backend.ordered_out.insert(float.window_id)
+        other_space.backend.focused = .None
+        other_space.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        other_space.backend.advance(OMISSION_SETTLE * 5)
+        spaceman.unwrap_ok(closed_resident_float_act(mut other_space, .Retile))
+        assert other_space.rt.workspaces.floating_workspace_of(float) == .Some(spaceman.WorkspaceId.ONE)
+        // 3. Parked float on a hidden workspace still listed by WindowServer.
+        let parked = make_runtime(float, float_frame)
+        spaceman.unwrap_ok(closed_resident_float_act(mut parked, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        assert parked.rt.parked.contains_key(float)
+        parked.backend.focused = .None
+        parked.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut parked, .Retile))
+        assert parked.rt.parked.contains_key(float)
+        assert parked.rt.workspaces.floating_workspace_of(float) == .Some(spaceman.WorkspaceId.ONE)
+        // 4. Failed WindowServer snapshot (`window_server_frames() == None`) never retires a float,
+        //    whether the app is absent from `observation.applications` or observed with `windows: []`.
+        let unavailable = make_runtime(float, float_frame)
+        let _ = unavailable.backend.frames.remove(float)
+        unavailable.backend.server_snapshot_unavailable = true
+        unavailable.backend.focused = .None
+        unavailable.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        unavailable.backend.advance(OMISSION_SETTLE * 5)
+        spaceman.unwrap_ok(closed_resident_float_act(mut unavailable, .Retile))
+        assert unavailable.rt.workspaces.floating_workspace_of(float) == .Some(spaceman.WorkspaceId.ONE)
+        unavailable.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [app_snapshot("com.1password.1password", float.app, .None, [])]
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut unavailable, .Retile))
+        assert unavailable.rt.workspaces.floating_workspace_of(float) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+priv fn make_runtime(float: spaceman.PhysicalWindowId, float_frame: spaceman.Rect) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let runtime = runtime_with_config(
+        FakeBackend {
+            frames: spaceman.map_of([(float, float_frame)]),
+            focused: .Some(float),
+            frontmost: .Some(float.app),
+            running_apps: .Some(spaceman.set_of([float.app])),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    app_snapshot("com.1password.1password", float.app, .Some(float), [(float, float_frame)])
+                ]
+            })
+        },
+        spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.1password.1password'\naction = 'float'\n"
+        ))
+    )
+    spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+    assert runtime.rt.workspaces.floating_workspace_of(float) == .Some(spaceman.WorkspaceId.ONE)
+    runtime
+}
+
+/// #768: an off-desktop float keeps its `off_desktop` omission marker across cycles where
+/// its app has zero on-screen windows on the arriving Space (both when a Desktop 2 sibling
+/// later closes and when the float was solo on Desktop 1 from the start), so opening a new
+/// window of the same app on Desktop 2 past `SLIDE_ARRIVAL_WINDOW` does not retire the
+/// Desktop 1 float.
+test "off desktop float survives absent cycles and new window on arriving desktop" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Case A: sibling on Desktop 2 keeps the app observed at the slide, then closes after
+        // SLIDE_ARRIVAL_WINDOW, then a new window opens on Desktop 2.
+        let w1 = resident_app_window(71, 710)
+        let w2 = resident_app_window(71, 711)
+        let w3 = resident_app_window(71, 712)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(w1, frame(100)), (w2, frame(500))]),
+                focused: .Some(w1),
+                frontmost: .Some(w1.app),
+                running_apps: .Some(spaceman.set_of([w1.app])),
+                observation: .Some(spaceman.NativeObservation {
+                    cycle: 0,
+                    mouse_down: false,
+                    applications: [
+                        app_snapshot("com.example.Notes", w1.app, .Some(w1), [(w1, frame(100)), (w2, frame(500))])
+                    ]
+                })
+            }
+        )
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .ToggleFloat))
+        assert runtime.rt.workspaces.floating_workspace_of(w1) == .Some(spaceman.WorkspaceId.ONE)
+        // Slide to Desktop 2: `w1` stays on Desktop 1 (ordered out in OptionAll), `w2` is on Desktop 2.
+        runtime.backend.space_changed_at = .Some(runtime.backend.now() - spaceman.seconds(1))
+        let _ = runtime.backend.frames.remove(w1)
+        runtime.backend.server_frames.insert(w1, frame(100))
+        let _ = runtime.backend.ordered_out.insert(w1.window_id)
+        runtime.backend.focused = .Some(w2)
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [app_snapshot("com.example.Notes", w1.app, .Some(w2), [(w2, frame(500))])]
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert spaceman.at(runtime.rt.omitted_windows, w1).is_off_desktop()
+        // Advance well past SLIDE_ARRIVAL_WINDOW (2 s), then close Desktop 2's `w2` so the app
+        // drops out of `observation.applications` while `w1` remains on Desktop 1.
+        runtime.backend.advance(spaceman.seconds(5))
+        let _ = runtime.backend.frames.remove(w2)
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(w1) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.omitted_windows.get_cloned(w1) is .Some(value) && value.is_off_desktop()
+        // Open a new window `w3` of the same app on Desktop 2 long after the slide settled.
+        runtime.backend.frames.insert(w3, frame(300))
+        runtime.backend.focused = .Some(w3)
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [app_snapshot("com.example.Notes", w1.app, .Some(w3), [(w3, frame(300))])]
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(w1) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(w3) == .Some(spaceman.WorkspaceId.ONE)
+        // Case B: solo float `solo` on Desktop 1 from the start -> slide to empty Desktop 2 ->
+        // advance past SLIDE_ARRIVAL_WINDOW -> open `later` of the same app on Desktop 2.
+        let solo = resident_app_window(72, 720)
+        let later = resident_app_window(72, 721)
+        let solo_rt = spaceman.app.runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(solo, frame(120))]),
+                focused: .Some(solo),
+                frontmost: .Some(solo.app),
+                running_apps: .Some(spaceman.set_of([solo.app])),
+                observation: .Some(spaceman.NativeObservation {
+                    cycle: 0,
+                    mouse_down: false,
+                    applications: [app_snapshot("com.example.Solo", solo.app, .Some(solo), [(solo, frame(120))])]
+                })
+            }
+        )
+        spaceman.unwrap_ok(closed_resident_float_act(mut solo_rt, .Retile))
+        spaceman.unwrap_ok(closed_resident_float_act(mut solo_rt, .ToggleFloat))
+        assert solo_rt.rt.workspaces.floating_workspace_of(solo) == .Some(spaceman.WorkspaceId.ONE)
+        solo_rt.backend.space_changed_at = .Some(solo_rt.backend.now() - spaceman.seconds(1))
+        let _ = solo_rt.backend.frames.remove(solo)
+        solo_rt.backend.server_frames.insert(solo, frame(120))
+        let _ = solo_rt.backend.ordered_out.insert(solo.window_id)
+        solo_rt.backend.focused = .None
+        solo_rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut solo_rt, .Retile))
+        assert solo_rt.rt.omitted_windows.get_cloned(solo) is .Some(value) && value.is_off_desktop()
+        solo_rt.backend.advance(spaceman.seconds(5))
+        spaceman.unwrap_ok(closed_resident_float_act(mut solo_rt, .Retile))
+        solo_rt.backend.frames.insert(later, frame(400))
+        solo_rt.backend.focused = .Some(later)
+        solo_rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [app_snapshot("com.example.Solo", solo.app, .Some(later), [(later, frame(400))])]
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut solo_rt, .Retile))
+        assert solo_rt.rt.workspaces.floating_workspace_of(solo) == .Some(spaceman.WorkspaceId.ONE)
+        assert solo_rt.rt.workspaces.workspace_of(later) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #735: a transient incarnation lookup miss (`is_process_running == false`) while
+/// WindowServer still lists the app's floats keeps both visible and parked floats untouched;
+/// a real process exit retires them, clears `float_frames`, and cleans up parked state in
+/// the same cycle instead of stranding unowned parked records.
+test "incarnation glitch keeps floats and real exit cleans parked and float frames in same cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let visible_float = resident_app_window(81, 810)
+        let parked_float = resident_app_window(81, 811)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(visible_float, frame(100)), (parked_float, frame(500))]),
+                focused: .Some(visible_float),
+                frontmost: .Some(visible_float.app),
+                running_apps: .Some(spaceman.set_of([visible_float.app])),
+                observation: .Some(spaceman.NativeObservation {
+                    cycle: 0,
+                    mouse_down: false,
+                    applications: [
+                        app_snapshot(
+                            "com.example.App",
+                            visible_float.app,
+                            .Some(visible_float),
+                            [(visible_float, frame(100)), (parked_float, frame(500))]
+                        )
+                    ]
+                })
+            }
+        )
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .ToggleFloat))
+        assert runtime.rt.float_frames.contains(visible_float)
+        runtime.backend.focused = .Some(parked_float)
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .ToggleFloat))
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .MoveFocused(spaceman.WorkspaceId.TWO)))
+        assert runtime.rt.parked.contains_key(parked_float)
+        assert runtime.backend.persisted.contains(parked_float)
+        // Step 1: Incarnation lookup transiently misses (`running_apps` empty), while
+        // WindowServer still lists both floats.
+        runtime.backend.running_apps = .Some(Set.new())
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(visible_float) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(parked_float) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.parked.contains_key(parked_float)
+        assert runtime.rt.float_frames.contains(visible_float)
+        // Step 2: Real process exit — WindowServer no longer lists either window.
+        runtime.backend.frames.clear()
+        runtime.backend.server_frames.clear()
+        spaceman.unwrap_ok(closed_resident_float_act(mut runtime, .Retile))
+        assert runtime.rt.workspaces.floating_workspace_of(visible_float) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(parked_float) == .None
+        assert !runtime.rt.parked.contains_key(parked_float)
+        assert !runtime.backend.persisted.contains(parked_float)
+        assert !runtime.rt.float_frames.contains(visible_float)
+    }
+}

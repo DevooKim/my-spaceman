@@ -1,0 +1,298 @@
+/// #747: selecting another tab of a floated AppKit tab group swaps the window the group shows.
+/// The outgoing tab's float was forgotten once it left the snapshot, and the incoming tab was
+/// tiled as a new window: the group turned into a full-size tile and no longer parked with
+/// the workspace it floated on. Reported by @coygeek.
+namespace spaceman.app
+
+pub const TABS: str = "com.example.Tabs"
+
+pub const OTHER: str = "com.example.Other"
+
+fn float_native_tab_app(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+    app: spaceman.AppInstanceId
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+fn float_native_tab_observe(move applications: Vec<spaceman.AppObservation>) -> spaceman.NativeObservation {
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+pub const FLOAT: spaceman.Rect = spaceman.Rect { x: 300, y: 120, width: 620, height: 420 }
+
+/// `tab` floated by hand over `neighbor`, the one tile; `next_tab` is the group's other tab.
+fn floated_group() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let (tab, next_tab, neighbor) = (
+        reconciliation_app_window(1, 1, 10),
+        reconciliation_app_window(1, 1, 11),
+        reconciliation_app_window(2, 1, 20)
+    )
+    let full = column(0, 2560)
+    let runtime = runtime(
+        FakeBackend {
+            frames: spaceman.map_of([(tab, FLOAT), (neighbor, full)]),
+            focused: .Some(tab),
+            observation: .Some(float_native_tab_observe(
+                [
+                    float_native_tab_app(TABS, .Some(tab), [(tab, FLOAT)], tab.app),
+                    float_native_tab_app(OTHER, .None, [(neighbor, full)], neighbor.app)
+                ]
+            ))
+        }
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, neighbor)
+    runtime.rt.workspaces.float(tab, spaceman.WorkspaceId.ONE, .Manual)
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+    assert spaceman.at(runtime.backend.frames, tab) == FLOAT
+    runtime.backend.calls.clear()
+    (runtime, tab, next_tab, neighbor)
+}
+
+/// The window server orders `tab` out and `next_tab` is the group's selected, focused tab.
+fn select_next_tab(
+    mut runtime: TestRuntime,
+    tab: spaceman.PhysicalWindowId,
+    next_tab: spaceman.PhysicalWindowId,
+    neighbor: spaceman.PhysicalWindowId
+) {
+    let _ = runtime.backend.frames.remove(tab)
+    runtime.backend.server_frames.insert(tab, FLOAT)
+    let _ = runtime.backend.ordered_out.insert(tab.window_id)
+    runtime.backend.frames.insert(next_tab, FLOAT)
+    runtime.backend.focused = .Some(next_tab)
+    let full = spaceman.at(runtime.backend.frames, neighbor)
+    runtime.backend.observation = .Some(float_native_tab_observe(
+        [
+            float_native_tab_app(TABS, .Some(next_tab), [(next_tab, FLOAT)], tab.app),
+            float_native_tab_app(OTHER, .None, [(neighbor, full)], neighbor.app)
+        ]
+    ))
+}
+
+fn assert_float_moved_to(
+    runtime: TestRuntime,
+    tab: spaceman.PhysicalWindowId,
+    next_tab: spaceman.PhysicalWindowId,
+    neighbor: spaceman.PhysicalWindowId
+) {
+    assert runtime.rt.workspaces.workspace_of(next_tab) == .None
+    assert runtime.rt.workspaces.floating_workspace_of(next_tab) == .Some(spaceman.WorkspaceId.ONE)
+    assert runtime.rt.workspaces.is_manual_float(next_tab)
+    assert runtime.rt.workspaces.workspace_of_any(tab) == .None
+    assert spaceman.at(runtime.backend.frames, next_tab) == FLOAT
+    assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [neighbor]
+}
+
+test "the incoming tab of a floated group keeps the float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = floated_group()
+        select_next_tab(mut runtime, tab, next_tab, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert_float_moved_to(runtime, tab, next_tab, neighbor)
+        assert !runtime.backend.calls.any({ item => moved_2(item, next_tab) })
+    }
+}
+
+priv fn moved_2(call: BackendCall, next_tab: spaceman.PhysicalWindowId) -> bool {
+    call is .Apply(window, _) && window == next_tab
+}
+
+test "an incoming tab listed beside its outgoing float waits for the handoff" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = floated_group()
+        let full = spaceman.at(runtime.backend.frames, neighbor)
+        // Mid-switch: both tabs are listed at the group's frame.
+        runtime.backend.frames.insert(next_tab, FLOAT)
+        runtime.backend.focused = .Some(next_tab)
+        runtime.backend.observation = .Some(float_native_tab_observe(
+            [
+                float_native_tab_app(TABS, .Some(next_tab), [(tab, FLOAT), (next_tab, FLOAT)], tab.app),
+                float_native_tab_app(OTHER, .None, [(neighbor, full)], neighbor.app)
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of_any(next_tab) == .None
+        assert spaceman.at(runtime.backend.frames, next_tab) == FLOAT
+        runtime.backend.advance(spaceman.millis(75))
+        select_next_tab(mut runtime, tab, next_tab, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert_float_moved_to(runtime, tab, next_tab, neighbor)
+    }
+}
+
+test "a new window at a float that stays listed is adopted after the wait" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = floated_group()
+        let full = spaceman.at(runtime.backend.frames, neighbor)
+        runtime.backend.frames.insert(next_tab, FLOAT)
+        runtime.backend.observation = .Some(float_native_tab_observe(
+            [
+                float_native_tab_app(TABS, .Some(tab), [(tab, FLOAT), (next_tab, FLOAT)], tab.app),
+                float_native_tab_app(OTHER, .None, [(neighbor, full)], neighbor.app)
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of_any(next_tab) == .None
+        runtime.backend.advance(TAB_HANDOFF_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(next_tab) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(tab) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #754: a native tab group shown from the Scratchpad selects another tab. The incoming tab
+/// takes the Scratchpad entry, so Toggle hides the group instead of finding the Scratchpad
+/// empty, and it summons again at the size it was shown at. Reported by @coygeek.
+test "the incoming tab of a shown scratchpad group stays in the scratchpad" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = floated_group()
+        runtime.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        )
+        let size = Option.Some((FLOAT.width, FLOAT.height))
+        assert runtime.rt.workspaces.stash(tab, size)
+        runtime.rt.workspaces.show_scratchpad(tab, spaceman.WorkspaceId.ONE)
+        select_next_tab(mut runtime, tab, next_tab, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let pad = runtime.rt.workspaces.scratchpad()
+        let entry = spaceman.unwrap(pad.entry(next_tab))
+        assert entry.shown_on == .Some(spaceman.WorkspaceId.ONE)
+        assert entry.size == size
+        assert pad.entry(tab).is_none()
+        assert runtime.rt.workspaces.workspace_of(next_tab) == .None
+        assert spaceman.at(runtime.backend.frames, next_tab) == FLOAT
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [neighbor]
+    }
+}
+
+/// #769: leaving a desktop orders a hand float out while the window server still lists it at
+/// its frame, and a window of its app on the arriving desktop can sit at that same frame. That
+/// window is not a tab replacing the float: it must not take the float (or wait for it).
+/// Reported by @coygeek.
+test "a window on the arriving desktop at a floats frame does not take the float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, arriving, neighbor) = floated_group()
+        runtime.backend.space_changed_at = .Some(runtime.backend.now())
+        runtime.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(100))
+        select_next_tab(mut runtime, tab, arriving, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.floating_workspace_of(arriving) == .None
+        assert runtime.rt.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #765 (a): two-cycle race where AppKit orders the outgoing tab of a shown Scratchpad
+/// group out on cycle 1 before the incoming tab enters `AXWindows` on cycle 2. The
+/// Scratchpad entry waits out `TAB_SWITCH_SETTLE` instead of being forgotten on cycle 1,
+/// hands over on cycle 2, and Toggle hides the group at its saved size.
+test "two cycle tab switch in shown scratchpad group preserves scratchpad" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = floated_group()
+        runtime.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        )
+        let size = Option.Some((FLOAT.width, FLOAT.height))
+        assert runtime.rt.workspaces.stash(tab, size)
+        runtime.rt.workspaces.show_scratchpad(tab, spaceman.WorkspaceId.ONE)
+        let full = spaceman.at(runtime.backend.frames, neighbor)
+        // Cycle 1: AppKit ordered `tab` out before `next_tab` enters AXWindows; the window
+        // server lists both surfaces at the group's corner, and AX reports an empty list for TABS.
+        let _ = runtime.backend.frames.remove(tab)
+        runtime.backend.server_frames.insert(tab, FLOAT)
+        let _ = runtime.backend.ordered_out.insert(tab.window_id)
+        runtime.backend.frames.insert(next_tab, FLOAT)
+        let _ = runtime.backend.ordered_out.insert(next_tab.window_id)
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(float_native_tab_observe(
+            [
+                float_native_tab_app(TABS, .None, [], tab.app),
+                float_native_tab_app(OTHER, .None, [(neighbor, full)], neighbor.app)
+            ]
+        ))
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.scratchpad().entry(tab).is_some()
+        assert status.close_recheck.is_some()
+        // Cycle 2: 75ms later, `next_tab` enters AXWindows and takes focus.
+        runtime.backend.advance(spaceman.millis(75))
+        let _ = runtime.backend.ordered_out.remove(next_tab.window_id)
+        runtime.backend.focused = .Some(next_tab)
+        runtime.backend.observation = .Some(float_native_tab_observe(
+            [
+                float_native_tab_app(TABS, .Some(next_tab), [(next_tab, FLOAT)], tab.app),
+                float_native_tab_app(OTHER, .None, [(neighbor, full)], neighbor.app)
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let entry = spaceman.unwrap(runtime.rt.workspaces.scratchpad().entry(next_tab))
+        assert entry.shown_on == .Some(spaceman.WorkspaceId.ONE)
+        assert entry.size == size
+        assert runtime.rt.workspaces.scratchpad().entry(tab).is_none()
+        assert runtime.rt.workspaces.workspace_of(next_tab) == .None
+        // Toggle now hides the group instead of reporting "Scratchpad is empty".
+        let toggle = runtime.scratchpad_command(.Toggle, studio_display(), std.sync.Atomic.new(false))
+        assert toggle.is_ok()
+        assert (if runtime.rt.workspaces.scratchpad().entry(next_tab) is .Some(entry) {
+            entry.shown_on
+        } else { Option<spaceman.WorkspaceId>.None }) == .None
+    }
+}
+
+/// #765 (b): switching tabs while `summon_scratchpad` still awaits window-server
+/// confirmation (`parked.summon_destination(&tab).is_some()`) still hands Scratchpad
+/// residency to the incoming tab and retires the outgoing tab's pending summon record.
+test "tab switch while scratchpad summon is pending preserves scratchpad" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, tab, next_tab, neighbor) = floated_group()
+        runtime.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        )
+        let size = Option.Some((FLOAT.width, FLOAT.height))
+        assert runtime.rt.workspaces.stash(tab, size)
+        runtime.rt.workspaces.show_scratchpad(tab, spaceman.WorkspaceId.ONE)
+        let _ = runtime.rt.parked.insert(tab, FLOAT, .None)
+        runtime.rt.parked.summon_written(tab, FLOAT, runtime.backend.now())
+        select_next_tab(mut runtime, tab, next_tab, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let entry = spaceman.unwrap(runtime.rt.workspaces.scratchpad().entry(next_tab))
+        assert entry.shown_on == .Some(spaceman.WorkspaceId.ONE)
+        assert entry.size == size
+        assert !runtime.rt.parked.contains_key(tab)
+        assert runtime.rt.workspaces.workspace_of(next_tab) == .None
+    }
+}
+
+test "float tab handover requires positive tab evidence when tracking window ids" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // 1. Brand-new standalone window (unknown ID, not multi-tabbed) does not inherit the float.
+        let (runtime, tab, fresh, neighbor) = floated_group()
+        runtime.backend.tracks_all_window_ids = true
+        select_next_tab(mut runtime, tab, fresh, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.floating_workspace_of(fresh) == .None
+        assert runtime.rt.workspaces.workspace_of(fresh) == .Some(spaceman.WorkspaceId.ONE)
+        // 2. Brand-new ⌘T tab (unknown ID, focused and multi-tabbed) keeps the float.
+        let (runtime, tab, new_tab, neighbor) = floated_group()
+        runtime.backend.tracks_all_window_ids = true
+        let _ = runtime.backend.multi_tab_windows.insert(new_tab)
+        select_next_tab(mut runtime, tab, new_tab, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert_float_moved_to(runtime, tab, new_tab, neighbor)
+        // 3. Pre-existing inactive tab (known to WindowServer on prior cycle) keeps the float.
+        let (runtime, tab, existing_tab, neighbor) = floated_group()
+        runtime.backend.tracks_all_window_ids = true
+        runtime.backend.server_frames.insert(existing_tab, FLOAT)
+        let _ = runtime.backend.ordered_out.insert(existing_tab.window_id)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let _ = runtime.backend.ordered_out.remove(existing_tab.window_id)
+        select_next_tab(mut runtime, tab, existing_tab, neighbor)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert_float_moved_to(runtime, tab, existing_tab, neighbor)
+    }
+}

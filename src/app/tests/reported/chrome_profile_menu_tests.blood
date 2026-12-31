@@ -1,0 +1,129 @@
+/// #970: picking another profile in Chrome's profile menu focused that
+/// profile's window, parked on a hidden workspace, yet the display stayed put.
+/// The menu is an `AXUnknown` window observation never lists; it took focus
+/// while open, so when it closed the closed-window guard (#876, #906) read the
+/// user's pick as macOS handing focus on and held the display.
+/// Reported by @austeane.
+namespace spaceman.app
+
+fn chrome_profile_menu_retile(
+    mut rt: TestRuntime,
+    cancelled: std.sync.Atomic<bool>
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    match rt.execute(.Action(.Retile, outputs()), cancelled) {
+        .Some(.Status { result: .Ok(_), .. }) => ()
+        _ => assert false
+    }
+}
+
+fn chrome_win(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: id }
+}
+
+/// Chrome as observation lists it: its profile windows, never the menu.
+fn chrome_profile_menu_observe(
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: chrome_win(0).app, bundle_id: "com.google.Chrome" },
+                focused,
+                windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+            }
+        ]
+    }
+}
+
+test "closing an unobserved popup follows the focus it chose" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let work = chrome_win(10)
+        let personal = chrome_win(11)
+        let menu = chrome_win(99)
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.WorkspaceId.TWO
+        let parked = main_parked_frame(frame(50))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(work, frame(50)), (personal, parked)]),
+            focused: .Some(work),
+            frontmost: .Some(work.app),
+            observation: .Some(chrome_profile_menu_observe(.Some(work), [(work, frame(50)), (personal, parked)]))
+        }
+        let rt = runtime_with_parked(backend, [(personal, frame(50))])
+        bind(mut rt, ws1, work)
+        bind(mut rt, ws2, personal)
+        let cancelled = std.sync.Atomic.new(false)
+        chrome_profile_menu_retile(mut rt, cancelled)
+        assert rt.is_visible(ws1, outputs())
+        // The profile menu opens and becomes Chrome's focused window; only the
+        // window server lists it.
+        let work_frame = spaceman.at(rt.backend.frames, work)
+        let personal_frame = spaceman.at(rt.backend.frames, personal)
+        let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [
+            (work, work_frame),
+            (personal, personal_frame)
+        ]
+        rt.backend.server_frames.insert(menu, frame(60))
+        rt.backend.focused = .Some(menu)
+        rt.backend.observation = .Some(chrome_profile_menu_observe(.None, windows))
+        chrome_profile_menu_retile(mut rt, cancelled)
+        assert rt.is_visible(ws1, outputs())
+        assert rt.rt.focus.shown_focus() == .Some((menu, ws1))
+        // Picking the other profile closes the menu and Chrome focuses that
+        // profile's parked window: the display follows it.
+        let _ = rt.backend.server_frames.remove(menu)
+        rt.backend.focused = .Some(personal)
+        rt.backend.observation = .Some(chrome_profile_menu_observe(.Some(personal), windows))
+        chrome_profile_menu_retile(mut rt, cancelled)
+        assert rt.is_visible(ws2, outputs())
+        assert !rt.rt.parked.contains_key(personal)
+    }
+}
+
+/// Chrome's menu can also open over another app's window (`editor`) while
+/// Chrome's only managed window, the profile it picks, is parked; and an
+/// always-on-top overlay that observation skips closes the same way. When it
+/// closes with no focused window there is no destination yet: the display stays
+/// and nothing is refocused until Chrome reports its pick, which is followed.
+test "a popup closing with no focused window follows the pick reported later" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let editor = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 1 },
+            window_id: 20
+        }
+        let personal = chrome_win(11)
+        let menu = chrome_win(99)
+        let parked = main_parked_frame(frame(50))
+        let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 1] = [(personal, parked)]
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(editor, frame(50)), (personal, parked)]),
+            server_frames: spaceman.map_of([(menu, frame(60))]),
+            focused: .Some(menu),
+            frontmost: .Some(menu.app),
+            observation: .Some(chrome_profile_menu_observe(.None, windows))
+        }
+        let rt = runtime_with_parked(backend, [(personal, frame(50))])
+        bind(mut rt, spaceman.WorkspaceId.ONE, editor)
+        bind(mut rt, spaceman.WorkspaceId.TWO, personal)
+        let cancelled = std.sync.Atomic.new(false)
+        chrome_profile_menu_retile(mut rt, cancelled)
+        assert rt.rt.focus.shown_focus() == .Some((menu, spaceman.WorkspaceId.ONE))
+        let _ = rt.backend.server_frames.remove(menu)
+        rt.backend.focused = .None
+        rt.backend.calls.clear()
+        for item in 0..2 {
+            chrome_profile_menu_retile(mut rt, cancelled)
+            assert rt.is_visible(spaceman.WorkspaceId.ONE, outputs())
+            assert rt.rt.parked.contains_key(personal)
+            assert rt.backend.calls.is_empty()
+        }
+        rt.backend.focused = .Some(personal)
+        rt.backend.observation = .Some(chrome_profile_menu_observe(.Some(personal), windows))
+        chrome_profile_menu_retile(mut rt, cancelled)
+        assert rt.is_visible(spaceman.WorkspaceId.TWO, outputs())
+        assert !rt.rt.parked.contains_key(personal)
+    }
+}

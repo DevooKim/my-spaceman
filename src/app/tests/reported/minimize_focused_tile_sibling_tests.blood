@@ -1,0 +1,204 @@
+/// #746: minimizing (`⌘M`) the focused tile of a multi-window app can make macOS
+/// hand focus to a parked sibling of the same app on a hidden workspace. Spaceman
+/// must keep the display on the current workspace, reflow remaining tiles, and focus
+/// a visible neighbor — while still allowing an explicit later activation of the
+/// parked sibling to reveal its workspace.
+namespace spaceman.app
+
+fn minimize_focused_tile_sibling_app_win(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id: id }
+}
+
+fn minimize_focused_tile_sibling_app_obs(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+    app: spaceman.AppInstanceId
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+test "minimizing focused tile does not switch to parked siblings workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let a1 = minimize_focused_tile_sibling_app_win(1, 10)
+        let a2 = minimize_focused_tile_sibling_app_win(1, 11)
+        let b1 = minimize_focused_tile_sibling_app_win(2, 20)
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, frame(50)), (b1, frame(500)), (a2, main_parked_frame(frame(50)))]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    minimize_focused_tile_sibling_app_obs("com.example.AppA", .Some(a1), [(a1, frame(50))], a1.app),
+                    minimize_focused_tile_sibling_app_obs("com.example.AppB", .None, [(b1, frame(500))], b1.app)
+                ]
+            })
+        }
+        backend.server_frames.insert(a1, frame(50))
+        let rt = runtime_with_parked(backend, [(a2, frame(50))])
+        bind(mut rt, ws1, a1)
+        bind(mut rt, ws1, b1)
+        bind(mut rt, ws2, a2)
+        let cancelled = std.sync.Atomic.new(false)
+        // Steady state on workspace 1 with A1 focused.
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        assert !rt.is_visible(ws2, outputs())
+        // User minimizes A1 (⌘M); macOS immediately shifts app focus to parked sibling A2.
+        let a1_frame = spaceman.at(rt.backend.frames, a1)
+        let b1_frame = spaceman.at(rt.backend.frames, b1)
+        let _ = rt.backend.set_aside.insert(a1)
+        let _ = rt.backend.ordered_out.insert(a1.window_id)
+        rt.backend.server_frames.insert(a1, a1_frame)
+        rt.backend.focused = .Some(a2)
+        rt.backend.frontmost = .Some(a2.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [minimize_focused_tile_sibling_app_obs("com.example.AppB", .None, [(b1, b1_frame)], b1.app)]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        // Workspace 1 stays visible, A1 is released, B1 fills workspace 1 and takes focus,
+        // and A2 stays parked on workspace 2.
+        assert rt.is_visible(ws1, outputs())
+        assert !rt.is_visible(ws2, outputs())
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+        assert rt.rt.workspaces.workspace_of(a2) == .Some(ws2)
+        assert rt.rt.parked.contains_key(a2)
+        assert spaceman.at(rt.backend.frames, b1) == outputs().main().frame
+        assert rt.backend.focused == .Some(b1)
+        // Next cycle settles focus on B1 and clears the departure guard.
+        rt.backend.focused = .Some(b1)
+        rt.backend.frontmost = .Some(b1.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                minimize_focused_tile_sibling_app_obs(
+                    "com.example.AppB",
+                    .Some(b1),
+                    [(b1, outputs().main().frame)],
+                    b1.app
+                )
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        // Later, an explicit activation of A2 still reveals workspace 2.
+        rt.backend.focused = .Some(a2)
+        rt.backend.frontmost = .Some(a2.app)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws2, outputs())
+        assert !rt.rt.parked.contains_key(a2)
+    }
+}
+
+test "minimizing the lone tile still stays on its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let a1 = minimize_focused_tile_sibling_app_win(1, 10)
+        let a2 = minimize_focused_tile_sibling_app_win(1, 11)
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, frame(50)), (a2, main_parked_frame(frame(50)))]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    minimize_focused_tile_sibling_app_obs("com.example.AppA", .Some(a1), [(a1, frame(50))], a1.app)
+                ]
+            })
+        }
+        backend.server_frames.insert(a1, frame(50))
+        let rt = runtime_with_parked(backend, [(a2, frame(50))])
+        bind(mut rt, ws1, a1)
+        bind(mut rt, ws2, a2)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        // Minimize lone tile A1; macOS shifts focus to parked A2 on ws 2.
+        let _ = rt.backend.set_aside.insert(a1)
+        let _ = rt.backend.ordered_out.insert(a1.window_id)
+        rt.backend.focused = .Some(a2)
+        rt.backend.frontmost = .Some(a2.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        assert !rt.is_visible(ws2, outputs())
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+        assert rt.rt.parked.contains_key(a2)
+        // Subsequent cycle with A2 still guarded also stays on workspace 1.
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        assert rt.rt.parked.contains_key(a2)
+    }
+}
+
+/// #876: closing the focused tile hands focus to the app's parked sibling the
+/// same way; the window server no longer listing it proves the close.
+test "closing focused tile does not switch to parked siblings workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let a1 = minimize_focused_tile_sibling_app_win(1, 10)
+        let a2 = minimize_focused_tile_sibling_app_win(1, 11)
+        let b1 = minimize_focused_tile_sibling_app_win(2, 20)
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, frame(50)), (b1, frame(500)), (a2, main_parked_frame(frame(50)))]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    minimize_focused_tile_sibling_app_obs("com.example.AppA", .Some(a1), [(a1, frame(50))], a1.app),
+                    minimize_focused_tile_sibling_app_obs("com.example.AppB", .None, [(b1, frame(500))], b1.app)
+                ]
+            })
+        }
+        let rt = runtime_with_parked(backend, [(a2, frame(50))])
+        bind(mut rt, ws1, a1)
+        bind(mut rt, ws1, b1)
+        bind(mut rt, ws2, a2)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        // User closes A1 (⌘W); macOS shifts app focus to parked sibling A2.
+        let b1_frame = spaceman.at(rt.backend.frames, b1)
+        let _ = rt.backend.frames.remove(a1)
+        let _ = rt.backend.server_frames.remove(a1)
+        rt.backend.focused = .Some(a2)
+        rt.backend.frontmost = .Some(a2.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [minimize_focused_tile_sibling_app_obs("com.example.AppB", .None, [(b1, b1_frame)], b1.app)]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        assert !rt.is_visible(ws2, outputs())
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+        assert rt.rt.workspaces.workspace_of(a2) == .Some(ws2)
+        assert rt.rt.parked.contains_key(a2)
+        assert rt.backend.focused == .Some(b1)
+        // An explicit later activation of A2 still reveals workspace 2.
+        rt.backend.focused = .Some(b1)
+        rt.backend.frontmost = .Some(b1.app)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws1, outputs())
+        rt.backend.focused = .Some(a2)
+        rt.backend.frontmost = .Some(a2.app)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.is_visible(ws2, outputs())
+    }
+}

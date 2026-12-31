@@ -1,0 +1,73 @@
+/// #613: A title drag in Fullscreen Layout released a point or two from where
+/// it started left the capped tile off-center, inside the write tolerance.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+/// Drag A away and back to `held` points off its start, then release it there.
+/// Returns A's start frame and A's and B's frames once settled.
+fn release_offset_by(
+    held: i32
+) -> (spaceman.Rect, spaceman.Rect, spaceman.Rect) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+    let a = window(10)
+    let b = window(20)
+    let tiles: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [
+        (a, support_rect(2600, -400, 900, 900)),
+        (b, support_rect(2700, -300, 900, 900))
+    ]
+    let backend = FakeBackend {
+        frames: {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for item in tiles {
+                out.insert(item.0, item.1)
+            }
+            out
+        },
+        observation: .Some(observation_for_windows("com.example.Test", a, tiles)),
+        focused: .Some(a),
+        frontmost: .Some(a.app),
+        honors_tolerance: true
+    }
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nsingle_window_max_width = 1100\nsingle_window_max_height = 1700\n[[workspaces]]\nworkspace = 8\nmonitor = 'right'\n"
+    ))
+    let rt = runtime_with_config(backend, config)
+    let items: Vec<spaceman.PhysicalWindowId> = [a, b]
+    for tile in items {
+        bind(mut rt, workspace, tile)
+    }
+    trio_act(mut rt, .Retile)
+    trio_act(mut rt, .ToggleFullscreenLayout)
+    assert rt.rt.workspaces.deck(workspace).is_monocle()
+    let start = spaceman.at(rt.backend.frames, a)
+    let from = (start.x + 530, start.y + 13)
+    let tracker = GestureTracker.default()
+    tracker.begin_at([(a, start)], .Some(from))
+    // Visibly moved while held, then brought back near the start.
+    let far = support_rect(start.x + 100, start.y + 76, start.width, start.height)
+    rt.backend.frames.insert(a, far)
+    let preview = spaceman.unwrap(tracker.preview({ _ => Option.Some(far) }, .Some((from.0 + 100, from.1 + 76))))
+    dispatch_clean(mut rt, .Gesture(preview, true, center_trio()))
+    let held_frame = support_rect(start.x + held, start.y + held, start.width, start.height)
+    let to = (from.0 + held, from.1 + held)
+    rt.backend.frames.insert(a, held_frame)
+    let release = spaceman.unwrap(tracker.finish({ _ => Option.Some(held_frame) }, .Some(to)))
+    dispatch_clean(mut rt, .Gesture(release, false, center_trio()))
+    for item in 0..3 {
+        trio_act(mut rt, .Retile)
+    }
+    assert rt.rt.workspaces.deck(workspace).is_monocle()
+    (start, spaceman.at(rt.backend.frames, a), spaceman.at(rt.backend.frames, b))
+}
+
+test "fullscreen near return drag restores the exact cap" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<i32> = [2, 9]
+        for held in items {
+            let (start, a, b) = release_offset_by(held)
+            assert start == support_rect(2730, -124, 1100, 1700)
+            assert a == start
+            assert b == start
+        }
+    }
+}

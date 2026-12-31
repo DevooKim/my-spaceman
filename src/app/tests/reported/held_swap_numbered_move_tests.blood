@@ -1,0 +1,91 @@
+/// #528: a numbered move while a local swap was previewed, then a release at
+/// the same point, moved the tile back to the workspace it had left.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+fn held_swap_numbered_move_dispatch(
+    mut rt: TestRuntime,
+    move command: WorkerCommand
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+/// Tiles A (70) and B (71) on workspace 7 (right display) and one tile on
+/// workspace 4 (left display). Drag A onto B's center, preview the swap, then
+/// move A to workspace 4. `release_first` releases the swap before the move.
+fn held_swap_numbered_move_run(
+    release_first: bool
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let displays = side_by_side()
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'\n"
+    ))
+    let rt = runtime_with_config(FakeBackend.default(), config)
+    let applications: Vec<spaceman.AppObservation> = []
+    let items: Vec<(u32, u8, u64)> = [(70, 7, 2), (71, 7, 2), (40, 4, 1)]
+    for item in items {
+        let window = lone_window(item.0)
+        let output = displays.displays()[item.2].frame
+        let frame = support_rect(output.x + 20, output.y + 20, 400, 300)
+        rt.backend.frames.insert(window, frame)
+        bind(mut rt, ws(item.1), window)
+        spaceman.extend(mut applications, move observation_for("com.example.Test${item.0}", window, frame).applications)
+    }
+    rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+    rt.rt.workspaces.show_on("secondary-id", ws(4))
+    rt.rt.workspaces.show_on("third-id", ws(7))
+    rt.backend.focused = .Some(lone_window(70))
+    rt.backend.frontmost = .Some(lone_window(70).app)
+    held_swap_numbered_move_dispatch(mut rt, .Action(.Retile, displays.clone()))
+    let shown = [(resolved.display_id, resolved.workspace) for resolved in move rt.visible_workspaces(displays)]
+    assert shown.contains(("secondary-id", ws(4))) && shown.contains(("third-id", ws(7)))
+    let a = spaceman.at(rt.backend.frames, lone_window(70))
+    let b = spaceman.at(rt.backend.frames, lone_window(71))
+    assert a.x < b.x
+    let grab = (a.x + a.width / 2, a.y + 16)
+    let point = (b.x + b.width / 2, b.y + b.height / 2)
+    let tracker = GestureTracker.default()
+    tracker.begin_at([(lone_window(70), a)], .Some(grab))
+    rt.backend.mouse_down = true
+    let carried = support_rect(a.x + point.0 - grab.0, a.y + point.1 - grab.1, a.width, a.height)
+    rt.backend.frames.insert(lone_window(70), carried)
+    let preview = spaceman.unwrap(tracker.preview({ _ => Option.Some(carried) }, .Some(point)))
+    held_swap_numbered_move_dispatch(mut rt, .Gesture(preview, true, displays.clone()))
+    if !release_first {
+        held_swap_numbered_move_dispatch(mut rt, move_to_four(displays))
+        assert rt.rt.workspaces.workspace_of(lone_window(70)) == .Some(ws(4))
+    }
+    rt.backend.mouse_down = false
+    let release = spaceman.unwrap(tracker.finish({ _ => Option.Some(carried) }, .Some(point)))
+    held_swap_numbered_move_dispatch(mut rt, .Gesture(release, false, displays.clone()))
+    if release_first {
+        let a = spaceman.at(rt.backend.frames, lone_window(70))
+        let b = spaceman.at(rt.backend.frames, lone_window(71))
+        assert b.x < a.x
+        rt.backend.focused = .Some(lone_window(70))
+        held_swap_numbered_move_dispatch(mut rt, move_to_four(displays))
+    }
+    rt
+}
+
+priv fn move_to_four(displays: spaceman.macos.DisplayOutputs) -> WorkerCommand {
+    .Action(.MoveFocused(ws(4)), displays.clone())
+}
+
+test "held swap numbered move keeps the move" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for release_first in items {
+            let rt = held_swap_numbered_move_run(release_first)
+            let left = side_by_side().displays()[1].frame
+            let right = side_by_side().displays()[2].frame
+            let a = spaceman.at(rt.backend.frames, lone_window(70))
+            let b = spaceman.at(rt.backend.frames, lone_window(71))
+            assert rt.rt.workspaces.workspace_of(lone_window(70)) == .Some(ws(4))
+            assert rt.rt.workspaces.workspace_of(lone_window(71)) == .Some(ws(7))
+            assert left.contains(a.x, a.y)
+            assert right.contains(b.x, b.y) && b.width > right.width / 2
+        }
+    }
+}

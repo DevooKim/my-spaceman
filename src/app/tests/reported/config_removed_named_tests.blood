@@ -1,0 +1,84 @@
+/// #424: deleting an unused named workspace stops it being a switch target.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn config_removed_named_execute(
+    mut rt: TestRuntime,
+    move action: WorkerAction,
+    outputs: spaceman.macos.DisplayOutputs
+) -> Result<RuntimeDebug, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(action, outputs.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    assert result?.failed == 0
+    let .Some(.Debug(.Some(debug))) = rt.execute(.Debug(.Some(outputs.clone())), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    .Ok(debug)
+}
+
+fn configured_rig(
+    move config: spaceman.config.Config,
+    displays: spaceman.macos.DisplayOutputs,
+    tiles: [(u8, u32, u64)]
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let applications: Vec<spaceman.AppObservation> = []
+    let backend = FakeBackend.default()
+    for item in tiles {
+        let window = window(item.1)
+        let output = displays.displays()[item.2].frame
+        let frame = spaceman.Rect { x: output.x + 50, y: output.y + 50, width: 400, height: 300 }
+        backend.frames.insert(window, frame)
+    }
+    if !tiles.is_empty() {
+        let app = spaceman.ObservedApplication { id: window(tiles[0].1).app, bundle_id: "com.example.Test" }
+        applications.push(spaceman.AppObservation.Complete {
+            app,
+            focused: .Some(window(tiles[0].1)),
+            windows: [spaceman.ObservedWindow { id: window(item.1), frame: spaceman.at(backend.frames, window(item.1)), title: .None, document: .None, resizable: true } for item in tiles]
+        })
+        backend.focused = .Some(window(tiles[0].1))
+        backend.frontmost = .Some(window(tiles[0].1).app)
+    }
+    backend.observation = .Some(spaceman.NativeObservation { cycle: 0, applications, mouse_down: false })
+    let rt = runtime_with_config(backend, config)
+    for item in tiles {
+        bind(mut rt, spaceman.unwrap_ok(spaceman.WorkspaceId.new(item.0)), window(item.1))
+    }
+    let _ = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+    rt
+}
+
+fn original_config() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 'Z'\nmonitor = 'third-id'\n"
+    ))
+}
+
+test "config research removed named" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let removed = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+        ))
+        let original = original_config()
+        let tiles: Vec<(u8, u32, u64)> = [(1, 10, 0), (6, 60, 1), (9, 90, 2)]
+        let z = spaceman.unwrap_ok(spaceman.WorkspaceId.named('Z'))
+        let rt = configured_rig(original, displays, tiles)
+        assert !rt.rt.workspaces.state().named_workspaces_in_use().contains(z)
+        rt.replace_config(removed.clone())
+        let _ = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+        let error = spaceman.unwrap_err(config_removed_named_execute(mut rt, .SwitchWorkspace(z), displays))
+        assert error.contains("Workspace Z is not configured")
+        let status = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+        assert spaceman.encode(status.active_workspaces) == "[1,6,9]"
+        assert !rt.rt.parked.contains_key(window(10))
+        let fresh = configured_rig(removed, displays, tiles)
+        let error = spaceman.unwrap_err(config_removed_named_execute(mut fresh, .SwitchWorkspace(z), displays))
+        assert error.contains("Workspace Z is not configured")
+        // Declared again, Z is a switch target again.
+        rt.replace_config(original_config())
+        let _ = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .SwitchWorkspace(z), displays))
+    }
+}

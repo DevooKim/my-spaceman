@@ -1,0 +1,235 @@
+/// #763: selecting another AppKit native tab after a CLI height resize or directional
+/// reorder must preserve the tile's slot, order, and weight even when AX focus lags
+/// by a snapshot or briefly lists both tabs while the outgoing tab is ordered out.
+namespace spaceman.app
+
+pub const NATIVE_TAB_CLI_RESIZE_REORDER_TABS: str = "com.example.Tabs"
+
+pub const NATIVE_TAB_CLI_RESIZE_REORDER_OTHER: str = "com.example.Other"
+
+fn portrait_display() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "left",
+                name: "Left",
+                frame: spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 },
+                is_main: true
+            }
+        ]
+    ))
+}
+
+fn landscape_display() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "main",
+                name: "Main",
+                frame: spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 },
+                is_main: true
+            }
+        ]
+    ))
+}
+
+fn native_tab_cli_resize_reorder_app(
+    bundle_id: str,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)],
+    app: spaceman.AppInstanceId
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+fn native_tab_cli_resize_reorder_observe(
+    move applications: Vec<spaceman.AppObservation>
+) -> spaceman.NativeObservation { spaceman.NativeObservation { cycle: 0, mouse_down: false, applications } }
+
+test "tab switch after cli height resize with lagging focus preserves slot and weight" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (a1, a2, b1) = (
+            reconciliation_app_window(1, 1, 10),
+            reconciliation_app_window(1, 1, 11),
+            reconciliation_app_window(2, 1, 20)
+        )
+        let displays = portrait_display()
+        let top = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 1000 }
+        let bottom = spaceman.Rect { x: -1440, y: 417, width: 1440, height: 1530 }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = 'columns'\n"))
+        let rt = runtime_with_config(
+            FakeBackend {
+                frames: spaceman.map_of([(a1, top), (b1, bottom)]),
+                focused: .Some(a1),
+                frontmost: .Some(a1.app),
+                observation: .Some(native_tab_cli_resize_reorder_observe(
+                    [
+                        native_tab_cli_resize_reorder_app(
+                            NATIVE_TAB_CLI_RESIZE_REORDER_TABS,
+                            .Some(a1),
+                            [(a1, top)],
+                            a1.app
+                        ),
+                        native_tab_cli_resize_reorder_app(
+                            NATIVE_TAB_CLI_RESIZE_REORDER_OTHER,
+                            .None,
+                            [(b1, bottom)],
+                            b1.app
+                        )
+                    ]
+                ))
+            },
+            config
+        )
+        bind(mut rt, spaceman.WorkspaceId.ONE, a1)
+        bind(mut rt, spaceman.WorkspaceId.ONE, b1)
+        let cancelled = std.sync.Atomic.new(false)
+        rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].toggle_axis()
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let slot = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(a1)
+        // CLI resize height 1450 on A1.
+        let _ = spaceman.unwrap_ok(rt.resize_focused_to(.Vertical, 1450, displays.clone(), cancelled))
+        let resized_a = spaceman.at(rt.backend.frames, a1)
+        let resized_b = spaceman.at(rt.backend.frames, b1)
+        assert resized_a.height == 1450
+        assert resized_b.height == 1080
+        // Cycle 1: A1 leaves AXWindows and A2 appears at the exact 1450pt frame,
+        // while AXFocusedWindow lags (None). Must hold instead of retiring A1's slot.
+        let _ = rt.backend.frames.remove(a1)
+        rt.backend.frames.insert(a2, resized_a)
+        rt.backend.focused = .None
+        rt.backend.observation = .Some(native_tab_cli_resize_reorder_observe(
+            [
+                native_tab_cli_resize_reorder_app(
+                    NATIVE_TAB_CLI_RESIZE_REORDER_TABS,
+                    .None,
+                    [(a2, resized_a)],
+                    a1.app
+                ),
+                native_tab_cli_resize_reorder_app(
+                    NATIVE_TAB_CLI_RESIZE_REORDER_OTHER,
+                    .None,
+                    [(b1, resized_b)],
+                    b1.app
+                )
+            ]
+        ))
+        let status = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert status.close_recheck.is_some()
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(a1) == slot
+        // Cycle 2: focus catches up to A2 -> A2 inherits A1's slot, top row, and 1450/1080 split.
+        rt.backend.advance(spaceman.millis(75))
+        rt.backend.focused = .Some(a2)
+        rt.backend.observation = .Some(native_tab_cli_resize_reorder_observe(
+            [
+                native_tab_cli_resize_reorder_app(
+                    NATIVE_TAB_CLI_RESIZE_REORDER_TABS,
+                    .Some(a2),
+                    [(a2, resized_a)],
+                    a1.app
+                ),
+                native_tab_cli_resize_reorder_app(
+                    NATIVE_TAB_CLI_RESIZE_REORDER_OTHER,
+                    .None,
+                    [(b1, resized_b)],
+                    b1.app
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(a2) == slot
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [a2, b1]
+        assert spaceman.at(rt.backend.frames, a2).height == 1450
+        assert spaceman.at(rt.backend.frames, b1).height == 1080
+    }
+}
+
+test "tab switch after cli reorder with both tabs listed preserves slot and order" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (a1, a2, b1) = (
+            reconciliation_app_window(1, 1, 10),
+            reconciliation_app_window(1, 1, 11),
+            reconciliation_app_window(2, 1, 20)
+        )
+        let displays = landscape_display()
+        let left = spaceman.Rect { x: 0, y: 30, width: 960, height: 1410 }
+        let right = spaceman.Rect { x: 960, y: 30, width: 1600, height: 1410 }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = 'columns'\n"))
+        let rt = runtime_with_config(
+            FakeBackend {
+                frames: spaceman.map_of([(b1, left), (a1, right)]),
+                focused: .Some(a1),
+                frontmost: .Some(a1.app),
+                observation: .Some(native_tab_cli_resize_reorder_observe(
+                    [
+                        native_tab_cli_resize_reorder_app(
+                            NATIVE_TAB_CLI_RESIZE_REORDER_OTHER,
+                            .None,
+                            [(b1, left)],
+                            b1.app
+                        ),
+                        native_tab_cli_resize_reorder_app(
+                            NATIVE_TAB_CLI_RESIZE_REORDER_TABS,
+                            .Some(a1),
+                            [(a1, right)],
+                            a1.app
+                        )
+                    ]
+                ))
+            },
+            config
+        )
+        bind(mut rt, spaceman.WorkspaceId.ONE, b1)
+        bind(mut rt, spaceman.WorkspaceId.ONE, a1)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let _ = spaceman.unwrap_ok(rt.resize_focused_to(.Horizontal, 1600, displays.clone(), cancelled))
+        let slot = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(a1)
+        // CLI reorder left: A1 moves to the left slot.
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Left, displays.clone(), cancelled))
+        let left_a = spaceman.at(rt.backend.frames, a1)
+        let right_b = spaceman.at(rt.backend.frames, b1)
+        assert left_a.x < right_b.x
+        // Mid-switch: AX briefly lists both A1 (already ordered out) and A2 at left_a.
+        let _ = rt.backend.ordered_out.insert(a1.window_id)
+        rt.backend.frames.insert(a2, left_a)
+        rt.backend.focused = .Some(a2)
+        rt.backend.observation = .Some(native_tab_cli_resize_reorder_observe(
+            [
+                native_tab_cli_resize_reorder_app(
+                    NATIVE_TAB_CLI_RESIZE_REORDER_TABS,
+                    .Some(a2),
+                    [(a1, left_a), (a2, left_a)],
+                    a1.app
+                ),
+                native_tab_cli_resize_reorder_app(NATIVE_TAB_CLI_RESIZE_REORDER_OTHER, .None, [(b1, right_b)], b1.app)
+            ]
+        ))
+        let status = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert status.close_recheck.is_some()
+        assert rt.rt.workspaces.workspace_of(a2) == .None
+        // Next cycle: A1 leaves AXWindows -> A2 replaces A1 in the left slot with its width intact.
+        rt.backend.advance(spaceman.millis(75))
+        let _ = rt.backend.frames.remove(a1)
+        rt.backend.observation = .Some(native_tab_cli_resize_reorder_observe(
+            [
+                native_tab_cli_resize_reorder_app(
+                    NATIVE_TAB_CLI_RESIZE_REORDER_TABS,
+                    .Some(a2),
+                    [(a2, left_a)],
+                    a1.app
+                ),
+                native_tab_cli_resize_reorder_app(NATIVE_TAB_CLI_RESIZE_REORDER_OTHER, .None, [(b1, right_b)], b1.app)
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(a2) == slot
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [a2, b1]
+        assert spaceman.at(rt.backend.frames, a2) == left_a
+        assert spaceman.at(rt.backend.frames, b1) == right_b
+    }
+}

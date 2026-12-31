@@ -1,0 +1,194 @@
+/// #705: Little Ardia (`AXSystemFloatingWindow`) and Little Arc (`AXSystemDialog`)
+/// are observed as workspace-owned floats (`resizable = false`) by default — so
+/// `ctl debug`, focus cycling, workspace moves, and parking/restoration work —
+/// and tile into a layout slot under an explicit `action = "tile"` rule.
+namespace spaceman.app
+
+pub const ARDIA: str = "com.ardia.browser"
+
+pub const ARC: str = "company.thebrowser.Browser"
+
+fn little_frame() -> spaceman.Rect { spaceman.Rect { x: 50, y: 80, width: 900, height: 640 } }
+
+fn browser_observation(
+    bundle_id: str,
+    focused: spaceman.PhysicalWindowId,
+    main: (spaceman.PhysicalWindowId, spaceman.Rect),
+    little: (spaceman.PhysicalWindowId, spaceman.Rect)
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 1,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: main.0.app, bundle_id: bundle_id.clone() },
+                focused: .Some(focused),
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: main.0,
+                        frame: main.1,
+                        resizable: true,
+                        title: .Some("Main"),
+                        document: .None
+                    },
+                    spaceman.ObservedWindow {
+                        id: little.0,
+                        frame: little.1,
+                        resizable: false,
+                        title: .Some("Little Ardia"),
+                        document: .None
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+test "little ardia floats by default shows in debug and supports focus and moves" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (main, little) = (window(10), window(11))
+        let popup = little_frame()
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(main, frame(50)), (little, popup)]),
+            focused: .Some(little),
+            frontmost: .Some(little.app),
+            observation: .Some(browser_observation(ARDIA, little, (main, frame(50)), (little, popup)))
+        }
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // Main window tiles; Little Ardia floats at its native 900x640 size on workspace 1.
+        assert runtime.rt.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(little) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(little) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, main) == outputs().main().frame
+        assert spaceman.at(runtime.backend.frames, little) == popup
+        // Appears in `ctl debug` under `floating`.
+        let debug = runtime.debug_state(outputs())
+        assert debug.floating.any({ item => item.window == little })
+        // Focus cycles between the tiled main window and the floating popup.
+        let _ = spaceman.unwrap_ok(runtime.cycle_focus(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(main)
+        let _ = spaceman.unwrap_ok(runtime.cycle_focus(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(little)
+        // Moving the focused popup to hidden workspace 2 parks it and hands focus back to `main`.
+        let _ = spaceman.unwrap_ok(runtime.move_focused(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(little) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.parked.contains_key(little)
+        // Switching to workspace 2 restores Little Ardia at its native frame and parks `main`.
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(little)
+        assert spaceman.at(runtime.backend.frames, little) == popup
+        assert runtime.rt.parked.contains_key(main)
+    }
+}
+
+test "explicit tile rule tiles little ardia and constrained little arc" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let cases: Vec<(str, Option<i32>)> = [(ARDIA, .None), (ARC, .Some(490))]
+        for item in cases {
+            let (main, little) = (window(10), window(11))
+            let popup = little_frame()
+            let minimum_widths = Map.new()
+            if item.1 is .Some(width) { minimum_widths.insert(little, width) }
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(main, frame(50)), (little, popup)]),
+                minimum_widths,
+                focused: .Some(little),
+                frontmost: .Some(little.app),
+                observation: .Some(browser_observation(item.0, little, (main, frame(50)), (little, popup)))
+            }
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[rules]]\nbundle_id = '${item.0}'\naction = 'tile'"
+            ))
+            let runtime = runtime_with_config(backend, config)
+            let cancelled = std.sync.Atomic.new(false)
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert runtime.rt.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.ONE)
+            assert runtime.rt.workspaces.workspace_of(little) == .Some(spaceman.WorkspaceId.ONE)
+            assert runtime.rt.workspaces.floating_workspace_of(little) == .None
+            assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [main, little]
+            // Placed at its right-half tile's origin rather than stranded at its old spot.
+            assert spaceman.at(runtime.backend.frames, little).x == 500
+            assert spaceman.at(runtime.backend.frames, little).y == 0
+        }
+    }
+}
+
+test "link opening little ardia from another workspace stays floating where opened" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Main browser window already tiled on hidden workspace 2 under a first-window route;
+        // clicking a link in Slack on workspace 1 opens Little Ardia on workspace 1 without
+        // yanking workspace 1 to workspace 2.
+        let slack = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 2 },
+            window_id: 20
+        }
+        let (main, little) = (window(10), window(11))
+        let popup = little_frame()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$ARDIA'\naction = 'route'\nworkspace = 2"
+        ))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(slack, frame(50)), (main, frame(50)), (little, popup)]),
+            focused: .Some(main),
+            frontmost: .Some(main.app),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 1,
+                mouse_down: false,
+                applications: [
+                    spaceman.AppObservation.Complete {
+                        app: spaceman.ObservedApplication { id: slack.app, bundle_id: "com.tinyspeck.slackmacgap" },
+                        focused: .Some(slack),
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: slack,
+                                frame: frame(50),
+                                resizable: true,
+                                title: .Some("Slack"),
+                                document: .None
+                            }
+                        ]
+                    },
+                    spaceman.AppObservation.Complete {
+                        app: spaceman.ObservedApplication { id: main.app, bundle_id: ARDIA.clone() },
+                        focused: .Some(main),
+                        windows: [
+                            spaceman.ObservedWindow {
+                                id: main,
+                                frame: frame(50),
+                                resizable: true,
+                                title: .Some("Main"),
+                                document: .None
+                            }
+                        ]
+                    }
+                ]
+            })
+        }
+        let runtime = runtime_with_config(backend, config)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.parked.contains_key(main)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        // User clicks a link in Slack on workspace 1 -> Little Ardia opens and takes focus.
+        runtime.backend.focused = .Some(little)
+        runtime.backend.frontmost = .Some(little.app)
+        runtime.backend.report_app_focus(little)
+        runtime.backend.edit_windows(little.app, { mut windows =>
+            windows.push(spaceman.ObservedWindow {
+                id: little,
+                frame: popup,
+                resizable: false,
+                title: .Some("Little Ardia"),
+                document: .None
+            })
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(little) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(main) == .Some(spaceman.WorkspaceId.TWO)
+        assert spaceman.at(runtime.backend.frames, little) == popup
+    }
+}

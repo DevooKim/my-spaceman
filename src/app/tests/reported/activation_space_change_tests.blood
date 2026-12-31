@@ -1,0 +1,353 @@
+/// #745: activating an app whose windows sit on another macOS desktop slides
+/// that desktop onto the screen ~0.1–0.3 s before `NSWorkspace` posts
+/// `NSWorkspaceActiveSpaceDidChangeNotification`. Background cycles must hold
+/// layout across that pre-report gap so the departing desktop's tiles never
+/// shrink and the arriving desktop's windows are adopted in order once the
+/// slide settles, while normal same-Space activations stay immediate.
+namespace spaceman.app
+
+fn app_win(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn builtin_display() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "builtin",
+                name: "Built-in",
+                frame: spaceman.Rect { x: 0, y: 39, width: 2056, height: 1290 },
+                is_main: true
+            }
+        ]
+    ))
+}
+
+fn app_obs(
+    bundle: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+fn activation_space_change_observe(move applications: Vec<spaceman.AppObservation>) -> spaceman.NativeObservation {
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+fn applied_writes(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> Vec<spaceman.Rect> {
+    let out: Vec<spaceman.Rect> = []
+    for call in rt.backend.calls {
+        let .Some(found) = (match call {
+            .Apply(target, rect) if target == window => Option.Some(rect)
+            _ => Option<spaceman.Rect>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+/// #745: Desktop 1 holds A1 full-screen; Desktop 2 holds Columns tiles B1, B2,
+/// B3 with B3 focused last. Activating B's app from Desktop 1 slides B3 (then
+/// B1, B2) onto the screen ~200 ms before macOS reports the Space change.
+/// Neither A1 shrinks nor B3 binds early, Desktop 2 settles in intact order
+/// [B1, B2, B3], and activating A's app to return holds the reverse slide too.
+test "cross desktop activation holds layout before macos reports space change" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = builtin_display()
+        let full = displays.main().frame
+        let a1 = app_win(1, 10)
+        let b1 = app_win(2, 21)
+        let b2 = app_win(3, 22)
+        let b3 = app_win(2, 23)
+        let col: fn(i32) -> spaceman.Rect = { i: i32 =>
+            spaceman.Rect { x: i * 685, y: 39, width: 685, height: 1290 }
+        }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = 'columns'\n"))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, full), (b1, col(0)), (b2, col(1)), (b3, col(2))]),
+            ordered_out: spaceman.set_of([b1.window_id, b2.window_id, b3.window_id]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(activation_space_change_observe(
+                [app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, full)])]
+            ))
+        }
+        let cancelled = std.sync.Atomic.new(false)
+        let rt = runtime_with_config(std.mem.take(mut backend), config)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert rt.rt.workspaces.workspace_of(a1) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(rt.backend.frames, a1) == full
+        // +50 ms after `open -a AppB`: AppB is frontmost before Dock begins the slide.
+        rt.backend.advance(spaceman.millis(50))
+        rt.backend.frontmost = .Some(b3.app)
+        rt.backend.focused = .None
+        rt.backend.calls.clear()
+        let pre_slide = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert pre_slide.space_hold_until.is_some()
+        assert pre_slide.close_recheck.is_some()
+        // +140 ms: Dock is mid-slide; B3 enters on-screen list first alongside A1,
+        // still ~180 ms before `NSWorkspaceActiveSpaceDidChangeNotification`.
+        rt.backend.advance(spaceman.millis(90))
+        let _ = rt.backend.ordered_out.remove(b3.window_id)
+        rt.backend.focused = .Some(b3)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.AppA", a1.app, .None, [(a1, full)]),
+                app_obs("com.example.AppB", b3.app, .Some(b3), [(b3, col(2))])
+            ]
+        ))
+        let mid_slide = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert mid_slide.space_hold_until.is_some()
+        assert applied_writes(rt, a1).is_empty()
+        assert spaceman.at(rt.backend.frames, a1) == full
+        assert rt.rt.workspaces.workspace_of(b3) == .None
+        // +320 ms: macOS posts `NSWorkspaceActiveSpaceDidChangeNotification`; A1 is
+        // ordered out and B1, B2, B3 are on screen on Desktop 2.
+        rt.backend.advance(spaceman.millis(180))
+        rt.backend.space_changed_at = .Some(rt.backend.now())
+        let _ = rt.backend.ordered_out.insert(a1.window_id)
+        let _ = rt.backend.ordered_out.remove(b1.window_id)
+        let _ = rt.backend.ordered_out.remove(b2.window_id)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.AppB", b3.app, .Some(b3), [(b3, col(2)), (b1, col(0))]),
+                app_obs("com.example.AppC", b2.app, .None, [(b2, col(1))])
+            ]
+        ))
+        assert spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled)).space_hold_until.is_some()
+        // Slide settles: A1 releases cleanly and B1 binds ahead of B3 (rather than
+        // B3 grabbing the first slot mid-slide before B1 arrived).
+        rt.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(5))
+        let settled = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert settled.space_hold_until.is_none()
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+        assert spaceman.at(rt.backend.frames, a1) == full
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [b1, b3, b2]
+        // Reverse activation back to Desktop 1 (`open -a AppA`) also holds before
+        // macOS reports the Space change so Desktop 2's tiles never shrink.
+        let settled_b1 = spaceman.at(rt.backend.frames, b1)
+        rt.backend.advance(spaceman.millis(130))
+        let _ = rt.backend.ordered_out.remove(a1.window_id)
+        rt.backend.frontmost = .Some(a1.app)
+        rt.backend.focused = .Some(a1)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, full)]),
+                app_obs(
+                    "com.example.AppB",
+                    b3.app,
+                    .None,
+                    [(b1, settled_b1), (b3, spaceman.at(rt.backend.frames, b3))]
+                ),
+                app_obs("com.example.AppC", b2.app, .None, [(b2, spaceman.at(rt.backend.frames, b2))])
+            ]
+        ))
+        rt.backend.calls.clear()
+        let reverse_mid = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert reverse_mid.space_hold_until.is_some()
+        assert applied_writes(rt, b1).is_empty()
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+    }
+}
+
+/// #745 Events 1/2/4/5/7: focusing another desktop's window of the *same*
+/// browser (Event 2) or activating an unmanaged app whose window sits on
+/// another desktop (Events 1, 4, 5, 7) holds layout before macOS reports the
+/// Space change.
+test "cross desktop same app window and unmanaged app activations hold layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = builtin_display()
+        let full = displays.main().frame
+        let a1 = app_win(1, 10)
+        let c1 = app_win(1, 11)
+        let b1 = app_win(2, 20)
+        let own_settings = app_win(99, 90)
+        let cancelled = std.sync.Atomic.new(false)
+        let rt = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(a1, full), (c1, full), (b1, full), (own_settings, frame(200))]),
+                ordered_out: spaceman.set_of([c1.window_id, b1.window_id, own_settings.window_id]),
+                focused: .Some(a1),
+                frontmost: .Some(a1.app),
+                observation: .Some(activation_space_change_observe(
+                    [app_obs("com.example.Browser", a1.app, .Some(a1), [(a1, full)])]
+                ))
+            }
+        )
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // Event 2: notification click focuses C1 (same browser's Desktop 2 window)
+        // and begins sliding C1 + B1 onto screen while A1 is still on screen.
+        rt.backend.advance(spaceman.millis(120))
+        let _ = rt.backend.ordered_out.remove(c1.window_id)
+        let _ = rt.backend.ordered_out.remove(b1.window_id)
+        rt.backend.focused = .Some(c1)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.Browser", a1.app, .Some(c1), [(a1, full), (c1, full)]),
+                app_obs("com.example.Electron", b1.app, .None, [(b1, full)])
+            ]
+        ))
+        rt.backend.calls.clear()
+        let held_same_app = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert held_same_app.space_hold_until.is_some()
+        assert applied_writes(rt, a1).is_empty()
+        assert rt.rt.workspaces.workspace_of(c1) == .None
+        assert rt.rt.workspaces.workspace_of(b1) == .None
+        // Settle back on Desktop 1 to test Events 1/4/5/7 (unmanaged app activation).
+        rt.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(10))
+        let _ = rt.backend.ordered_out.insert(c1.window_id)
+        let _ = rt.backend.ordered_out.insert(b1.window_id)
+        rt.backend.focused = .Some(a1)
+        rt.backend.frontmost = .Some(a1.app)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [app_obs("com.example.Browser", a1.app, .Some(a1), [(a1, full)])]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // Events 1/4/5/7: unmanaged app (`own_settings.app`) becomes frontmost with
+        // `focused = None`, sliding Desktop 2's B1 in before `space_changed_at`.
+        rt.backend.advance(spaceman.millis(120))
+        rt.backend.frontmost = .Some(own_settings.app)
+        rt.backend.focused = .None
+        let _ = rt.backend.ordered_out.remove(b1.window_id)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.Browser", a1.app, .None, [(a1, full)]),
+                app_obs("com.example.Electron", b1.app, .None, [(b1, full)])
+            ]
+        ))
+        rt.backend.calls.clear()
+        let held_own = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert held_own.space_hold_until.is_some()
+        assert applied_writes(rt, a1).is_empty()
+        assert rt.rt.workspaces.workspace_of(b1) == .None
+    }
+}
+
+/// Normal same-desktop activations (`⌘Tab` between visible tiles, focus-follow
+/// to a parked workspace, opening a brand-new window, `⌘H` unhide, and clicking
+/// an inactive native tab on the current desktop) never arm a Space-slide hold,
+/// even when other desktops hold ordered-out windows in WindowServer.
+test "normal same desktop activations remain immediate" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = outputs()
+        let main_full = displays.main().frame
+        let a1 = app_win(1, 10)
+        let d1 = app_win(2, 20)
+        let d2_tab = app_win(2, 21)
+        let parked = app_win(3, 30)
+        let other_desktop = app_win(4, 40)
+        let stale_closed = app_win(5, 50)
+        let fresh_open = app_win(5, 51)
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([
+                (a1, frame(20)),
+                (d1, frame(500)),
+                (d2_tab, frame(500)),
+                (parked, main_parked_frame(frame(100))),
+                (other_desktop, main_full),
+                (stale_closed, frame(80))
+            ]),
+            ordered_out: spaceman.set_of([d2_tab.window_id, other_desktop.window_id, stale_closed.window_id]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(activation_space_change_observe(
+                [
+                    app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, frame(20))]),
+                    app_obs("com.example.AppD", d1.app, .None, [(d1, frame(500))])
+                ]
+            ))
+        }
+        let rt = runtime_with_parked(std.mem.take(mut backend), [(parked, frame(100))])
+        bind(mut rt, ws1, a1)
+        bind(mut rt, ws1, d1)
+        bind(mut rt, ws2, parked)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // 1. ⌘Tab to visible tile D1 on the same desktop: immediate, zero hold.
+        let a1_tiled = spaceman.at(rt.backend.frames, a1)
+        let d1_tiled = spaceman.at(rt.backend.frames, d1)
+        rt.backend.frontmost = .Some(d1.app)
+        rt.backend.focused = .Some(d1)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.AppA", a1.app, .None, [(a1, a1_tiled)]),
+                app_obs("com.example.AppD", d1.app, .Some(d1), [(d1, d1_tiled)])
+            ]
+        ))
+        let same_space = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert same_space.space_hold_until.is_none()
+        // 2. Clicking inactive native tab D2 of visible tile D1 while switching
+        // from AppA: D1 orders out and D2 takes its slot immediately with zero hold.
+        rt.backend.frontmost = .Some(a1.app)
+        rt.backend.focused = .Some(a1)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let d1_slot = rt.rt.workspaces.engine(ws1).slot_for_window(d1)
+        let _ = rt.backend.frames.remove(d1)
+        rt.backend.server_frames.insert(d1, d1_tiled)
+        let _ = rt.backend.ordered_out.insert(d1.window_id)
+        let _ = rt.backend.ordered_out.remove(d2_tab.window_id)
+        rt.backend.frames.insert(d2_tab, d1_tiled)
+        rt.backend.frontmost = .Some(d2_tab.app)
+        rt.backend.focused = .Some(d2_tab)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.AppA", a1.app, .None, [(a1, a1_tiled)]),
+                app_obs("com.example.AppD", d2_tab.app, .Some(d2_tab), [(d2_tab, d1_tiled)])
+            ]
+        ))
+        let tab_click = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert tab_click.space_hold_until.is_none()
+        assert rt.rt.workspaces.engine(ws1).slot_for_window(d2_tab) == d1_slot
+        // 3. Brand-new window opened by an activated app on the current desktop
+        // (even when that app kept a stale ordered-out surface): tiles immediately.
+        rt.backend.frames.insert(fresh_open, frame(200))
+        rt.backend.frontmost = .Some(fresh_open.app)
+        rt.backend.focused = .Some(fresh_open)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.AppA", a1.app, .None, [(a1, a1_tiled)]),
+                app_obs("com.example.AppD", d2_tab.app, .None, [(d2_tab, d1_tiled)]),
+                app_obs("com.example.AppFresh", fresh_open.app, .Some(fresh_open), [(fresh_open, frame(200))])
+            ]
+        ))
+        let new_win = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert new_win.space_hold_until.is_none()
+        assert rt.rt.workspaces.workspace_of(fresh_open) == .Some(ws1)
+        // 4. ⌘Tab to parked window on hidden workspace 2: focus-follow switches
+        // immediately with zero Space-slide hold.
+        rt.backend.frontmost = .Some(parked.app)
+        rt.backend.focused = .Some(parked)
+        let follow = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert follow.space_hold_until.is_none()
+        assert rt.is_visible(ws2, displays)
+        // 5. Unhiding (`⌘H`) an app hours later on the current desktop via
+        // `NSWorkspaceDidUnhideApplicationNotification` (`unhidden_at`): immediate.
+        rt.backend.advance(spaceman.seconds(600))
+        rt.backend.unhidden_at = .Some(rt.backend.now())
+        let _ = rt.backend.ordered_out.remove(other_desktop.window_id)
+        rt.backend.frontmost = .Some(other_desktop.app)
+        rt.backend.focused = .Some(other_desktop)
+        rt.backend.observation = .Some(activation_space_change_observe(
+            [
+                app_obs("com.example.Parked", parked.app, .None, [(parked, main_full)]),
+                app_obs(
+                    "com.example.Unhidden",
+                    other_desktop.app,
+                    .Some(other_desktop),
+                    [(other_desktop, frame(300))]
+                )
+            ]
+        ))
+        let unhidden = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert unhidden.space_hold_until.is_none()
+        assert rt.rt.workspaces.workspace_of(other_desktop) == .Some(ws2)
+    }
+}

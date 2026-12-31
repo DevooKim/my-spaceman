@@ -1,0 +1,79 @@
+/// #495: Leaving a display edge band and returning to the point its last preview
+/// was shown at, while the worker is too busy to preview the excursion, docked
+/// the window as that unarmed preview showed instead of into the edge column.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+fn dispatch(mut rt: TestRuntime, move command: WorkerCommand) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+/// Drag the rightmost tile by a point inside the right edge band, preview it
+/// there, optionally leave the band with no preview (busy worker), and release
+/// back at the previewed point. Returns the dragged tile's final frame and its
+/// siblings' final frames.
+fn release_in_band(
+    preview_first: bool,
+    excursion: bool
+) -> (spaceman.Rect, Vec<spaceman.Rect>) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let outputs = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+    let ids: [spaceman.PhysicalWindowId; 3] = [window(10), window(20), window(30)]
+    let backend = FakeBackend {
+        frames: {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for id in ids {
+                out.insert(id, frame(50))
+            }
+            out
+        },
+        focused: .Some(ids[2])
+    }
+    let rt = runtime(backend)
+    for id in ids {
+        bind(mut rt, spaceman.WorkspaceId.ONE, id)
+    }
+    let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, outputs.main().frame, std.sync.Atomic.new(false))
+    let dragged = spaceman.unwrap(spaceman.max_by_key(ids, { item =>
+        Option.Some(spaceman.at(rt.backend.frames, item).x)
+    }))
+    let start = spaceman.at(rt.backend.frames, dragged)
+    let tracker = GestureTracker.default()
+    tracker.begin_at([(dragged, start)], .Some((990, start.y + 5)))
+    rt.backend.mouse_down = true
+    let current = spaceman.Rect { y: start.y + 200, ..start }
+    rt.backend.frames.insert(dragged, current)
+    let point: (i32, i32) = (990, start.y + 205)
+    if preview_first {
+        let preview = spaceman.unwrap(tracker.preview({ _ => Option.Some(current) }, .Some(point)))
+        dispatch(mut rt, .Gesture(preview, true, outputs.clone()))
+    }
+    if excursion {
+        // Sampled on the main thread while the worker was busy: no preview.
+        tracker.observe_point((600, point.1))
+    }
+    rt.backend.mouse_down = false
+    let release = spaceman.unwrap(tracker.finish({ _ => Option.Some(current) }, .Some(point)))
+    dispatch(mut rt, .Gesture(release, false, outputs))
+    let siblings = [spaceman.at(rt.backend.frames, id) for id in ids if id != dragged]
+    (spaceman.at(rt.backend.frames, dragged), siblings)
+}
+
+test "edge return while busy docks like an unpreviewed excursion" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let docked = release_in_band(false, true)
+        let unarmed = release_in_band(true, false)
+        assert docked != unarmed
+        // Docked: the full-height right half, with both siblings in the left half.
+        let pair = docked
+        let pair1 = unarmed
+        assert pair.0.height == pair1.0.height
+        assert pair.0.y == pair1.0.y
+        assert pair.0.x + pair.0.width == pair1.0.x + pair1.0.width
+        let left = spaceman.unwrap(spaceman.min_of(pair.1, { frame => Option.Some(frame.x) }))
+        let right = spaceman.unwrap(spaceman.max_of(pair.1, { frame => Option.Some(frame.x + frame.width) }))
+        assert right <= pair.0.x
+        assert (pair.0.width - (right - left)).abs() <= 1
+        assert release_in_band(true, true) == docked
+    }
+}

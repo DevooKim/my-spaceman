@@ -1,0 +1,173 @@
+/// #423: renaming a workspace's display selector to the same display keeps it in front.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn alias_config(monitor: str, layout: str, inner: u32) -> spaceman.config.Config {
+    let source = "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = 'display'\n[settings.gaps]\ninner = $inner\n"
+    let items: Vec<(i32, str)> = [
+        (4, "secondary"),
+        (5, monitor.clone()),
+        (6, "secondary-id"),
+        (7, "third-id"),
+        (8, "third-id"),
+        (9, "third-id"),
+        (10, "third-id")
+    ]
+    for item in items {
+        source.push("\n[[workspaces]]\nworkspace = ${item.0}\nmonitor = '${item.1}'\n")
+    }
+    spaceman.unwrap_ok(spaceman.config.Config.parse(source))
+}
+
+test "config research alias" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let items: Vec<str> = ["columns", "dwindle"]
+        for layout in items {
+            let items: Vec<(str, u32)> = [("secondary", 8), ("secondary-id", 0)]
+            for item in items {
+                let rt = configured_rig(
+                    alias_config("secondary", layout, 0),
+                    displays,
+                    [(1, 10, 0), (4, 40, 1), (5, 50, 1), (6, 60, 1), (9, 90, 2)]
+                )
+                let items: Vec<u8> = [9, 6, 5, 1]
+                for n in items {
+                    let _ = spaceman.unwrap_ok(config_removed_named_execute(
+                        mut rt,
+                        .SwitchWorkspace(ws(n)),
+                        displays
+                    ))
+                }
+                assert rt.is_visible(ws(5), displays)
+                assert displays.resolve(.Secondary).id == displays.resolve(spaceman.DisplaySelector.parse(item.0)).id
+                rt.replace_config(alias_config(item.0, layout, item.1))
+                let debug = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+                assert spaceman.encode(debug.active_workspaces) == "[1,5,9]"
+                assert !rt.rt.parked.contains_key(window(50))
+                // Workspaces 4 and 6 on that display still switch in place.
+                let items: Vec<u8> = [4, 6]
+                for n in items {
+                    let shown = spaceman.unwrap_ok(config_removed_named_execute(
+                        mut rt,
+                        .SwitchWorkspace(ws(n)),
+                        displays
+                    ))
+                    assert spaceman.encode(shown.active_workspaces) == "[1,$n,9]"
+                }
+            }
+        }
+    }
+}
+
+/// #544: after a same-display selector edit, moving the workspace away reveals
+/// the one its display showed just before it, not an older one the new
+/// selector had covered. Reported by @coygeek.
+test "move after alias edit reveals the workspace shown before" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let items: Vec<spaceman.DisplayTarget> = [
+            .Next,
+            .Selector(spaceman.DisplaySelector.parse("third-id")),
+            .Selector(spaceman.DisplaySelector.parse("Projector"))
+        ]
+        for target in items {
+            let rt = configured_rig(
+                alias_config("secondary", "dwindle", 0),
+                displays,
+                [(2, 20, 0), (4, 40, 1), (5, 50, 1), (6, 60, 1), (7, 70, 2)]
+            )
+            let items: Vec<u8> = [6, 4, 5]
+            for n in items {
+                let _ = spaceman.unwrap_ok(config_removed_named_execute(
+                    mut rt,
+                    .SwitchWorkspace(ws(n)),
+                    displays
+                ))
+            }
+            rt.replace_config(alias_config("secondary-id", "dwindle", 0))
+            let _ = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+            assert rt.is_visible(ws(5), displays)
+            rt.backend.focused = .Some(window(50))
+            let _ = spaceman.unwrap_ok(config_removed_named_execute(
+                mut rt,
+                .MoveWorkspaceToDisplay(target.clone()),
+                displays
+            ))
+            assert rt.is_visible(ws(5), displays)
+            assert rt.is_visible(ws(4), displays)
+            assert !rt.is_visible(ws(6), displays)
+            assert !rt.rt.parked.contains_key(window(40))
+            assert rt.rt.parked.contains_key(window(60))
+        }
+    }
+}
+
+/// #542: the edited workspace is hidden behind another selector's workspace
+/// on the same display; it stays hidden and the shown one stays in front.
+test "hidden workspace selector edit keeps the shown one in front" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        // (switches, edited workspace, new selector, shown workspace)
+        let cases: Vec<(Vec<u8>, u8, str, u8)> = [([6, 5, 7], 6, "secondary", 5), ([5, 6, 7], 5, "secondary-id", 6)]
+        for item in cases {
+            let rt = configured_rig(
+                alias_config("secondary", "dwindle", 0),
+                displays,
+                [(1, 10, 0), (5, 50, 1), (6, 60, 1), (7, 70, 2)]
+            )
+            for n in item.0 {
+                let _ = spaceman.unwrap_ok(config_removed_named_execute(
+                    mut rt,
+                    .SwitchWorkspace(ws(n)),
+                    displays
+                ))
+            }
+            assert rt.is_visible(ws(item.3), displays)
+            let config = alias_config("secondary", "dwindle", 0)
+            config.set_workspace_monitor(ws(item.1), spaceman.DisplaySelector.parse(item.2))
+            rt.replace_config(config)
+            let debug = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+            assert spaceman.encode(debug.active_workspaces) == "[1,${item.3},7]"
+            let shown_window = window(item.3.to_u32() * 10)
+            let edited_window = window(item.1.to_u32() * 10)
+            assert !rt.rt.parked.contains_key(shown_window)
+            assert rt.rt.parked.contains_key(edited_window)
+            // An explicit switch still brings the edited workspace forward.
+            let debug = spaceman.unwrap_ok(config_removed_named_execute(
+                mut rt,
+                .SwitchWorkspace(ws(item.1)),
+                displays
+            ))
+            assert spaceman.encode(debug.active_workspaces) == "[1,${item.1},7]"
+        }
+    }
+}
+
+/// #542 review: a display that showed `secondary` while the left display was
+/// unplugged holds a newer record on that lane. After a reconnect the left
+/// display still shows 6 through its UUID, so renaming 6's selector to
+/// `secondary` keeps 6 in front (#423).
+test "shown workspace selector edit ignores another displays newer record" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = side_by_side()
+        let all = displays.displays()
+        let unplugged = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([all[0].clone(), all[2].clone()]))
+        let rt = configured_rig(alias_config("secondary", "dwindle", 0), displays, [])
+        let items: Vec<u8> = [9, 6]
+        for n in items {
+            let _ = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .SwitchWorkspace(ws(n)), displays))
+        }
+        // With the left display gone, 6 (newer than 1) promotes onto main while
+        // secondary names the right display, which shows 4.
+        let debug = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .SwitchWorkspace(ws(4)), unplugged))
+        assert spaceman.encode(debug.active_workspaces) == "[6,4]"
+        let debug = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+        assert spaceman.encode(debug.active_workspaces) == "[1,6,9]"
+        let config = alias_config("secondary", "dwindle", 0)
+        config.set_workspace_monitor(ws(6), .Secondary)
+        rt.replace_config(config)
+        let debug = spaceman.unwrap_ok(config_removed_named_execute(mut rt, .Retile, displays))
+        assert spaceman.encode(debug.active_workspaces) == "[1,6,9]"
+    }
+}

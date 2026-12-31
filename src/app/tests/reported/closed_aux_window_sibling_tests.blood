@@ -1,0 +1,697 @@
+/// #906: closing an app's floating (or ignored) auxiliary window on the shown
+/// workspace made macOS hand focus to the app's main window parked on a hidden
+/// workspace, and focus follow switched there. The #876 guard read the focus
+/// history, which never holds an ignored window and drops a float once it
+/// closes, so by the time the main window took focus the history pointed at
+/// nothing on the shown workspace and the guard let the follow through.
+/// Reported by @0froq.
+namespace spaceman.app
+
+/// One worker cycle the way the runtime runs it, focus history reconciled after.
+fn closed_aux_window_sibling_retile(
+    mut rt: TestRuntime,
+    cancelled: std.sync.Atomic<bool>
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    match rt.execute(.Action(.Retile, outputs()), cancelled) {
+        .Some(.Status { result: .Ok(_), .. }) => ()
+        _ => assert false
+    }
+}
+
+fn closed_aux_window_sibling_app_win(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id: id }
+}
+
+fn closed_aux_window_sibling_app_obs(
+    bundle_id: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect, str)]
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .Some(item.2.clone()), document: .None } for item in windows]
+    }
+}
+
+/// Opens the auxiliary window on workspace 1 under a rule with `action`,
+/// closes it while macOS hands focus to the main window parked on workspace 2,
+/// and checks the display stays on workspace 1.
+fn closing_aux_window_stays_on_its_workspace(
+    action: str,
+    floats: bool
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let aux = closed_aux_window_sibling_app_win(1, 10)
+    let main = closed_aux_window_sibling_app_win(1, 11)
+    let other = closed_aux_window_sibling_app_win(2, 20)
+    let ws1 = spaceman.WorkspaceId.ONE
+    let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+    let backend = FakeBackend {
+        frames: spaceman.map_of([(aux, frame(50)), (other, frame(500)), (main, main_parked_frame(frame(50)))]),
+        focused: .Some(aux),
+        frontmost: .Some(aux.app),
+        observation: .Some(observe_2(.Some(aux), .Some(frame(50)), frame(500), aux, other))
+    }
+    let rt = runtime_with_parked(backend, [(main, frame(50))])
+    rt.replace_config(
+        spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Aux'\naction = '$action'\n"
+        ))
+    )
+    bind(mut rt, ws1, other)
+    bind(mut rt, ws2, main)
+    let cancelled = std.sync.Atomic.new(false)
+    for item in 0..2 {
+        let aux_frame = spaceman.at(rt.backend.frames, aux)
+        let other_frame = spaceman.at(rt.backend.frames, other)
+        rt.backend.observation = .Some(observe_2(.Some(aux), .Some(aux_frame), other_frame, aux, other))
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+    }
+    assert rt.is_visible(ws1, outputs())
+    assert !rt.is_visible(ws2, outputs())
+    assert rt.rt.workspaces.workspace_of(aux) == .None
+    let expected_float = if floats { Option.Some(ws1) } else { Option<spaceman.WorkspaceId>.None }
+    assert rt.rt.workspaces.floating_workspace_of(aux) == expected_float
+    // The user closes the auxiliary window: it is gone everywhere while its app
+    // stays frontmost with no focused window. A float leaves the focus history here.
+    let other_frame = spaceman.at(rt.backend.frames, other)
+    let _ = rt.backend.frames.remove(aux)
+    let _ = rt.backend.server_frames.remove(aux)
+    rt.backend.focused = .None
+    rt.backend.frontmost = .Some(aux.app)
+    rt.backend.observation = .Some(observe_2(.None, .None, other_frame, aux, other))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws1, outputs())
+    assert !rt.is_visible(ws2, outputs())
+    assert rt.rt.workspaces.floating_workspace_of(aux) == .None
+    // Then macOS makes the parked main window key.
+    let other_frame = spaceman.at(rt.backend.frames, other)
+    rt.backend.focused = .Some(main)
+    rt.backend.frontmost = .Some(main.app)
+    rt.backend.observation = .Some(observe_2(.None, .None, other_frame, aux, other))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws1, outputs())
+    assert !rt.is_visible(ws2, outputs())
+    assert rt.rt.workspaces.workspace_of(main) == .Some(ws2)
+    assert rt.rt.parked.contains_key(main)
+    assert rt.backend.focused == .Some(other)
+    // An explicit later activation of the main window still reveals workspace 2.
+    rt.backend.focused = .Some(other)
+    rt.backend.frontmost = .Some(other.app)
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws1, outputs())
+    rt.backend.focused = .Some(main)
+    rt.backend.frontmost = .Some(main.app)
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws2, outputs())
+}
+
+priv fn observe_2(
+    focused: Option<spaceman.PhysicalWindowId>,
+    aux_frame: Option<spaceman.Rect>,
+    other_frame: spaceman.Rect,
+    aux: spaceman.PhysicalWindowId,
+    other: spaceman.PhysicalWindowId
+) -> spaceman.NativeObservation {
+    let aux_windows = {
+        let out: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+        let source = if aux_frame is .Some(aux_frame) {
+            Option.Some((aux, aux_frame, "Aux"))
+        } else { Option<(spaceman.PhysicalWindowId, spaceman.Rect, str)>.None }
+        if source is .Some(item) {
+            out.push(item)
+        }
+        out
+    }
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            closed_aux_window_sibling_app_obs("com.example.AppA", aux.app, focused, aux_windows),
+            closed_aux_window_sibling_app_obs("com.example.AppB", other.app, .None, [(other, other_frame, "Other")])
+        ]
+    }
+}
+
+test "closing floating aux window does not switch to parked main windows workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        closing_aux_window_stays_on_its_workspace("float", true)
+    }
+}
+
+test "closing ignored aux window does not switch to parked main windows workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        closing_aux_window_stays_on_its_workspace("ignore", false)
+    }
+}
+
+/// A pinned float owned by workspace 1 is shown and focused on workspace 2;
+/// closing or setting it aside while macOS hands focus to a parked sibling on
+/// workspace 1 must keep the display on workspace 2 instead of overriding the
+/// recorded shown workspace with the pin's hidden home workspace.
+fn departing_pinned_float_on_other_workspace_stays_put(
+    close: bool
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let pin = closed_aux_window_sibling_app_win(1, 10)
+    let sibling = closed_aux_window_sibling_app_win(1, 11)
+    let other = closed_aux_window_sibling_app_win(2, 20)
+    let ws1 = spaceman.WorkspaceId.ONE
+    let ws2 = spaceman.WorkspaceId.TWO
+    let pin_rect = frame(50)
+    let backend = FakeBackend {
+        frames: spaceman.map_of([(pin, pin_rect), (sibling, frame(50)), (other, main_parked_frame(frame(500)))]),
+        focused: .Some(pin),
+        frontmost: .Some(pin.app),
+        observation: .Some(observe_3(.Some(pin), .Some(pin_rect), .Some(frame(50)), .None, pin, sibling, other))
+    }
+    let rt = runtime_with_parked(backend, [(other, frame(500))])
+    rt.replace_config(
+        spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Pin'\naction = 'pin'\n"
+        ))
+    )
+    bind(mut rt, ws1, sibling)
+    bind(mut rt, ws2, other)
+    let cancelled = std.sync.Atomic.new(false)
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.rt.workspaces.is_pinned(pin)
+    assert rt.rt.workspaces.floating_workspace_of(pin) == .Some(ws1)
+    // Switch to workspace 2: sibling parks on workspace 1, pin stays visible.
+    let _ = spaceman.unwrap_ok(rt.switch(ws2, outputs(), cancelled))
+    assert rt.is_visible(ws2, outputs())
+    assert !rt.is_visible(ws1, outputs())
+    assert rt.rt.parked.contains_key(sibling)
+    assert !rt.rt.parked.contains_key(pin)
+    // Settle workspace 2's focus request on other, then focus the pinned float on ws2.
+    let other_rect = spaceman.at(rt.backend.frames, other)
+    rt.backend.focused = .Some(other)
+    rt.backend.frontmost = .Some(other.app)
+    rt.backend.observation = .Some(observe_3(.None, .Some(pin_rect), .None, .Some(other_rect), pin, sibling, other))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    rt.backend.focused = .Some(pin)
+    rt.backend.frontmost = .Some(pin.app)
+    rt.backend.observation = .Some(observe_3(
+        .Some(pin),
+        .Some(pin_rect),
+        .None,
+        .Some(other_rect),
+        pin,
+        sibling,
+        other
+    ))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws2, outputs())
+    assert rt.rt.workspaces.floating_workspace_of(pin) == .Some(ws1)
+    assert rt.rt.focus.shown_focus() == .Some((pin, ws2))
+    // Close or minimize/hide the pin while macOS hands focus to the parked sibling on ws1.
+    if close {
+        let _ = rt.backend.frames.remove(pin)
+        let _ = rt.backend.server_frames.remove(pin)
+    } else {
+        let _ = rt.backend.set_aside.insert(pin)
+    }
+    rt.backend.focused = .Some(sibling)
+    rt.backend.frontmost = .Some(sibling.app)
+    rt.backend.observation = .Some(observe_3(.None, .None, .None, .Some(other_rect), pin, sibling, other))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws2, outputs())
+    assert !rt.is_visible(ws1, outputs())
+    assert rt.rt.parked.contains_key(sibling)
+    assert rt.backend.focused == .Some(other)
+}
+
+priv fn observe_3(
+    focused: Option<spaceman.PhysicalWindowId>,
+    pin_frame: Option<spaceman.Rect>,
+    sibling_frame: Option<spaceman.Rect>,
+    other_frame: Option<spaceman.Rect>,
+    pin: spaceman.PhysicalWindowId,
+    sibling: spaceman.PhysicalWindowId,
+    other: spaceman.PhysicalWindowId
+) -> spaceman.NativeObservation {
+    let app_a: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if pin_frame is .Some(pin_frame) { app_a.push((pin, pin_frame, "Pin")) }
+    if sibling_frame is .Some(sibling_frame) { app_a.push((sibling, sibling_frame, "Main")) }
+    let app_b = {
+        let out: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+        let source = if other_frame is .Some(other_frame) {
+            Option.Some((other, other_frame, "Other"))
+        } else { Option<(spaceman.PhysicalWindowId, spaceman.Rect, str)>.None }
+        if source is .Some(item) {
+            out.push(item)
+        }
+        out
+    }
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            closed_aux_window_sibling_app_obs("com.example.AppA", pin.app, focused, app_a),
+            closed_aux_window_sibling_app_obs("com.example.AppB", other.app, .None, app_b)
+        ]
+    }
+}
+
+test "closing pinned float on other workspace does not switch to parked sibling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        departing_pinned_float_on_other_workspace_stays_put(true)
+    }
+}
+
+test "hiding pinned float on other workspace does not switch to parked sibling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        departing_pinned_float_on_other_workspace_stays_put(false)
+    }
+}
+
+/// A pinned float (home ws1, parked sibling on ws1) is focused on ws1, then the user switches to
+/// empty ws2 so the pin stays focused under `DepartureGuard` and `shown_focus` remains ws1.
+/// Closing or hiding the pin while macOS hands focus to the parked sibling must stay on ws2.
+fn departing_pinned_float_after_switch_to_empty_workspace(
+    close: bool
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let pin = closed_aux_window_sibling_app_win(1, 10)
+    let sibling = closed_aux_window_sibling_app_win(1, 11)
+    let ws1 = spaceman.WorkspaceId.ONE
+    let ws2 = spaceman.WorkspaceId.TWO
+    let pin_rect = frame(50)
+    let backend = FakeBackend {
+        frames: spaceman.map_of([(pin, pin_rect), (sibling, frame(50))]),
+        focused: .Some(pin),
+        frontmost: .Some(pin.app),
+        observation: .Some(observe_4(.Some(pin), .Some(pin_rect), .Some(frame(50)), pin, sibling))
+    }
+    let rt = runtime(backend)
+    rt.replace_config(
+        spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Pin'\naction = 'pin'\n"
+        ))
+    )
+    bind(mut rt, ws1, sibling)
+    let cancelled = std.sync.Atomic.new(false)
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.rt.workspaces.is_pinned(pin)
+    assert rt.rt.focus.shown_focus() == .Some((pin, ws1))
+    // Switch to empty ws2: sibling parks on ws1, pin stays focused under DepartureGuard.
+    let _ = spaceman.unwrap_ok(rt.switch(ws2, outputs(), cancelled))
+    assert rt.is_visible(ws2, outputs())
+    assert !rt.is_visible(ws1, outputs())
+    assert rt.rt.parked.contains_key(sibling)
+    assert !rt.rt.parked.contains_key(pin)
+    rt.backend.observation = .Some(observe_4(.Some(pin), .Some(pin_rect), .None, pin, sibling))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.rt.focus.shown_focus() == .Some((pin, ws1))
+    // Close or hide the pin while macOS hands focus to the parked sibling on ws1.
+    if close {
+        let _ = rt.backend.frames.remove(pin)
+        let _ = rt.backend.server_frames.remove(pin)
+        // Transient empty-focus cycle drops the closed pin from workspaces before sibling activates.
+        rt.backend.focused = .None
+        rt.backend.frontmost = .Some(pin.app)
+        rt.backend.observation = .Some(observe_4(.None, .None, .None, pin, sibling))
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        assert rt.rt.workspaces.workspace_of_any(pin) == .None
+    } else {
+        let _ = rt.backend.set_aside.insert(pin)
+    }
+    rt.backend.focused = .Some(sibling)
+    rt.backend.frontmost = .Some(sibling.app)
+    rt.backend.observation = .Some(observe_4(.None, .None, .None, pin, sibling))
+    closed_aux_window_sibling_retile(mut rt, cancelled)
+    assert rt.is_visible(ws2, outputs())
+    assert !rt.is_visible(ws1, outputs())
+    assert rt.rt.parked.contains_key(sibling)
+}
+
+priv fn observe_4(
+    focused: Option<spaceman.PhysicalWindowId>,
+    pin_frame: Option<spaceman.Rect>,
+    sibling_frame: Option<spaceman.Rect>,
+    pin: spaceman.PhysicalWindowId,
+    sibling: spaceman.PhysicalWindowId
+) -> spaceman.NativeObservation {
+    let app_a: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if pin_frame is .Some(pin_frame) { app_a.push((pin, pin_frame, "Pin")) }
+    if sibling_frame is .Some(sibling_frame) { app_a.push((sibling, sibling_frame, "Main")) }
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [closed_aux_window_sibling_app_obs("com.example.AppA", pin.app, focused, app_a)]
+    }
+}
+
+test "closing pinned float after switch to empty workspace stays put" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        departing_pinned_float_after_switch_to_empty_workspace(true)
+    }
+}
+
+test "hiding pinned float after switch to empty workspace stays put" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        departing_pinned_float_after_switch_to_empty_workspace(false)
+    }
+}
+
+test "picking second parked sibling after guarding first follows focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let pin = closed_aux_window_sibling_app_win(1, 10)
+        let sibling1 = closed_aux_window_sibling_app_win(1, 11)
+        let sibling2 = closed_aux_window_sibling_app_win(1, 12)
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.WorkspaceId.TWO
+        let pin_rect = frame(50)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(pin, pin_rect), (sibling1, frame(50)), (sibling2, frame(500))]),
+            focused: .Some(pin),
+            frontmost: .Some(pin.app),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    closed_aux_window_sibling_app_obs(
+                        "com.example.AppA",
+                        pin.app,
+                        .Some(pin),
+                        [(pin, pin_rect, "Pin"), (sibling1, frame(50), "Main 1"), (sibling2, frame(500), "Main 2")]
+                    )
+                ]
+            })
+        }
+        let rt = runtime(backend)
+        rt.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Pin'\naction = 'pin'\n"
+            ))
+        )
+        bind(mut rt, ws1, sibling1)
+        bind(mut rt, ws1, sibling2)
+        let cancelled = std.sync.Atomic.new(false)
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        let _ = spaceman.unwrap_ok(rt.switch(ws2, outputs(), cancelled))
+        assert rt.is_visible(ws2, outputs())
+        assert rt.rt.parked.contains_key(sibling1)
+        assert rt.rt.parked.contains_key(sibling2)
+        // Minimize pin: a transient (None, Some(app)) cycle keeps shown_focus intact.
+        let _ = rt.backend.set_aside.insert(pin)
+        rt.backend.focused = .None
+        rt.backend.frontmost = .Some(pin.app)
+        rt.backend.observation = .Some(observe_5(.None, false, pin, pin_rect))
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        assert rt.is_visible(ws2, outputs())
+        assert rt.rt.focus.shown_focus() == .Some((pin, ws1))
+        // Follow-up handoff to sibling1 is guarded and forgets shown_focus.
+        rt.backend.focused = .Some(sibling1)
+        rt.backend.frontmost = .Some(sibling1.app)
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        assert rt.is_visible(ws2, outputs())
+        assert rt.rt.parked.contains_key(sibling1)
+        assert rt.rt.focus.shown_focus() == .None
+        // Explicitly picking a second parked sibling follows focus to workspace 1.
+        rt.backend.focused = .Some(sibling2)
+        rt.backend.frontmost = .Some(sibling2.app)
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        assert rt.is_visible(ws1, outputs())
+        assert !rt.rt.parked.contains_key(sibling2)
+    }
+}
+
+priv fn observe_5(
+    focused: Option<spaceman.PhysicalWindowId>,
+    show_pin: bool,
+    pin: spaceman.PhysicalWindowId,
+    pin_rect: spaceman.Rect
+) -> spaceman.NativeObservation {
+    let windows = {
+        let out: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+        let source = if show_pin { Option.Some((
+            pin,
+            pin_rect,
+            "Pin"
+        )) } else { Option<(spaceman.PhysicalWindowId, spaceman.Rect, str)>.None }
+        if source is .Some(item) {
+            out.push(item)
+        }
+        out
+    }
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [closed_aux_window_sibling_app_obs("com.example.AppA", pin.app, focused, windows)]
+    }
+}
+
+test "activating app in dock after minimizing pin and clicking desktop follows focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let pin = closed_aux_window_sibling_app_win(1, 10)
+        let sibling = closed_aux_window_sibling_app_win(1, 11)
+        let finder = spaceman.AppInstanceId { pid: 99, launched_at: 1 }
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.WorkspaceId.TWO
+        let pin_rect = frame(50)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(pin, pin_rect), (sibling, frame(50))]),
+            focused: .Some(pin),
+            frontmost: .Some(pin.app),
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 0,
+                mouse_down: false,
+                applications: [
+                    closed_aux_window_sibling_app_obs(
+                        "com.example.AppA",
+                        pin.app,
+                        .Some(pin),
+                        [(pin, pin_rect, "Pin"), (sibling, frame(50), "Main")]
+                    )
+                ]
+            })
+        }
+        let rt = runtime(backend)
+        rt.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.AppA'\ntitle = 'Pin'\naction = 'pin'\n"
+            ))
+        )
+        bind(mut rt, ws1, sibling)
+        let cancelled = std.sync.Atomic.new(false)
+        for item in 0..2 {
+            closed_aux_window_sibling_retile(mut rt, cancelled)
+        }
+        assert (if rt.rt.focus.mru().front() is .Some(entry) {
+            Option.Some(entry.window)
+        } else { Option<spaceman.PhysicalWindowId>.None }) == .Some(pin)
+        let _ = spaceman.unwrap_ok(rt.switch(ws2, outputs(), cancelled))
+        assert rt.is_visible(ws2, outputs())
+        assert rt.rt.parked.contains_key(sibling)
+        // Minimize pin and click desktop (Finder frontmost, no focused window): shown_focus clears
+        // even though the minimized pinned float remains at the front of MRU.
+        let _ = rt.backend.set_aside.insert(pin)
+        rt.backend.focused = .None
+        rt.backend.frontmost = .Some(finder)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [closed_aux_window_sibling_app_obs("com.example.AppA", pin.app, .None, [])]
+        })
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        assert rt.rt.focus.shown_focus() == .None
+        assert (if rt.rt.focus.mru().front() is .Some(entry) {
+            Option.Some(entry.window)
+        } else { Option<spaceman.PhysicalWindowId>.None }) == .Some(pin)
+        // Activating the app in the Dock follows focus to workspace 1 instead of falling back to MRU.
+        rt.backend.focused = .None
+        rt.backend.frontmost = .Some(pin.app)
+        closed_aux_window_sibling_retile(mut rt, cancelled)
+        assert rt.is_visible(ws1, outputs())
+        assert !rt.rt.parked.contains_key(sibling)
+    }
+}
+
+test "per display newly opened secondary window moves menu shortcuts" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let sec_ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let items: Vec<bool> = [false, true]
+        for float_new in items {
+            let (main_tile, new_win, on_sec) = (
+                closed_aux_window_sibling_app_win(1, 10),
+                closed_aux_window_sibling_app_win(2, 11),
+                frame(1150)
+            )
+            let rule = if float_new { "[[rules]]\nbundle_id = 'com.example.AppB'\naction = 'float'\n" } else { "" }
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[settings]\nper_display_workspaces = true\n$rule"
+            ))
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(main_tile, frame(50))]),
+                focused: .Some(main_tile),
+                frontmost: .Some(main_tile.app),
+                observation: .Some(spaceman.NativeObservation {
+                    cycle: 0,
+                    mouse_down: false,
+                    applications: [
+                        closed_aux_window_sibling_app_obs(
+                            "com.example.AppA",
+                            main_tile.app,
+                            .Some(main_tile),
+                            [(main_tile, frame(50), "Main")]
+                        )
+                    ]
+                })
+            }
+            let rt = runtime_with_config(backend, config)
+            let cancelled = std.sync.Atomic.new(false)
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            let main_rect = spaceman.at(rt.backend.frames, main_tile)
+            rt.backend.observation = .Some(spaceman.NativeObservation {
+                cycle: 1,
+                mouse_down: false,
+                applications: [
+                    closed_aux_window_sibling_app_obs(
+                        "com.example.AppA",
+                        main_tile.app,
+                        .Some(main_tile),
+                        [(main_tile, main_rect, "Main")]
+                    )
+                ]
+            })
+            let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+            assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+            // Open a focused tile or unpinned float on Secondary: shortcuts move on the very first cycle.
+            rt.backend.frames.insert(new_win, on_sec)
+            rt.backend.focused = .Some(new_win)
+            rt.backend.frontmost = .Some(new_win.app)
+            rt.backend.observation = .Some(spaceman.NativeObservation {
+                cycle: 2,
+                mouse_down: false,
+                applications: [
+                    closed_aux_window_sibling_app_obs(
+                        "com.example.AppA",
+                        main_tile.app,
+                        .None,
+                        [(main_tile, main_rect, "Main")]
+                    ),
+                    closed_aux_window_sibling_app_obs(
+                        "com.example.AppB",
+                        new_win.app,
+                        .Some(new_win),
+                        [(new_win, on_sec, "New")]
+                    )
+                ]
+            })
+            let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.workspaces.workspace_of_any(new_win) == .Some(sec_ws)
+            assert rt.rt.workspaces.floating_workspace_of(new_win).is_some() == float_new
+            assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        }
+    }
+}
+
+test "per display fallback and in flight none keep secondary shortcuts until unknown focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let sec_ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let ws1 = spaceman.WorkspaceId.ONE
+        let ws2 = spaceman.WorkspaceId.TWO
+        let (main_tile, pin, sibling, fallback, mystery) = (
+            closed_aux_window_sibling_app_win(1, 10),
+            closed_aux_window_sibling_app_win(2, 11),
+            closed_aux_window_sibling_app_win(2, 12),
+            closed_aux_window_sibling_app_win(3, 13),
+            closed_aux_window_sibling_app_win(4, 14)
+        )
+        let windows = (main_tile, pin, fallback, mystery)
+        let on_sec = frame(1150)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = 'com.example.PinApp'\ntitle = 'Pin'\naction = 'pin'\n[[rules]]\nbundle_id = 'com.example.Mystery'\naction = 'ignore'\n"
+        ))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(main_tile, frame(50)), (pin, on_sec), (sibling, frame(50)), (fallback, frame(1300))]),
+            focused: .Some(main_tile),
+            frontmost: .Some(main_tile.app),
+            observation: .Some(observe_mystery(windows, frame(50), .Some(on_sec), frame(1300), .Some(main_tile), false))
+        }
+        let rt = runtime_with_parked(backend, [(sibling, frame(50))])
+        rt.replace_config(config)
+        bind(mut rt, ws2, sibling)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let main_r = spaceman.at(rt.backend.frames, main_tile)
+        let fb_r = spaceman.at(rt.backend.frames, fallback)
+        // Establish history on Main, then focus pin on Secondary.
+        rt.backend.observation = .Some(observe_mystery(windows, main_r, .Some(on_sec), fb_r, .Some(main_tile), false))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.focus.history().current == .Some(ws1)
+        rt.backend.focused = .Some(pin)
+        rt.backend.frontmost = .Some(pin.app)
+        rt.backend.observation = .Some(observe_mystery(windows, main_r, .Some(on_sec), fb_r, .Some(pin), false))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        // Minimize pin with focused = None while its app stays frontmost: guard focuses `fallback`
+        // on Secondary and keeps `live_shown_focus` on `fallback` instead of restoring `pin`.
+        let _ = rt.backend.set_aside.insert(pin)
+        rt.backend.focused = .None
+        rt.backend.frontmost = .Some(pin.app)
+        rt.backend.observation = .Some(observe_mystery(windows, main_r, .None, fb_r, .None, false))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.focus.live_shown_focus() == .Some((fallback, sec_ws))
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        // A lagging focused = None cycle during FOCUS_SETTLE must not clear shown_focus or shortcuts
+        // even when frontmost is an unowned app (so focus_workspace is None and history stays on Main).
+        rt.backend.focused = .None
+        rt.backend.frontmost = .Some(mystery.app)
+        rt.backend.observation = .Some(observe_mystery(windows, main_r, .None, fb_r, .None, false))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.focus.in_flight(rt.backend.now()).is_some()
+        assert rt.rt.focus.history().current == .Some(ws1)
+        assert rt.rt.focus.live_shown_focus() == .Some((fallback, sec_ws))
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        // Focusing a different unmanaged window absent from server_snapshot clears stale shown_focus.
+        rt.backend.server_snapshot_unavailable = true
+        rt.backend.focused = .Some(mystery)
+        rt.backend.frontmost = .Some(mystery.app)
+        rt.backend.observation = .Some(observe_mystery(windows, main_r, .None, fb_r, .Some(mystery), true))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.focus.shown_focus() == .None
+        assert rt.rt.focus.live_shown_focus() == .None
+        assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+    }
+}
+
+/// `(main_tile, pin, fallback, mystery)` listed at the frames given; `mystery` only when asked for.
+priv fn observe_mystery(
+    windows: (
+        spaceman.PhysicalWindowId,
+        spaceman.PhysicalWindowId,
+        spaceman.PhysicalWindowId,
+        spaceman.PhysicalWindowId
+    ),
+    main_r: spaceman.Rect,
+    pin_r: Option<spaceman.Rect>,
+    fallback_r: spaceman.Rect,
+    focused: Option<spaceman.PhysicalWindowId>,
+    with_mystery: bool
+) -> spaceman.NativeObservation {
+    let (main_tile, pin, fallback, mystery) = windows
+    let pinned: Vec<(spaceman.PhysicalWindowId, spaceman.Rect, str)> = []
+    if pin_r is .Some(r) { pinned.push((pin, r, "Pin")) }
+    let applications: Vec<spaceman.AppObservation> = [
+        focused_app_obs("com.example.Main", main_tile, focused, [(main_tile, main_r, "Main")]),
+        focused_app_obs("com.example.PinApp", pin, focused, pinned),
+        focused_app_obs("com.example.Fallback", fallback, focused, [(fallback, fallback_r, "Fallback")])
+    ]
+    if with_mystery {
+        applications.push(focused_app_obs("com.example.Mystery", mystery, focused, [(mystery, frame(80), "Mystery")]))
+    }
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+/// The app of `main`, focused only when `focused` is `main`.
+priv fn focused_app_obs(
+    bundle_id: str,
+    main: spaceman.PhysicalWindowId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect, str)]
+) -> spaceman.AppObservation {
+    closed_aux_window_sibling_app_obs(bundle_id, main.app, focused.filter({ window => window == main }), windows)
+}

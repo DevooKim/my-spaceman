@@ -1,0 +1,61 @@
+/// #395: When the window server provides no frame for the dragged tile at mouse-up, a sibling can stay in its live-preview position and cover the dragged tile after automatic tiling restores it.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+test "missing final sample leaves preview overlap" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let ws = spaceman.WorkspaceId.ONE
+        let moving = window(10)
+        let sibling = window(11)
+        let right = spaceman.unwrap_ok(spaceman.WorkspaceId.new(9))
+        let found: Vec<bool> = []
+        let items: Vec<bool> = [true, false]
+        for final_available in items {
+            let rt = trio_rig(
+                "columns",
+                [
+                    (10, ws, support_rect(200, 100, 900, 700)),
+                    (11, ws, support_rect(1500, 100, 900, 700)),
+                    (90, right, support_rect(2560, -539, 1440, 2530))
+                ]
+            )
+            trio_act(mut rt, .Retile)
+            let initial = spaceman.at(rt.backend.frames, moving)
+            let original_sibling = spaceman.at(rt.backend.frames, sibling)
+            let from = (initial.x + initial.width / 2, initial.y + 12)
+            let over_sibling: (i32, i32) = (1920, 500)
+            let released: (i32, i32) = (1280, 10)
+            let tracker = GestureTracker.default()
+            tracker.begin_at([(moving, initial)], .Some(from))
+            let preview_frame = support_rect(
+                initial.x + over_sibling.0 - from.0,
+                initial.y + over_sibling.1 - from.1,
+                initial.width,
+                initial.height
+            )
+            rt.backend.frames.insert(moving, preview_frame)
+            let preview = spaceman.unwrap(tracker.preview({ _ => Option.Some(preview_frame) }, .Some(over_sibling)))
+            dispatch_clean(mut rt, .Gesture(preview, true, center_trio()))
+            assert spaceman.at(rt.backend.frames, sibling) == initial
+            let saved_layout = rt.rt.workspaces.engine(ws).layout().to_owned()
+            let final_frame = support_rect(initial.x + released.0 - from.0, initial.y, initial.width, initial.height)
+            rt.backend.frames.insert(moving, final_frame)
+            if tracker.finish(
+                { _ => if final_available { Option.Some(final_frame) } else { Option<spaceman.Rect>.None } },
+                .Some(released)
+            ) is .Some(final_event) {
+                dispatch_clean(mut rt, .Gesture(final_event, false, center_trio()))
+            }
+            for item in 0..4 {
+                trio_act(mut rt, .Retile)
+            }
+            assert rt.rt.workspaces.engine(ws).layout() == saved_layout
+            let sibling_frame = spaceman.at(rt.backend.frames, sibling)
+            assert rt.rt.workspaces.workspace_of(sibling) == .Some(ws)
+            assert rt.rt.workspaces.workspace_of(moving) == .Some(ws)
+            assert spaceman.at(rt.backend.frames, moving) == initial
+            found.push(sibling_frame == original_sibling)
+        }
+        assert found == Vec.filled(2, true)
+    }
+}

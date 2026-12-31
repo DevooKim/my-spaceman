@@ -1,0 +1,80 @@
+/// #624: an app's native next-tab action right after a pointer resize was released handed the
+/// incoming tab a new tile beside its neighbor, losing the resized tile's side and width. The
+/// release wrote the new layout without remembering it as the tiles' targets, so the incoming
+/// tab, at the resized frame, matched neither the old target nor the last observed frame.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+pub const NATIVE_TAB_AFTER_RESIZE_BUNDLE: str = "com.example.Tabs"
+
+fn one_output() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+}
+
+fn native_tab_after_resize_dispatch(
+    mut rt: TestRuntime,
+    move command: WorkerCommand
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+/// A window's horizontal span: the only thing a column resize changes.
+fn span(frame: spaceman.Rect) -> (i32, i32) { (frame.x, frame.width) }
+
+fn native_tab_after_resize_column(x: i32, width: i32) -> spaceman.Rect {
+    spaceman.Rect { x, y: 0, width, height: 800 }
+}
+
+test "a native tab switch right after a resize release keeps the resized tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (tab, neighbor, next_tab) = (window(10), window(20), window(11))
+        let frames: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [
+            (tab, native_tab_after_resize_column(0, 500)),
+            (neighbor, native_tab_after_resize_column(500, 500))
+        ]
+        let backend = FakeBackend {
+            frames: {
+                let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+                for item in frames {
+                    out.insert(item.0, item.1)
+                }
+                out
+            },
+            focused: .Some(tab),
+            observation: .Some(observation_for_windows(NATIVE_TAB_AFTER_RESIZE_BUNDLE, tab, frames))
+        }
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, tab)
+        bind(mut rt, spaceman.WorkspaceId.ONE, neighbor)
+        native_tab_after_resize_dispatch(mut rt, .Action(.Retile, one_output()))
+        let start = spaceman.at(rt.backend.frames, tab)
+        assert span(start) == (0, 500)
+        assert span(spaceman.at(rt.backend.frames, neighbor)) == (500, 500)
+        let slot = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(tab)
+        // Drag the tab's right edge out to 580 and release.
+        rt.backend.mouse_down = true
+        rt.backend.frames.insert(tab, sized(550, start))
+        native_tab_after_resize_dispatch(mut rt, .Gesture(.Resize(tab, sized(550, start)), true, one_output()))
+        rt.backend.mouse_down = false
+        rt.backend.frames.insert(tab, sized(580, start))
+        native_tab_after_resize_dispatch(mut rt, .Gesture(.Resize(tab, sized(580, start)), false, one_output()))
+        let resized_neighbor = spaceman.at(rt.backend.frames, neighbor)
+        assert span(resized_neighbor) == (580, 420)
+        // Before any cycle observes the release, the next tab takes the old one's frame.
+        let resized = spaceman.unwrap(rt.backend.frames.remove(tab))
+        rt.backend.frames.insert(next_tab, resized)
+        rt.backend.focused = .Some(next_tab)
+        rt.backend.observation = .Some(observation_for_windows(
+            NATIVE_TAB_AFTER_RESIZE_BUNDLE,
+            next_tab,
+            [(next_tab, resized), (neighbor, resized_neighbor)]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(one_output(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(next_tab) == slot
+        assert span(spaceman.at(rt.backend.frames, next_tab)) == (0, 580)
+        assert span(spaceman.at(rt.backend.frames, neighbor)) == (580, 420)
+    }
+}
+
+priv fn sized(width: i32, start: spaceman.Rect) -> spaceman.Rect { spaceman.Rect { width, ..start } }
