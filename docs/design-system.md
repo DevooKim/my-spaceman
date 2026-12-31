@@ -97,6 +97,7 @@ When `inset >= R_outer` the inner shape is free and takes its component's own to
 | Key tray, pad 3 | 7.5 | `TRAY_RADIUS` | `4.5 + 3` |
 | Recorder's hover and listening fill, pad 2 | 9.5 | `TRAY_BUTTON_RADIUS` | `7.5 + 2` |
 | HUD marker in its capsule, inset 7 | 15 | `hud.MARKER_RADIUS` | `22 - 7` |
+| Drag outline, Focus border | 12 | `overlay.WINDOW_RADIUS` | macOS window corners |
 | Dot, switch, HUD capsule | `h / 2` | pill | |
 
 ## Typography by role

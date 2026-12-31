@@ -1,0 +1,144 @@
+/// The per-app menu a secondary press opens on the capsule: float or tile, pin on every workspace,
+/// always open on a workspace. Each entry edits the app's one rule in config.toml.
+namespace spaceman.agent.hud
+
+/// The app a menu is for, and the panel it was pressed on.
+@derive(Eq)
+pub struct AppMenu {
+    pub panel: u8
+    pub workspace: spaceman.WorkspaceId
+    pub bundle: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppPick {
+    ToggleFloat
+    /// The `pin` action: floating, and shown on every workspace.
+    TogglePin
+    /// A `route` rule to the workspace that was pressed.
+    ToggleRoute
+    /// The checked `route` rule to another workspace; picking it removes the rule.
+    ClearRoute
+}
+
+@derive(Eq, Show)
+pub struct AppItem { pub pick: AppPick, pub title: str, pub symbol: str, pub checked: bool = false }
+
+/// Whether the app's windows float: by its own rule, else by Spaceman's built-in default. A `route`
+/// rule only says where windows open, so a built-in float still floats there.
+priv fn floats(current: Option<spaceman.agent.rules.Place>, by_default: bool) -> bool {
+    match current {
+        .Some(.Float | .Pin) => true
+        .Some(.Tile | .Ignore) => false
+        .Some(.Workspace(_)) | .None => by_default
+    }
+}
+
+/// The menu's entries: how the app's windows sit, then where its new windows open. "Pin" only ever
+/// means the `pin` action; a `route` rule reads "Always open … on Workspace N".
+pub fn app_menu(
+    app: str,
+    workspace: spaceman.WorkspaceId,
+    current: Option<spaceman.agent.rules.Place>,
+    floats_by_default: bool
+) -> Vec<AppItem> {
+    let home = workspace.canonical()
+    let items: Vec<AppItem> = [
+        if floats(current, floats_by_default) {
+            AppItem { pick: .ToggleFloat, title: "Tile $app", symbol: "rectangle.split.2x1" }
+        } else {
+            AppItem { pick: .ToggleFloat, title: "Float $app", symbol: "rectangle.on.rectangle" }
+        },
+        if current == .Some(.Pin) {
+            AppItem { pick: .TogglePin, title: "Unpin $app", symbol: "pin.slash" }
+        } else {
+            AppItem { pick: .TogglePin, title: "Pin $app on all workspaces", symbol: "pin" }
+        },
+        route_item(.ToggleRoute, app, home, current)
+    ]
+    // A home on another workspace stays in the menu, checked: picking it removes the rule.
+    if current is .Some(.Workspace(other)) && other != home { items.push(route_item(.ClearRoute, app, other, current)) }
+    items
+}
+
+priv fn route_item(pick: AppPick, app: str, home: spaceman.WorkspaceId, current: Option<spaceman.agent.rules.Place>) -> AppItem {
+    AppItem {
+        pick
+        title: "Always open $app on Workspace $home"
+        symbol: "arrow.down.right.square"
+        checked: current == .Some(.Workspace(home))
+    }
+}
+
+/// The place to give the app for a picked entry; `None` removes its rule.
+pub fn place_for(
+    pick: AppPick,
+    workspace: spaceman.WorkspaceId,
+    current: Option<spaceman.agent.rules.Place>,
+    floats_by_default: bool
+) -> Option<spaceman.agent.rules.Place> {
+    let home = spaceman.agent.rules.Place.Workspace(workspace.canonical())
+    match pick {
+        // Tiling a built-in float takes a `tile` rule; any other app tiles with no rule.
+        .ToggleFloat if floats(current, floats_by_default) => if floats_by_default { .Some(.Tile) } else { .None }
+        // Unpinning leaves the windows floating on the workspace they are on.
+        .TogglePin if current != .Some(.Pin) => .Some(.Pin)
+        // Floating with the fewest rules: a built-in float needs none.
+        .ToggleFloat | .TogglePin => if floats_by_default { .None } else { .Some(.Float) }
+        .ToggleRoute => if current == .Some(home) { .None } else { .Some(home) }
+        .ClearRoute => .None
+    }
+}
+
+/// The entries as `host.Native.popup_menu` reads them: a line each, `symbol`, `1` when checked and
+/// the title between tabs, with an empty line before where new windows open.
+priv fn menu_lines(items: [AppItem]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(if items[i].pick == .ToggleRoute { "\n\n" } else { "\n" }) }
+        let title = std.text.replace(std.text.replace(items[i].title, "\n", " "), "\t", " ")
+        out.push("${items[i].symbol}\t${if items[i].checked { "1" } else { "0" }}\t$title")
+    }
+    out
+}
+
+/// Runs the menu at the pointer without activating Spaceman, and writes the rule picked. The
+/// capsule stays while the menu is open.
+priv fn open_app_menu(mut app: spaceman.agent.Ui, ask: AppMenu) needs { spaceman.agent.World } {
+    let at = ask.panel.to_u64()
+    if app.fixture || at >= app.hud.panels.len() || app.hud.panels[at].flow.current().is_none() { return }
+    let _ = app.hud.panels[at].flow.set_menu_open(true, now_ms())
+    let current = spaceman.agent.rules.Doc.load().app_place(ask.bundle)
+    let by_default = spaceman.defaults.floats_by_default(ask.bundle)
+    let name = if app.apps.cached(ask.bundle) is .Some(known) { known.name.clone() } else { spaceman.agent.apps.fallback_name(ask.bundle) }
+    let items = app_menu(name, ask.workspace, current, by_default)
+    let picked = spaceman.agent.host.Native.popup_menu(std.bytes.of_str(menu_lines(items))).to_u64()
+    let closed = now_ms()
+    if picked > 0 && picked <= items.len() {
+        let place = place_for(items[picked - 1].pick, ask.workspace, current, by_default)
+        if set_app_place(mut app, ask.bundle, place) is .Err(error) {
+            let _ = app.hud.panels[at].flow.trigger_toast(spaceman.app.UiHudToast.paused("Could not save rule: $error"), closed)
+        }
+    }
+    let _ = app.hud.panels[at].flow.set_menu_open(false, closed)
+}
+
+/// Writes the app's rule, and gives Settings the file as it is now, or once its drag ends.
+priv fn set_app_place(
+    mut app: spaceman.agent.Ui,
+    bundle: str,
+    place: Option<spaceman.agent.rules.Place>
+) -> Result<(), str> needs { spaceman.agent.World } {
+    let doc = spaceman.agent.rules.Doc.load()
+    doc.edit_and_save({ mut doc => { doc.set_app_place(bundle, place); .Ok(()) } })?
+    app.send(.Retile)
+    if spaceman.agent.map.dragging(app) {
+        app.doc.mark_reload_pending()
+    } else {
+        app.doc = move doc
+        app.doc_changed()
+    }
+    .Ok(())
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }

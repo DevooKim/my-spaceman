@@ -1,0 +1,426 @@
+/// Frame-by-frame checks of the HUD's motion: the panel's own view and timers, stepped at 120 Hz on
+/// a virtual clock and read back as shown rects and opacity.
+namespace spaceman.agent.hud
+
+priv const FRAME: u64 = 8_333_333
+/// The most a spring here moves the capsule's opacity in one frame; a pop is several times this.
+priv const OPACITY_STEP: f32 = 0.20
+/// The furthest the marker's edges go in one frame, crossing the whole row.
+priv const MARKER_STEP: f32 = 22.0
+/// One 8-bit step of alpha: below it nothing is drawn.
+priv const UNSEEN: f32 = 1.0 / 255.0
+
+/// What one frame shows of the capsule.
+@derive(Copy)
+struct Shot { slot: ui.Rect, alpha: f32, scale: f32, pill: ui.Rect, left: f32, right: f32 }
+
+/// The state `ui` hands to the view and the messages; those are kept, not acted on.
+struct Live { ui: spaceman.agent.Ui, sent: Vec<spaceman.agent.Msg> }
+
+struct Rig {
+    live: Live
+    scene: ui.Scene<spaceman.agent.Msg>
+    shell: ui.FakeShell
+    frame: u64
+    shots: Vec<Shot>
+}
+
+fn draw_first(live: Live, mut v: ui.View<spaceman.agent.Msg>) {
+    draw(live.ui, .Hud(0), spaceman.agent.controls.Paint.english(true, 2.0), mut v)
+}
+
+fn on_screen(style: spaceman.config.HudStyle, reduce_motion: bool) -> spaceman.agent.Ui {
+    let app = spaceman.agent.playground.blank()
+    app.screens = [spaceman.agent.Screen { display: 1, x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }]
+    app.doc.set_hud_style(style)
+    app.look.reduce_motion = reduce_motion
+    app
+}
+
+/// Up and at rest on `row`.
+fn Rig.showing(style: spaceman.config.HudStyle, row: spaceman.app.UiHudDisplay) -> Rig { Rig.open(on_screen(style, false), row) }
+
+fn Rig.open(move app: spaceman.agent.Ui, row: spaceman.app.UiHudDisplay) -> Rig {
+    let scene = ui.Scene.open<spaceman.agent.Msg>(256, PANEL_SIZE.w, PANEL_SIZE.h)
+    if app.look.reduce_motion { scene.prefer(.Reduced) }
+    let rig = Rig { live: Live { ui: app, sent: [] }, scene, shell: ui.FakeShell {}, frame: 0, shots: [] }
+    rig.switch(row)
+    rig.play(400)
+    rig
+}
+
+fn Rig.now(me: Rig) -> u64 { me.frame * FRAME }
+
+/// One turn of the loop: timers, then the frame. Answers whether the timers changed anything.
+fn Rig.step(mut me: Rig) {
+    me.frame += 1
+    if advance(mut me.live.ui, me.now()) { me.scene.invalidate() }
+    me.draw_frame()
+}
+
+fn Rig.draw_frame(mut me: Rig) {
+    me.input(.Tick { now_ns: me.now() })
+    let _ = me.scene.step_with(me.live, mut me.shell, ui.OutlineText {}, draw_first)
+    let slot = me.node(SLOT)
+    let pill = me.node(PILL)
+    let marker = me.node(MARKER)
+    me.shots.push(Shot {
+        slot: slot.0
+        alpha: slot.1
+        scale: if slot.0.w > 0.0 { slot.0.h / PILL_H } else { 1.0 }
+        pill: pill.0
+        left: (marker.0.x - pill.0.x) * PILL_H / slot.0.h
+        right: (marker.0.x + marker.0.w - pill.0.x) * PILL_H / slot.0.h
+    })
+}
+
+fn Rig.input(mut me: Rig, ev: ui.Input) {
+    me.scene.input_with(mut me.live, ev, draw_first, { mut live, move msg, move cmds => { live.sent.push(msg); cmds } })
+}
+
+fn Rig.play(mut me: Rig, ms: u64) { for _ in 0..ms * 1_000_000 / FRAME { me.step() } }
+
+/// News for the display lands on the next frame. Answers the shot before it.
+fn Rig.switch(mut me: Rig, row: spaceman.app.UiHudDisplay) -> u64 {
+    let before = me.shots.len().saturating_sub(1)
+    me.frame += 1
+    me.live.ui.show_rows([HudRow { row: row.clone(), display: 1 }], me.now())
+    let _ = advance(mut me.live.ui, me.now())
+    me.scene.invalidate()
+    me.draw_frame()
+    before
+}
+
+/// Plays until the capsule's stage is `wanted`. Answers the shot it was reached on.
+fn Rig.play_until(mut me: Rig, wanted: Stage -> bool) -> u64 {
+    for _ in 0..600u64 {
+        me.step()
+        if wanted(me.live.ui.hud.panels[0].flow.stage) { return me.shots.len() - 1 }
+    }
+    assert false
+    0
+}
+
+fn leaves(stage: Stage) -> bool { stage is .Leaving { .. } }
+fn hidden(stage: Stage) -> bool { stage is .Hidden }
+
+priv const SLOT: [str; 3] = ["hud-root", "at", "hud-slot"]
+priv const PILL: [str; 5] = ["hud-root", "at", "hud-slot", "middle", "hud-pill"]
+priv const ROW_AT: [str; 9] = ["hud-root", "at", "hud-slot", "middle", "hud-pill", "inside", "hud-view", "hangs", "hud-row"]
+priv const MARKER: [str; 11] = ["hud-root", "at", "hud-slot", "middle", "hud-pill", "inside", "hud-view", "hangs", "hud-row", "marker-at", "hud-marker"]
+
+fn key_of(path: [str]) -> ui.Id {
+    let id = ui.key(path[0])
+    for part in path[1..] { id = id.child(part) }
+    id
+}
+
+/// Where the node at `path` shows and how opaque it is; nothing when it is not drawn.
+fn Rig.node(me: Rig, path: [str]) -> (ui.Rect, f32) { me.shown(key_of(path)) }
+
+fn Rig.shown(me: Rig, id: ui.Id) -> (ui.Rect, f32) {
+    match me.scene.slab.shown.find(id) {
+        .Some(at) => (me.scene.slab.shown.presented[at], me.scene.slab.shown.alpha[at])
+        .None => (ui.Rect.zero(), 0.0)
+    }
+}
+
+/// A node inside the row: `in_row(["ws1", "at", "cell"])`.
+fn in_row(path: [str]) -> ui.Id {
+    let id = key_of(ROW_AT)
+    for part in path { id = id.child(part) }
+    id
+}
+
+fn styles() -> Vec<spaceman.config.HudStyle> { [.Icons, .Layouts] }
+
+/// Every step is small and in one direction; `rising` says which.
+fn one_way(values: [f32], rising: bool, step: f32) -> bool {
+    for i in 1..values.len() {
+        let delta = if rising { values[i] - values[i - 1] } else { values[i - 1] - values[i] }
+        if delta < -0.02 || delta > step { return false }
+    }
+    true
+}
+
+test "the capsule leaves and comes back along one path, below or above its place" {
+    for style in styles() {
+        for top in [false, true] {
+            let app = on_screen(style, false)
+            if top { app.doc.set_hud_position(.Top) }
+            let rig = Rig.open(move app, row(1, .None))
+            let rest = rig.shots[rig.shots.len() - 1]
+            assert rest.alpha == 1.0 && rest.scale == 1.0
+            let left = rig.play_until(leaves)
+            let gone = rig.play_until(hidden)
+            let exit = rig.shots[left - 1..gone + 1].to_vec()
+            assert one_way([shot.alpha for shot in exit], false, OPACITY_STEP)
+            assert one_way([shot.slot.y + shot.slot.h * 0.5 for shot in exit], !top, 1.5)
+            // Ordering the panel out cuts nothing that shows.
+            assert exit[exit.len() - 1].alpha < UNSEEN && near(exit[exit.len() - 1].scale, 0.96)
+
+            // Hidden, then another workspace: it enters from the pose it left in.
+            rig.play(400)
+            let shown = rig.switch(row(3, .Some(1))) + 1
+            rig.play(470)
+            let enter = rig.shots[shown..].to_vec()
+            assert enter[0].alpha < 0.1
+            assert one_way([shot.alpha for shot in enter], true, OPACITY_STEP)
+            assert one_way([shot.slot.y + shot.slot.h * 0.5 for shot in enter], top, 1.5)
+            assert enter[24].alpha > 0.97
+            assert enter[enter.len() - 1].slot == rest.slot
+        }
+    }
+}
+
+test "the very first capsule fades in too" {
+    let rig = Rig.showing(.Icons, row(1, .None))
+    assert rig.shots[0].alpha < UNSEEN
+    assert one_way([shot.alpha for shot in rig.shots], true, OPACITY_STEP)
+}
+
+test "a switch during the exit turns the capsule around where it is" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        let _ = rig.play_until(leaves)
+        rig.play(35)
+        let before = rig.shots[rig.shots.len() - 1]
+        assert before.alpha > 0.2 && before.alpha < 0.8
+        let from = rig.switch(row(2, .Some(1)))
+        rig.play(400)
+        let back = rig.shots[from..].to_vec()
+        for i in 1..back.len() { assert (back[i].alpha - back[i - 1].alpha).abs() <= OPACITY_STEP && back[i].alpha > before.alpha - OPACITY_STEP }
+        assert (back[1].slot.y - before.slot.y).abs() < 1.5
+        assert back[back.len() - 1].alpha == 1.0
+    }
+}
+
+test "the marker goes one way per switch, its leading edge first" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        for turn in [(3u8, 1u8, true), (1, 3, false)] {
+            let from = rig.switch(row(turn.0, .Some(turn.1)))
+            rig.play(700)
+            let shots = rig.shots[from..].to_vec()
+            assert one_way([shot.left for shot in shots], turn.2, MARKER_STEP)
+            assert one_way([shot.right for shot in shots], turn.2, MARKER_STEP)
+            let (start, end) = (shots[0], shots[shots.len() - 1])
+            // It stretches toward where it is going, then the trailing edge catches up.
+            let widest = 0.0f32
+            for shot in shots { widest = std.num.max<f32>(widest, shot.right - shot.left) }
+            assert widest > std.num.max<f32>(start.right - start.left, end.right - end.left) + 4.0
+            let (left, right) = ((shots[8].left - start.left).abs(), (shots[8].right - start.right).abs())
+            assert if turn.2 { right > left } else { left > right }
+        }
+    }
+}
+
+test "a switch mid-flight carries the marker on without a jump" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        let first = rig.switch(row(2, .Some(1)))
+        rig.play(80)
+        let second = rig.switch(row(3, .Some(2))) - first
+        rig.play(700)
+        for edge in [[shot.left for shot in rig.shots[first..]], [shot.right for shot in rig.shots[first..]]] {
+            assert one_way(edge, true, MARKER_STEP)
+            // The frame that brings the second switch still moves at the first one's pace.
+            assert edge[second + 2] - edge[second + 1] >= (edge[second] - edge[second - 1]) * 0.8
+        }
+    }
+}
+
+test "shown again the marker starts where the switch left" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(2, .None))
+        let two = rig.shots[rig.shots.len() - 1]
+        let _ = rig.switch(row(1, .Some(2)))
+        let _ = rig.play_until(hidden)
+        rig.play(300)
+        // Hidden on 1; a switch from 2 to 3 shows it with the marker on 2, which then travels to 3.
+        let shown = rig.switch(row(3, .Some(2))) + 1
+        rig.play(800)
+        let shots = rig.shots[shown..].to_vec()
+        assert (shots[0].left - two.left).abs() < 0.5 && (shots[0].right - two.right).abs() < 0.5
+        assert one_way([shot.left for shot in shots], true, MARKER_STEP) && one_way([shot.right for shot in shots], true, MARKER_STEP)
+        assert shots[shots.len() - 1].right > two.right + 10.0
+
+        // With nowhere to come from, it shows at rest.
+        let _ = rig.play_until(hidden)
+        rig.play(300)
+        let shown = rig.switch(row(1, .None)) + 1
+        rig.play(500)
+        for shot in rig.shots[shown..] { assert (shot.left - rig.shots[shown].left).abs() < 0.05 }
+    }
+}
+
+test "Reduce Motion fades and nothing travels" {
+    for style in styles() {
+        let rig = Rig.open(on_screen(style, true), row(2, .None))
+        let rest = rig.shots[rig.shots.len() - 1]
+        let from = rig.switch(row(3, .Some(2)))
+        let still = key_of(ROW_AT[0..ROW_AT.len() - 1]).child("hud-row-3").child("marker-at").child("hud-marker")
+        let (place, _) = rig.shown(still)
+        let faded = false
+        for _ in 0..40u64 {
+            rig.step()
+            let (at, alpha) = rig.shown(still)
+            assert at == place
+            if alpha > 0.2 && alpha < 0.8 { faded = true }
+        }
+        assert faded && rig.shown(still).1 == 1.0
+        let left = rig.play_until(leaves)
+        let gone = rig.play_until(hidden)
+        let half = false
+        for shot in rig.shots[from..gone + 1] { assert shot.slot == rest.slot }
+        for shot in rig.shots[left..gone + 1] { if shot.alpha > 0.2 && shot.alpha < 0.8 { half = true } }
+        assert half && one_way([shot.alpha for shot in rig.shots[left..gone + 1]], false, OPACITY_STEP)
+        assert rig.shots[gone].alpha < UNSEEN
+    }
+}
+
+test "a layout change moves the tiles it has" {
+    let before = workspace(1, ["a", "b"])
+    let display = spaceman.app.UiHudDisplay { workspaces: [before], ..row(1, .None) }
+    let rig = Rig.showing(.Layouts, display)
+    let tile = in_row(["ws1", "at", "cell", "t101", "at", "pane"])
+    let start = rig.shown(tile).0
+    let after = workspace(1, ["a", "b"])
+    for i in 0..2u64 { after.tiles[i].rect = spaceman.Rect { x: 0, y: i.to_i32() * 550, width: 1500, height: 550 } }
+    let last = start
+    let _ = rig.switch(spaceman.app.UiHudDisplay { workspaces: [after], ..row(1, .None) })
+    for _ in 0..60u64 {
+        let (at, alpha) = rig.shown(tile)
+        assert alpha > 0.99
+        assert (at.x - last.x).abs() < 3.5 && (at.y - last.y).abs() < 3.5 && (at.w - last.w).abs() < 3.5 && (at.h - last.h).abs() < 3.5
+        last = at
+        rig.step()
+    }
+    assert last.x < start.x - 5.0 && last.y > start.y + 5.0 && last.w > start.w
+}
+
+test "a moved window's icon leaves one workspace for the other" {
+    let rig = Rig.showing(.Icons, spaceman.app.UiHudDisplay {
+        workspaces: [workspace(1, ["com.test.a", "com.test.b"]), workspace(2, ["com.test.c"])]
+        ..row(1, .None)
+    })
+    let two = in_row(["ws2", "at", "cell"])
+    let start = rig.shown(two).0
+    let _ = rig.switch(spaceman.app.UiHudDisplay {
+        workspaces: [workspace(1, ["com.test.a"]), workspace(2, ["com.test.c", "com.test.b"])]
+        ..row(1, .None)
+    })
+    let arriving = in_row(["ws2", "at", "cell", "group", "apps", "app-com.test.b"])
+    let alphas: Vec<f32> = []
+    let slide: Vec<f32> = [start.x]
+    for _ in 0..70u64 {
+        alphas.push(rig.shown(arriving).1)
+        slide.push(rig.shown(two).0.x)
+        rig.step()
+    }
+    assert alphas[0] < 0.05 && one_way(alphas, true, OPACITY_STEP)
+    assert one_way(slide, false, 4.0) && slide[slide.len() - 1] < start.x - 10.0
+    assert rig.shown(in_row(["ws1", "at", "cell", "group", "apps", "app-com.test.b"])).1 == 0.0
+    // The marker stays with you on 1.
+    let (marker, one) = (rig.node(MARKER).0, rig.shown(in_row(["ws1", "at", "cell"])).0)
+    assert near(marker.x, one.x) && near(marker.w, one.w)
+}
+
+test "a finger moves the marker in the frame it moves, and lifting it lets the marker spring" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        let rest = rig.shots[rig.shots.len() - 1]
+        rig.live.ui.scrub_row(.Active { row: row(1, .None), position: 0.65, selected: id(2) }, 1, rig.now())
+        rig.scene.invalidate()
+        rig.step()
+        let held = rig.shots[rig.shots.len() - 1]
+        assert held.left > rest.left + 10.0
+        rig.step()
+        assert (rig.shots[rig.shots.len() - 1].left - held.left).abs() < 3.0
+        rig.play(2_000)
+        let held = rig.shots[rig.shots.len() - 1]
+        assert held.alpha == 1.0
+        rig.live.ui.scrub_row(.Commit { display_id: "main", target: id(2) }, 0, rig.now())
+        rig.scene.invalidate()
+        rig.step()
+        rig.step()
+        let after = rig.shots[rig.shots.len() - 1]
+        rig.play(400)
+        let settled = rig.shots[rig.shots.len() - 1]
+        assert settled.left > held.left + 5.0 && after.left < settled.left - 1.0
+    }
+}
+
+test "rapid switches across empty workspaces never wobble the capsule" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        for turn in [(4u8, 1u8), (5, 4), (6, 5), (2, 6), (5, 2)] {
+            let from = rig.switch(row(turn.0, .Some(turn.1)))
+            rig.play(80)
+            for i in from + 1..rig.shots.len() { assert (rig.shots[i].left - rig.shots[i - 1].left).abs() < 26.0 }
+        }
+        rig.play(200)
+        let from = rig.switch(row(2, .Some(5)))
+        rig.play(400)
+        for shot in rig.shots[from..] { assert (shot.pill.w - rig.shots[from].pill.w).abs() < 2.0 }
+    }
+}
+
+test "a capsule at rest asks for no frame, and its next work is the end of its hold" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        assert !rig.scene.wants_frame_now()
+        let wait = spaceman.unwrap(due(rig.live.ui, rig.now()))
+        assert wait > 700 && wait < HOLD_MS
+        let _ = rig.play_until(hidden)
+        rig.play(300)
+        assert !rig.scene.wants_frame_now() && due(rig.live.ui, rig.now()) == .None
+    }
+}
+
+test "a press goes to the workspace, and a secondary press opens an app's menu" {
+    for style in styles() {
+        let rig = Rig.showing(style, row(1, .None))
+        let three = rig.shown(in_row(["ws3", "at", "cell"])).0
+        rig.press(three.x + 2.0, three.y + three.h * 0.5, false)
+        assert rig.live.sent == [.Hud(.Switch(id(3)))]
+        rig.live.sent.clear()
+        // Beside its icon, workspace 2 answers for its only app; workspace 3 has several.
+        rig.press(three.x + 2.0, three.y + three.h * 0.5, true)
+        assert rig.live.sent.is_empty()
+        let two = rig.shown(in_row(["ws2", "at", "cell"])).0
+        rig.press(two.x + 2.0, two.y + two.h * 0.5, true)
+        assert rig.live.sent.len() == 1 && rig.live.sent[0] is .Hud(.AppMenu(ask)) && ask.bundle == "c" && ask.workspace == id(2)
+    }
+    let rig = Rig.showing(.Icons, row(1, .None))
+    let icon = rig.shown(in_row(["ws1", "at", "cell", "group", "apps", "app-b"])).0
+    rig.press(icon.x + 8.0, icon.y + 8.0, true)
+    assert rig.live.sent.len() == 1 && rig.live.sent[0] is .Hud(.AppMenu(ask)) && ask.bundle == "b" && ask.workspace == id(1)
+}
+
+fn Rig.press(mut me: Rig, x: f32, y: f32, secondary: bool) {
+    let button = if secondary { ui.Button.Right } else { ui.Button.Left }
+    me.input(.Move { x, y })
+    me.pointer(.Down { x, y }, button)
+    me.pointer(.Up { x, y }, button)
+}
+
+/// `Scene.input_with` for a button of the caller's choice, which only the host's events carry.
+fn Rig.pointer(mut me: Rig, ev: ui.Input, button: ui.Button) {
+    let (driver, pump) = ui.engine.InputDriver.begin_input_with_meta(mut me.scene, ev, 1, ui.engine.InputMeta { button, time_ns: me.now() })
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_first(me.live, mut me.scene.draft)
+                pump = driver.after_draw(mut me.scene)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut me.scene)
+                me.live.sent.push(msg)
+                ui.dispatch_enqueue(mut me.scene, move cmds)
+                pump = driver.after_on(mut me.scene)
+            }
+        }
+    }
+}

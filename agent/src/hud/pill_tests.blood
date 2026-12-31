@@ -1,0 +1,163 @@
+/// Where the capsule, its cells and its marker rest.
+namespace spaceman.agent.hud
+
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+fn track_of(view: HudView, style: spaceman.config.HudStyle) -> Track { track(view, view.entries(), style) }
+
+/// `row` as it rests, or with a finger at `at` over `selected`.
+fn at_rest(row: spaceman.app.UiHudDisplay, style: spaceman.config.HudStyle, finger: Option<(f32, u8)>) -> Track {
+    let flow = HudFlow.new(true)
+    let _ = if finger is .Some((position, selected)) { flow.scrub_update(row.clone(), position, id(selected), 0) } else { flow.trigger(row.clone(), 0) }
+    track_of(spaceman.unwrap(flow.view(false)), style)
+}
+
+test "the capsule sits sixty points inside the edge it picks" {
+    let screen = spaceman.agent.Screen { display: 1, x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }
+    for edge in [spaceman.agent.overlay.Edge.Top, spaceman.agent.overlay.Edge.Bottom] {
+        let at = spaceman.agent.overlay.frame(.Edge { edge, size: PANEL_SIZE, margin: PANEL_MARGIN }, screen)
+        let gap = if edge == .Bottom { at.y } else { screen.h - at.y - at.h }
+        assert gap + SHADOW_REACH == 60.0
+    }
+    // The marker is concentric with the capsule.
+    assert MARKER_RADIUS == PILL_H * 0.5 - MARKER_INSET
+}
+
+test "a top capsule drops into place and a bottom one rises" {
+    assert enter_offset(.Bottom, false, false) == 6.0 && enter_offset(.Top, false, false) == -6.0
+    for position in [spaceman.config.HudPosition.Top, spaceman.config.HudPosition.Bottom] {
+        assert enter_offset(position, true, false) == 0.0 && enter_offset(position, false, true) == 0.0
+    }
+}
+
+test "the layouts row is as wide as its screens and gaps" {
+    for count in 1..11u8 {
+        let entries = [workspace(number, ["a"]) for number in 1..count + 1]
+        let others = (count - 1).to_f32()
+        assert near(layouts_track(entries, .Some(id(1)), false).width, 24.0 + SCREEN_W * (1.0 + others * SMALL) + LAYOUTS_GAP * others)
+    }
+}
+
+test "ten workspaces of layouts fit without scrolling, and the marker stays in view of a longer row" {
+    let ten = [workspace(number, ["a"]) for number in 1..11u8]
+    assert layouts_track(ten, .Some(id(1)), false).width <= max_row_width(PANEL_SIZE.w)
+    let apps = ["com.test.app$index" for index in 0..16u64]
+    for visible in [1u8, 5, 10] {
+        let entries = [workspace(number, apps) for number in 1..11u8]
+        let track = icons_track(entries, .Some(id(visible)))
+        let width = max_row_width(PANEL_SIZE.w)
+        assert track.width > width
+        let (scroll, marker) = (scroll_to(track, width), spaceman.unwrap(track.marker))
+        assert scroll >= 0.0 && scroll <= track.width - width
+        assert marker.x >= scroll && marker.x + marker.w <= scroll + width
+    }
+}
+
+test "icons show each app once in tile order then floating" {
+    let entry = workspace(1, ["term", "web", "term", "notes"])
+    entry.floating = ["chat", "web"]
+    assert apps_of(entry) == ["term", "web", "notes", "chat"]
+    assert apps_of(workspace(2, [])).is_empty()
+}
+
+test "the icons marker is concentric and stays circular when empty" {
+    let entries = [workspace(1, ["term", "web"]), workspace(4, [])]
+    let first = spaceman.unwrap(icons_track(entries, .Some(id(1))).marker)
+    assert near(first.x, first.y) && near(first.y, (INNER - first.h) * 0.5)
+    let empty = spaceman.unwrap(icons_track(entries, .Some(id(4))).marker)
+    assert empty.w >= empty.h
+}
+
+test "icons keep their order and dim only behind apps of an active fullscreen layout" {
+    let (deck, rex, chat) = ("com.example.Deck", "com.example.Rex", "com.example.Messages")
+    let entry = workspace(4, [deck.clone(), rex.clone()])
+    entry.fullscreen = true
+    entry.floating = [chat.clone()]
+    for front in 0..2u64 {
+        entry.front_tile = .Some(entry.tiles[front].key)
+        assert apps_of(entry) == [deck.clone(), rex.clone(), chat.clone()]
+        assert is_behind_fullscreen(entry, true, deck) == (front == 1)
+        assert is_behind_fullscreen(entry, true, rex) == (front == 0)
+        assert !is_behind_fullscreen(entry, true, chat)
+        // Never twice inside a group that is already dimmed.
+        assert !is_behind_fullscreen(entry, false, deck) && !is_behind_fullscreen(entry, false, rex)
+    }
+    // With a floating window on top as well, it stays bright.
+    entry.front_tile = .Some(entry.tiles[0].key)
+    entry.floating.push(rex.clone())
+    assert !is_behind_fullscreen(entry, true, rex)
+}
+
+test "a fullscreen workspace past the icon cap still shows its front app" {
+    let entry = workspace(5, ["com.example.App$index" for index in 1..15u64])
+    entry.fullscreen = true
+    entry.front_tile = .Some(entry.tiles[13].key)
+    let shown = apps_of(entry)
+    assert shown.len() == 12 && shown[11] == "com.example.App14"
+    for i in 0..12u64 { assert is_behind_fullscreen(entry, true, shown[i]) == (i < 11) }
+}
+
+test "a finger moves the marker continuously and stays inside the capsule past either end" {
+    for style in [spaceman.config.HudStyle.Icons, spaceman.config.HudStyle.Layouts] {
+        let row = row(1, .None)
+        let rests = [spaceman.unwrap(at_rest(row, style, .Some((at.to_f32(), at.to_u8() + 1))).marker) for at in 0..3u64]
+        let last = -1.0f32
+        // Twenty steps over the row, the selection flipping half way between workspaces.
+        for step in 0..21u64 {
+            let position = step.to_f32() / 10.0
+            let selected = std.num.min(((step + 5) / 10).to_u8(), 2) + 1
+            let marker = spaceman.unwrap(at_rest(row, style, .Some((position, selected))).marker)
+            assert marker.x > last
+            last = marker.x
+            let from = std.num.min(step / 10, 1)
+            let t = position - from.to_f32()
+            assert near(marker.x, rests[from].x + (rests[from + 1].x - rests[from].x) * t)
+            assert near(marker.w, rests[from].w + (rests[from + 1].w - rests[from].w) * t)
+        }
+        let left = spaceman.unwrap(at_rest(row, style, .Some((-0.28, 1))).marker)
+        assert left.x < rests[0].x && left.x > 0.0
+        let past = at_rest(row, style, .Some((2.28, 3)))
+        let right = spaceman.unwrap(past.marker)
+        assert right.x > rests[2].x && right.x + right.w < past.width
+    }
+}
+
+test "under Reduce Motion a finger moves the marker from workspace to workspace" {
+    let flow = HudFlow.new(true)
+    for finger in [(0.4f32, 1u8), (0.6, 2)] {
+        let _ = flow.scrub_update(row(1, .None), finger.0, id(finger.1), 0)
+        let held = track_of(spaceman.unwrap(flow.view(true)), .Icons)
+        assert held.marker == at_rest(row(finger.1, .None), .Icons, .None).marker
+    }
+}
+
+test "a mock desktop shows only the front window of a fullscreen layout" {
+    let entry = workspace(1, ["a", "b"])
+    entry.front_tile = .Some(entry.tiles[1].key)
+    assert shown_tiles(entry).len() == 2
+    entry.fullscreen = true
+    assert shown_tiles(entry) == [entry.tiles[1].clone()]
+}
+
+test "the Playground's triggers switch, relay and bring the capsule back" {
+    let app = spaceman.agent.playground.blank()
+    let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+    app.hud.preview = .Some(Preview.showing(1, demo()))
+    play(mut app, .Burst, 1_000, mut cmds)
+    let run = spaceman.unwrap(app.hud.preview.take())
+    let first = run.run
+    app.hud.preview = .Some(move run)
+    play_next(mut app, .Switch(2), first, 1_160)
+    // A trigger stops the steps of the one before it.
+    play(mut app, .HideThenShow, 1_300, mut cmds)
+    play_next(mut app, .Switch(3), first, 1_320)
+    play_next(mut app, .Tick, first + 1, 1_300 + LEAVE_MS)
+    if app.hud.preview.take() is .Some(preview) {
+        assert preview.visible == 2 && !preview.flow.is_up()
+        app.hud.preview = .Some(preview)
+    }
+    play_next(mut app, .SwitchNext, first + 1, 1_900)
+    let shown = spaceman.unwrap(app.hud.preview.take())
+    assert shown.visible == 3 && shown.flow.is_shown()
+    assert focus(shown.flow) == (.Some(id(2)), true)
+}

@@ -1,0 +1,104 @@
+/// A rounded outline on one display that glides between places, for the drag outline and the Focus
+/// border; the inactive displays' veils keep their time by it too.
+namespace spaceman.agent.overlay
+
+/// Matches macOS window corners.
+pub const WINDOW_RADIUS: f32 = 12.0
+
+/// White at `alpha` over whatever is behind a clear panel. The window server adds a panel's colours
+/// as they are encoded, but `ui` hands them over multiplied in linear light, which would turn a faint
+/// white into a bright one; this colour cancels that out.
+pub fn white_over_desktop(alpha: f32) -> ui.Color {
+    let level = ui.Color.over_srgb(spaceman.agent.controls.rgb(0x000000), spaceman.agent.controls.rgb(0xffffff), alpha).r / alpha
+    ui.Color { r: level, g: level, b: level, a: alpha }
+}
+
+/// Fading in, once its panel has a frame to fade from, and out. The exit's time ends with nothing
+/// left to see.
+priv const RING_ENTER: motion.Spring = motion.Spring { duration: 0.10, bounce: 0.0 }
+priv const RING_EXIT: motion.Spring = motion.Spring { duration: 0.10, bounce: 0.0 }
+pub const RING_LEAVE: u64 = spaceman.millis(160)
+
+pub struct Ring {
+    /// Where it is on its display, in panel points; kept while it fades out, `None` once gone.
+    pub at: Option<ui.Rect> = .None
+    pub display: u32 = 0
+    pub visible: bool = false
+    /// It lands where it is asked to instead of gliding there: just shown, or on another display.
+    pub snaps: bool = true
+    /// Its panel has drawn a frame without it, so it fades in.
+    pub primed: bool = false
+    /// When this show began, and when an exit has played, ns.
+    pub since: u64 = 0
+    pub gone_at: u64 = 0
+}
+
+/// Sends the ring to a place on a display, or away; `leave` is how long its exit gets, and 0 cuts
+/// it. Answers whether anything on screen changed.
+pub fn Ring.aim(mut me: Ring, next: Option<(ui.Rect, u32)>, reduced: bool, leave: u64, now: u64) -> bool {
+    let .Some((at, display)) = next else {
+        if !me.visible { return false }
+        me.visible = false
+        me.gone_at = now + leave
+        if leave == 0 { me.close() }
+        return true
+    }
+    if me.visible && me.display == display && me.at == .Some(at) { return false }
+    if me.at.is_none() {
+        me.since = now
+        me.primed = reduced
+    }
+    me.snaps = !me.visible || me.display != display || reduced
+    me.at = .Some(at)
+    me.display = display
+    me.visible = true
+    true
+}
+
+priv fn Ring.close(mut me: Ring) { me = Ring {} }
+
+/// Its fades and its display's unplugging. Answers whether anything on screen changed.
+pub fn Ring.advance(mut me: Ring, screens: [spaceman.agent.Screen], now: u64) -> bool {
+    if me.at.is_none() { return false }
+    if !screens.any({ screen => screen.display == me.display }) || (!me.visible && now >= me.gone_at) {
+        me.close()
+        return true
+    }
+    if me.primed || now <= me.since { return false }
+    me.primed = true
+    true
+}
+
+/// How long until it has work due, ms.
+pub fn Ring.due(me: Ring, now: u64) -> Option<u64> {
+    if me.at.is_none() { return .None }
+    if !me.primed { return .Some(1) }
+    if me.visible { return .None }
+    .Some(me.gone_at.saturating_sub(now) / 1_000_000 + 1)
+}
+
+/// Its panel: the whole display, letting every click through.
+pub fn Ring.panel(me: Ring, win: spaceman.agent.Win, mut out: Vec<Panel>) {
+    if me.at.is_some() { out.push(.{ win, display: me.display, place: .FullScreen, level: spaceman.macos.CLICK_THROUGH_OVERLAY_LEVEL }) }
+}
+
+/// Draws `body` over the whole panel, fading as the ring comes and goes.
+@inline
+pub fn Ring.fade(me: Ring, mut v: ui.View<spaceman.agent.Msg>, body: |mut ui.View<spaceman.agent.Msg>| -> ()) {
+    let on = me.visible && me.primed
+    let fade = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, transition: .Curve(if on { RING_ENTER } else { RING_EXIT }) })
+    v.stack("fade", ui.Box { style: fade, ..ui.Box.fill() }) { mut v => body(mut v) }
+}
+
+/// Draws the outline, gliding on `travel`.
+pub fn Ring.outline(me: Ring, mut v: ui.View<spaceman.agent.Msg>, travel: motion.Spring, look: ui.Style) {
+    let .Some(at) = me.at else { return }
+    me.fade(mut v) { mut v =>
+        spaceman.agent.controls.place(mut v, "at", at.x, at.y) { mut v =>
+            let style = v.style(ui.Style { corners: .Squircle, radius: WINDOW_RADIUS, transition: if me.snaps { .Snap } else { .Curve(travel) }, ..look })
+            v.rect("ring", ui.Box { style, ..ui.Box.fixed(at.w, at.h) })
+            v.spring_size()
+            v.decorative()
+        }
+    }
+}

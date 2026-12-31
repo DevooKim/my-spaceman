@@ -1,35 +1,267 @@
-/// The Workspace HUD: a capsule on each display, and its toasts.
+/// The Workspace HUD: a capsule near the bottom (or top) of each display showing its row of
+/// workspaces, with a marker on the one you are on, when you switch workspaces, move a window or
+/// change a layout; and the status toasts. Never includes window titles or steals focus.
+///
+/// Each display gets its own panel from a fixed pool, at a fixed size. The capsule's entrance, exit
+/// and content changes are drawn inside it (`pill.blood`), so every one of them can turn around
+/// mid-flight.
 namespace spaceman.agent.hud
 
+/// Room on every side of the capsule for its shadow, which the panel's edge would cut, and for ten
+/// or so workspaces before the row scrolls.
+pub const PANEL_SIZE: ui.Size = ui.Size { w: 860.0, h: PILL_H + 2.0 * SHADOW_REACH }
+/// Keeps the capsule `CAPSULE_INSET` inside the display edge it sits on.
+pub const PANEL_MARGIN: f32 = CAPSULE_INSET - SHADOW_REACH
+
 /// Every field needs a default.
-pub struct State {}
+pub struct State {
+    /// The pool, in the order displays took their panels; empty until the first event.
+    pub panels: Vec<HudPanel> = []
+    /// The Playground's stage.
+    pub preview: Option<Preview> = .None
+}
+
+/// One display's capsule.
+pub struct HudPanel {
+    pub flow: HudFlow
+    /// The display it is assigned to, by its `UiHudDisplay.id`; a toast's panel has none.
+    pub row: Option<str>
+    /// That display's window server number.
+    pub display: u32
+    /// When this show began, ns: a later turn finds its first frame drawn.
+    pub since: u64
+    /// The open window has drawn a capsule, so the next one enters from that pose. Until then the
+    /// first frame draws the pose the capsule leaves in.
+    pub primed: bool
+}
 
 @derive(Eq)
-pub enum Msg { Nothing }
+pub enum Msg {
+    Switch(spaceman.WorkspaceId)
+    AppMenu(AppMenu)
+    /// One of the Playground's motion triggers.
+    Play(Trigger)
+    /// A later step of one, given the run it belongs to.
+    PlayNext(Step, u64)
+}
 
 pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+    match move msg {
+        .Switch(workspace) => app.send(.SwitchWorkspace(workspace))
+        .AppMenu(ask) => open_app_menu(mut app, ask)
+        .Play(trigger) => play(mut app, trigger, now_ms(), mut cmds)
+        .PlayNext(step, run) => play_next(mut app, step, run, now_ms())
+    }
 }
 
 /// Work due on a clock while a panel shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    let changed = false
+    for at in 0..app.hud.panels.len() {
+        if !app.hud.panels[at].flow.is_up() { continue }
+        let title = spaceman.agent.overlay.title(.Hud(at.to_u8()))
+        let over = spaceman.agent.host.Native.pointer_over(std.bytes.of_str(title)) != 0
+        if over != app.hud.panels[at].flow.hovered { changed = app.hud.panels[at].flow.set_hovered(over, now / 1_000_000) || changed }
+    }
+    advance(mut app, now) || changed
+}
 
-/// The panels to keep open, shown or warm.
-pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {}
+/// Moves every capsule's timers to `now`. Answers whether anything on screen changed.
+fn advance(mut app: spaceman.agent.Ui, now: u64) -> bool {
+    if app.hud.panels.is_empty() { return false }
+    let enabled = app.doc.hud()
+    let changed = false
+    for at in 0..app.hud.panels.len() {
+        let display = app.hud.panels[at].display
+        let connected = app.screens.any({ screen => screen.display == display })
+        if app.hud.panels[at].flow.is_up() { changed = app.hud.panels[at].advance(connected, enabled, now) || changed }
+        // A window that is not declared is closed, and its next one starts blank.
+        if !connected || (!enabled && !app.hud.panels[at].flow.is_up()) { app.hud.panels[at].primed = false }
+    }
+    changed
+}
+
+priv fn HudPanel.advance(mut me: HudPanel, connected: bool, enabled: bool, now: u64) -> bool {
+    if !connected {
+        me.flow.dismiss()
+        return true
+    }
+    let changed = me.flow.set_enabled(enabled, now / 1_000_000)
+    if now > me.since {
+        if !me.primed { changed = true }
+        me.primed = true
+        me.flow.mark_drawn()
+    }
+    me.flow.tick(now / 1_000_000) != .Idle || changed
+}
+
+/// How long until a capsule has work due, ms; `None` while nothing is.
+pub fn due(app: spaceman.agent.Ui, now: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for panel in app.hud.panels {
+        let wait: Option<u64> = if panel.flow.is_up() && !panel.primed { .Some(1) } else { panel.flow.remaining_ms(now / 1_000_000) }
+        next = spaceman.agent.overlay.sooner(next, wait)
+    }
+    next
+}
+
+/// The panels to keep open. While the HUD is on, each display's stays warm between shows.
+pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {
+    let warm = app.doc.hud()
+    let position = app.doc.hud_position()
+    let edge = if position == .Top { spaceman.agent.overlay.Edge.Top } else { spaceman.agent.overlay.Edge.Bottom }
+    let place = spaceman.agent.overlay.Place.Edge { edge, size: PANEL_SIZE, margin: PANEL_MARGIN }
+    for at in 0..std.num.max(app.hud.panels.len(), std.num.min(app.screens.len(), spaceman.agent.overlay.POOL)) {
+        let win = spaceman.agent.Win.Hud(at.to_u8())
+        if at < app.hud.panels.len() && (app.hud.panels[at].row.is_some() || app.hud.panels[at].flow.is_up()) {
+            let shown = app.hud.panels[at].flow.is_up()
+            if shown || warm { out.push(.{ win, display: app.hud.panels[at].display, place, shown, takes: app.hud.panels[at].takes(app) }) }
+        } else if warm && at < app.screens.len() {
+            out.push(.{ win, display: app.screens[at].display, place, shown: false })
+        }
+    }
+}
+
+/// Where the capsule takes the pointer: all of it with a row, nothing with a toast.
+priv fn HudPanel.takes(me: HudPanel, app: spaceman.agent.Ui) -> Vec<ui.Rect> {
+    let .Some(view) = me.flow.view(app.look.reduce_motion) else { return [] }
+    if !me.flow.is_up() { return [] }
+    let width = std.num.min<f32>(track(view, view.entries(), app.doc.hud_style()).width, max_row_width(PANEL_SIZE.w)) + 2.0
+    [ui.Rect { x: (PANEL_SIZE.w - width) * 0.5, y: SHADOW_REACH, w: width, h: PILL_H }]
+}
 
 /// Draws panel `win`.
-pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let .Hud(at) = win else { return }
+    if at.to_u64() >= app.hud.panels.len() { return }
+    // The capsule is dark in light mode too.
+    let dark = spaceman.agent.controls.Paint.english(true, 1.0 / p.hair)
+    let still = app.look.reduce_motion
+    let position = app.doc.hud_position()
+    let primed = app.hud.panels[at.to_u64()].primed
+    v.stack("hud-root", ui.Box.fill()) { mut v =>
+        if app.hud.panels[at.to_u64()].flow.view(still) is .Some(view) {
+            view.shown = view.shown && primed
+            let look = Look { position, style: app.doc.hud_style(), room: PANEL_SIZE.w, panel: .Some(at) }
+            capsule(mut v, dark, app.apps, view, look)
+        } else if app.hud.panels[at.to_u64()].flow.toast_view(still) is .Some(view) {
+            view.shown = view.shown && primed
+            toast_capsule(mut v, dark, view, position)
+        }
+    }
+}
 
-/// Draws the Playground stage over the Settings window, when a scene set one.
-pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+/// Shows each display its row.
+pub fn trigger(mut app: spaceman.agent.Ui, move event: spaceman.app.UiHudEvent, now: u64) needs { spaceman.agent.World } {
+    let connected = spaceman.macos.display_ids()
+    let rows: Vec<HudRow> = []
+    for row in event.displays {
+        if rows.len() < spaceman.agent.overlay.POOL && connected.get_view(row.id) is .Some(id) { rows.push(HudRow { row: row.clone(), display: id }) }
+    }
+    if rows.is_empty() && !app.screens.is_empty() && event.display_of(event.workspace) is .Some(row) {
+        // Displays couldn't be matched up: the acting display's row on the main one.
+        rows.push(HudRow { row: row.to_owned(), display: app.screens[0].display })
+    }
+    if app.doc.hud() { for shown in rows { look_up_apps(mut app, shown.row) } }
+    app.show_rows(move rows, now)
+}
 
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {}
+/// A display's row, and the display's window server number.
+struct HudRow { row: spaceman.app.UiHudDisplay, display: u32 }
 
-pub fn trigger(mut app: spaceman.agent.Ui, move event: spaceman.app.UiHudEvent, now: u64) {}
+/// Every app in the row, looked up once: the view only reads what is known.
+priv fn look_up_apps(mut app: spaceman.agent.Ui, row: spaceman.app.UiHudDisplay) needs { spaceman.agent.World } {
+    for entry in row.workspaces {
+        for tile in entry.tiles { if tile.bundle is .Some(bundle) { app.apps.look_up(bundle) } }
+        for bundle in entry.floating { app.apps.look_up(bundle) }
+    }
+}
 
-pub fn scrub(mut app: spaceman.agent.Ui, move scrub: spaceman.app.UiHudScrub, now: u64) {}
+fn spaceman.agent.Ui.show_rows(mut me: spaceman.agent.Ui, move rows: Vec<HudRow>, now: u64) {
+    me.assign_hud(rows)
+    let enabled = me.doc.hud()
+    for shown in move rows {
+        let .Some(at) = me.hud_panel_of(shown.row.id) else { continue }
+        me.hud.panels[at].flow.enabled = enabled
+        let shows = me.hud.panels[at].flow.trigger(shown.row, now / 1_000_000)
+        if shows != .Ignored { me.hud.panels[at].news(shows, shown.display, now) }
+    }
+}
 
-pub fn toast(mut app: spaceman.agent.Ui, move toast: spaceman.app.UiHudToast, now: u64) {}
+priv fn HudPanel.shows(me: HudPanel, id: str) -> bool { me.row is .Some(row) && row == id }
+
+/// The capsule took in news for `display`.
+priv fn HudPanel.news(mut me: HudPanel, shows: HudTransition, display: u32, now: u64) {
+    me.display = display
+    if shows == .Show { me.since = now }
+}
+
+priv fn spaceman.agent.Ui.hud_panel_of(me: spaceman.agent.Ui, id: str) -> Option<u64> {
+    me.hud.panels.find_index({ panel => panel.shows(id) })
+}
+
+/// Gives each display in `rows` a panel, and hides the panels of displays it leaves out.
+priv fn spaceman.agent.Ui.assign_hud(mut me: spaceman.agent.Ui, rows: [HudRow]) {
+    me.fill_hud_pool()
+    let current = [panel.row.clone() for panel in me.hud.panels]
+    let next = spaceman.agent.overlay.assign_panels(current, [shown.row.id.clone() for shown in rows])
+    for at in 0..next.len() {
+        if current[at] == next[at] { continue }
+        if current[at].is_some() { me.hud.panels[at].flow.dismiss() }
+        me.hud.panels[at].row = next[at].clone()
+    }
+}
+
+priv fn spaceman.agent.Ui.fill_hud_pool(mut me: spaceman.agent.Ui) {
+    let enabled = me.doc.hud()
+    for _ in me.hud.panels.len()..spaceman.agent.overlay.POOL {
+        me.hud.panels.push(HudPanel { flow: HudFlow.new(enabled), row: .None, display: 0, since: 0, primed: false })
+    }
+}
+
+/// Follows a finger swipe across one display's row (`[labs] swipe_scrub`, #831).
+pub fn scrub(mut app: spaceman.agent.Ui, move scrub: spaceman.app.UiHudScrub, now: u64) needs { spaceman.agent.World } {
+    if scrub is .Active { row, .. } {
+        look_up_apps(mut app, row)
+        let display = spaceman.macos.display_ids().get_cloned(row.id) ?? (if app.screens.is_empty() { 0 } else { app.screens[0].display })
+        app.scrub_row(scrub, display, now)
+    } else {
+        app.scrub_row(scrub, 0, now)
+    }
+}
+
+fn spaceman.agent.Ui.scrub_row(mut me: spaceman.agent.Ui, scrub: spaceman.app.UiHudScrub, display: u32, now: u64) {
+    match scrub {
+        .Active { row, position, selected } => {
+            me.assign_hud([HudRow { row: row.clone(), display }])
+            let .Some(at) = me.hud_panel_of(row.id) else { return }
+            let shows = me.hud.panels[at].flow.scrub_update(row.clone(), position, selected, now / 1_000_000)
+            me.hud.panels[at].news(shows, display, now)
+        }
+        .Commit { display_id, target } => {
+            for panel in mut me.hud.panels {
+                if panel.shows(display_id) || panel.flow.is_scrubbing() { let _ = panel.flow.scrub_commit(target, now / 1_000_000) }
+            }
+        }
+        .Cancel { display_id } => {
+            for panel in mut me.hud.panels {
+                if panel.shows(display_id) || panel.flow.is_scrubbing() { let _ = panel.flow.scrub_cancel(now / 1_000_000) }
+            }
+        }
+    }
+}
+
+/// Shows a brief status toast on the main display, even with the Workspace HUD off.
+pub fn toast(mut app: spaceman.agent.Ui, move toast: spaceman.app.UiHudToast, now: u64) {
+    if app.screens.is_empty() { return }
+    app.fill_hud_pool()
+    for at in 1..app.hud.panels.len() { app.hud.panels[at].flow.dismiss(); app.hud.panels[at].row = .None }
+    let shows = app.hud.panels[0].flow.trigger_toast(toast, now / 1_000_000)
+    app.hud.panels[0].row = .None
+    app.hud.panels[0].news(shows, app.screens[0].display, now)
+}
 
 /// Hides every capsule at once: the Desk Switcher opened.
-pub fn dismiss(mut app: spaceman.agent.Ui) {}
+pub fn dismiss(mut app: spaceman.agent.Ui) {
+    for panel in mut app.hud.panels { if panel.flow.is_up() { panel.flow.dismiss() } }
+}

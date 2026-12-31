@@ -303,6 +303,50 @@ void spaceman_host_tune_panel(const uint8_t *title, uint64_t len, int64_t level,
     }
 }
 
+// Whether the pointer is on a part of the panel that takes it.
+uint32_t spaceman_host_pointer_over(const uint8_t *title, uint64_t len) {
+    @autoreleasepool {
+        SpacemanPanel *panel = g_panels[text(title, len)];
+        if (!panel) return 0;
+        follow_pointer(panel);
+        return panel.window.isVisible && !panel.window.ignoresMouseEvents;
+    }
+}
+
+@interface SpacemanMenu : NSObject
+@property (nonatomic) NSInteger picked;
+@end
+@implementation SpacemanMenu
+- (void)pick:(NSMenuItem *)item { self.picked = item.tag; }
+@end
+
+// Runs a menu at the pointer until it closes, without activating Spaceman.
+// `items` is a line an item: its SF Symbol, "1" when checked, and its title, between tabs; an empty
+// line is a separator. Answers the picked item, counted from 1, or 0.
+uint32_t spaceman_host_popup_menu(const uint8_t *items, uint64_t len) {
+    @autoreleasepool {
+        SpacemanMenu *target = [SpacemanMenu new];
+        NSMenu *menu = [NSMenu new];
+        menu.autoenablesItems = NO;
+        NSInteger tag = 0;
+        for (NSString *line in [text(items, len) componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+            if (parts.count < 3) {
+                [menu addItem:NSMenuItem.separatorItem];
+                continue;
+            }
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:parts[2] action:@selector(pick:) keyEquivalent:@""];
+            item.target = target;
+            item.tag = ++tag;
+            item.image = [NSImage imageWithSystemSymbolName:parts[0] accessibilityDescription:nil];
+            item.state = [parts[1] isEqualToString:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
+            [menu addItem:item];
+        }
+        [menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+        return (uint32_t)target.picked;
+    }
+}
+
 uint32_t spaceman_host_app_running(const uint8_t *bundle, uint64_t len) {
     @autoreleasepool {
         return [NSRunningApplication runningApplicationsWithBundleIdentifier:text(bundle, len)].count > 0;

@@ -1,5 +1,364 @@
+/// The HUD in the Playground: both styles over a mock desktop, with triggers that drive the same
+/// flow and view as the live overlay, so their motion can be tried without switching a real
+/// workspace. Also the Customize sheet's miniature.
 namespace spaceman.agent.hud
-pub fn miniature(position: spaceman.config.HudPosition, style: spaceman.config.HudStyle, width: f32, height: f32, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
-    let style = v.style(ui.Style { bg: .Some(p.c.bg_deep), radius: 8.0 })
-    v.rect("hud-miniature", ui.Box { style, ..ui.Box.fixed(width, height) })
+
+/// The workspaces the triggers step through.
+priv const DEMO_WORKSPACES: u8 = 5
+/// Between the switches of a burst: quick presses, each landing while the last still moves.
+priv const BURST_GAP_MS: i64 = 160
+priv const STAGE: ui.Size = ui.Size { w: 640.0, h: 380.0 }
+
+/// How a demo workspace lays out its windows.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// The first window on the left, the rest stacked on the right.
+    Main
+    Columns
+    Rows
+    Fullscreen
+}
+
+@derive(Eq)
+pub struct DemoWorkspace { pub shape: Shape, pub apps: Vec<str> }
+
+/// The stage's HUD: a flow over a desktop of demo workspaces the triggers switch between and
+/// rearrange.
+pub struct Preview {
+    pub flow: HudFlow
+    pub workspaces: Vec<DemoWorkspace>
+    pub visible: u8
+    /// A status toast showing in place of the capsules, on its own flow.
+    pub toast: Option<HudFlow> = .None
+    /// Counts the triggers, so the steps one left behind stop when the next starts.
+    pub run: u64 = 0
+}
+
+fn Preview.showing(visible: u8, move workspaces: Vec<DemoWorkspace>) -> Preview {
+    let preview = Preview { flow: HudFlow.new(true), workspaces, visible }
+    let _ = preview.flow.trigger(preview.row(.None), 0)
+    // Nothing to travel from: land at rest.
+    preview.flow.mark_drawn()
+    let _ = preview.flow.tick(FRESH_MS)
+    preview
+}
+
+/// The row the runtime would send: every occupied workspace and the visible one.
+priv fn Preview.row(me: Preview, from: Option<u8>) -> spaceman.app.UiHudDisplay {
+    let workspaces: Vec<spaceman.app.UiHudWorkspace> = []
+    for i in 0..me.workspaces.len() {
+        let number = i.to_u8() + 1
+        if !me.workspaces[i].apps.is_empty() || number == me.visible { workspaces.push(demo_row(number, me.workspaces[i])) }
+    }
+    spaceman.app.UiHudDisplay {
+        id: "stage"
+        visible: .Some(numbered(me.visible))
+        from: if from is .Some(left) { .Some(numbered(left)) } else { .None }
+        workspaces
+        order: []
+        portrait: false
+    }
+}
+
+priv fn numbered(number: u8) -> spaceman.WorkspaceId { spaceman.WorkspaceId { raw: number } }
+
+priv fn demo_row(number: u8, workspace: DemoWorkspace) -> spaceman.app.UiHudWorkspace {
+    let count = workspace.apps.len()
+    let fullscreen = workspace.shape == .Fullscreen
+    let first = number.to_u64() * 100
+    spaceman.app.UiHudWorkspace {
+        workspace: numbered(number)
+        fullscreen
+        front_tile: if fullscreen && count > 0 { .Some(first) } else { .None }
+        tiles: [
+            spaceman.app.UiHudTile {
+                key: first + i
+                rect: demo_rect(workspace.shape, i.to_i32(), count.to_i32())
+                bundle: .Some(workspace.apps[i].clone())
+            } for i in 0..count
+        ]
+        floating: []
+    }
+}
+
+priv fn demo_rect(shape: Shape, index: i32, count: i32) -> spaceman.Rect {
+    let whole = spaceman.app.HUD_PREVIEW_RECT
+    let (w, h) = (whole.width, whole.height)
+    match shape {
+        .Columns => spaceman.Rect { x: index * w / count, y: 0, width: w / count, height: h }
+        .Rows => spaceman.Rect { x: 0, y: index * h / count, width: w, height: h / count }
+        .Main if count > 1 && index == 0 => spaceman.Rect { x: 0, y: 0, width: 860, height: h }
+        .Main if count > 1 => spaceman.Rect { x: 860, y: (index - 1) * h / (count - 1), width: w - 860, height: h / (count - 1) }
+        _ => whole
+    }
+}
+
+/// A different layout and set of apps on each demo workspace; the fourth is empty.
+priv fn demo() -> Vec<DemoWorkspace> {
+    [
+        DemoWorkspace { shape: .Main, apps: ["com.apple.Terminal", "com.apple.Safari", "com.apple.Notes"] },
+        DemoWorkspace { shape: .Columns, apps: ["com.apple.MobileSMS", "com.apple.mail"] },
+        DemoWorkspace { shape: .Fullscreen, apps: ["com.apple.finder", "com.apple.Music"] },
+        DemoWorkspace { shape: .Columns, apps: [] },
+        DemoWorkspace { shape: .Columns, apps: ["com.apple.iCal"] }
+    ]
+}
+
+/// The demo workspaces and five more, so the row overflows the capsule.
+priv fn many() -> Vec<DemoWorkspace> {
+    let extra: [str; 3] = ["com.apple.Preview", "com.apple.TextEdit", "com.apple.Maps"]
+    let workspaces = demo()
+    for i in 0..5u64 {
+        workspaces.push(DemoWorkspace { shape: .Columns, apps: [extra[(i + k) % 3].clone() for k in 0..3u64] })
+    }
+    workspaces
+}
+
+/// Where macOS keeps the demo's apps, so a fixture looks nothing up.
+priv const DEMO_APPS: [(str, str); 10] = [
+    ("com.apple.Terminal", "/System/Applications/Utilities/Terminal.app"),
+    ("com.apple.Safari", "/Applications/Safari.app"),
+    ("com.apple.Notes", "/System/Applications/Notes.app"),
+    ("com.apple.MobileSMS", "/System/Applications/Messages.app"),
+    ("com.apple.mail", "/System/Applications/Mail.app"),
+    ("com.apple.finder", "/System/Library/CoreServices/Finder.app"),
+    ("com.apple.Music", "/System/Applications/Music.app"),
+    ("com.apple.iCal", "/System/Applications/Calendar.app"),
+    ("com.apple.Preview", "/System/Applications/Preview.app"),
+    ("com.apple.Maps", "/System/Applications/Maps.app")
+]
+
+priv fn demo_catalog() -> spaceman.agent.apps.Catalog {
+    let catalog = spaceman.agent.apps.Catalog {}
+    for app in DEMO_APPS {
+        catalog.apps.insert(app.0.clone(), spaceman.agent.apps.App { name: spaceman.agent.apps.fallback_name(app.0), path: .Some(app.1.clone()) })
+    }
+    catalog.apps.insert("com.apple.TextEdit", spaceman.agent.apps.App { name: "TextEdit", path: .Some("/System/Applications/TextEdit.app") })
+    catalog
+}
+
+/// The windows a workspace shows: in Fullscreen Layout, only the one in front.
+fn shown_tiles(entry: spaceman.app.UiHudWorkspace) -> Vec<spaceman.app.UiHudTile> {
+    if entry.fullscreen && entry.front() is .Some(front) { return [front.to_owned()] }
+    entry.tiles.clone()
+}
+
+/// Draws the visible workspace's windows on a mock display of `size`.
+priv fn mock_windows(
+    mut v: ui.View<spaceman.agent.Msg>,
+    p: spaceman.agent.controls.Paint,
+    view: HudView,
+    size: ui.Size,
+    edge: f32,
+    gap: f32,
+    radius: f32
+) {
+    let at = view.row.workspaces.find_index({ entry => view.row.visible == .Some(entry.workspace) })
+    if at is .None { return }
+    let pane = v.style(ui.Style { radius, bg: .Some(p.c.layer_01), border_w: p.hair, border: .Some(p.c.border_weak) })
+    for tile in shown_tiles(view.row.workspaces[at ?? 0]) {
+        let (x, y, w, h) = scale_tile(tile.rect, edge, size.w - 2.0 * edge, size.h - 2.0 * edge, gap, 12.0)
+        spaceman.agent.controls.place(mut v, "window${tile.key}", x, y) { mut v =>
+            v.rect("pane", ui.Box { style: pane, ..ui.Box.fixed(w, h) })
+            v.decorative()
+        }
+    }
+}
+
+/// Draws the Playground stage over the Settings window, when a scene set one: the visible
+/// workspace's windows, with the default Icons capsule and the Layouts capsule under it, both on
+/// the same flow.
+pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let .Some(preview) = app.hud.preview else { return }
+    let still = app.look.reduce_motion
+    let dark = spaceman.agent.controls.Paint.english(true, 1.0 / p.hair)
+    let ground = v.style(ui.Style { bg: .Some(p.c.bg_deep) })
+    v.col("hud-stage", ui.Box { style: ground, align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
+        let desk = v.style(ui.Style { radius: spaceman.agent.controls.RADIUS_XL, bg: .Some(p.c.bg_base), border_w: p.hair, border: .Some(p.c.border_weak) })
+        v.stack("desktop", ui.Box { style: desk, ..ui.Box.fixed(STAGE.w, STAGE.h) }) { mut v =>
+            if preview.flow.view(still) is .Some(view) {
+                mock_windows(mut v, p, view, STAGE, 16.0, 4.0, spaceman.agent.controls.RADIUS_MD)
+                let lowest = STAGE.h - 24.0 - PILL_H - SHADOW_REACH
+                if preview.toast is .Some(flow) {
+                    if flow.toast_view(still) is .Some(toast) {
+                        spaceman.agent.controls.place(mut v, "toast", 0.0, lowest) { mut v => toast_capsule(mut v, dark, toast, .Bottom) }
+                    }
+                } else {
+                    spaceman.agent.controls.place(mut v, "icons", 0.0, lowest - 14.0 - PILL_H) { mut v =>
+                        capsule(mut v, dark, app.apps, view, Look { position: .Bottom, style: .Icons, room: STAGE.w })
+                    }
+                    spaceman.agent.controls.place(mut v, "layouts", 0.0, lowest) { mut v =>
+                        capsule(mut v, dark, app.apps, view, Look { position: .Bottom, style: .Layouts, room: STAGE.w })
+                    }
+                }
+            }
+        }
+    }
+    let keys: [(u32, Trigger); 7] = [
+        ('r', .Burst), ('n', .Next), ('p', .Previous), ('b', .BackAndForth), ('m', .MoveWindow), ('l', .Relayout), ('h', .HideThenShow)
+    ]
+    for key in keys { v.key(.Char { ch: key.0 }, ui.Mods {}, .Hud(.Play(key.1))) }
+}
+
+/// From the miniature's edge to the capsule resting on it.
+priv const MINIATURE_EDGE: f32 = 16.0
+/// Around and between the miniature's windows: half on the display, half on each window.
+priv const MINIATURE_GAP: f32 = 2.0
+
+/// The Customize sheet's miniature: a display `width` by `height` showing the demo workspace's
+/// windows and the real capsule at full size, in `style`, resting on the edge `position` names. It
+/// is also the control: pressing its top or bottom half moves the capsule there.
+pub fn miniature(
+    position: spaceman.config.HudPosition,
+    style: spaceman.config.HudStyle,
+    width: f32,
+    height: f32,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let display = v.style(ui.Style {
+        radius: spaceman.agent.controls.RADIUS_LG
+        clip_children: true
+        bg: .Some(p.c.bg_deep)
+        border_w: p.hair
+        border: .Some(p.c.border_weak)
+    })
+    v.stack("hud-miniature", ui.Box { style: display, ..ui.Box.fixed(width, height) }) { mut v =>
+        v.describe_label(p.say("Workspace HUD preview"))
+        miniature_desktop(position, style, width, height, p, mut v)
+        for top in [true, false] {
+            let half = height * 0.5
+            spaceman.agent.controls.place(mut v, if top { "show-top" } else { "show-bottom" }, 0.0, if top { 0.0 } else { half }) { mut v =>
+                v.stack("half", ui.Box.fixed(width, half)) { mut v =>
+                    v.on_click(.General(.HudPosition(if top { .Top } else { .Bottom })))
+                    v.describe_label(p.say(if top { "Show at the top" } else { "Show at the bottom" }))
+                }
+            }
+        }
+    }
+}
+
+priv fn miniature_desktop(
+    position: spaceman.config.HudPosition,
+    style: spaceman.config.HudStyle,
+    width: f32,
+    height: f32,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let sample = Preview.showing(1, demo())
+    let .Some(view) = sample.flow.view(false) else { return }
+    // Windows sit 4 pt inside the display's 8 pt corner, so theirs is 4.
+    mock_windows(mut v, p, view, ui.Size { w: width, h: height }, MINIATURE_GAP, MINIATURE_GAP, spaceman.agent.controls.RADIUS_SM)
+    let rest = if position == .Top { MINIATURE_EDGE } else { height - MINIATURE_EDGE - PILL_H }
+    let slides = v.style(ui.Style { transition: .Curve(ROW) })
+    // The capsule's panel reaches past the display's edge; the display cuts it there.
+    spaceman.agent.controls.place(mut v, "rail", 0.0, rest) { mut v =>
+        v.stack("capsule", ui.Box { style: slides, ..ui.Box.fixed(width, PILL_H) }) { mut v =>
+            capsule_row(mut v, spaceman.agent.controls.Paint.english(true, 1.0 / p.hair), demo_catalog(), view, Look { position, style, room: width })
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trigger { Burst, Next, Previous, BackAndForth, MoveWindow, Relayout, HideThenShow }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Switch(u8), SwitchNext, Tick }
+
+priv fn play(mut app: spaceman.agent.Ui, trigger: Trigger, now_ms: u64, mut cmds: ui.Cmds<spaceman.agent.Msg>) {
+    let .Some(preview) = app.hud.preview.take() else { return }
+    preview.run += 1
+    preview.flow.mark_drawn()
+    let here = preview.visible
+    let next = here % DEMO_WORKSPACES + 1
+    let run = preview.run
+    let fresh = match trigger {
+        .Burst => {
+            for i in 1..3u8 { later(mut cmds, BURST_GAP_MS * i.to_i64(), .Switch(i + 1), run) }
+            preview.switch(1, now_ms)
+        }
+        .Next => preview.switch(next, now_ms)
+        .Previous => preview.switch((here + DEMO_WORKSPACES - 2) % DEMO_WORKSPACES + 1, now_ms)
+        .BackAndForth => {
+            later(mut cmds, BURST_GAP_MS, .Switch(here), run)
+            preview.switch(if here == 1 { 3 } else { 1 }, now_ms)
+        }
+        .MoveWindow => {
+            // This workspace's last window goes to the next one; the marker stays here.
+            let from = (here - 1).to_u64()
+            if (try preview.workspaces[from].apps.pop()) is .Ok(moved) { preview.workspaces[(next - 1).to_u64()].apps.push(moved.clone()) }
+            preview.show(.None, now_ms)
+        }
+        .Relayout => {
+            let at = (here - 1).to_u64()
+            preview.workspaces[at].shape = match preview.workspaces[at].shape {
+                .Main | .Fullscreen => .Columns
+                .Columns => .Rows
+                .Rows => .Fullscreen
+            }
+            preview.show(.None, now_ms)
+        }
+        .HideThenShow => {
+            // It comes back with the marker on the workspace it left, and the marker travels as the
+            // capsule fades in.
+            let _ = preview.flow.set_enabled(false, now_ms)
+            let _ = preview.flow.set_enabled(true, now_ms)
+            later(mut cmds, LEAVE_MS.to_i64(), .Tick, run)
+            later(mut cmds, LEAVE_MS.to_i64() + 400, .SwitchNext, run)
+            later(mut cmds, LEAVE_MS.to_i64() + 426, .Tick, run)
+            false
+        }
+    }
+    if fresh { later(mut cmds, FRESH_MS.to_i64() + 10, .Tick, run) }
+    app.hud.preview = .Some(move preview)
+}
+
+priv fn later(mut cmds: ui.Cmds<spaceman.agent.Msg>, ms: i64, step: Step, run: u64) {
+    cmds.after(std.time.millis(ms), .Hud(.PlayNext(step, run)))
+}
+
+priv fn play_next(mut app: spaceman.agent.Ui, step: Step, run: u64, now_ms: u64) {
+    let .Some(preview) = app.hud.preview.take() else { return }
+    if preview.run == run {
+        preview.flow.mark_drawn()
+        let _ = match step {
+            .Switch(to) => preview.switch(to, now_ms)
+            .SwitchNext => preview.switch(preview.visible % DEMO_WORKSPACES + 1, now_ms)
+            .Tick => preview.flow.tick(now_ms) == .Arrive
+        }
+    }
+    app.hud.preview = .Some(move preview)
+}
+
+/// Answers whether the capsule was hidden: its marker leaves once a frame has drawn.
+priv fn Preview.switch(mut me: Preview, to: u8, now_ms: u64) -> bool {
+    let from = me.visible
+    me.visible = to
+    me.show(if from == to { .None } else { .Some(from) }, now_ms)
+}
+
+/// Shows the row as it is now; `from` is the workspace a switch left.
+priv fn Preview.show(mut me: Preview, from: Option<u8>, now_ms: u64) -> bool { me.flow.trigger(me.row(from), now_ms) == .Show }
+
+pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
+    out.push(.{ name: "hud-switch", set: { mut app => hud_scene(mut app, 1, demo()) } })
+    out.push(.{ name: "hud-empty", set: { mut app => hud_scene(mut app, 4, demo()) } })
+    out.push(.{ name: "hud-fullscreen", set: { mut app => hud_scene(mut app, 3, demo()) } })
+    out.push(.{ name: "hud-many", set: { mut app => hud_scene(mut app, 7, many()) } })
+    out.push(.{ name: "hud-toast-paused", set: { mut app => toast_scene(mut app, "Tiling paused — built-in display") } })
+    out.push(.{ name: "hud-toast-secure-input", set: { mut app => toast_scene(mut app, "⌥ shortcuts paused — Secure Input active (1Password)") } })
+}
+
+priv fn hud_scene(mut app: spaceman.agent.Ui, visible: u8, move workspaces: Vec<DemoWorkspace>) {
+    spaceman.agent.playground.reset(mut app, .Rules)
+    app.apps = demo_catalog()
+    app.hud.preview = .Some(Preview.showing(visible, move workspaces))
+}
+
+priv fn toast_scene(mut app: spaceman.agent.Ui, message: str) {
+    hud_scene(mut app, 1, demo())
+    let flow = HudFlow.new(true)
+    let _ = flow.trigger_toast(spaceman.app.UiHudToast.paused(message.clone()), 0)
+    if app.hud.preview.take() is .Some(preview) { app.hud.preview = .Some(Preview { toast: .Some(flow), ..preview }) }
 }

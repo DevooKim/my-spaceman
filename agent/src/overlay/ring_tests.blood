@@ -1,0 +1,92 @@
+namespace spaceman.agent.overlay
+
+priv const NOW: u64 = 1_000_000_000
+
+fn beside() -> Vec<spaceman.agent.Screen> {
+    [
+        spaceman.agent.Screen { display: 1, x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 },
+        spaceman.agent.Screen { display: 2, x: 2560.0, y: 0.0, w: 2560.0, h: 1440.0 }
+    ]
+}
+
+test "a ring glides on its display and lands at once anywhere else" {
+    let (left, right) = (ui.Rect.new(0.0, 30.0, 1280.0, 1410.0), ui.Rect.new(1280.0, 30.0, 1280.0, 1410.0))
+    let ring = Ring {}
+    assert !ring.aim(.None, false, RING_LEAVE, NOW) && ring.due(NOW) == .None
+    // It appears where it belongs rather than flying in, and fades once its panel has a frame.
+    assert ring.aim(.Some((left, 1)), false, RING_LEAVE, NOW) && ring.snaps && !ring.primed
+    assert ring.due(NOW) == .Some(1) && !ring.advance(beside(), NOW)
+    assert ring.advance(beside(), NOW + 1) && ring.primed
+    // At rest nothing is due and a turn changes nothing (MY-143).
+    assert ring.due(NOW + 2) == .None && !ring.advance(beside(), NOW + 2)
+    assert !ring.aim(.Some((left, 1)), false, RING_LEAVE, NOW + 2)
+    assert ring.aim(.Some((right, 1)), false, RING_LEAVE, NOW + 3) && !ring.snaps
+    assert ring.aim(.Some((left, 1)), true, RING_LEAVE, NOW + 4) && ring.snaps
+    assert ring.aim(.Some((left, 2)), false, RING_LEAVE, NOW + 5) && ring.snaps && ring.primed
+}
+
+test "a ring stays where it is while it fades out, then its panel closes" {
+    let ring = Ring {}
+    let at = ui.Rect.new(0.0, 30.0, 1280.0, 1410.0)
+    let _ = ring.aim(.Some((at, 2)), false, RING_LEAVE, NOW)
+    let _ = ring.advance(beside(), NOW + 1)
+    assert ring.aim(.None, false, RING_LEAVE, NOW + 2) && !ring.aim(.None, false, RING_LEAVE, NOW + 3)
+    assert ring.at == .Some(at) && !ring.advance(beside(), NOW + 3)
+    // Asked back meanwhile, it fades in from where it is.
+    assert ring.aim(.Some((at, 2)), false, RING_LEAVE, NOW + 4) && ring.primed
+    let _ = ring.aim(.None, false, RING_LEAVE, NOW + 5)
+    assert ring.advance(beside(), NOW + 5 + RING_LEAVE) && ring.at.is_none()
+    // Cut at once when asked to.
+    let _ = ring.aim(.Some((at, 2)), false, RING_LEAVE, NOW)
+    assert ring.aim(.None, false, 0, NOW + 1) && ring.at.is_none()
+}
+
+test "a ring goes with its unplugged display" {
+    let ring = Ring {}
+    let _ = ring.aim(.Some((ui.Rect.new(0.0, 0.0, 10.0, 10.0), 2)), false, RING_LEAVE, NOW)
+    let left = beside()
+    left.truncate(1)
+    assert ring.advance(left, NOW) && ring.at.is_none()
+}
+
+test "the outline glides from where it is drawn, turns around mid-flight and settles" {
+    let frame: u64 = 8_333_333
+    let places = [ui.Rect.new(0.0, 30.0, 600.0, 800.0), ui.Rect.new(600.0, 30.0, 600.0, 400.0)]
+    let ring = Ring {}
+    let _ = ring.aim(.Some((places[0], 1)), false, RING_LEAVE, frame)
+    let scene = ui.Scene.open<spaceman.agent.Msg>(16, 1200.0, 900.0)
+    let shell = ui.FakeShell {}
+    let edges: Vec<ui.Rect> = []
+    let alphas: Vec<f32> = []
+    for i in 1..200u64 {
+        let now = i * frame
+        // Across, back 60 ms into it, and away.
+        let changed = match i {
+            40 => ring.aim(.Some((places[1], 1)), false, RING_LEAVE, now)
+            47 => ring.aim(.Some((places[0], 1)), false, RING_LEAVE, now)
+            120 => ring.aim(.None, false, RING_LEAVE, now)
+            _ => false
+        }
+        if ring.advance(beside(), now) || changed { scene.invalidate() }
+        scene.input_with(mut ring, .Tick { now_ns: now }, outline_for_test, { mut _ring, move _msg, move cmds => cmds })
+        let _ = scene.step_with(ring, mut shell, ui.OutlineText {}, outline_for_test)
+        if scene.slab.shown.find(ui.key("fade").child("at").child("ring")) is .Some(at) {
+            edges.push(scene.slab.shown.presented[at])
+            alphas.push(scene.slab.shown.alpha[at])
+        }
+    }
+    let far = 0.0f32
+    for i in 1..edges.len() {
+        assert (edges[i].x - edges[i - 1].x).abs() < 110.0 && (edges[i].h - edges[i - 1].h).abs() < 75.0
+        assert (alphas[i] - alphas[i - 1]).abs() < 0.2
+        far = std.num.max<f32>(far, edges[i].x)
+    }
+    // It turned around before it got there, and rests exactly where it was sent.
+    assert far > 200.0 && far < 600.0
+    assert edges[100] == places[0] && alphas[0] < 0.01 && alphas[100] == 1.0
+    assert alphas[alphas.len() - 1] < 0.01 && ring.at.is_none() && !scene.wants_frame_now()
+}
+
+fn outline_for_test(ring: Ring, mut v: ui.View<spaceman.agent.Msg>) {
+    ring.outline(mut v, motion.Spring { duration: 0.16, bounce: 0.0 }, ui.Style { border_w: 2.0 })
+}

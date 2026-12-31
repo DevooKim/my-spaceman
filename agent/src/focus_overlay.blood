@@ -1,8 +1,26 @@
-/// The Focus border and the dim over inactive displays.
+/// The focus cues of `[labs] focus_border` and `[labs] dim_inactive_displays` (#886): a ring over
+/// the active window, and a veil over each inactive display. They sit below the Dock, Spotlight, the
+/// menu bar and Spaceman's other overlays, and let every click through.
 namespace spaceman.agent.focus_overlay
 
+pub const BORDER_WIDTH: f32 = 2.0
+pub const BORDER_ALPHA: f32 = 0.92
+/// Dark enough that your eyes snap to the active monitor, light enough that reference docs and chat
+/// stay readable.
+pub const DIM_ALPHA: f32 = 0.24
+/// Between focused windows on the same display.
+priv const TRAVEL: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
+
 /// Every field needs a default.
-pub struct State {}
+pub struct State {
+    pub border: spaceman.agent.overlay.Ring = spaceman.agent.overlay.Ring {}
+    /// The veils, in the order displays took their panels.
+    pub dims: Vec<spaceman.agent.overlay.Ring> = []
+    /// What the agent last asked for, and the displays it was matched with: one plugged in later
+    /// may be the one it names.
+    pub desired: spaceman.app.UiFocusCues = spaceman.app.UiFocusCues {}
+    pub seen: Vec<spaceman.agent.Screen> = []
+}
 
 @derive(Eq)
 pub enum Msg { Nothing }
@@ -12,17 +30,82 @@ pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.
 }
 
 /// Work due on a clock while a panel shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    let wanted = app.focus_cues.desired.border.is_some() || !app.focus_cues.desired.dimmed_displays.is_empty()
+    let changed = false
+    if wanted && app.focus_cues.seen != app.screens { changed = match_displays(mut app, spaceman.macos.display_ids(), now) }
+    advance(mut app, now) || changed
+}
+
+fn advance(mut app: spaceman.agent.Ui, now: u64) -> bool {
+    let changed = app.focus_cues.border.advance(app.screens, now)
+    for dim in mut app.focus_cues.dims { changed = dim.advance(app.screens, now) || changed }
+    changed
+}
+
+pub fn due(app: spaceman.agent.Ui, now: u64) -> Option<u64> {
+    let next = app.focus_cues.border.due(now)
+    for dim in app.focus_cues.dims { next = spaceman.agent.overlay.sooner(next, dim.due(now)) }
+    next
+}
 
 /// The panels to keep open, shown or warm.
-pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {}
+pub fn panels(app: spaceman.agent.Ui, mut out: Vec<spaceman.agent.overlay.Panel>) {
+    app.focus_cues.border.panel(.FocusBorder, mut out)
+    for at in 0..app.focus_cues.dims.len() { app.focus_cues.dims[at].panel(.FocusDim(at.to_u8()), mut out) }
+}
 
 /// Draws panel `win`.
-pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+pub fn draw(app: spaceman.agent.Ui, win: spaceman.agent.Win, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    match win {
+        .FocusBorder => {
+            let ring = spaceman.agent.controls.rgb(if p.dark { 0xa2bcff } else { 0x7698fd })
+            app.focus_cues.border.outline(mut v, TRAVEL, ui.Style { border_w: BORDER_WIDTH, border: .Some(ring.with_alpha(BORDER_ALPHA)) })
+        }
+        .FocusDim(at) if at.to_u64() < app.focus_cues.dims.len() => app.focus_cues.dims[at.to_u64()].fade(mut v) { mut v =>
+            let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, DIM_ALPHA)) })
+            v.rect("veil", ui.Box { style: veil, ..ui.Box.fill() })
+            v.decorative()
+        }
+        _ => ()
+    }
+}
 
 /// Draws the Playground stage over the Settings window, when a scene set one.
 pub fn stage(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
 
 pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {}
 
-pub fn apply(mut app: spaceman.agent.Ui, move news: spaceman.app.UiFocusCues, now: u64) {}
+pub fn apply(mut app: spaceman.agent.Ui, move news: spaceman.app.UiFocusCues, now: u64) needs { spaceman.agent.World } {
+    app.focus_cues.desired = news
+    let _ = match_displays(mut app, spaceman.macos.display_ids(), now)
+}
+
+/// Sends the ring and the veils where the agent wants them, among the displays in `connected`.
+fn match_displays(mut app: spaceman.agent.Ui, connected: Map<str, u32>, now: u64) -> bool {
+    let reduced = app.look.reduce_motion
+    app.focus_cues.seen = app.screens.clone()
+    let next: Option<(ui.Rect, u32)> = if app.focus_cues.desired.border is .Some(border) && connected.get_view(border.display_id) is .Some(display) {
+        .Some((spaceman.agent.overlay.local_rect(border.frame, border.screen), display))
+    } else { .None }
+    let changed = app.focus_cues.border.aim(next, reduced, leave(app.screens, app.focus_cues.border.display, reduced), now)
+    let wanted: Vec<u32> = []
+    for id in app.focus_cues.desired.dimmed_displays { if connected.get_view(id) is .Some(display) { wanted.push(display) } }
+    wanted.sort()
+    wanted.dedup()
+    while app.focus_cues.dims.len() < spaceman.agent.overlay.POOL { app.focus_cues.dims.push(spaceman.agent.overlay.Ring {}) }
+    let current: Vec<Option<u32>> = [if dim.visible { Option.Some(dim.display) } else { Option<u32>.None } for dim in app.focus_cues.dims]
+    let shown = spaceman.agent.overlay.assign_panels(current, wanted)
+    for at in 0..shown.len() {
+        let to: Option<(ui.Rect, u32)> = if shown[at] is .Some(display) { .Some((ui.Rect.zero(), display)) } else { .None }
+        let leave = leave(app.screens, app.focus_cues.dims[at].display, reduced)
+        changed = app.focus_cues.dims[at].aim(to, reduced, leave, now) || changed
+    }
+    changed
+}
+
+/// A cue is cut, not faded, under Reduce Motion, and once its display is gone, so macOS never fades a
+/// moved panel out over the surviving display.
+priv fn leave(screens: [spaceman.agent.Screen], display: u32, reduced: bool) -> u64 {
+    if reduced || !screens.any({ screen => screen.display == display }) { 0 } else { spaceman.agent.overlay.RING_LEAVE }
+}

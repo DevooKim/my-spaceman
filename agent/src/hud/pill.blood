@@ -1,0 +1,393 @@
+/// The HUD capsule and how it moves: one row of workspaces with a marker on the one you are on.
+/// Everything springs from where it is drawn, so a second switch mid-flight turns the motion
+/// around instead of restarting it. The two styles differ only in their cells (`grow.blood`,
+/// `icons.blood`); the capsule, marker, overflow and pose are shared here.
+///
+/// | What changes                | What moves                                            | Spring (duration) |
+/// | --------------------------- | ----------------------------------------------------- | ----------------- |
+/// | The HUD appears             | fades in, scales from .96 and rises 6 pt              | .10               |
+/// | The HUD leaves              | the same path back                                    | .105              |
+/// | Another workspace           | the marker's leading edge, then its trailing edge     | .16, .20          |
+/// |                             | Layouts: the cells grow and shrink, neighbours slide  | .12               |
+/// |                             | Icons: the groups brighten and dim                    | .095              |
+/// | Shown again after hiding    | the marker starts on the workspace you left and       | as above          |
+/// |                             | travels while the capsule fades in                    |                   |
+/// | A workspace joins or leaves | it fades in or out in place                           | settle            |
+/// | A layout changes            | each tile springs to its new frame                    | .12               |
+/// | A window moves              | its icon leaves one workspace for the other           | settle            |
+/// | More workspaces than fit    | the row scrolls to keep yours in view, edges fade     | .12               |
+///
+/// Under Reduce Motion nothing travels or scales; the row cross-fades instead.
+namespace spaceman.agent.hud
+
+pub const PILL_H: f32 = 44.0
+/// The capsule inside its border, where the row is laid out.
+pub const INNER: f32 = PILL_H - 2.0
+/// How far the capsule's shadow reaches past it, below or above.
+pub const SHADOW_REACH: f32 = 48.0
+/// How far the capsule rests from the display edge it sits on, clear of the Dock below and the
+/// menu bar above.
+pub const CAPSULE_INSET: f32 = 60.0
+/// Room each side of the capsule for its shadow's widest blur.
+pub const SHADOW_SIDE: f32 = 32.0
+
+/// The capsule answering a shortcut, crisp both ways.
+priv const ENTER: motion.Spring = motion.Spring { duration: 0.10, bounce: 0.0 }
+priv const EXIT: motion.Spring = motion.Spring { duration: 0.105, bounce: 0.0 }
+priv const REST_SCALE: f32 = 0.96
+priv const DROP: f32 = 6.0
+/// The marker's leading edge, quicker so it stretches toward where it is going, and its trailing
+/// edge catching up.
+priv const LEAD: motion.Spring = motion.Spring { duration: 0.16, bounce: 0.0 }
+priv const TRAIL: motion.Spring = motion.Spring { duration: 0.20, bounce: 0.0 }
+priv const MARKER_LEFT: motion.Token = motion.Token { enter: TRAIL, exit: LEAD }
+priv const MARKER_RIGHT: motion.Token = motion.Token { enter: LEAD, exit: TRAIL }
+/// The row's own layout: scrolling, the capsule's width, and the Layouts cells.
+pub const ROW: motion.Spring = motion.Spring { duration: 0.12, bounce: 0.0 }
+/// The Icons groups brightening and dimming.
+priv const GROUP: motion.Spring = motion.Spring { duration: 0.095, bounce: 0.0 }
+/// A spring with no length lands in the frame that asks, and the number stays known, so the next
+/// change leaves from where it is.
+priv const AT_ONCE: motion.Spring = motion.Spring { duration: std.f32.INFINITY, bounce: 0.0 }
+/// The fade at an edge the row is cut at.
+priv const CLIPPED_FADE: f32 = 24.0
+/// How far the marker follows a finger past the first or last workspace, a workspace's width.
+priv const SCRUB_EDGE_NUDGE: f32 = 14.0
+/// The capsule's fill, which the row dissolves into at a cut edge.
+priv const PILL_FILL: u32 = 0x161618
+
+/// White at `alpha` as it looks over the capsule when colours blend as they are encoded. `ui` blends
+/// in linear light, where the same alpha is far brighter, so this gives the alpha that matches.
+pub fn white(alpha: f32) -> ui.Color {
+    let pill = spaceman.agent.controls.rgb(PILL_FILL)
+    let mixed = ui.Color.over_srgb(pill, spaceman.agent.controls.rgb(0xffffff), alpha)
+    ui.Color.from_rgb(0xffffff, (mixed.r - pill.r) / (1.0 - pill.r))
+}
+
+priv fn both(spring: motion.Spring) -> motion.Token { motion.Token { enter: spring, exit: spring } }
+
+/// One workspace in the row: its box from the row's left edge, how large it draws in that box, and
+/// where the marker goes when you are on it.
+@derive(Copy, Eq)
+pub struct Cell { pub x: f32, pub w: f32, pub h: f32, pub scale: f32, pub marker: ui.Rect }
+
+/// A style's row, laid out from `x = 0`, one cell an entry.
+pub struct Track {
+    pub width: f32
+    /// Where the marker sits, when the focus is in the row.
+    pub marker: Option<ui.Rect>
+    /// Concentric pill for Icons, rounded rect for Layouts.
+    pub marker_radius: f32
+    pub cells: Vec<Cell>
+}
+
+/// How a capsule is drawn.
+@derive(Copy)
+pub struct Look {
+    pub position: spaceman.config.HudPosition
+    pub style: spaceman.config.HudStyle
+    /// The width it may take, shadow included.
+    pub room: f32
+    /// The live panel it is on, which its workspaces and apps answer; `None` in a preview.
+    pub panel: Option<u8> = .None
+}
+
+/// The row `view` shows. A finger on the trackpad drives the marker, but not under Reduce Motion.
+pub fn track(view: HudView, entries: [spaceman.app.UiHudWorkspace], style: spaceman.config.HudStyle) -> Track {
+    let track = match style {
+        .Icons => icons_track(entries, view.focus)
+        .Layouts => layouts_track(entries, view.focus, view.row.portrait)
+    }
+    if view.scrub is .Some(scrub) && !view.still {
+        if scrub_marker(view.row.workspaces, entries, track.cells, scrub.position) is .Some(marker) { track.marker = .Some(marker) }
+    }
+    track
+}
+
+/// The marker at `position` along `row`, between the workspaces beside it, nudged a little past
+/// the first and the last.
+pub fn scrub_marker(
+    row: [spaceman.app.UiHudWorkspace],
+    entries: [spaceman.app.UiHudWorkspace],
+    cells: [Cell],
+    position: f32
+) -> Option<ui.Rect> {
+    if row.is_empty() { return .None }
+    let last = (row.len() - 1).to_f32()
+    let within = std.num.max<f32>(0.0, std.num.min<f32>(position, last))
+    let at = within.to_u64()
+    let from = marker_of(row[at].workspace, entries, cells)?
+    let to = marker_of(row[std.num.min(at + 1, row.len() - 1)].workspace, entries, cells)?
+    let t = within - at.to_f32()
+    .Some(ui.Rect {
+        x: from.x + (to.x - from.x) * t + (position - within) * SCRUB_EDGE_NUDGE
+        y: from.y
+        w: from.w + (to.w - from.w) * t
+        h: from.h
+    })
+}
+
+priv fn marker_of(
+    workspace: spaceman.WorkspaceId,
+    entries: [spaceman.app.UiHudWorkspace],
+    cells: [Cell]
+) -> Option<ui.Rect> {
+    let at = entries.find_index({ entry => entry.workspace == workspace })?
+    .Some(cells[at].marker)
+}
+
+/// The widest the row gets before it scrolls, in a panel `room` wide.
+pub fn max_row_width(room: f32) -> f32 { room - 2.0 * SHADOW_SIDE - 2.0 }
+
+/// How far the row scrolls to keep the marker's workspace in the middle of what shows.
+pub fn scroll_to(track: Track, width: f32) -> f32 {
+    let .Some(marker) = track.marker else { return 0.0 }
+    let overflow = std.num.max<f32>(track.width - width, 0.0)
+    std.num.max<f32>(0.0, std.num.min<f32>(marker.x + marker.w * 0.5 - width * 0.5, overflow))
+}
+
+/// Where the capsule starts when it is about to appear: below the bottom edge it rises from, or
+/// above the top edge it drops from. Shown (or still) it rests where it is drawn.
+pub fn enter_offset(position: spaceman.config.HudPosition, shown: bool, still: bool) -> f32 {
+    if shown || still { 0.0 } else if position == .Bottom { DROP } else { -DROP }
+}
+
+/// A capsule's place in a panel `SHADOW_REACH` taller than it both ways, and its pose: opacity,
+/// scale and drop share one spring.
+@inline
+priv fn posed(
+    mut v: ui.View<spaceman.agent.Msg>,
+    key: str,
+    position: spaceman.config.HudPosition,
+    shown: bool,
+    still: bool,
+    body: |mut ui.View<spaceman.agent.Msg>| -> ()
+) {
+    spaceman.agent.controls.place(mut v, "at", 0.0, SHADOW_REACH + enter_offset(position, shown, still)) { mut v =>
+        let pose = v.style(ui.Style {
+            opacity: if shown { 1.0 } else { 0.0 }
+            scale: if shown || still { 1.0 } else { REST_SCALE }
+            transition: .Curve(if shown { ENTER } else { EXIT })
+        })
+        v.row(key, ui.Box { style: pose, h: .Fixed { pt: PILL_H }, justify: .Center }) { mut v => body(mut v) }
+    }
+}
+
+/// The capsule's surface.
+priv fn surface(p: spaceman.agent.controls.Paint) -> ui.Style {
+    ui.Style {
+        corners: .Capsule
+        bg: .Some(spaceman.agent.controls.rgb(PILL_FILL))
+        border_w: p.hair
+        border: .Some(spaceman.agent.controls.rgb(0x303036))
+        shadow_blur: 14.0
+        shadow_dy: 11.0
+        shadow_alpha: 0.5
+    }
+}
+
+/// A status toast: the pause bars or an active dot, then its message.
+pub fn toast_capsule(
+    mut v: ui.View<spaceman.agent.Msg>,
+    p: spaceman.agent.controls.Paint,
+    view: ToastView,
+    position: spaceman.config.HudPosition
+) {
+    posed(mut v, "hud-toast-slot", position, view.shown, view.still) { mut v =>
+        let pill = v.style(surface(p))
+        let box = ui.Box { style: pill, w: .Hug, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }
+        v.row("hud-toast-pill", box) { mut v =>
+            if view.toast.paused {
+                v.row("pause", ui.Box { w: .Hug, gap: 2.5 }) { mut v =>
+                    let bar = v.style(ui.Style { radius: 1.0, bg: .Some(white(0.55)) })
+                    v.rect("left", ui.Box { style: bar, ..ui.Box.fixed(2.5, 10.0) })
+                    v.rect("right", ui.Box { style: bar, ..ui.Box.fixed(2.5, 10.0) })
+                    v.decorative()
+                }
+            } else {
+                let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.ink(.Success)) })
+                v.rect("active", ui.Box { style: dot, ..ui.Box.fixed(7.0, 7.0) })
+                v.decorative()
+            }
+            let words = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(white(0.92)) })
+            v.text("message", view.toast.message, words)
+        }
+    }
+}
+
+/// The capsule in a panel `SHADOW_REACH` taller than it both ways, entering or leaving.
+pub fn capsule(
+    mut v: ui.View<spaceman.agent.Msg>,
+    p: spaceman.agent.controls.Paint,
+    apps: spaceman.agent.apps.Catalog,
+    view: HudView,
+    look: Look
+) {
+    posed(mut v, "hud-slot", look.position, view.shown, view.still) { mut v => capsule_row(mut v, p, apps, view, look) }
+}
+
+/// The capsule at rest, centred, and its row of workspaces.
+pub fn capsule_row(
+    mut v: ui.View<spaceman.agent.Msg>,
+    p: spaceman.agent.controls.Paint,
+    apps: spaceman.agent.apps.Catalog,
+    view: HudView,
+    look: Look
+) {
+    let entries = view.entries()
+    let track = track(view, entries, look.style)
+    let goal = std.num.min<f32>(track.width, max_row_width(look.room))
+    // Just shown: the row lands as drawn, inside the capsule's entrance.
+    let row = both(if view.fresh { AT_ONCE } else { ROW })
+    let width = v.spring("width", goal, row)
+    let scroll = v.spring("scroll", scroll_to(track, goal), row)
+    v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        let pill = v.style(surface(p))
+        v.stack("hud-pill", ui.Box { style: pill, ..ui.Box.fixed(width + 2.0, PILL_H) }) { mut v =>
+            spaceman.agent.controls.place(mut v, "inside", 1.0, 1.0) { mut v =>
+                let clip = v.style(ui.Style { corners: .Capsule, clip_children: true })
+                v.stack("hud-view", ui.Box { style: clip, ..ui.Box.fixed(width, INNER) }) { mut v =>
+                    // Under Reduce Motion the whole row cross-fades instead of anything moving.
+                    let fades = view.still && !view.fresh
+                    let key = if view.still && view.focus is .Some(focus) { "hud-row-$focus" } else { "hud-row" }
+                    let style = v.style(ui.Style { fade_enter: fades, fade_exit: fades, transition: if fades { .Curve(motion.SETTLE.enter) } else { .Inherit } })
+                    // The row hangs from the right edge, `scroll` wider than what shows.
+                    v.row("hangs", ui.Box { justify: .End, ..ui.Box.fixed(width, INNER) }) { mut v =>
+                        v.stack(key, ui.Box { style, ..ui.Box.fixed(width + scroll, INNER) }) { mut v =>
+                            if track.marker is .Some(at) { marker(mut v, p, view, at, track.marker_radius) }
+                            for i in 0..entries.len() { cell(mut v, p, apps, view, look, entries[i], track.cells[i]) }
+                        }
+                    }
+                    edge(mut v, "left", 0.0, scroll, true)
+                    edge(mut v, "right", width - CLIPPED_FADE, track.width - scroll - width, false)
+                }
+            }
+        }
+    }
+}
+
+/// The row dissolving into the capsule at an edge where `hidden` points of it are cut off.
+priv fn edge(mut v: ui.View<spaceman.agent.Msg>, key: str, x: f32, hidden: f32, left: bool) {
+    if hidden < 0.5 { return }
+    spaceman.agent.controls.place(mut v, key, x, 0.0) { mut v =>
+        let solid = spaceman.agent.controls.rgb(PILL_FILL)
+        let clear = solid.with_alpha(0.0)
+        let fade = v.style(ui.Style {
+            gradient: .Some(if left { ui.Gradient { from: solid, to: clear } } else { ui.Gradient { from: clear, to: solid } })
+            // Above the icons, which draw over every plain fill.
+            overlay: true
+            blocks_input: false
+            opacity: std.num.min<f32>(hidden / CLIPPED_FADE, 1.0)
+        })
+        v.rect("fade", ui.Box { style: fade, ..ui.Box.fixed(CLIPPED_FADE, INNER) })
+        v.decorative()
+    }
+}
+
+/// The marker, each edge on its own spring. A finger on the trackpad moves both at once.
+priv fn marker(mut v: ui.View<spaceman.agent.Msg>, p: spaceman.agent.controls.Paint, view: HudView, at: ui.Rect, radius: f32) {
+    let held = view.fresh || view.scrub.is_some()
+    let left = v.spring("marker-left", at.x, if held { both(AT_ONCE) } else { MARKER_LEFT })
+    let right = v.spring("marker-right", at.x + at.w, if held { both(AT_ONCE) } else { MARKER_RIGHT })
+    spaceman.agent.controls.place(mut v, "marker-at", left, at.y) { mut v =>
+        let style = v.style(ui.Style { radius, bg: .Some(white(0.10)), border_w: p.hair, border: .Some(white(0.16)) })
+        v.rect("hud-marker", ui.Box { style, ..ui.Box.fixed(right - left, at.h) })
+        v.decorative()
+    }
+}
+
+/// One workspace: it joins and leaves the row in place, and moves and brightens inside that.
+priv fn cell(
+    mut v: ui.View<spaceman.agent.Msg>,
+    p: spaceman.agent.controls.Paint,
+    apps: spaceman.agent.apps.Catalog,
+    view: HudView,
+    look: Look,
+    entry: spaceman.app.UiHudWorkspace,
+    cell: Cell
+) {
+    let workspace = entry.workspace
+    let current = view.focus == .Some(workspace)
+    let presence = v.style(presence(view.fresh))
+    v.stack("ws$workspace", ui.Box { style: presence, ..ui.Box.fill() }) { mut v =>
+        spaceman.agent.controls.place(mut v, "at", cell.x, (INNER - cell.h) * 0.5) { mut v =>
+            let (dim, spring) = if look.style == .Icons { (ICONS_DIM, GROUP) } else { (LAYOUTS_DIM, ROW) }
+            let style = v.style(ui.Style {
+                opacity: if current { 1.0 } else { dim }
+                scale: cell.scale
+                transition: if view.fresh { .Snap } else { .Curve(spring) }
+            })
+            v.stack("cell", ui.Box { style, ..ui.Box.fixed(cell.w, cell.h) }) { mut v =>
+                if look.panel.is_some() {
+                    v.on_click(.Hud(.Switch(workspace)))
+                    v.describe_label("Switch to workspace $workspace")
+                }
+                let art = Art { fresh: view.fresh, current, panel: look.panel }
+                match look.style {
+                    .Icons => icons_group(mut v, apps, entry, art, cell)
+                    .Layouts => layouts_screen(mut v, p, apps, entry, art, cell, view.row.portrait)
+                }
+            }
+            // A secondary press beside the icons opens the menu of the workspace's only app.
+            let inside = apps_of(entry)
+            if look.panel is .Some(panel) && inside.len() == 1 { opens_app_menu(mut v, panel, workspace, inside[0]) }
+        }
+    }
+}
+
+/// What a cell's drawing needs to know besides its workspace.
+@derive(Copy)
+pub struct Art { pub fresh: bool, pub current: bool, pub panel: Option<u8> }
+
+/// How a workspace, a tile or an icon joins or leaves: in place, with a fade. A row just shown
+/// lands as it is.
+pub fn presence(fresh: bool) -> ui.Style {
+    ui.Style { fade_enter: !fresh, fade_exit: !fresh, transition: if fresh { .Snap } else { .Curve(motion.SETTLE.enter) } }
+}
+
+/// Opens the app's menu on a secondary press on the container just closed.
+priv fn opens_app_menu(mut v: ui.View<spaceman.agent.Msg>, panel: u8, workspace: spaceman.WorkspaceId, bundle: str) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        let secondary = match ev.kind {
+            .Down { button: .Right, .. } => true
+            .Down { button: .Left, .. } => ev.mods.ctrl
+            _ => false
+        }
+        if !secondary { return .Pass }
+        .Send(.Hud(.AppMenu(AppMenu { panel, workspace, bundle: bundle.clone() })))
+    }
+}
+
+/// An app's icon at `size`, or its initial in a rounded square when it has none here.
+pub fn app_icon(
+    mut v: ui.View<spaceman.agent.Msg>,
+    apps: spaceman.agent.apps.Catalog,
+    workspace: spaceman.WorkspaceId,
+    bundle: str,
+    size: f32,
+    opacity: f32,
+    art: Art
+) {
+    let style = ui.Style { opacity, ..presence(art.fresh) }
+    let square = ui.Box.fixed(size, size)
+    let app = apps.cached(bundle)
+    let holder = v.style(style)
+    v.row("app-$bundle", ui.Box { style: holder, ..square }) { mut v =>
+        if app is .Some(known) && known.path is .Some(path) {
+            v.icon("icon", path, ui.Size { w: size, h: size }, ui.IconSpec { kind: .File, tint: .Native {} })
+        } else {
+            let plate = v.style(ui.Style { radius: size * 0.25, bg: .Some(white(0.16)) })
+            v.row("plate", ui.Box { style: plate, align: .Center, ..square }) { mut v =>
+                let name = spaceman.chars(spaceman.agent.apps.fallback_name(bundle))
+                let letter = if name.is_empty() { "" } else { std.text.from_scalar(name[0]) }
+                let words = v.style(ui.Style {
+                    font: ui.Font { align: .Center, ..ui.Font.sized(std.num.max<f32>(size * 0.6, 6.0), ui.FACE_SEMIBOLD) }
+                    color: .Some(white(0.7))
+                })
+                v.text_box("initial", letter, .Fill, .Hug, words)
+            }
+        }
+        v.decorative()
+    }
+    if art.panel is .Some(panel) { opens_app_menu(mut v, panel, workspace, bundle) }
+}
