@@ -1,6 +1,9 @@
+/// Which physical key types what on the active keyboard layout, so a shortcut written as a character
+/// finds its key.
 namespace spaceman.keyboard_layout
 
-pub const VIRTUAL_KEY_CODES: (u16, u16) = (0, 127)
+/// Virtual key codes run from 0 up to this.
+pub const VIRTUAL_KEY_COUNT: u16 = 128
 
 /// ASCII punctuation a European layout often types only through Option (`@` and `[ ] | { }` on
 /// German QWERTZ's L and number row, `|` on French AZERTY's Option+Shift+L). Built-in shortcuts
@@ -10,46 +13,27 @@ pub const OPTION_LAYER_PUNCTUATION: [u32; 8] = ['@', '[', ']', '{', '}', '|', '\
 
 // Public Carbon Events.h keypad identities; intervening codes include non-keypad keys.
 pub const KEYPAD_KEY_CODES: [u16; 19] = [
-    0x41,
-    0x43,
-    0x45,
-    0x47,
-    0x4b,
-    0x4c,
-    0x4e,
-    0x51,
-    0x52,
-    0x53,
-    0x54,
-    0x55,
-    0x56,
-    0x57,
-    0x58,
-    0x59,
-    0x5b,
-    0x5c,
-    0x5f
+    0x41, // kVK_ANSI_KeypadDecimal
+    0x43, // kVK_ANSI_KeypadMultiply
+    0x45, // kVK_ANSI_KeypadPlus
+    0x47, // kVK_ANSI_KeypadClear
+    0x4b, // kVK_ANSI_KeypadDivide
+    0x4c, // kVK_ANSI_KeypadEnter
+    0x4e, // kVK_ANSI_KeypadMinus
+    0x51, // kVK_ANSI_KeypadEquals
+    0x52, // kVK_ANSI_Keypad0
+    0x53, // kVK_ANSI_Keypad1
+    0x54, // kVK_ANSI_Keypad2
+    0x55, // kVK_ANSI_Keypad3
+    0x56, // kVK_ANSI_Keypad4
+    0x57, // kVK_ANSI_Keypad5
+    0x58, // kVK_ANSI_Keypad6
+    0x59, // kVK_ANSI_Keypad7
+    0x5b, // kVK_ANSI_Keypad8
+    0x5c, // kVK_ANSI_Keypad9
+    0x5f // kVK_JIS_KeypadComma
 ]
 
-// kVK_ANSI_KeypadDecimal
-// kVK_ANSI_KeypadMultiply
-// kVK_ANSI_KeypadPlus
-// kVK_ANSI_KeypadClear
-// kVK_ANSI_KeypadDivide
-// kVK_ANSI_KeypadEnter
-// kVK_ANSI_KeypadMinus
-// kVK_ANSI_KeypadEquals
-// kVK_ANSI_Keypad0
-// kVK_ANSI_Keypad1
-// kVK_ANSI_Keypad2
-// kVK_ANSI_Keypad3
-// kVK_ANSI_Keypad4
-// kVK_ANSI_Keypad5
-// kVK_ANSI_Keypad6
-// kVK_ANSI_Keypad7
-// kVK_ANSI_Keypad8
-// kVK_ANSI_Keypad9
-// kVK_JIS_KeypadComma
 @derive(Copy, Eq, Show)
 pub enum SemanticKey {
     Tab
@@ -107,50 +91,84 @@ pub enum ResolveError {
 }
 
 impl Show for ResolveError {
-    fn show(me: ResolveError, mut formatter: str) {}
+    fn show(me: ResolveError, mut formatter: str) {
+        match me {
+            .InvalidSemanticKey(.Workspace(number)) => formatter.push("invalid semantic key Workspace($number)")
+            .InvalidSemanticKey(key) => formatter.push("invalid semantic key $key")
+            .MissingCharacter(character) => {
+                formatter.push("current keyboard layout does not produce ${quoted_character(character)}")
+            }
+            .System(message) => formatter.push(message)
+        }
+    }
 }
 
-pub fn LayoutSnapshot.current() -> Result<LayoutSnapshot, ResolveError> { spaceman.keyboard_layout.LayoutSnapshot.current() }
+/// `character` in single quotes, `'\\''` for the quote itself.
+pub fn quoted_character(character: u32) -> str {
+    match character {
+        '\'' => "'\\''"
+        '\\' => "'\\\\'"
+        other => "'${std.text.from_scalar(other)}'"
+    }
+}
 
-pub fn LayoutSnapshot.current_fingerprint() -> Result<LayoutFingerprint, ResolveError> { spaceman.keyboard_layout.LayoutSnapshot.current_fingerprint() }
+pub fn LayoutSnapshot.current() -> Result<LayoutSnapshot, ResolveError> { snapshot() }
 
-pub fn LayoutSnapshot.fingerprint(me: LayoutSnapshot) -> view LayoutFingerprint { me.fingerprint() }
+pub fn LayoutSnapshot.current_fingerprint() -> Result<LayoutFingerprint, ResolveError> { fingerprint() }
+
+pub fn LayoutSnapshot.fingerprint(me: LayoutSnapshot) -> view LayoutFingerprint { me.fingerprint }
 
 /// Every physical key that could serve `key`, most preferred first. Shortcut planning
 /// walks this list so one taken chord costs only an alternative key, not the shortcut.
-pub fn LayoutSnapshot.candidates(
-    me: LayoutSnapshot,
-    key: LogicalKey
-) -> Result<Vec<ResolvedKey>, ResolveError> { me.candidates(key) }
+pub fn LayoutSnapshot.candidates(me: LayoutSnapshot, key: LogicalKey) -> Result<Vec<ResolvedKey>, ResolveError> {
+    match key {
+        .Semantic(key) => .Ok([ResolvedKey { key_code: semantic_key_code(key)?, shift: false }])
+        .Character(character) => {
+            let candidates = me.character_candidates(character)
+            if candidates.is_empty() { .Err(.MissingCharacter(character)) } else { .Ok(candidates) }
+        }
+    }
+}
 
 /// What the key serving `key` types with Shift held, on the primary layout: `+` for `=`
 /// on a US layout. A shifted binding written with that character (`alt++`) lands on the
 /// same physical chord as `alt+shift+=`, so Settings must treat the two as one.
-pub fn LayoutSnapshot.shifted(me: LayoutSnapshot, key: LogicalKey) -> Option<u32> { me.shifted(key) }
+pub fn LayoutSnapshot.shifted(me: LayoutSnapshot, key: LogicalKey) -> Option<u32> {
+    let .Ok(candidates) = me.candidates(key) else { return .None }
+    let plain = spaceman.find(candidates, { candidate => !candidate.shift })?
+    let key_code = spaceman.fits_u16(plain.key_code.to_i64())?
+    let output = spaceman.find(me.primary, { output => output.key_code == key_code && output.shift && !output.dead })?
+    .Some(output.character)
+}
 
 /// What `key_code` types with no modifier held, a dead key included: its keycap.
-pub fn LayoutSnapshot.base_character(me: LayoutSnapshot, key_code: u32) -> Option<u32> { me.base_character(key_code) }
+pub fn LayoutSnapshot.base_character(me: LayoutSnapshot, key_code: u32) -> Option<u32> {
+    let key_code = spaceman.fits_u16(key_code.to_i64())?
+    let output = spaceman.find(me.primary, { output => output.key_code == key_code && !output.shift })?
+    .Some(output.character)
+}
 
-pub fn LayoutSnapshot.produced_without_option(
-    me: LayoutSnapshot,
-    character: u32
-) -> bool { me.produced_without_option(character) }
+pub fn LayoutSnapshot.produced_without_option(me: LayoutSnapshot, character: u32) -> bool {
+    me.primary.any { output => output.character == character && !output.dead }
+}
 
 /// What `key_code` types with Option (and Shift, when `shift`) held, when the primary layout
 /// types that character no other way: no key makes it without Option. `@` for German
 /// QWERTZ's L, where Option+L is the only `@` (and `¬` for a US L, which no shortcut
 /// minds); `None` for a character a plain or shifted key also types.
-pub fn LayoutSnapshot.option_only_character(
-    me: LayoutSnapshot,
-    key_code: u32,
-    shift: bool
-) -> Option<u32> { me.option_only_character(key_code, shift) }
+pub fn LayoutSnapshot.option_only_character(me: LayoutSnapshot, key_code: u32, shift: bool) -> Option<u32> {
+    let key_code = spaceman.fits_u16(key_code.to_i64())?
+    let output = spaceman.find(me.option, { output => output.key_code == key_code && output.shift == shift })?
+    if me.produced_without_option(output.character) { .None } else { .Some(output.character) }
+}
 
 /// Whether the primary layout relies on Option (or Option+Shift) to type any ASCII
 /// punctuation in [`OPTION_LAYER_PUNCTUATION`] that no plain or shifted key produces.
-pub fn LayoutSnapshot.option_types_ascii_punctuation(
-    me: LayoutSnapshot
-) -> bool { me.option_types_ascii_punctuation() }
+pub fn LayoutSnapshot.option_types_ascii_punctuation(me: LayoutSnapshot) -> bool {
+    me.option.any { output =>
+        spaceman.contains(OPTION_LAYER_PUNCTUATION, output.character) && !me.produced_without_option(output.character)
+    }
+}
 
 /// A character's keys in preference order: a live key on the primary layout, a live key
 /// on the ASCII-capable fallback, a dead key, then the physical ANSI punctuation key.
@@ -159,65 +177,86 @@ pub fn LayoutSnapshot.option_types_ascii_punctuation(
 /// rather than composed text, and the physical fallback covers layouts (Italian – Pro,
 /// for one) that cannot type the character at all: the shortcut still fires from the
 /// standard ANSI position, whatever that key types in the active layout.
-pub fn LayoutSnapshot.character_candidates(
-    me: LayoutSnapshot,
-    character: u32
-) -> Vec<ResolvedKey> { me.character_candidates(character) }
+pub fn LayoutSnapshot.character_candidates(me: LayoutSnapshot, character: u32) -> Vec<ResolvedKey> {
+    let candidates: Vec<ResolvedKey> = Vec.with_capacity(4)
+    let ascii = spaceman.is_ascii(character)
+    add_candidate(mut candidates, reverse_lookup(me.primary, character))
+    if ascii { add_candidate(mut candidates, reverse_lookup(me.ascii_fallback, character)) }
+    add_candidate(mut candidates, reverse_lookup_dead(me.primary, character))
+    if ascii { add_candidate(mut candidates, reverse_lookup_dead(me.ascii_fallback, character)) }
+    if physical_punctuation_key_code(character) is .Some(key_code) {
+        let physical = ResolvedKey { key_code, shift: false }
+        if !candidates.contains(physical) { candidates.push(physical) }
+    }
+    candidates
+}
 
-pub fn semantic_key_code(
-    key: SemanticKey
-) -> Result<u32, ResolveError> { spaceman.keyboard_layout.semantic_key_code(key) }
+priv fn add_candidate(mut candidates: Vec<ResolvedKey>, found: Result<KeyOutput, ResolveError>) {
+    if found is .Ok(output) {
+        let candidate = ResolvedKey { key_code: output.key_code.to_u32(), shift: output.shift }
+        if !candidates.contains(candidate) { candidates.push(candidate) }
+    }
+}
+
+pub const WORKSPACE_NUMBER_ROW: [u32; 10] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d]
+
+pub fn semantic_key_code(key: SemanticKey) -> Result<u32, ResolveError> {
+    match key {
+        .Tab => .Ok(0x30)
+        .Space => .Ok(0x31)
+        // Workspace shortcuts intentionally identify physical number-row keys. Their
+        // Option+Shift variants therefore remain usable on layouts where digits need Shift.
+        .Workspace(number) if number >= 1 && number <= 10 => .Ok(WORKSPACE_NUMBER_ROW[number.to_u64() - 1])
+        .Workspace(_) => .Err(.InvalidSemanticKey(key))
+        .KeyCode(key_code) => .Ok(key_code.to_u32())
+    }
+}
 
 /// Physical ANSI positions of the punctuation shortcuts, used only when the active layout
 /// cannot type the character with any key at all. Global hotkeys match the key code, so an
 /// Italian – Pro keyboard still fires Option plus the key above Tab even though that key
 /// types a backslash there.
 pub const PHYSICAL_PUNCTUATION_KEY_CODES: [(u32, u16); 11] = [
-    ('`', 0x32),
-    ('/', 0x2c),
-    ('-', 0x1b),
-    ('=', 0x18),
-    ('[', 0x21),
-    (']', 0x1e),
-    (';', 0x29),
-    ('\'', 0x27),
-    (',', 0x2b),
-    ('.', 0x2f),
-    ('\\', 0x2a)
+    ('`', 0x32), // kVK_ANSI_Grave
+    ('/', 0x2c), // kVK_ANSI_Slash
+    ('-', 0x1b), // kVK_ANSI_Minus
+    ('=', 0x18), // kVK_ANSI_Equal
+    ('[', 0x21), // kVK_ANSI_LeftBracket
+    (']', 0x1e), // kVK_ANSI_RightBracket
+    (';', 0x29), // kVK_ANSI_Semicolon
+    ('\'', 0x27),// kVK_ANSI_Quote
+    (',', 0x2b), // kVK_ANSI_Comma
+    ('.', 0x2f), // kVK_ANSI_Period
+    ('\\', 0x2a)// kVK_ANSI_Backslash
 ]
 
-// kVK_ANSI_Grave
-// kVK_ANSI_Slash
-// kVK_ANSI_Minus
-// kVK_ANSI_Equal
-// kVK_ANSI_LeftBracket
-// kVK_ANSI_RightBracket
-// kVK_ANSI_Semicolon
-// kVK_ANSI_Quote
-// kVK_ANSI_Comma
-// kVK_ANSI_Period
-// kVK_ANSI_Backslash
-pub fn physical_punctuation_key_code(
-    character: u32
-) -> Option<u32> { spaceman.keyboard_layout.physical_punctuation_key_code(character) }
+pub fn physical_punctuation_key_code(character: u32) -> Option<u32> {
+    for (punctuation, key_code) in PHYSICAL_PUNCTUATION_KEY_CODES {
+        if punctuation == character { return .Some(key_code.to_u32()) }
+    }
+    .None
+}
 
-pub fn reverse_lookup(
-    outputs: [KeyOutput],
-    character: u32
-) -> Result<KeyOutput, ResolveError> { spaceman.keyboard_layout.reverse_lookup(outputs, character) }
+pub fn reverse_lookup(outputs: [KeyOutput], character: u32) -> Result<KeyOutput, ResolveError> {
+    lookup(outputs, character, false)
+}
 
 /// A dead key still names a real physical key, and Carbon hotkeys match the key code, so a
 /// layout whose only grave (German QWERTZ) is a dead key can still offer the shortcut.
-pub fn reverse_lookup_dead(
-    outputs: [KeyOutput],
-    character: u32
-) -> Result<KeyOutput, ResolveError> { spaceman.keyboard_layout.reverse_lookup_dead(outputs, character) }
+pub fn reverse_lookup_dead(outputs: [KeyOutput], character: u32) -> Result<KeyOutput, ResolveError> {
+    lookup(outputs, character, true)
+}
 
-pub fn lookup(
-    outputs: [KeyOutput],
-    character: u32,
-    dead: bool
-) -> Result<KeyOutput, ResolveError> { spaceman.keyboard_layout.lookup(outputs, character, dead) }
+pub fn lookup(outputs: [KeyOutput], character: u32, dead: bool) -> Result<KeyOutput, ResolveError> {
+    let letter = std.text.is_alphabetic(std.text.Char(character))
+    // Keep character shortcuts reachable on keyboards without a numeric keypad.
+    let found = spaceman.min_by_key(outputs, { output =>
+        if output.dead == dead && output.character == character && !(letter && output.shift) {
+            Option.Some((spaceman.contains(KEYPAD_KEY_CODES, output.key_code), output.shift))
+        } else { Option<(bool, bool)>.None }
+    })
+    match found { .Some(output) => .Ok(output), .None => .Err(.MissingCharacter(character)) }
+}
 
 pub const KEY_ACTION_DOWN: u16 = 0
 
@@ -228,51 +267,129 @@ pub const SHIFT_STATE: u32 = 2
 
 pub const OPTION_STATE: u32 = 8
 
+/// The input sources a shortcut depends on.
+@derive(Copy, Eq, Show)
+pub enum SourceRole {
+    /// The one the user picked, possibly an IME.
+    Selected
+    /// The keyboard layout beneath it.
+    Layout
+    /// The layout macOS falls back to for ASCII.
+    Ascii
+}
+
+/// A retained `TISInputSourceRef`, 0 for none. [[Sources.release]] lets it go.
+@derive(Copy, Eq, Show)
 pub struct OwnedInputSource {
     pub raw: u64
 }
 
-pub fn OwnedInputSource.copied(
-    copy: () -> u64,
-    description: str
-) -> Result<OwnedInputSource, ResolveError> { spaceman.keyboard_layout.OwnedInputSource.copied(copy, description) }
+pub fn OwnedInputSource.id(me: OwnedInputSource) -> Result<str, ResolveError> {
+    match me.identifier() {
+        .Some(id) => .Ok(id)
+        .None => .Err(.System("keyboard input source has no valid identifier"))
+    }
+}
 
-pub fn OwnedInputSource.id(me: OwnedInputSource) -> Result<str, ResolveError> { me.id() }
+/// What each key types with `held` (none, or Option) and then with Shift added. None without a
+/// Unicode layout.
+pub fn OwnedInputSource.outputs(me: OwnedInputSource, held: u32) -> Result<Option<Vec<KeyOutput>>, ResolveError> {
+    let .Some((layout, _)) = me.layout_data()? else { return .Ok(.None) }
+    let outputs: Vec<KeyOutput> = Vec.with_capacity(256)
+    for key_code in 0..VIRTUAL_KEY_COUNT {
+        if translate(layout, key_code, held, false)? is .Some(output) { outputs.push(output) }
+        if translate(layout, key_code, held | SHIFT_STATE, true)? is .Some(output) { outputs.push(output) }
+    }
+    .Ok(.Some(outputs))
+}
 
-pub fn OwnedInputSource.layout_data(
-    me: OwnedInputSource
-) -> Result<Option<(u64, u64)>, ResolveError> { me.layout_data() }
+pub fn OwnedInputSource.layout_hash(me: OwnedInputSource) -> Result<u64, ResolveError> {
+    .Ok(match me.layout_data()? {
+        .Some((bytes, length)) => with_bytes(bytes, length, { layout => fnv1a(layout) })
+        .None => 0
+    })
+}
 
-/// What each key types with `held` (none, or Option) and then with Shift added.
-pub fn OwnedInputSource.outputs(
-    me: OwnedInputSource,
-    held: u32
-) -> Result<Option<Vec<KeyOutput>>, ResolveError> { me.outputs(held) }
+/// The FNV-1a hash of `bytes`.
+pub fn fnv1a(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { hash = (hash ^ byte.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    hash
+}
 
-pub fn OwnedInputSource.layout_hash(me: OwnedInputSource) -> Result<u64, ResolveError> { me.layout_hash() }
-
-pub fn OwnedInputSource.drop(mut me: OwnedInputSource) { me.drop() }
-
+@derive(Copy)
 pub struct Sources {
     pub selected: OwnedInputSource
     pub layout: OwnedInputSource
     pub ascii: OwnedInputSource
 }
 
-pub fn Sources.current() -> Result<Sources, ResolveError> { spaceman.keyboard_layout.Sources.current() }
+/// The current sources, to [[Sources.release]] after use.
+pub fn Sources.current() -> Result<Sources, ResolveError> {
+    let sources = Sources { selected: copy_source(.Selected), layout: copy_source(.Layout), ascii: copy_source(.Ascii) }
+    let missing = if sources.selected.raw == 0 { "selected keyboard input source" }
+        else if sources.layout.raw == 0 { "keyboard layout input source" }
+        else if sources.ascii.raw == 0 { "ASCII-capable keyboard layout input source" }
+        else { return .Ok(sources) }
+    sources.release()
+    .Err(.System("macOS returned no $missing"))
+}
 
-pub fn Sources.fingerprint(me: Sources) -> Result<LayoutFingerprint, ResolveError> { me.fingerprint() }
+pub fn Sources.release(me: Sources) {
+    for source in [me.selected, me.layout, me.ascii] { if source.raw != 0 { release_source(source) } }
+}
 
-pub fn fingerprint() -> Result<LayoutFingerprint, ResolveError> { spaceman.keyboard_layout.fingerprint() }
+pub fn Sources.fingerprint(me: Sources) -> Result<LayoutFingerprint, ResolveError> {
+    let selected_hash = me.selected.layout_hash()?
+    .Ok(LayoutFingerprint {
+        selected_source: me.selected.id()?,
+        layout_source: me.layout.id()?,
+        ascii_source: me.ascii.id()?,
+        primary_layout_hash: if selected_hash == 0 { me.layout.layout_hash()? } else { selected_hash },
+        ascii_layout_hash: me.ascii.layout_hash()?
+    })
+}
 
-pub fn snapshot() -> Result<LayoutSnapshot, ResolveError> { spaceman.keyboard_layout.snapshot() }
+pub fn Sources.snapshot(me: Sources) -> Result<LayoutSnapshot, ResolveError> {
+    let fingerprint = me.fingerprint()?
+    // IMEs commonly expose no UCKeyboardLayout. In that case, macOS's current
+    // keyboard-layout source is the authoritative layout beneath the IME.
+    let typing = if me.selected.layout_data()?.is_some() { me.selected } else { me.layout }
+    let .Some(primary) = typing.outputs(0)? else {
+        return .Err(.System("current input sources expose no Unicode layout data"))
+    }
+    let option = typing.outputs(OPTION_STATE)? ?? []
+    let .Some(ascii_fallback) = me.ascii.outputs(0)? else {
+        return .Err(.System("ASCII-capable input source exposes no Unicode layout data"))
+    }
+    .Ok(LayoutSnapshot { fingerprint, primary, ascii_fallback, option })
+}
+
+pub fn fingerprint() -> Result<LayoutFingerprint, ResolveError> {
+    let sources = Sources.current()?
+    let found = sources.fingerprint()
+    sources.release()
+    found
+}
+
+pub fn snapshot() -> Result<LayoutSnapshot, ResolveError> {
+    let sources = Sources.current()?
+    let found = sources.snapshot()
+    sources.release()
+    found
+}
 
 pub fn translate(
-    move layout: u64,
+    layout: u64,
     key_code: u16,
     modifier_state: u32,
     shift: bool
-) -> Result<Option<KeyOutput>, ResolveError> { spaceman.keyboard_layout.translate(move layout, key_code, modifier_state, shift) }
+) -> Result<Option<KeyOutput>, ResolveError> {
+    let no_dead_key = translate_raw(layout, key_code, modifier_state, NO_DEAD_KEYS_MASK)?
+    let .Some(character) = no_dead_key.text else { return .Ok(.None) }
+    let normal = translate_raw(layout, key_code, modifier_state, 0)?
+    .Ok(.Some(KeyOutput { key_code, character, shift, dead: normal.dead_key_state != 0 }))
+}
 
 @derive(Copy)
 pub struct Translation {
@@ -281,12 +398,67 @@ pub struct Translation {
 }
 
 pub fn translate_raw(
-    move layout: u64,
+    layout: u64,
     key_code: u16,
     modifier_state: u32,
     options: u32
-) -> Result<Translation, ResolveError> { spaceman.keyboard_layout.translate_raw(move layout, key_code, modifier_state, options) }
+) -> Result<Translation, ResolveError> {
+    let units: [u16; 16] = [0u16; 16]
+    let length: u32 = 0
+    let dead_key_state: u32 = 0
+    let status = key_translate(layout, key_code, modifier_state, options, mut dead_key_state, mut length, mut units)
+    if status != 0 { return .Err(.System("UCKeyTranslate failed for virtual key ${hex(key_code)} ($status)")) }
+    if length > 16 { return .Err(.System("UCKeyTranslate returned invalid length")) }
+    if length == 0 { return .Ok(Translation { text: .None, dead_key_state }) }
+    let text = std.sys.utf16_slice_to_utf8(units[..length.to_u64()]) catch {
+        _ => return .Err(.System("UCKeyTranslate returned invalid UTF-16 for virtual key ${hex(key_code)}"))
+    }
+    .Ok(Translation { text: one_scalar(text), dead_key_state })
+}
 
-pub fn cf_string(move value: u64) -> Option<str> { spaceman.keyboard_layout.cf_string(move value) }
+/// `0x0a`.
+priv fn hex(key_code: u16) -> str { "0x${std.text.fmt_hex_u64(key_code.to_u64(), 2)}" }
 
-pub fn one_scalar(text: str) -> Option<u32> { spaceman.keyboard_layout.one_scalar(text) }
+/// The scalar `text` is, when it is exactly one.
+pub fn one_scalar(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let first = std.text.decode_char(text, 0)
+    if first.len == text.len() { .Some(first.c) } else { .None }
+}
+
+// macOS: `TISCopyCurrentKeyboardInputSource`, `TISCopyCurrentKeyboardLayoutInputSource` or
+// `TISCopyCurrentASCIICapableKeyboardLayoutInputSource` (Carbon), as `role` says. The source comes
+// retained; raw 0 when null.
+fn copy_source(role: SourceRole) -> OwnedInputSource { spaceman.todo() }
+
+// macOS: `CFRelease`.
+fn release_source(source: OwnedInputSource) { spaceman.unwritten() }
+
+/// The source's `kTISPropertyInputSourceID`.
+// macOS: `TISGetInputSourceProperty(source, kTISPropertyInputSourceID)`, a borrowed `CFString`; None
+// when it is null or no string.
+pub fn OwnedInputSource.identifier(me: OwnedInputSource) -> Option<str> { spaceman.todo() }
+
+/// Where the source's `UCKeyboardLayout` starts and its length in bytes, good while the source is
+/// retained. None when it has no Unicode layout.
+// macOS: `TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)`, a borrowed `CFData`
+// (None when null), then `CFDataGetBytePtr` and `CFDataGetLength`. A null pointer or a length of 0
+// or less is `.Err(.System("keyboard input source contains empty Unicode layout data"))`.
+pub fn OwnedInputSource.layout_data(me: OwnedInputSource) -> Result<Option<(u64, u64)>, ResolveError> { spaceman.todo() }
+
+/// Lends the `length` bytes at `pointer` to `use`.
+// macOS: a `[u8]` over C memory, through `std.ffi.Ptr` with `std.Unsafe`.
+fn with_bytes(pointer: u64, length: u64, use: [u8] -> u64) -> u64 { spaceman.todo() }
+
+/// Fills `units` with the UTF-16 `key_code` types; returns the `OSStatus`.
+// macOS: `UCKeyTranslate(layout, key_code, KEY_ACTION_DOWN, modifier_state, LMGetKbdType(), options,
+// &dead_key_state, 16, &length, units)`.
+fn key_translate(
+    layout: u64,
+    key_code: u16,
+    modifier_state: u32,
+    options: u32,
+    mut dead_key_state: u32,
+    mut length: u32,
+    mut units: [u16; 16]
+) -> i32 { spaceman.todo() }

@@ -1,0 +1,695 @@
+namespace spaceman.hotkeys
+
+fn layout() -> spaceman.keyboard_layout.LayoutSnapshot {
+    spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (60, 'h', false, false),
+            (61, 'j', false, false),
+            (62, 'k', false, false),
+            (63, 'l', false, false),
+            (64, 'f', false, false),
+            (65, '/', false, false),
+            (66, '-', false, false),
+            (67, '=', false, false),
+            (68, '`', false, false)
+        ],
+        []
+    )
+}
+
+fn planned(
+    enabled: [spaceman.WorkspaceId],
+    shortcuts: spaceman.shortcuts.Shortcuts,
+    layout: spaceman.keyboard_layout.LayoutSnapshot
+) -> HotkeyPlan { spaceman.unwrap_ok(HotkeyPlan.from_layout(enabled, shortcuts, layout)) }
+
+fn action(plan: HotkeyPlan, description: str) -> Option<view spaceman.app.WorkerAction> {
+    for registration in plan.registrations {
+        if registration.description == description { return .Some(registration.action) }
+    }
+    .None
+}
+
+fn runs(plan: HotkeyPlan, description: str, wanted: spaceman.app.WorkerAction) -> bool {
+    action(plan, description) is .Some(found) && found == wanted
+}
+
+test "pin shortcut runs the same action as ctl pin" {
+    assert worker_action(.Pin) == .TogglePin
+}
+
+test "last used window shortcut runs the same action as ctl focus recent" {
+    assert worker_action(.FocusRecent) == .FocusRecent
+}
+
+test "registrations carry switch move layout and float actions including zero key" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), layout())
+    let one = spaceman.unwrap_ok(spaceman.WorkspaceId.new(1))
+    let ten = spaceman.unwrap_ok(spaceman.WorkspaceId.new(10))
+    let items: Vec<(str, spaceman.app.WorkerAction)> = [
+        ("switch workspace 1", .SwitchWorkspace(one)),
+        ("column width full", .ColumnWidth(.Full)),
+        ("column width next", .ColumnWidth(.Next)),
+        ("column width prev", .ColumnWidth(.Prev)),
+        ("toggle floating window", .ToggleFloat),
+        ("toggle layout", .ToggleLayout),
+        ("workspace back-and-forth", .WorkspaceBackAndForth),
+        ("move workspace to next display", .MoveWorkspaceToDisplay(.Next)),
+        ("shrink layout", .Resize(.Shrink)),
+        ("grow layout", .Resize(.Grow)),
+        ("cycle workspace windows", .CycleFocus),
+        ("cycle workspace windows backward", .CycleFocusPrevious),
+        ("focus left", .Focus(.Left)),
+        ("focus right", .Focus(.Right)),
+        ("move window left", .Reorder(.Left)),
+        ("move window right", .Reorder(.Right)),
+        ("switch workspace 10", .SwitchWorkspace(ten)),
+        ("move window to workspace 10", .MoveFocused(ten))
+    ]
+    for item in items {
+        assert runs(plan, item.0, item.1)
+    }
+}
+
+fn scratchpad_chords(plan: HotkeyPlan) -> Vec<(u32, u32, spaceman.app.WorkerAction)> {
+    [(item.key_code, item.modifiers, item.action.clone()) for item in plan.registrations if item.action is .Scratchpad(_)]
+}
+
+test "scratchpad shortcuts register only while the lab is on" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let layout = spaceman.keyboard_layout.LayoutSnapshot.for_test([(42, '\\', false, false)], [])
+    let off = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), layout)
+    assert scratchpad_chords(off).is_empty()
+    let shortcuts = spaceman.shortcuts.Shortcuts { scratchpad: true, ..spaceman.shortcuts.Shortcuts.initial() }
+    let on = planned(enabled, shortcuts, layout)
+    assert scratchpad_chords(on) == [
+        (42, OPTION_KEY, .Scratchpad(.Toggle)),
+        (42, OPTION_KEY | SHIFT_KEY, .Scratchpad(.Mark))
+    ]
+    assert on.registrations.len() == off.registrations.len() + 2
+}
+
+test "column width shortcuts follow the base modifier and the defaults switch" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let full = spaceman.app.WorkerAction.ColumnWidth(.Full)
+    assert modifiers("version = 1", enabled, full) == [OPTION_KEY | SHIFT_KEY]
+    assert modifiers("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n", enabled, full) == [
+        CONTROL_KEY | OPTION_KEY | SHIFT_KEY
+    ]
+    assert modifiers(
+        "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"alt+h\" = \"float\"\n",
+        enabled,
+        full
+    ).is_empty()
+    assert built_in("alt+.")
+}
+
+fn config_shortcuts(source: str) -> spaceman.shortcuts.Shortcuts {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(source)).shortcuts().to_owned()
+}
+
+/// Whether `source` is a built-in shortcut under Option.
+fn built_in(source: str) -> bool {
+    let chord = spaceman.unwrap_ok(spaceman.shortcuts.parse_chord(source))
+    spaceman.shortcuts.is_built_in_chord(chord, spaceman.shortcuts.Modifiers.OPTION, [])
+}
+
+fn modifiers(source: str, enabled: Vec<spaceman.WorkspaceId>, action: spaceman.app.WorkerAction) -> Vec<u32> {
+    let plan = planned(enabled, config_shortcuts(source), layout())
+    [item.modifiers for item in plan.registrations if item.action == action]
+}
+
+test "column shortcuts follow the base modifier and never displace another default" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let home = 0x73u32
+    let end = 0x77u32
+    let left = 0x7bu32
+    let right = 0x7cu32
+    let period = 0x2fu32
+    let option = OPTION_KEY
+    let control = CONTROL_KEY
+    let shift = SHIFT_KEY
+    // ⌥Home/End focus the ends; ⌃⌥Home/End and ⌃⌥⇧←/→ move columns; ⌥⇧. pins one. In key order.
+    let expected: Vec<(spaceman.column_command.ColumnCommand, u32, u32)> = [
+        (.Pin, period, option | shift),
+        (.Focus(.First), home, option),
+        (.Move(.End(.First)), home, option | control),
+        (.Focus(.Last), end, option),
+        (.Move(.End(.Last)), end, option | control),
+        (.Move(.Side(.Left)), left, option | control | shift),
+        (.Move(.Side(.Right)), right, option | control | shift)
+    ]
+    assert column_chords("version = 1", enabled) == expected
+    // With Control in the base, moving to an end would be the chord of focusing it: that
+    // command keeps it and the move goes without a default.
+    let expected: Vec<(spaceman.column_command.ColumnCommand, u32, u32)> = [
+        (.Pin, period, option | control | shift),
+        (.Focus(.First), home, option | control),
+        (.Focus(.Last), end, option | control),
+        (.Move(.Side(.Left)), left, option | control | shift),
+        (.Move(.Side(.Right)), right, option | control | shift)
+    ]
+    assert column_chords("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n", enabled) == expected
+    let bare = "version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"alt+h\" = \"float\"\n"
+    assert column_chords(bare, enabled).is_empty()
+    assert built_in("ctrl+alt+shift+left")
+}
+
+/// The column commands' chords, in key order. Checks that no two shortcuts share a chord.
+fn column_chords(
+    source: str,
+    enabled: Vec<spaceman.WorkspaceId>
+) -> Vec<(spaceman.column_command.ColumnCommand, u32, u32)> {
+    let plan = planned(enabled, config_shortcuts(source), layout())
+    assert distinct_chords(plan)
+    let chords: Vec<(spaceman.column_command.ColumnCommand, u32, u32)> = []
+    for item in plan.registrations {
+        if item.action is .Column(command) { chords.push((command, item.key_code, item.modifiers)) }
+    }
+    chords.sort_by({ a, b =>
+        (a.1, a.2).cmp((b.1, b.2))
+    })
+    chords
+}
+
+fn distinct_chords(plan: HotkeyPlan) -> bool {
+    spaceman.set_of([(item.key_code, item.modifiers) for item in plan.registrations]).len() == plan.registrations.len()
+}
+
+test "full plan contains all forty six registrations" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), layout())
+    assert plan.registrations.len() == 46
+    let move_ws = spaceman.unwrap(spaceman.find_view(plan.registrations, { item =>
+        (item.action == .MoveWorkspaceToDisplay(.Next))
+    }))
+    assert move_ws.modifiers == OPTION_KEY | SHIFT_KEY
+}
+
+test "float shortcut is option shift space and collides with nothing" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), layout())
+    let float = [registration.clone() for registration in plan.registrations if registration.action == .ToggleFloat]
+    assert float.len() == 1
+    // Physical kVK_Space, so every keyboard layout can press it.
+    assert float[0].key_code == 0x31
+    assert float[0].modifiers == OPTION_KEY | SHIFT_KEY
+    assert float[0].description == "toggle floating window"
+    assert distinct_chords(plan)
+}
+
+test "named workspace claims its letter shortcuts" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    enabled.push(spaceman.unwrap_ok(spaceman.WorkspaceId.named('H')))
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), layout())
+    let h = spaceman.unwrap_ok(spaceman.WorkspaceId.named('H'))
+    assert runs(plan, "switch workspace H", .SwitchWorkspace(h))
+    assert runs(plan, "move window to workspace H", .MoveFocused(h))
+    assert action(plan, "focus left").is_none()
+    assert action(plan, "move window left").is_none()
+}
+
+test "layout required shift is composed with command modifiers" {
+    let layout = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (60, 'h', false, false),
+            (61, 'j', false, false),
+            (62, 'k', false, false),
+            (63, 'l', false, false),
+            (64, 'f', false, false),
+            (65, '/', true, false),
+            (66, '-', false, false),
+            (67, '=', false, false),
+            (68, '`', false, false)
+        ],
+        []
+    )
+    let plan = planned([], spaceman.shortcuts.Shortcuts.initial(), layout)
+    let toggle_layout = spaceman.unwrap(spaceman.find_view(plan.registrations, { item =>
+        item.action == .ToggleLayout
+    }))
+    assert toggle_layout.modifiers == OPTION_KEY | SHIFT_KEY
+}
+
+test "duplicate chords skip only the conflicting shortcut" {
+    let layout = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (60, 'h', false, false),
+            (60, 'j', false, false),
+            (62, 'k', false, false),
+            (63, 'l', false, false),
+            (64, 'f', false, false),
+            (65, '/', false, false),
+            (66, '-', false, false),
+            (67, '=', false, false),
+            (68, '`', false, false)
+        ],
+        []
+    )
+    let plan = planned([], spaceman.shortcuts.Shortcuts.initial(), layout)
+    assert runs(plan, "focus left", .Focus(.Left))
+    assert action(plan, "focus down").is_none()
+    assert runs(plan, "toggle layout", .ToggleLayout)
+    assert plan.warnings.any({ item => item.contains("skipped focus down") })
+}
+
+test "italian pro without a grave keeps tiling and remaps shifted punctuation" {
+    // Italian – Pro: no key types a plain grave, `/` is Shift+7 (virtual key 0x1a, the
+    // physical 7 key), and `=` is Shift+0 (0x1d, the physical 0 key).
+    let italian = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (4, 'h', false, false),
+            (38, 'j', false, false),
+            (40, 'k', false, false),
+            (37, 'l', false, false),
+            (3, 'f', false, false),
+            (0x1a, '/', true, false),
+            (0x1b, '-', false, false),
+            (0x1d, '=', true, false)
+        ],
+        []
+    )
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), italian)
+    // The semantic number row still owns Option+Shift+7 and Option+Shift+0.
+    assert described("move window to workspace 7", plan).key_code == 0x1a
+    assert described("move window to workspace 10", plan).key_code == 0x1d
+    // Each shifted punctuation shortcut moves to its plain ANSI physical key instead of
+    // colliding with a workspace chord or disappearing.
+    let items: Vec<(str, u32, u32)> = [
+        ("toggle layout", 0x2c, OPTION_KEY),
+        ("grow layout", 0x18, OPTION_KEY),
+        ("shrink layout", 0x1b, OPTION_KEY),
+        ("cycle workspace windows", 0x32, OPTION_KEY)
+    ]
+    for item in items {
+        // The missing grave falls back to the key above Tab.
+        let registration = described(item.0, plan)
+        assert registration.key_code == item.1
+        assert registration.modifiers == item.2
+    }
+    let focus_left = described("focus left", plan)
+    assert focus_left.key_code == 4
+    assert focus_left.modifiers == OPTION_KEY
+    assert focus_left.action == .Focus(.Left)
+    assert described("switch workspace 1", plan).key_code == 0x12
+    assert plan.warnings.is_empty()
+}
+
+fn described(description: str, plan: HotkeyPlan) -> Registration {
+    for item in plan.registrations { if item.description == description { return item.clone() } }
+    spaceman.unreachable()
+}
+
+test "german dead grave key still plans the cycle shortcut" {
+    // German QWERTZ exposes no live grave; the only one is a dead key on 0x0a.
+    let german = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (4, 'h', false, false),
+            (38, 'j', false, false),
+            (40, 'k', false, false),
+            (37, 'l', false, false),
+            (3, 'f', false, false),
+            (0x2c, '/', true, false),
+            (0x1b, '-', false, false),
+            (0x18, '=', false, false),
+            (0x0a, '`', false, true)
+        ],
+        []
+    )
+    let plan = planned([], spaceman.shortcuts.Shortcuts.initial(), german)
+    let cycle = spaceman.unwrap(spaceman.find_view(plan.registrations, { item => item.action == .CycleFocus }))
+    assert cycle.key_code == 0x0a
+    assert cycle.modifiers == OPTION_KEY
+    assert plan.warnings.is_empty()
+}
+
+test "layout without letters keeps semantic and punctuation shortcuts" {
+    // Cyrillic without an ASCII-capable fallback cannot type h, j, k or l at all.
+    let non_latin_without_ascii_fallback = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (60, 'ж', false, false),
+            (61, 'д', false, false),
+            (62, 'л', false, false),
+            (63, 'о', false, false),
+            (65, '/', false, false),
+            (66, '-', false, false),
+            (67, '=', false, false)
+        ],
+        []
+    )
+    let plan = planned([], spaceman.shortcuts.Shortcuts.initial(), non_latin_without_ascii_fallback)
+    assert action(plan, "focus left").is_none()
+    assert runs(plan, "toggle layout", .ToggleLayout)
+    assert runs(plan, "workspace back-and-forth", .WorkspaceBackAndForth)
+    assert runs(plan, "cycle workspace windows", .CycleFocus)
+    assert plan.warnings.any({ item => item.contains("skipped focus left") && item.contains("does not produce 'h'") })
+}
+
+fn shortcuts(defaults: bool, bindings: str) -> spaceman.shortcuts.Shortcuts {
+    config_shortcuts("version = 1\n[shortcuts]\ndefaults = $defaults\n[shortcuts.bindings]\n$bindings")
+}
+
+fn registration(plan: HotkeyPlan, action: spaceman.app.WorkerAction) -> Vec<Registration> {
+    [registration.clone() for registration in plan.registrations if registration.action == action]
+}
+
+test "workspace step bindings register by default" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let next = spaceman.app.WorkerAction.StepWorkspace(.Next)
+    let bindings = shortcuts(true, "\"ctrl+alt+h\" = \"switch next\"")
+    let plan = planned(enabled, bindings, layout())
+    assert registration(plan, next).len() == 1
+    assert plan.warnings.is_empty()
+}
+
+test "configured binding replaces the built in shortcut on its chord" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = shortcuts(true, "\"alt+j\" = \"layout\"")
+    let plan = planned(enabled, shortcuts, layout())
+    // Option+J now flips the split instead of focusing down, with no collision warning.
+    let toggles = registration(plan, .ToggleLayout)
+    assert toggles.any({ item => item.key_code == 61 && item.modifiers == OPTION_KEY })
+    assert action(plan, "focus down").is_none()
+    // The built-in Option+/ stays, and so does Option+Shift+J.
+    assert toggles.any({ item => item.key_code == 65 })
+    assert runs(plan, "move window down", .Reorder(.Down))
+    assert plan.warnings.is_empty()
+}
+
+test "arrow keys and extra modifiers register their virtual key codes" {
+    let shortcuts = shortcuts(
+        true,
+        "\n            \"alt+left\" = \"move-direction left\"\n            \"alt+shift+ctrl+right\" = \"focus right\"\n            \"alt+shift+b\" = \"balance\"\n            \"ctrl+alt+w\" = \"resize width 1200\"\n            "
+    )
+    let layout_with_b = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [(11, 'b', false, false), (13, 'w', false, false)],
+        []
+    )
+    let plan = planned([], shortcuts, layout_with_b)
+    let reorder = registration(plan, .Reorder(.Left))
+    assert reorder.any({ item => item.key_code == 0x7b && item.modifiers == OPTION_KEY })
+    let focus = registration(plan, .Focus(.Right))
+    assert focus.any({ item => item.key_code == 0x7c && item.modifiers == OPTION_KEY | SHIFT_KEY | CONTROL_KEY })
+    assert registration(plan, .Balance).len() == 1
+    let resize = registration(plan, .ResizeTo(.Horizontal, 1200))
+    assert resize.any({ item => item.key_code == 13 && item.modifiers == OPTION_KEY | CONTROL_KEY })
+}
+
+test "move tab bindings queue move tab with and without follow" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = shortcuts(
+        true,
+        "\n            \"ctrl+alt+shift+2\" = \"move-tab 2\"\n            \"ctrl+alt+shift+3\" = \"move-tab 3 --follow\"\n            "
+    )
+    let plan = planned(enabled, shortcuts, layout())
+    let send = registration(
+        plan,
+        spaceman.app.WorkerAction.MoveTab { target: spaceman.WorkspaceId.TWO, follow: false }
+    )
+    assert send.len() == 1
+    assert send[0].modifiers == OPTION_KEY | SHIFT_KEY | CONTROL_KEY
+    assert send[0].description == "move tab to workspace 2"
+    let follow = registration(
+        plan,
+        spaceman.app.WorkerAction.MoveTab { target: spaceman.WorkspaceId.THREE, follow: true }
+    )
+    assert follow.len() == 1
+    // The built-in Move shortcut on Option+Shift+2 is untouched.
+    assert runs(plan, "move window to workspace 2", .MoveFocused(spaceman.WorkspaceId.TWO))
+    assert plan.warnings.is_empty()
+}
+
+test "none unbinds a built in shortcut without registering anything" {
+    let shortcuts = shortcuts(true, "\"alt+h\" = \"none\"")
+    let plan = planned([], shortcuts, layout())
+    assert action(plan, "focus left").is_none()
+    assert !plan.registrations.any({ item => item.key_code == 60 && item.modifiers == OPTION_KEY })
+    assert plan.warnings.is_empty()
+}
+
+test "unbinding a shifted punctuation shortcut keeps the workspace move on its key" {
+    // German and Nordic type `/` with Shift+7 and `=` with Shift+0, so `ctrl+alt+/` and
+    // `ctrl+alt+=` press the same keys as Move to workspace 7 and 10 (#974).
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = config_shortcuts("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n[shortcuts.bindings]\n\"ctrl+alt+/\" = \"none\"\n\"ctrl+alt+=\" = \"none\"\n")
+    let plan = planned(enabled, shortcuts, german())
+    let moved = CONTROL_KEY | OPTION_KEY | SHIFT_KEY
+    assert chords(plan, "move window to workspace 7") == [(26, moved)]
+    assert chords(plan, "move window to workspace 10") == [(29, moved)]
+    assert chords(plan, "toggle layout").is_empty()
+    assert chords(plan, "grow layout").is_empty()
+}
+
+test "none still unbinds the tab and space built ins" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = shortcuts(
+        true,
+        "\n            \"alt+tab\" = \"none\"\n            \"alt+shift+tab\" = \"none\"\n            \"alt+shift+space\" = \"none\"\n            "
+    )
+    let plan = planned(enabled, shortcuts, layout())
+    let items: Vec<str> = ["workspace back-and-forth", "move workspace to next display", "toggle floating window"]
+    for description in items {
+        assert chords(plan, description).is_empty()
+    }
+    let items: Vec<(u32, u32)> = [(0x30, OPTION_KEY), (0x30, OPTION_KEY | SHIFT_KEY), (0x31, OPTION_KEY | SHIFT_KEY)]
+    for chord in items {
+        assert !plan.registrations.any({ item => (item.key_code, item.modifiers) == chord })
+    }
+}
+
+test "none on a built in letter chord still removes the built in" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = shortcuts(true, "\"alt+shift+h\" = \"none\"")
+    let plan = planned(enabled, shortcuts, layout())
+    assert chords(plan, "move window left").is_empty()
+    assert !chords(plan, "focus left").is_empty()
+}
+
+test "defaults false registers only the configured bindings" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = shortcuts(
+        false,
+        "\n            \"alt+1\" = \"switch 1\"\n            \"alt+shift+1\" = \"move 1\"\n            \"alt+v\" = \"float\"\n            "
+    )
+    let with_v = spaceman.keyboard_layout.LayoutSnapshot.for_test([(69, 'v', false, false)], [])
+    let plan = planned(enabled, shortcuts, with_v)
+    assert plan.registrations.len() == 3
+    assert runs(plan, "switch workspace 1", .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+    assert registration(plan, .ToggleFloat)[0].key_code == 69
+}
+
+test "binding a workspace that is not enabled is skipped with a warning" {
+    let shortcuts = shortcuts(true, "\"alt+s\" = \"switch S\"")
+    let enabled = spaceman.WorkspaceId.numbered()
+    let layout = spaceman.keyboard_layout.LayoutSnapshot.for_test([(1, 's', false, false)], [])
+    let plan = planned(enabled, shortcuts, layout)
+    assert action(plan, "switch workspace S").is_none()
+    assert plan.warnings.any({ item => item.contains("alt+s") && item.contains("workspace S") })
+}
+
+test "modifier moves every built in shortcut and keeps shift for move" {
+    let shortcuts = config_shortcuts("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n[shortcuts.bindings]\n\"alt+h\" = \"layout\"")
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, shortcuts, layout())
+    let base = CONTROL_KEY | OPTION_KEY
+    let items: Vec<(str, u32)> = [
+        ("focus left", base),
+        ("move window left", base | SHIFT_KEY),
+        ("switch workspace 3", base),
+        ("move window to workspace 3", base | SHIFT_KEY),
+        ("toggle floating window", base | SHIFT_KEY),
+        ("cycle workspace windows", base)
+    ]
+    for item in items {
+        assert described(item.0, plan).modifiers == item.1
+    }
+    // A binding is an exact chord: plain Option+H flips the split beside Ctrl+Option+H.
+    assert registration(plan, .ToggleLayout).any({ item => item.key_code == 60 && item.modifiers == OPTION_KEY })
+    assert plan.warnings.is_empty()
+}
+
+test "keeping fixed scratchpad unbind under new base modifier keeps toggle disabled" {
+    let layout = spaceman.keyboard_layout.LayoutSnapshot.for_test([(42, '\\', false, false)], [])
+    let shortcuts = config_shortcuts("version = 1\n[labs]\nscratchpad = true\n[shortcuts]\nmodifier = 'ctrl+alt'\n[shortcuts.bindings]\n'alt+\\' = 'none'\n")
+    let enabled: [spaceman.WorkspaceId; 1] = [spaceman.unwrap_ok(spaceman.WorkspaceId.new(1))]
+    let plan = planned(enabled, shortcuts, layout)
+    assert action(plan, "show or hide the scratchpad").is_none()
+    assert runs(plan, "move window to or from the scratchpad", .Scratchpad(.Mark))
+    let switch_1 = spaceman.unwrap(spaceman.find_view(plan.registrations, { item =>
+        item.description == "switch workspace 1"
+    }))
+    assert switch_1.modifiers == CONTROL_KEY | OPTION_KEY
+}
+
+/// German QWERTZ as `UCKeyTranslate` reports it: the default shortcuts' keys, and what
+/// Option and Option+Shift type on them. `@` and `[ ] | { } \` come only from Option.
+fn german() -> spaceman.keyboard_layout.LayoutSnapshot {
+    spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (4, 'h', false, false),
+            (38, 'j', false, false),
+            (40, 'k', false, false),
+            (37, 'l', false, false),
+            (3, 'f', false, false),
+            (26, '7', false, false),
+            (26, '/', true, false),
+            (44, '-', false, false),
+            (29, '=', true, false),
+            (24, '`', true, true),
+            (42, '\'', true, false)
+        ],
+        []
+    ).with_option_layer(
+        [
+            (4, 'ª', false, false),
+            (38, 'º', false, false),
+            (40, '∆', false, false),
+            (37, '@', false, false),
+            (37, 'ﬂ', true, false),
+            (3, 'ƒ', false, false),
+            (18, '¡', false, false),
+            (23, '[', false, false),
+            (22, ']', false, false),
+            (26, '|', false, false),
+            (26, '\\', true, false),
+            (28, '{', false, false),
+            (25, '}', false, false),
+            (22, '^', true, true),
+            (44, '–', false, false)
+        ]
+    )
+}
+
+fn chords(plan: HotkeyPlan, description: str) -> Vec<(u32, u32)> {
+    [(registration.key_code, registration.modifiers) for registration in plan.registrations if registration.description == description]
+}
+
+test "german option l is left for typing at signs" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), german())
+    assert chords(plan, "focus right").is_empty()
+    assert !plan.registrations.any({ item => (item.key_code, item.modifiers) == (37u32, OPTION_KEY) })
+    let warning = spaceman.unwrap(spaceman.find_view(plan.warnings, { item => item.contains("skipped focus right") }))
+    assert warning.contains("Option+L")
+    assert warning.contains("'@'")
+    assert warning.contains("[shortcuts.bindings]")
+    assert warning.contains("modifier = \"ctrl+alt\"")
+    // Option+Shift+L types a ligature, not punctuation: the move stays.
+    assert chords(plan, "move window right") == [(37, OPTION_KEY | SHIFT_KEY)]
+    assert chords(plan, "focus left") == [(4, OPTION_KEY)]
+}
+
+test "german number row brackets and braces stay typeable" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), german())
+    for number in 5u32..=9 {
+        assert chords(plan, "switch workspace $number").is_empty()
+    }
+    let items: Vec<u32> = [1, 2, 3, 4, 10]
+    for number in items {
+        assert chords(plan, "switch workspace $number").len() == 1
+    }
+    // Option+Shift+7 is German's backslash; Option+Shift+6 is a dead circumflex, which
+    // the ^ key types too.
+    assert chords(plan, "move window to workspace 7").is_empty()
+    assert chords(plan, "move window to workspace 6") == [(22, OPTION_KEY | SHIFT_KEY)]
+    assert plan.warnings.any({ item =>
+        item.contains("move window to workspace 7")
+            && item.contains("Option+Shift+7")
+            && item.contains("'\\\\'")
+    })
+    // Toggle layout's `/` is Shift+7 there; Option+Shift+7 being the backslash, it falls
+    // back to the ANSI slash position, which types an en dash with Option.
+    assert chords(plan, "toggle layout") == [(0x2c, OPTION_KEY)]
+    assert plan.warnings.len() == 7
+}
+
+test "a binding on an option layer chord is honored" {
+    let enabled = spaceman.WorkspaceId.numbered()
+    let shortcuts = shortcuts(
+        true,
+        "\n            \"alt+l\" = \"focus right\"\n            \"alt+5\" = \"switch 5\"\n            "
+    )
+    let plan = planned(enabled, shortcuts, german())
+    assert chords(plan, "focus right") == [(37, OPTION_KEY)]
+    assert chords(plan, "switch workspace 5") == [(23, OPTION_KEY)]
+    assert !plan.warnings.any({ item => (item.contains("focus right") || item.contains("switch workspace 5")) })
+}
+
+test "a modifier with control keeps every built in shortcut on german" {
+    let shortcuts = config_shortcuts("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, shortcuts, german())
+    assert chords(plan, "focus right") == [(37, CONTROL_KEY | OPTION_KEY)]
+    assert chords(plan, "switch workspace 7").len() == 1
+    assert plan.warnings.is_empty()
+}
+
+test "us option layer takes nothing from the built in shortcuts" {
+    // US: Option types symbols (¬ on L, ∞ on 5), none of them ASCII punctuation.
+    let us = layout().with_option_layer(
+        [
+            (60, '˙', false, false),
+            (63, '¬', false, false),
+            (63, 'Ò', true, false),
+            (23, '∞', false, false),
+            (68, '`', false, true),
+            (68, '`', true, false)
+        ]
+    )
+    let enabled = spaceman.WorkspaceId.numbered()
+    let plan = planned(enabled, spaceman.shortcuts.Shortcuts.initial(), us)
+    assert chords(plan, "focus right") == [(63, OPTION_KEY)]
+    assert plan.registrations.len() == 46
+    assert plan.warnings.is_empty()
+}
+
+test "french option shift l is left for typing pipes" {
+    // French AZERTY types | only with Option+Shift+L, and @ on its own key.
+    let french = spaceman.keyboard_layout.LayoutSnapshot.for_test(
+        [
+            (4, 'h', false, false),
+            (38, 'j', false, false),
+            (40, 'k', false, false),
+            (37, 'l', false, false),
+            (10, '@', false, false)
+        ],
+        []
+    ).with_option_layer([(37, '¬', false, false), (37, '|', true, false), (42, '@', false, false)])
+    let plan = planned([], spaceman.shortcuts.Shortcuts.initial(), french)
+    assert chords(plan, "focus right") == [(37, OPTION_KEY)]
+    assert chords(plan, "move window right").is_empty()
+    assert plan.warnings.any({ item => item.contains("move window right") && item.contains("'|'") })
+    // Option+` lands on 0x2a there, whose @ the @ key also types: it stays.
+    assert french.option_only_character(42, false).is_none()
+}
+
+test "a delivered hotkey is queued and wakes the main loop at once" {
+    let actions: std.sync.Channel<spaceman.app.Action> = std.sync.Channel.new(0)
+    let sender = actions.sink()
+    let wakes: u32 = 0
+    queue(sender, .Hotkey(7), { => wakes += 1 })
+    assert wakes == 1
+    assert actions.try_recv() is .Ok(.Hotkey(7))
+    std.sync.Channel.close(actions)
+    // Nothing listens any more: no wake.
+    queue(sender, .Hotkey(8), { => wakes += 1 })
+    assert wakes == 1
+    std.sync.Sink.release(move sender)
+    std.sync.Channel.release(move actions)
+}
+
+fn no_wake() {}
+
+test "a handler answers only for its own hotkeys" {
+    let actions: std.sync.Channel<spaceman.app.Action> = std.sync.Channel.new(0)
+    let context = HandlerContext { signature: COMMAND_TAB_SIGNATURE, sender: actions.sink(), wake: no_wake }
+    assert context.handle(EventHotKeyId { signature: SIGNATURE, id: BACKWARD }) == EVENT_NOT_HANDLED
+    assert context.handle(EventHotKeyId { signature: COMMAND_TAB_SIGNATURE, id: BACKWARD }) == 0
+    assert actions.try_recv() is .Ok(.CommandTab { backward: true })
+    let HandlerContext { sender, .. } = move context
+    std.sync.Sink.release(move sender)
+    std.sync.Channel.release(move actions)
+}
