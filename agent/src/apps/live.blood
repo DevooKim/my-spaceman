@@ -1,0 +1,66 @@
+/// The production [[AppKit]]: `native/apps.m`, on the main thread.
+namespace spaceman.agent.apps
+
+pub extern service AppsShim {
+    fn installed(bundle_id: [u8], mut out: [u8]) -> u64 = "spaceman_apps_installed"
+    fn category(bundle_id: [u8], mut out: [u8]) -> u64 = "spaceman_apps_category"
+    fn running(mut out: [u8]) -> u64 = "spaceman_apps_running"
+    fn terminate(pid: i32) -> u32 = "spaceman_apps_terminate"
+}
+
+pub layer AppKit.Live: AppKit needs { AppsShim } {
+    fn installed(bundle_id: str) -> Option<App> {
+        let out: [u8; 2048] = [0; 2048]
+        let length = AppsShim.installed(std.bytes.of_str(bundle_id), mut out)
+        let answer = std.text.from_utf8_lossy(out[0..length])
+        let .Some((path, name)) = spaceman.split_once(answer, "\t") else { return .None }
+        .Some(App { name: spaceman.strip_suffix(name, ".app") ?? name.clone(), path: .Some(path.clone()) })
+    }
+    fn category(bundle_id: str) -> Option<str> {
+        let out: [u8; 256] = [0; 256]
+        let length = AppsShim.category(std.bytes.of_str(bundle_id), mut out)
+        if length == 0 { .None } else { .Some(std.text.from_utf8_lossy(out[0..length])) }
+    }
+    fn running() -> Vec<RunningApp> {
+        // Room for some hundreds of apps at a full path each.
+        let out: Vec<u8> = Vec.filled(262_144, 0)
+        let length = AppsShim.running(mut out)
+        parse_running(std.text.from_utf8_lossy(out[..length]))
+    }
+    fn terminate(pid: i32) -> bool { AppsShim.terminate(pid) != 0 }
+}
+
+priv fn given(field: str) -> Option<str> { if field.is_empty() { .None } else { .Some(field.clone()) } }
+
+/// The shim's list, one app a line.
+priv fn parse_running(list: str) -> Vec<RunningApp> {
+    let apps: Vec<RunningApp> = []
+    for line in list.split("\n") {
+        let fields = line.split("\t")
+        if fields.len() != 6 { continue }
+        apps.push(RunningApp {
+            pid: std.num.parse_i32(fields[0]) ?? 0
+            policy: match fields[1] { "0" => .Regular, "1" => .Accessory, _ => .Prohibited }
+            bundle_id: given(fields[2])
+            name: given(fields[3])
+            path: given(fields[4])
+            executable: given(fields[5])
+        })
+    }
+    apps
+}
+
+test "the shim's list of running apps" {
+    let apps = parse_running("7\t0\tcom.apple.Notes\tNotes\t/System/Applications/Notes.app\tNotes\n9\t2\t\t\t\tagent\n")
+    assert apps == [
+        RunningApp {
+            pid: 7
+            bundle_id: .Some("com.apple.Notes")
+            name: .Some("Notes")
+            path: .Some("/System/Applications/Notes.app")
+            executable: .Some("Notes")
+            policy: .Regular
+        },
+        RunningApp { pid: 9, executable: .Some("agent"), policy: .Prohibited }
+    ]
+}

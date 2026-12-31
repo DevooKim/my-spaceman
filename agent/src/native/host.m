@@ -253,8 +253,18 @@ static void follow_pointer(SpacemanPanel *panel) {
     if (window.ignoresMouseEvents == inside) window.ignoresMouseEvents = !inside;
 }
 
+// A panel that lets the pointer through gets no move events, so while one shows the UI loop gets a
+// turn whenever the pointer moved.
 static void follow_pointers(void) {
-    for (NSString *name in g_panels) follow_pointer(g_panels[name]);
+    static NSPoint last;
+    bool shows = false;
+    for (NSString *name in g_panels) {
+        follow_pointer(g_panels[name]);
+        shows |= g_panels[name].window.isVisible;
+    }
+    if (!shows || NSEqualPoints(last, NSEvent.mouseLocation)) return;
+    last = NSEvent.mouseLocation;
+    end_wait();
 }
 
 // An overlay panel's level, and the parts of it (x, y from the top, width, height each) that take

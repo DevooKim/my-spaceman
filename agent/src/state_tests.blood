@@ -1,0 +1,120 @@
+namespace spaceman.agent
+
+priv fn target(url: str) -> spaceman.deep_link.OpenTarget { spaceman.unwrap_ok(spaceman.deep_link.parse_url(url)).resolve() }
+
+priv fn with_activity_lab() -> spaceman.agent.rules.Doc {
+    spaceman.agent.rules.Doc.parse("${spaceman.agent.playground.FIXTURE_CONFIG}\n[labs]\nactivity = true\n")
+}
+
+test "Settings opens on General, not on Rules" {
+    // Rules are optional defaults for new windows. Opening on them told people every app needs a
+    // workspace; a deep link is the only thing that opens another pane.
+    let app = Ui.new(spaceman.agent.rules.Doc.parse(spaceman.agent.playground.FIXTURE_CONFIG))
+    assert app.pane == .General
+    assert app.sheet.is_none() && app.menu.is_none()
+    provide { World } { app.open_target(target("spaceman://settings/rules")) }
+    assert app.pane == .Rules
+}
+
+test "a deep link picks a pane and its highlight, and never changes the config" {
+    let app = spaceman.agent.playground.blank()
+    let before = app.doc.source()
+    let cases: [(str, Pane, Option<str>, Option<str>); 7] = [
+        ("spaceman://settings/workspaces", .Workspaces, .None, .None),
+        ("spaceman://labs/scrolling-strip", .Labs, .Some("swipe-scrub"), .Some("swipe-scrub")),
+        ("spaceman://settings/layout", .Layout, .None, .None),
+        ("spaceman://features/gaps", .Layout, .None, .Some("gaps")),
+        ("spaceman://features/max-width", .Layout, .None, .Some("max-width")),
+        ("spaceman://features/hud", .General, .None, .Some("hud")),
+        ("spaceman://settings/activity", .General, .None, .None)
+    ]
+    provide { World } {
+        for (url, pane, lab, feature) in cases {
+            app.open_target(target(url))
+            assert app.pane == pane
+            assert app.highlight_lab == lab
+            assert app.highlight_feature == feature
+        }
+        app.open_target(target("spaceman://features/hud"))
+        app.select_pane(.Shortcuts)
+        assert app.highlight_feature.is_none()
+    }
+    assert app.doc.source() == before
+}
+
+test "the Activity pane follows its Lab" {
+    let app = spaceman.agent.playground.blank()
+    app.doc = with_activity_lab()
+    provide { World } {
+        app.open_target(target("spaceman://settings/activity"))
+        assert app.pane == .Activity
+        app.doc_changed()
+        assert app.pane == .Activity
+        app.doc = spaceman.agent.rules.Doc.parse(spaceman.agent.playground.FIXTURE_CONFIG)
+        app.doc_changed()
+    }
+    assert app.pane == .General
+}
+
+test "leaving a pane or closing Settings ends a recording" {
+    let app = spaceman.agent.playground.blank()
+    provide { World } {
+        app.select_pane(.Shortcuts)
+        app.shortcuts.recorder.begin("focus-left")
+        app.select_pane(.General)
+        assert app.shortcuts.recorder.capture.listening().is_none()
+        app.shortcuts.recorder.begin("float")
+        app.close_settings()
+    }
+    assert app.shortcuts.recorder.capture.listening().is_none()
+    assert !app.open
+}
+
+test "a digit opens the pane at that place in the sidebar" {
+    let labs = spaceman.config.LabsConfig.from_fn({ feature => feature == .Activity })
+    assert Pane.listed(labs).len() == Pane.ALL.len()
+    assert Pane.listed(spaceman.config.LabsConfig {}).len() == Pane.ALL.len() - 1
+    let app = spaceman.agent.playground.blank()
+    app.doc = with_activity_lab()
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(1024, 920.0, 660.0)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_settings)
+    let picked: Vec<Msg> = []
+    let digits: [u32; 3] = ['1', '6', '8']
+    for digit in digits {
+        let key = ui.Input.Key { key: .Char { ch: digit }, mods: ui.Mods { cmd: true } }
+        scene.input_with(mut app, key, draw_settings, { mut app, move msg, mut cmds => picked.push(move msg) })
+    }
+    assert picked == [.SelectPane(.General), .SelectPane(.Activity)]
+}
+
+/// Every name VoiceOver reads in window `scene`.
+priv fn names(scene: ui.Scene<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in scene.slab.v.decl {
+        if scene.a11y.node(node.id) is .Some(sem) {
+            let at = sem.label_at.to_u64()
+            out.push(std.text.from_utf8_lossy(scene.a11y.curr.name_bytes()[at..at + sem.label_len.to_u64()]))
+        }
+    }
+    out
+}
+
+test "no Settings scene shows an English sentence in Korean" {
+    let shell = ui.FakeShell {}
+    let left: Vec<str> = []
+    for scene in spaceman.agent.playground.scenes() {
+        let app = spaceman.agent.playground.blank()
+        (scene.set)(mut app)
+        // The tour, the overlays' stages and the gallery stay English.
+        if app.gallery || app.sheet == .Some(.ReleaseNotes) || spaceman.agent.onboarding.is_open(app) { continue }
+        app.language = .Ko
+        let window = ui.Scene.open<Msg>(4096, 920.0, 6000.0)
+        let _ = window.step_with(app, mut shell, ui.OutlineText {}, draw_settings)
+        for name in names(window) {
+            let words = name.split(" ").filter({ word => word.len() > 2 && std.bytes.of_str(word).all({ b => b >= 97 && b <= 122 }) })
+            if words.len() > 1 && !spaceman.agent.playground.FIXTURE_TEXT.any({ text => text == name }) { left.push(name.clone()) }
+        }
+    }
+    assert left == []
+}
