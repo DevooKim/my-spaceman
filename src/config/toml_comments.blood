@@ -1,4 +1,4 @@
-/// Shared `toml_edit` comment-preservation helpers used by both the CLI config merger
+/// Shared comment-preservation helpers for [[spaceman.toml_edit]] documents, used by both the CLI config merger
 /// (`src/cli/merge.rs`) and Settings's in-place editor (`agent/src/rules/comments.rs`).
 ///
 /// Comments placed directly above a removed key or table with no blank line are treated as
@@ -9,98 +9,167 @@ namespace spaceman.config
 
 /// Returns comments in `prefix` separated from the following item by at least one blank line,
 /// ending in a newline. Comments directly above the item (no blank line) return `None`.
-pub fn detached_comments(prefix: str) -> Option<str> { spaceman.config.detached_comments(prefix) }
+pub fn detached_comments(prefix: str) -> Option<str> {
+    if !prefix.contains("#") { return .None }
+    let kept = trim_trailing_blank_lines(prefix[..last_blank_line_end(prefix)?])
+    if !kept.contains("#") { return .None }
+    .Some(if kept.ends_with("\n") { kept.to_owned() } else { "$kept\n" })
+}
 
-/// Convenience wrapper for `detached_comments` over an optional `RawString`.
-pub fn detached_prefix(prefix: Option<view spaceman.Foreign>) -> Option<str> { spaceman.config.detached_prefix(prefix) }
+/// Where the last blank line of `text` ends. Whole lines only: the indentation before what
+/// follows `text` is not a blank line.
+priv fn last_blank_line_end(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        if text[start..i].trim().is_empty() { found = .Some(i + 1) }
+        start = i + 1
+    }
+    found
+}
+
+/// [[detached_comments]] of the text before a node, when it has any.
+pub fn detached_prefix(decor: spaceman.toml_edit.Decor) -> Option<str> {
+    if decor.prefix is .Some(prefix) { detached_comments(prefix) } else { .None }
+}
 
 /// Strips trailing blank lines while preserving each kept line's line ending.
-pub fn trim_trailing_blank_lines(s: str) -> view str { spaceman.config.trim_trailing_blank_lines(s) }
+pub fn trim_trailing_blank_lines(s: str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        // The last line's own newline does not separate it from anything.
+        let start = end - 1
+        while start > 0 && s.byte(start - 1) != '\n' { start -= 1 }
+        if !s[start..end].trim().is_empty() { break }
+        end = start
+    }
+    s[..end]
+}
 
 /// Prepends `comment` above what `decor` leads, keeping a blank line between them.
-pub fn prepend_decor_comment(
-    mut decor: spaceman.Foreign,
-    comment: str
-) { spaceman.config.prepend_decor_comment(mut decor, comment) }
+pub fn prepend_decor_comment(mut decor: spaceman.toml_edit.Decor, comment: str) {
+    decor.prefix = .Some(join_comment_prefix(comment, decor.prefix ?? ""))
+}
 
 /// Joins `comment` ahead of an item's existing prefix, ensuring a blank line separates them.
-pub fn join_comment_prefix(
-    comment: str,
-    existing: str
-) -> str { spaceman.config.join_comment_prefix(comment, existing) }
+pub fn join_comment_prefix(comment: str, existing: str) -> str {
+    if existing.starts_with("\n") || existing.starts_with("\r\n") { "$comment$existing" } else { "$comment\n$existing" }
+}
 
 /// Joins `comment` ahead of trailing document/array text, ensuring a blank line when needed.
-pub fn join_comment_trailing(
-    comment: str,
-    existing: str
-) -> str { spaceman.config.join_comment_trailing(comment, existing) }
+pub fn join_comment_trailing(comment: str, existing: str) -> str {
+    if existing.is_empty() { comment.clone() } else { join_comment_prefix(comment, existing) }
+}
 
 /// Combines two optional detached-comment blocks in document order.
-pub fn merge_detached_comments(
-    move first: Option<str>,
-    move second: Option<str>
-) -> Option<str> { spaceman.config.merge_detached_comments(move first, move second) }
+pub fn merge_detached_comments(move first: Option<str>, move second: Option<str>) -> Option<str> {
+    if first is .Some(a) && second is .Some(b) { return .Some(join_comment_prefix(a, b)) }
+    if first.is_some() { first } else { second }
+}
 
-/// Prepends `comment` onto `key_name`'s leaf decor in `table`, if present.
-pub fn prepend_key_comment(
-    mut table: spaceman.Foreign,
-    key_name: str,
-    comment: str
-) { spaceman.config.prepend_key_comment(mut table, key_name, comment) }
+/// Prepends `comment` onto `key_name`'s key in `table`, if present.
+pub fn prepend_key_comment(mut table: spaceman.toml_edit.Item, key_name: str, comment: str) {
+    if table.index_of(key_name) is .Some(at) { prepend_decor_comment(mut table.entries[at].key.leaf, comment) }
+}
 
 /// Returns the first scalar/value key in `table` appearing after `key_name`.
-pub fn next_value_key_after(
-    table: spaceman.Foreign,
-    key_name: str
-) -> Option<str> { spaceman.config.next_value_key_after(table, key_name) }
+pub fn next_value_key_after(table: spaceman.toml_edit.Item, key_name: str) -> Option<str> {
+    let at = table.index_of(key_name)?
+    for entry in table.entries[at + 1..] { if entry.item.is_value() { return .Some(entry.key.name.clone()) } }
+    .None
+}
 
 /// Removes `key_name` from `table`, preserving any detached comment set off by a blank line
 /// above that key. If a following value key exists in `table`, the comment is prepended onto
 /// it immediately; otherwise it is returned so the caller can attach it to a newly inserted key
 /// or splice it after `table`.
-pub fn remove_table_key(
-    mut table: spaceman.Foreign,
-    key_name: str
-) -> Option<str> { spaceman.config.remove_table_key(mut table, key_name) }
+pub fn remove_table_key(mut table: spaceman.toml_edit.Item, key_name: str) -> Option<str> {
+    let at = table.index_of(key_name)?
+    let detached = detached_prefix(table.entries[at].key.leaf)
+    let next_key = next_value_key_after(table, key_name)
+    let _ = spaceman.remove_at(mut table.entries, at)
+    let comment = detached?
+    let .Some(next_key) = next_key else { return .Some(comment) }
+    prepend_key_comment(mut table, next_key, comment)
+    .None
+}
 
-/// Returns `table`'s document position only when it has its own explicit `[header]` (not an
-/// implicit or dotted intermediate table created by `a.b = c`).
-pub fn explicit_table_position(table: spaceman.Foreign) -> Option<i64> { spaceman.config.explicit_table_position(table) }
+/// Whether `table` has its own `[header]`: not an implicit table, nor the intermediate one
+/// created by `a.b = c`.
+priv fn has_own_header(table: spaceman.toml_edit.Item) -> bool { table.is_table() && !table.implicit && !table.dotted }
+
+/// Returns `table`'s document position only when it has its own explicit `[header]`.
+pub fn explicit_table_position(table: spaceman.toml_edit.Item) -> Option<i64> {
+    if has_own_header(table) { table.position } else { .None }
+}
 
 /// Collects every detached comment above explicit table headers and scalar keys within `table`,
 /// threading the enclosing explicit header's document position down through implicit/dotted
 /// subtables so comments stay anchored to their real section instead of teleporting to EOF.
 pub fn collect_detached_table_comments(
-    table: spaceman.Foreign,
+    table: spaceman.toml_edit.Item,
     enclosing_header: Option<i64>,
     mut out: Vec<(Option<i64>, str)>
-) { spaceman.config.collect_detached_table_comments(table, enclosing_header, mut out) }
+) {
+    let own_header = explicit_table_position(table)
+    let header = if own_header.is_some() { own_header } else { enclosing_header }
+    if has_own_header(table) && detached_prefix(table.decor) is .Some(comment) { out.push((header, comment.clone())) }
+    for entry in table.entries {
+        if entry.item.is_table() { collect_detached_table_comments(entry.item, header, mut out) }
+        else if entry.item.is_array_of_tables() {
+            for sub in entry.item.items { collect_detached_table_comments(sub, header, mut out) }
+        } else if detached_prefix(entry.key.leaf) is .Some(comment) { out.push((header, comment.clone())) }
+    }
+}
 
 /// Position of the first explicit header table strictly after `min_exclusive` (or any explicit
 /// header table when `min_exclusive` is `None`).
-pub fn min_table_position(
-    table: spaceman.Foreign,
-    min_exclusive: Option<i64>
-) -> Option<i64> { spaceman.config.min_table_position(table, min_exclusive) }
+pub fn min_table_position(table: spaceman.toml_edit.Item, min_exclusive: Option<i64>) -> Option<i64> {
+    let best: Option<i64> = .None
+    for entry in table.entries {
+        if entry.item.is_table() { consider(entry.item, min_exclusive, mut best) }
+        else if entry.item.is_array_of_tables() { for sub in entry.item.items { consider(sub, min_exclusive, mut best) } }
+    }
+    best
+}
 
-/// Finds the explicit header table at document position `target`.
-pub fn find_table_at_position_mut(
-    mut table: spaceman.Foreign,
-    target: i64
-) -> Option<spaceman.Foreign> { spaceman.config.find_table_at_position_mut(mut table, target) }
+/// Lowers `best` to the position of `table`, or of a table in it, when one is lower.
+priv fn consider(table: spaceman.toml_edit.Item, min_exclusive: Option<i64>, mut best: Option<i64>) {
+    for candidate in [explicit_table_position(table), min_table_position(table, min_exclusive)] {
+        let .Some(position) = candidate else { continue }
+        if min_exclusive is .Some(after) && position <= after { continue }
+        if best is .Some(current) && position >= current { continue }
+        best = .Some(position)
+    }
+}
 
-/// Returns the first explicit header table strictly after `min_exclusive` (or the first header
-/// table in the document when `min_exclusive` is `None`).
-pub fn next_table_after(
-    mut table: spaceman.Foreign,
-    min_exclusive: Option<i64>
-) -> Option<spaceman.Foreign> { spaceman.config.next_table_after(mut table, min_exclusive) }
+/// Prepends `comment` onto the explicit header table at document position `target`.
+priv fn prepend_at_position(mut table: spaceman.toml_edit.Item, target: i64, comment: str) -> bool {
+    if explicit_table_position(table) == .Some(target) {
+        prepend_decor_comment(mut table.decor, comment)
+        return true
+    }
+    for entry in mut table.entries {
+        if entry.item.is_table() && prepend_at_position(mut entry.item, target, comment) { return true }
+        if entry.item.is_array_of_tables() {
+            for sub in mut entry.item.items { if prepend_at_position(mut sub, target, comment) { return true } }
+        }
+    }
+    false
+}
+
+/// Prepends `comment` onto the first explicit header table strictly after `min_exclusive` (or the
+/// first header table in the document when it is `None`), and says whether there is one.
+pub fn prepend_to_table_after(mut root: spaceman.toml_edit.Item, min_exclusive: Option<i64>, comment: str) -> bool {
+    min_table_position(root, min_exclusive) is .Some(target) && prepend_at_position(mut root, target, comment)
+}
 
 /// Splices `comment` onto the first explicit header table strictly after `after` (or the first
 /// header table in the document when `after` is `None`), falling back to the document's trailing
-/// decor with a blank line separating any existing EOF comment.
-pub fn splice_comment_after(
-    mut doc: spaceman.Foreign,
-    after: Option<i64>,
-    comment: str
-) { spaceman.config.splice_comment_after(mut doc, after, comment) }
+/// text with a blank line separating any existing EOF comment.
+pub fn splice_comment_after(mut document: spaceman.toml_edit.Document, after: Option<i64>, comment: str) {
+    if !prepend_to_table_after(mut document.root, after, comment) {
+        document.trailing = join_comment_trailing(comment, document.trailing)
+    }
+}
