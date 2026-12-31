@@ -3,34 +3,124 @@
 namespace spaceman.agent.rules
 
 /// The display a workspace asks for in `[[workspaces]]` or `workspaces = [...]`, if it names one.
-pub fn Doc.monitor(me: Doc, workspace: spaceman.WorkspaceId) -> Option<str> { me.monitor(workspace) }
+pub fn Doc.monitor(me: Doc, workspace: spaceman.WorkspaceId) -> Option<str> {
+    me.workspace_field(workspace, "monitor")
+}
 
 /// Every bundle ID `workspace` launches on switch when closed (`launch = "..."` or `[...] `).
-pub fn Doc.launches(me: Doc, workspace: spaceman.WorkspaceId) -> Vec<str> { me.launches(workspace) }
+pub fn Doc.launches(me: Doc, workspace: spaceman.WorkspaceId) -> Vec<str> {
+    for table in section_items(me.doc.root, "workspaces") {
+        if table_workspace(table) != .Some(workspace) { continue }
+        let .Some(launch) = table.get("launch") else { return [] }
+        if launch.as_str() is .Some(bundle_id) { return [bundle_id.to_owned()] }
+        return if launch.is_array() { strings(launch) } else { [] }
+    }
+    []
+}
 
 /// The primary bundle ID `workspace` launches on switch when closed, if set.
-pub fn Doc.launch(me: Doc, workspace: spaceman.WorkspaceId) -> Option<str> { me.launch(workspace) }
+pub fn Doc.launch(me: Doc, workspace: spaceman.WorkspaceId) -> Option<str> {
+    let launches = me.launches(workspace)
+    if launches.is_empty() { .None } else { .Some(spaceman.remove_at(mut launches, 0)) }
+}
 
-pub fn Doc.workspace_field(me: Doc, workspace: spaceman.WorkspaceId, key: str) -> Option<str> { me.workspace_field(workspace, key) }
+pub fn Doc.workspace_field(me: Doc, workspace: spaceman.WorkspaceId, key: str) -> Option<str> {
+    for table in section_items(me.doc.root, "workspaces") {
+        if table_workspace(table) == .Some(workspace) { return string(table, key) }
+    }
+    .None
+}
 
 /// Named workspaces (`A`–`Z`) enabled by `[[rules]]` or `[[workspaces]]` in this file.
-pub fn Doc.named_workspaces(me: Doc) -> Vec<spaceman.WorkspaceId> { me.named_workspaces() }
+pub fn Doc.named_workspaces(me: Doc) -> Vec<spaceman.WorkspaceId> {
+    [workspace for workspace in me.workspaces_with_referenced([]) if workspace.letter().is_some()]
+}
 
 /// `defaults`, followed by any other workspaces referenced in `[[rules]]` or `[[workspaces]]`.
 pub fn Doc.workspaces_with_referenced(
     me: Doc,
     move defaults: Vec<spaceman.WorkspaceId>
-) -> Vec<spaceman.WorkspaceId> { me.workspaces_with_referenced(move defaults) }
+) -> Vec<spaceman.WorkspaceId> {
+    let extra: Vec<spaceman.WorkspaceId> = []
+    for rule in me.rules() { if rule.place is .Workspace(workspace) { extra.push(workspace) } }
+    for table in section_items(me.doc.root, "workspaces") {
+        if table_workspace(table) is .Some(workspace) { extra.push(workspace) }
+    }
+    extra.sort()
+    let out = move defaults
+    for workspace in extra { if !out.contains(workspace) { out.push(workspace) } }
+    out
+}
 
-pub fn Doc.has_workspace_route(me: Doc, workspace: spaceman.WorkspaceId) -> bool { me.has_workspace_route(workspace) }
+pub fn Doc.has_workspace_route(me: Doc, workspace: spaceman.WorkspaceId) -> bool {
+    me.rules().any({ rule => rule.place == .Workspace(workspace) })
+}
 
 /// Sets the display a workspace asks for; `None` clears the override back to the default,
 /// retaining a solely declared named workspace on `"main"` so it stays enabled.
-pub fn Doc.set_monitor(mut me: Doc, workspace: spaceman.WorkspaceId, monitor: Option<view str>) { me.set_monitor(workspace, monitor) }
+pub fn Doc.set_monitor(mut me: Doc, workspace: spaceman.WorkspaceId, monitor: Option<view str>) {
+    let has_launch = !me.launches(workspace).is_empty()
+    let keep_named = workspace.letter().is_some() && !me.has_workspace_route(workspace) && !has_launch
+    let next = if monitor is .Some(name) { Option.Some(spaceman.toml_edit.Item.from_str(name.to_owned())) } else { Option<spaceman.toml_edit.Item>.None }
+    me.edit_workspace_field(workspace, "monitor", move next, has_launch, keep_named)
+}
 
 /// Sets or clears the single bundle ID `workspace` launches on switch when closed.
-pub fn Doc.set_launch(mut me: Doc, workspace: spaceman.WorkspaceId, launch: Option<view str>) { me.set_launch(workspace, launch) }
+pub fn Doc.set_launch(mut me: Doc, workspace: spaceman.WorkspaceId, launch: Option<view str>) {
+    match launch {
+        .Some(bundle_id) => me.set_launches(workspace, [bundle_id.to_owned()])
+        .None => me.set_launches(workspace, [])
+    }
+}
 
 /// Sets or clears the ordered bundle IDs `workspace` launches on switch when closed,
 /// writing a plain string when `launches.len() == 1` and a TOML array for two or more.
-pub fn Doc.set_launches(mut me: Doc, workspace: spaceman.WorkspaceId, launches: [str]) { me.set_launches(workspace, launches) }
+pub fn Doc.set_launches(mut me: Doc, workspace: spaceman.WorkspaceId, launches: [str]) {
+    let has_monitor = me.monitor(workspace).is_some()
+    let keep_named = workspace.letter().is_some() && !me.has_workspace_route(workspace) && !has_monitor
+    let next: Option<spaceman.toml_edit.Item> = match launches.len() {
+        0 => .None
+        1 => .Some(spaceman.toml_edit.Item.from_str(launches[0]))
+        _ => .Some(string_array(launches))
+    }
+    me.edit_workspace_field(workspace, "launch", move next, has_monitor, keep_named)
+}
+
+/// Writes one key of `workspace`'s entry. Without a value the entry goes, unless its other
+/// field still says something or a named workspace needs an entry to stay enabled.
+pub fn Doc.edit_workspace_field(
+    mut me: Doc,
+    workspace: spaceman.WorkspaceId,
+    field: str,
+    move next: Option<spaceman.toml_edit.Item>,
+    has_other_field: bool,
+    keep_named_on_main: bool
+) {
+    let found = section_items(me.doc.root, "workspaces").find_index({ table => table_workspace(table) == .Some(workspace) })
+    let .Some(index) = found else {
+        if next is .Some(value) {
+            push_entry(mut me.doc.root, "workspaces", [("workspace", workspace_value(workspace)), (field.clone(), value.clone())])
+        } else if section_items(me.doc.root, "workspaces").is_empty() && list_index(me.doc.root, "workspaces").is_some() {
+            let _ = me.doc.root.remove("workspaces")
+        }
+        return
+    }
+    let .Some(at) = list_index(me.doc.root, "workspaces") else { return }
+    if next is .Some(value) {
+        write_field(mut me.doc.root.entries[at].item.items[index], field, value.clone())
+    } else if has_other_field {
+        let _ = me.doc.root.entries[at].item.items[index].remove(field)
+    } else if keep_named_on_main {
+        if field != "monitor" { let _ = me.doc.root.entries[at].item.items[index].remove(field) }
+        write_field(mut me.doc.root.entries[at].item.items[index], "monitor", spaceman.toml_edit.Item.from_str("main"))
+    } else {
+        me.remove_entry("workspaces", index)
+    }
+}
+
+/// [[set_table_item]] that tidies an inline table a new key joins.
+priv fn write_field(mut table: spaceman.toml_edit.Item, key: str, move value: spaceman.toml_edit.Item) {
+    let is_new = !table.contains_key(key)
+    set_table_item(mut table, key, move value)
+    if is_new && table.is_inline_table() { table.fmt() }
+}

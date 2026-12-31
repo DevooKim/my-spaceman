@@ -3,32 +3,149 @@
 /// directly above a removed rule with no blank line stay attached to that rule and go with it.
 namespace spaceman.agent.rules
 
-pub fn Doc.remove(mut me: Doc, index: u64) { me.remove(index) }
+pub fn Doc.remove(mut me: Doc, index: u64) { me.remove_entry("rules", index) }
 
-pub fn Doc.remove_entry(mut me: Doc, section: str, index: u64) { me.remove_entry(section, index) }
+/// Removes entry `index` of `section`, and the section once it is empty.
+pub fn Doc.remove_entry(mut me: Doc, section: str, index: u64) {
+    let .Some(at) = list_index(me.doc.root, section) else { return }
+    if index >= me.doc.root.entries[at].item.items.len() { return }
+    let removed = spaceman.remove_at(mut me.doc.root.entries[at].item.items, index)
+    let comment = spaceman.config.detached_prefix(removed.decor)
+    let emptied = me.doc.root.entries[at].item.items.is_empty()
+    if me.doc.root.entries[at].item.is_array_of_tables() {
+        if emptied { let _ = me.doc.root.remove(section) }
+        if comment is .Some(text) { me.splice_table_comment(section, removed.position, index, text) }
+    } else if emptied {
+        me.remove_emptied_array(section, at, move comment)
+    } else if comment is .Some(text) {
+        prepend_to_item(mut me.doc.root.entries[at].item, index, text)
+    }
+}
+
+/// Puts `comment` above the array's item `index`, or before its `]`.
+priv fn prepend_to_item(mut array: spaceman.toml_edit.Item, index: u64, comment: str) {
+    if index < array.items.len() {
+        spaceman.config.prepend_decor_comment(mut array.items[index].decor, comment)
+    } else {
+        array.trailing = spaceman.config.join_comment_trailing(comment, array.trailing)
+    }
+}
+
+/// Removes the inline array `section` at `at`, which just lost its last entry, keeping
+/// `comment`, the comments before its `]` and those detached above its key.
+pub fn Doc.remove_emptied_array(mut me: Doc, section: str, at: u64, move comment: Option<str>) {
+    let kept = spaceman.config.trim_trailing_blank_lines(me.doc.root.entries[at].item.trailing).to_owned()
+    let trailing: Option<str> = if !kept.contains("#") { .None } else if kept.ends_with("\n") { .Some(kept) } else { .Some("$kept\n") }
+    let inside: Option<str> = if comment is .Some(a) && trailing is .Some(b) {
+        .Some(spaceman.config.join_comment_trailing(a, b))
+    } else if comment.is_some() { comment } else { trailing }
+    let above = spaceman.config.detached_prefix(me.doc.root.entries[at].key.leaf)
+    let next_root_key = spaceman.config.next_value_key_after(me.doc.root, section)
+    let _ = me.doc.root.remove(section)
+    let combined = spaceman.config.merge_detached_comments(move above, move inside)
+    me.splice_removed_table_comments([], move combined, move next_root_key)
+}
 
 /// Removes top-level table `key` (and any subtables inside it), preserving detached
 /// comments set off by a blank line above any removed table header or scalar key.
-pub fn Doc.remove_table(mut me: Doc, key: str) { me.remove_table(key) }
+pub fn Doc.remove_table(mut me: Doc, key: str) {
+    let .Some(at) = me.doc.root.index_of(key) else { return }
+    let comments: Vec<(Option<i64>, str)> = []
+    let inline_comment: Option<str> = .None
+    let next_root_key = spaceman.config.next_value_key_after(me.doc.root, key)
+    if me.doc.root.entries[at].item.is_table() {
+        spaceman.config.collect_detached_table_comments(me.doc.root.entries[at].item, .None, mut comments)
+    } else if me.doc.root.entries[at].item.is_value() {
+        inline_comment = spaceman.config.detached_prefix(me.doc.root.entries[at].key.leaf)
+    }
+    let _ = me.doc.root.remove(key)
+    me.splice_removed_table_comments(move comments, move inline_comment, move next_root_key)
+}
 
 /// Removes scalar key `key_name` from the table at `path` (`["settings", "gaps"]` for
 /// `[settings.gaps]`), preserving any detached comment separated by a blank line above that
 /// key. Inline tables have no such comments to keep and just lose the key.
-pub fn Doc.remove_key_in_table(mut me: Doc, path: [view str], key_name: str) { me.remove_key_in_table(path, key_name) }
+pub fn Doc.remove_key_in_table(mut me: Doc, path: [str], key_name: str) {
+    let .Some(at) = me.doc.root.index_of(path[0]) else { return }
+    if remove_key_at(mut me.doc.root.entries[at].item, path[1..], key_name, .None) is .Some((header, comment)) {
+        me.splice_detached_after_table(header, comment)
+    }
+}
+
+/// The comment left over from removing `key_name` below `table`, with the header it followed.
+priv fn remove_key_at(
+    mut table: spaceman.toml_edit.Item,
+    path: [str],
+    key_name: str,
+    enclosing_header: Option<i64>
+) -> Option<(Option<i64>, str)> {
+    let own_header = spaceman.config.explicit_table_position(table)
+    let header = if own_header.is_some() { own_header } else { enclosing_header }
+    if path.len() > 0 {
+        let at = table.index_of(path[0])?
+        return remove_key_at(mut table.entries[at].item, path[1..], key_name, header)
+    }
+    if table.is_table() { return .Some((header, spaceman.config.remove_table_key(mut table, key_name)?)) }
+    let _ = table.remove(key_name)
+    .None
+}
 
 /// Splices a detached comment that belonged to the end of the table at `table_position`
 /// onto the following table header, or into the document's trailing decor.
-pub fn Doc.splice_detached_after_table(mut me: Doc, table_position: Option<i64>, move comment: str) { me.splice_detached_after_table(table_position, move comment) }
+pub fn Doc.splice_detached_after_table(mut me: Doc, table_position: Option<i64>, comment: str) {
+    spaceman.config.splice_comment_after(mut me.doc, table_position, comment)
+}
 
 /// Removes nested table `child` (explicit, dotted, or inline) from top-level table `parent`,
 /// preserving any detached comment set off by a blank line above the removed subtable or key.
-pub fn Doc.remove_subtable(mut me: Doc, parent: str, child: str) { me.remove_subtable(parent, child) }
+pub fn Doc.remove_subtable(mut me: Doc, parent: str, child: str) {
+    let .Some(at) = me.doc.root.index_of(parent) else { return }
+    let comments: Vec<(Option<i64>, str)> = []
+    remove_child(mut me.doc.root.entries[at].item, child, mut comments)
+    me.splice_removed_table_comments(move comments, .None, .None)
+}
 
+priv fn remove_child(mut table: spaceman.toml_edit.Item, child: str, mut comments: Vec<(Option<i64>, str)>) {
+    let .Some(at) = table.index_of(child) else { return }
+    let header = spaceman.config.explicit_table_position(table)
+    if table.is_table() && table.entries[at].item.is_value() {
+        if spaceman.config.remove_table_key(mut table, child) is .Some(comment) { comments.push((header, comment.clone())) }
+        return
+    }
+    if table.is_table() && table.entries[at].item.is_table() {
+        spaceman.config.collect_detached_table_comments(table.entries[at].item, header, mut comments)
+    }
+    let _ = table.remove(child)
+}
+
+/// Puts back the comments of what was removed: `inline_comment` above `next_root_key` or the
+/// first table, and each of `comments` after the header it followed.
 pub fn Doc.splice_removed_table_comments(
     mut me: Doc,
     move comments: Vec<(Option<i64>, str)>,
     move inline_comment: Option<str>,
     move next_root_key: Option<str>
-) { me.splice_removed_table_comments(move comments, move inline_comment, move next_root_key) }
+) {
+    if inline_comment is .Some(comment) {
+        if next_root_key is .Some(key) && me.doc.root.contains_key(key) {
+            spaceman.config.prepend_key_comment(mut me.doc.root, key, comment)
+        } else {
+            spaceman.config.splice_comment_after(mut me.doc, .None, comment)
+        }
+    }
+    comments.sort_by_key({ comment => comment.0 ?? std.i64.MIN })
+    // Splice in reverse order so multiple detached headings prepended onto the
+    // same following table keep their original top-to-bottom order.
+    while comments.try_pop() is .Some((header, comment)) { spaceman.config.splice_comment_after(mut me.doc, header, comment) }
+}
 
-pub fn Doc.splice_table_comment(mut me: Doc, section: str, removed_position: Option<i64>, index: u64, comment: str) { me.splice_table_comment(section, removed_position, index, comment) }
+/// Puts the comment of a removed `[[section]]` entry above the table that followed it.
+pub fn Doc.splice_table_comment(mut me: Doc, section: str, removed_position: Option<i64>, index: u64, comment: str) {
+    if removed_position.is_some()
+        && spaceman.config.prepend_to_table_after(mut me.doc.root, removed_position, comment) { return }
+    if list_index(me.doc.root, section) is .Some(at) && index < me.doc.root.entries[at].item.items.len() {
+        prepend_to_item(mut me.doc.root.entries[at].item, index, comment)
+        return
+    }
+    me.doc.trailing = spaceman.config.join_comment_trailing(comment, me.doc.trailing)
+}

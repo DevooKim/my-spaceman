@@ -20,7 +20,17 @@ pub fn Doc.add_rule(
     bundle_id: str,
     filter: Option<(TitleMatch, view str)>,
     place: Place
-) { me.add_rule(bundle_id, filter, place) }
+) {
+    if me.rule_matching(bundle_id, filter, .None) is .Some(existing) {
+        me.place(existing.index, place)
+        return
+    }
+    let fields: Vec<(str, spaceman.toml_edit.Item)> = [("bundle_id", spaceman.toml_edit.Item.from_str(bundle_id))]
+    if filter is .Some((kind, text)) { fields.push((kind.key(), spaceman.toml_edit.Item.from_str(text.to_owned()))) }
+    push_place(mut fields, place)
+    push_entry(mut me.doc.root, "rules", move fields)
+    me.settle_order(bundle_id)
+}
 
 /// `bundle_id`'s rule with exactly this title filter (`None`: its every-window rule), other
 /// than the rule at `except`. Filters compare as they match: `title_contains` without regard
@@ -30,7 +40,15 @@ pub fn Doc.rule_matching(
     bundle_id: str,
     filter: Option<(TitleMatch, view str)>,
     except: Option<u64>
-) -> Option<Rule> { me.rule_matching(bundle_id, filter, except) }
+) -> Option<Rule> {
+    for rule in move me.rules() {
+        if except != .Some(rule.index)
+            && rule.bundle_id is .Some(id)
+            && spaceman.config.same_bundle_id(id, bundle_id)
+            && rule.has_title_filter(filter, true) { return .Some(rule) }
+    }
+    .None
+}
 
 /// Sets or clears the title filter of the rule matching `expected`, or reports a conflict
 /// if an external edit modified, removed, or ambiguously shifted it. Setting one key removes
@@ -39,11 +57,56 @@ pub fn Doc.set_title_filter_matching(
     mut me: Doc,
     expected: Rule,
     filter: Option<(TitleMatch, view str)>
-) -> Result<(), str> { me.set_title_filter_matching(expected, filter) }
+) -> Result<(), str> {
+    let .Some(index) = me.resolve_rule_index(expected) else { return .Err(CHANGED_EXTERNALLY) }
+    if list_index(me.doc.root, "rules") is .Some(at) { write_title_filter(mut me.doc.root.entries[at].item.items[index], filter) }
+    if expected.bundle_id is .Some(bundle_id) { me.settle_order(bundle_id) }
+    .Ok(())
+}
 
 /// Moves `bundle_id`'s every-window rule behind its last filtered one (`title_contains` or
 /// exact `title`), when it sits ahead.
-pub fn Doc.settle_order(mut me: Doc, bundle_id: str) { me.settle_order(bundle_id) }
+pub fn Doc.settle_order(mut me: Doc, bundle_id: str) {
+    // Each pass moves one every-window rule, so the rule count bounds the passes.
+    for _ in 0..me.rules().len() {
+        let last_filtered: Option<u64> = .None
+        let first_wide: Option<u64> = .None
+        for rule in me.rules() {
+            if !(rule.bundle_id is .Some(id) && spaceman.config.same_bundle_id(id, bundle_id)) { continue }
+            if !rule.app_wide() { last_filtered = .Some(rule.index) } else if first_wide.is_none() { first_wide = .Some(rule.index) }
+        }
+        let .Some(filtered) = last_filtered else { return }
+        let .Some(wide) = first_wide else { return }
+        if wide > filtered { return }
+        me.move_rule_after(wide, filtered)
+    }
+}
 
 /// Moves the rule at `from` to just behind the later rule at `after`, with its comments.
-pub fn Doc.move_rule_after(mut me: Doc, from: u64, after: u64) { me.move_rule_after(from, after) }
+pub fn Doc.move_rule_after(mut me: Doc, from: u64, after: u64) {
+    let .Some(at) = list_index(me.doc.root, "rules") else { return }
+    if from >= after || after >= me.doc.root.entries[at].item.items.len() { return }
+    let moved = spaceman.remove_at(mut me.doc.root.entries[at].item.items, from)
+    // A moved table gives up its place in the file, so it is written straight after the table
+    // now ahead of it.
+    moved.position = .None
+    spaceman.insert_at(mut me.doc.root.entries[at].item.items, after, move moved)
+}
+
+/// Setting one title key removes the other; `None` removes both.
+priv fn write_title_filter(mut table: spaceman.toml_edit.Item, filter: Option<(TitleMatch, view str)>) {
+    let .Some((kind, text)) = filter else {
+        let _ = table.remove("title")
+        let _ = table.remove("title_contains")
+        return
+    }
+    let _ = table.remove(kind.other().key())
+    table.insert(kind.key(), spaceman.toml_edit.Item.from_str(text.to_owned()))
+    table.sort_values_by({ a, b => key_rank(a).cmp(key_rank(b)) })
+    if table.is_inline_table() { table.fmt() }
+}
+
+/// A rule key's place in the order config.toml documents them; any other key comes after.
+priv fn key_rank(key: str) -> u64 {
+    match key { "bundle_id" => 0, "title" => 1, "title_contains" => 2, "action" => 3, "workspace" => 4, _ => 5 }
+}

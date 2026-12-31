@@ -1,26 +1,12 @@
-/// Apps by bundle ID: their names and Finder icons, and the apps running now.
+/// Apps by bundle ID: their names and where they are, and the apps running now.
 namespace spaceman.agent.apps
 
-/// Icons draw at this many pixels square, enough for every small icon (up to 32 pt) at 2x.
-pub const ICON_PX: u32 = 64
-
-/// The Desk Switcher's top row draws icons at up to 128 pt, so its icons are rasterized
-/// separately at this many pixels square (128 pt at 2x) instead of stretching `ICON_PX`.
-pub const LARGE_ICON_PX: u32 = 256
-
-/// An icon as straight-alpha RGBA rows.
-@derive(Eq)
-pub struct Pixels {
-    pub width: u32
-    pub height: u32
-    pub rgba: Vec<u8>
-}
-
-@derive(Eq)
+@derive(Eq, Show)
 pub struct App {
     pub name: str
-    /// `None` when the app isn't installed here; the view draws its initial.
-    pub icon: Option<Pixels>
+    /// The app's bundle on disk, whose Finder icon `ui` draws at any size. `None` when the app
+    /// isn't installed here; the view draws its initial.
+    pub path: Option<str>
 }
 
 /// An app macOS runs now. A field is `None` when macOS gives none.
@@ -45,16 +31,10 @@ pub enum ActivationPolicy {
 }
 
 /// What only macOS knows about apps.
-// macOS: the live layer asks NSWorkspace, NSFileManager and NSBundle on the main thread. An icon is
-// `iconForFile` drawn into a `px` square bitmap and un-premultiplied; one with no visible pixel (a
-// session without icon services) is `None`, so views draw their fallback. A name loses its `.app`.
+// macOS: the live layer asks NSWorkspace, NSFileManager and NSBundle on the main thread.
 pub service AppKit {
-    /// The installed app's name and icon, or `None` when it isn't installed here.
-    fn installed(bundle_id: str, px: u32) -> Option<App>
-    /// The installed app's name, without drawing its icon.
-    fn name(bundle_id: str) -> Option<str>
-    /// The installed app's icon drawn `px` pixels square.
-    fn icon(bundle_id: str, px: u32) -> Option<Pixels>
+    /// The installed app, its name without `.app`; `None` when it isn't installed here.
+    fn installed(bundle_id: str) -> Option<App>
     /// The app's `LSApplicationCategoryType` from its `Info.plist`, such as
     /// `public.app-category.developer-tools`. `None` when it isn't installed or declares none.
     fn category(bundle_id: str) -> Option<str>
@@ -65,62 +45,26 @@ pub service AppKit {
 
 /// A Mac with nothing installed or running, for fixtures and tests.
 pub layer AppKit.Empty: AppKit {
-    fn installed(bundle_id: str, px: u32) -> Option<App> { .None }
-    fn name(bundle_id: str) -> Option<str> { .None }
-    fn icon(bundle_id: str, px: u32) -> Option<Pixels> { .None }
+    fn installed(bundle_id: str) -> Option<App> { .None }
     fn category(bundle_id: str) -> Option<str> { .None }
     fn running() -> Vec<RunningApp> { [] }
     fn terminate(pid: i32) -> bool { false }
 }
 
-/// App names and icons already looked up. Settings and every overlay share the one the app
-/// owns, so each bundle ID is asked about and drawn once.
+/// Apps already looked up. Settings and every overlay share the one the app owns, so macOS is
+/// asked about each bundle ID once.
 @derive(Default)
-pub struct Catalog {
-    pub apps: Map<str, App> = Map.new()
-    /// `LARGE_ICON_PX` icons, looked up only for the surfaces that draw them that big.
-    pub large: Map<str, Option<Pixels>> = Map.new()
-    /// Names looked up without drawing a small icon first.
-    pub names: Map<str, str> = Map.new()
-}
+pub struct Catalog { pub apps: Map<str, App> = Map.new() }
 
-/// Looks up the app's name and small icon, once.
+/// Looks up the app, once.
 pub fn Catalog.look_up(mut me: Catalog, bundle_id: str) needs { AppKit } {
     if me.apps.contains(bundle_id) { return }
-    let app = AppKit.installed(bundle_id, ICON_PX) ?? App { name: fallback_name(bundle_id), icon: .None }
+    let app = AppKit.installed(bundle_id) ?? App { name: fallback_name(bundle_id), path: .None }
     me.apps.insert(bundle_id.clone(), move app)
-}
-
-/// Looks up the app's large icon and its name, each once, without drawing its small icon.
-pub fn Catalog.look_up_large(mut me: Catalog, bundle_id: str) needs { AppKit } {
-    let named = me.names.contains(bundle_id) || me.apps.contains(bundle_id)
-    let drawn = me.large.contains(bundle_id)
-    if !named && !drawn {
-        let app = AppKit.installed(bundle_id, LARGE_ICON_PX) ?? App { name: fallback_name(bundle_id), icon: .None }
-        let App { name, icon } = move app
-        me.names.insert(bundle_id.clone(), move name)
-        me.large.insert(bundle_id.clone(), move icon)
-    } else if !drawn {
-        me.large.insert(bundle_id.clone(), AppKit.icon(bundle_id, LARGE_ICON_PX))
-    } else if !named {
-        me.names.insert(bundle_id.clone(), AppKit.name(bundle_id) ?? fallback_name(bundle_id))
-    }
 }
 
 /// Already looked up, for the view (which can't look anything up).
 pub fn Catalog.cached(me: Catalog, bundle_id: str) -> Option<view App> { me.apps.get_view(bundle_id) }
-
-/// The app's name, as either lookup found it.
-pub fn Catalog.cached_name(me: Catalog, bundle_id: str) -> Option<view str> from { me } {
-    if me.names.get_view(bundle_id) is .Some(name) { return .Some(name) }
-    if me.apps.get_view(bundle_id) is .Some(app) { .Some(app.name) } else { .None }
-}
-
-/// The app's `LARGE_ICON_PX` icon, once looked up.
-pub fn Catalog.cached_large(me: Catalog, bundle_id: str) -> Option<view Pixels> from { me } {
-    let .Some(slot) = me.large.get_view(bundle_id) else { return .None }
-    if slot is .Some(icon) { .Some(icon) } else { .None }
-}
 
 /// A running app with a Dock icon, or (My Spaceman, MY-150) a menu-bar app the user installed.
 @derive(Eq, Show)
@@ -143,7 +87,7 @@ pub fn offered(running: [RunningApp]) -> Vec<Running> {
             out.push(Running { bundle_id: bundle_id.clone(), name: name.clone() })
         }
     }
-    out.sort_by_key({ app => std.text.ascii_lower_str(app.name) })
+    out.sort_by_key({ app => std.text.lower(app.name) })
     out.dedup_by({ a, b => a.bundle_id == b.bundle_id })
     out
 }
@@ -207,11 +151,11 @@ pub fn fallback_name(bundle_id: str) -> str {
     capitalized(from)
 }
 
-/// `text` with its first letter, when that is a Latin one, in upper case.
+/// `text` with its first letter in upper case.
 pub fn capitalized(text: str) -> str {
-    if text.is_empty() || !spaceman.is_ascii_lowercase(text.byte(0).to_u32()) { return text.clone() }
-    let first = std.text.from_scalar(spaceman.to_ascii_uppercase(text.byte(0).to_u32()))
-    "$first${text[1..]}"
+    let end: u64 = 1
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    if text.is_empty() { "" } else { "${std.text.upper(text[..end])}${text[end..]}" }
 }
 
 /// My Spaceman (MY-150): which menu-bar apps Settings offers beside the apps in the Dock, whose

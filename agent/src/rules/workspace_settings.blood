@@ -12,7 +12,12 @@ pub enum Cap {
     Height
 }
 
-pub fn Cap.key(me: Cap) -> str { me.key() }
+pub fn Cap.key(me: Cap) -> str {
+    match me {
+        .Width => "single_window_max_width"
+        .Height => "single_window_max_height"
+    }
+}
 
 /// A `[[workspace_settings]]` entry as Settings lists it; `None` keys follow `[settings]`.
 @derive(Eq, Show)
@@ -26,20 +31,43 @@ pub struct WorkspaceOverride {
     pub tile_only: Option<Vec<str>>
 }
 
-pub fn WorkspaceOverride.cap(me: WorkspaceOverride, cap: Cap) -> Option<i32> { me.cap(cap) }
+pub fn WorkspaceOverride.cap(me: WorkspaceOverride, cap: Cap) -> Option<i32> {
+    match cap {
+        .Width => me.width
+        .Height => me.height
+    }
+}
 
 /// Every `[[workspace_settings]]` entry, in file order.
-pub fn Doc.workspace_overrides(me: Doc) -> Vec<WorkspaceOverride> { me.workspace_overrides() }
+pub fn Doc.workspace_overrides(me: Doc) -> Vec<WorkspaceOverride> {
+    let out: Vec<WorkspaceOverride> = []
+    for table in section_items(me.doc.root, SECTION) {
+        let .Some(workspace) = table_workspace(table) else { continue }
+        out.push(WorkspaceOverride {
+            workspace,
+            layout: if string(table, "layout") is .Some(mode) { spaceman.config.LayoutMode.parse(mode) } else { .None },
+            width: written_cap(table, .Width),
+            height: written_cap(table, .Height),
+            tile_only: if table.get("tile_only") is .Some(apps) && apps.is_array() { .Some(strings(apps)) } else { .None }
+        })
+    }
+    out
+}
 
 /// Starts `workspace`'s entry with `layout`, the one key an entry needs.
-pub fn Doc.add_workspace_override(mut me: Doc, workspace: spaceman.WorkspaceId, layout: spaceman.config.LayoutMode) { me.add_workspace_override(workspace, layout) }
+pub fn Doc.add_workspace_override(mut me: Doc, workspace: spaceman.WorkspaceId, layout: spaceman.config.LayoutMode) {
+    me.set_workspace_layout(workspace, .Some(layout))
+}
 
 /// Sets `workspace`'s own layout, or `None` to follow `settings.layout`.
 pub fn Doc.set_workspace_layout(
     mut me: Doc,
     workspace: spaceman.WorkspaceId,
     layout: Option<spaceman.config.LayoutMode>
-) { me.set_workspace_layout(workspace, layout) }
+) {
+    let written = if layout is .Some(mode) { Option.Some(spaceman.toml_edit.Item.from_str(mode.as_str())) } else { Option<spaceman.toml_edit.Item>.None }
+    me.set_workspace_key(workspace, "layout", written)
+}
 
 /// Sets `workspace`'s own cap (`0` turns it off there), or `None` to follow `[settings]`.
 pub fn Doc.set_workspace_cap(
@@ -47,20 +75,78 @@ pub fn Doc.set_workspace_cap(
     workspace: spaceman.WorkspaceId,
     cap: Cap,
     size: Option<i32>
-) { me.set_workspace_cap(workspace, cap, size) }
+) {
+    let written = if size is .Some(points) { Option.Some(spaceman.toml_edit.Item.from_integer(points.to_i64())) } else { Option<spaceman.toml_edit.Item>.None }
+    me.set_workspace_key(workspace, cap.key(), written)
+}
 
 /// Sets the only apps whose new windows tile on `workspace` (an empty list floats every
 /// app's), or `None` to tile every app there again.
-pub fn Doc.set_workspace_tile_only(mut me: Doc, workspace: spaceman.WorkspaceId, move apps: Option<Vec<str>>) { me.set_workspace_tile_only(workspace, move apps) }
+pub fn Doc.set_workspace_tile_only(mut me: Doc, workspace: spaceman.WorkspaceId, move apps: Option<Vec<str>>) {
+    let written = if apps is .Some(ids) { Option.Some(string_array(ids)) } else { Option<spaceman.toml_edit.Item>.None }
+    me.set_workspace_key(workspace, "tile_only", written)
+}
 
-pub fn Doc.workspace_tile_only(me: Doc, workspace: spaceman.WorkspaceId) -> Vec<str> { me.workspace_tile_only(workspace) }
+pub fn Doc.workspace_tile_only(me: Doc, workspace: spaceman.WorkspaceId) -> Vec<str> {
+    for entry in move me.workspace_overrides() { if entry.workspace == workspace { return entry.tile_only ?? [] } }
+    []
+}
 
 /// Adds `bundle_id` to `workspace`'s tiled apps, starting the list when it has none.
-pub fn Doc.add_workspace_tile_app(mut me: Doc, workspace: spaceman.WorkspaceId, bundle_id: str) { me.add_workspace_tile_app(workspace, bundle_id) }
+pub fn Doc.add_workspace_tile_app(mut me: Doc, workspace: spaceman.WorkspaceId, bundle_id: str) {
+    let apps = me.workspace_tile_only(workspace)
+    if !apps.any({ app => spaceman.config.same_bundle_id(app, bundle_id) }) { apps.push(bundle_id.clone()) }
+    me.set_workspace_tile_only(workspace, .Some(move apps))
+}
 
 /// Takes `bundle_id` off `workspace`'s tiled apps; the list stays, even empty.
-pub fn Doc.remove_workspace_tile_app(mut me: Doc, workspace: spaceman.WorkspaceId, bundle_id: str) { me.remove_workspace_tile_app(workspace, bundle_id) }
+pub fn Doc.remove_workspace_tile_app(mut me: Doc, workspace: spaceman.WorkspaceId, bundle_id: str) {
+    let apps = me.workspace_tile_only(workspace)
+    apps.retain({ app => !spaceman.config.same_bundle_id(app, bundle_id) })
+    me.set_workspace_tile_only(workspace, .Some(move apps))
+}
 
-pub fn Doc.remove_workspace_override(mut me: Doc, workspace: spaceman.WorkspaceId) { me.remove_workspace_override(workspace) }
+pub fn Doc.remove_workspace_override(mut me: Doc, workspace: spaceman.WorkspaceId) {
+    if me.workspace_override_index(workspace) is .Some(index) { me.remove_entry(SECTION, index) }
+}
 
-pub fn Doc.workspace_override_index(me: Doc, workspace: spaceman.WorkspaceId) -> Option<u64> { me.workspace_override_index(workspace) }
+pub fn Doc.workspace_override_index(me: Doc, workspace: spaceman.WorkspaceId) -> Option<u64> {
+    section_items(me.doc.root, SECTION).find_index({ table => table_workspace(table) == .Some(workspace) })
+}
+
+/// The strings of a TOML array.
+priv fn strings(array: spaceman.toml_edit.Item) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in array.items { if item.as_str() is .Some(text) { out.push(text.to_owned()) } }
+    out
+}
+
+priv fn string_array(values: [str]) -> spaceman.toml_edit.Item { array_of([spaceman.toml_edit.Item.from_str(value) for value in values]) }
+
+/// `items` as `[a, b]`.
+priv fn array_of(move items: Vec<spaceman.toml_edit.Item>) -> spaceman.toml_edit.Item {
+    let array = spaceman.toml_edit.Item { items: move items, ..spaceman.toml_edit.Item.array() }
+    array.fmt()
+    array
+}
+
+priv fn written_cap(table: spaceman.toml_edit.Item, cap: Cap) -> Option<i32> { spaceman.fits_i32(table.get(cap.key())?.as_integer()?) }
+
+/// Writes one key of `workspace`'s entry, creating the entry for a value and removing it
+/// once only `workspace` would be left, since an entry must set something.
+pub fn Doc.set_workspace_key(mut me: Doc, workspace: spaceman.WorkspaceId, key: str, move next: Option<spaceman.toml_edit.Item>) {
+    let .Some(index) = me.workspace_override_index(workspace) else {
+        if next is .Some(value) {
+            push_entry(mut me.doc.root, SECTION, [("workspace", workspace_value(workspace)), (key.clone(), value.clone())])
+        }
+        return
+    }
+    let .Some(at) = list_index(me.doc.root, SECTION) else { return }
+    if next is .Some(value) {
+        set_table_item(mut me.doc.root.entries[at].item.items[index], key, value.clone())
+        return
+    }
+    let _ = me.doc.root.entries[at].item.items[index].remove(key)
+    let emptied = me.doc.root.entries[at].item.items[index].entries.all({ entry => entry.key.name == "workspace" })
+    if emptied { me.remove_entry(SECTION, index) }
+}

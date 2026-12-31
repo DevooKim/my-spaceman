@@ -4,13 +4,26 @@
 namespace spaceman.agent.rules
 
 /// `[shortcuts]` as Spaceman reads it, or the built-ins while the file has an error.
-/// Cached on `Doc` and invalidated automatically on any document mutation.
-pub fn Doc.shortcuts(me: Doc) -> spaceman.shortcuts.Shortcuts { me.shortcuts() }
+pub fn Doc.shortcuts(me: Doc) -> spaceman.shortcuts.Shortcuts {
+    if me.cached_shortcuts is .Some(shortcuts) { return shortcuts.clone() }
+    match spaceman.config.Config.parse(me.source()) {
+        .Ok(config) => config.shortcuts().to_owned()
+        .Err(_) => spaceman.shortcuts.Shortcuts.initial()
+    }
+}
+
+/// Reads `[shortcuts]` again after an edit, so [[Doc.shortcuts]] need not until the next one.
+pub fn Doc.refresh_shortcuts(mut me: Doc) {
+    if me.cached_shortcuts.is_none() { me.cached_shortcuts = .Some(me.shortcuts()) }
+}
 
 /// Whether `[shortcuts]` customizes any shortcut shown in Settings › Shortcuts.
 /// `option_click_keep_visible` is a `config.toml`-only preference and does not count as
 /// custom shortcuts.
-pub fn Doc.has_custom_shortcuts(me: Doc) -> bool { me.has_custom_shortcuts() }
+pub fn Doc.has_custom_shortcuts(me: Doc) -> bool {
+    let .Some(table) = me.doc.root.get("shortcuts") else { return false }
+    table.entries.any({ entry => entry.key.name != "option_click_keep_visible" })
+}
 
 /// Gives `command` (in `spaceman ctl` syntax) the one chord `chord`, or none at all.
 /// `default` is the chord its built-in shortcut uses, if it has one.
@@ -19,26 +32,234 @@ pub fn Doc.set_shortcut(
     command: str,
     default: Option<spaceman.shortcuts.Chord>,
     chord: Option<spaceman.shortcuts.Chord>
-) { me.set_shortcut(command, default, chord) }
+) {
+    if !(spaceman.shortcuts.parse_command(command) is .Ok(.Some(_))) { return }
+    let shortcuts = me.shortcuts()
+    let named = me.named_workspaces()
+    let built_in: Option<spaceman.shortcuts.Chord> = if shortcuts.defaults { default } else { .None }
+    let (at, bindings) = me.bindings_place()
+    let header = me.bindings_header(at, bindings)
+    let rebind = Rebind { command: command.clone(), built_in, chord, detached: .None }
+    rebind.apply(mut me.doc.root.entries[at].item.entries[bindings].item, shortcuts, named)
+    if rebind.detached is .Some(comment) { me.splice_detached_after_table(header, comment) }
+    me.tidy_shortcuts()
+}
+
+/// One command taking one chord, or none, and the comment its removed bindings leave over.
+priv struct Rebind {
+    command: str
+    /// The chord its built-in shortcut uses, while the built-ins are on.
+    built_in: Option<spaceman.shortcuts.Chord>
+    chord: Option<spaceman.shortcuts.Chord>
+    detached: Option<str>
+}
+
+priv fn Rebind.apply(
+    mut me: Rebind,
+    mut bindings: spaceman.toml_edit.Item,
+    shortcuts: spaceman.shortcuts.Shortcuts,
+    named: [spaceman.WorkspaceId]
+) {
+    for key in bound_keys(bindings, .Same(me.command.clone())) {
+        if spaceman.shortcuts.parse_chord(key) is .Ok(old) {
+            let kept = me.chord == .Some(old)
+            let own = me.built_in == .Some(old)
+            let implicit = is_implicit_shortcut(old, shortcuts, named)
+            if !kept && (own || implicit) {
+                set_table_item(mut bindings, key, spaceman.toml_edit.Item.from_str("none"))
+                continue
+            }
+            if kept && !own { continue }
+        }
+        me.drop_key(mut bindings, key)
+    }
+    if me.chord is .Some(chord) {
+        if me.built_in == me.chord {
+            if find_chord(bindings, chord) is .Some(key) { me.drop_key(mut bindings, key) }
+        } else if find_chord(bindings, chord) is .Some(existing) {
+            set_table_item(mut bindings, existing, spaceman.toml_edit.Item.from_str(me.command))
+        } else {
+            let command = me.command.clone()
+            insert_binding(mut bindings, chord, command, mut me.detached)
+        }
+    }
+    // The built-in shortcut keeps its chord unless something claims it.
+    if me.built_in is .Some(chord) && me.chord != me.built_in && find_chord(bindings, chord).is_none() {
+        insert_binding(mut bindings, chord, "none", mut me.detached)
+    }
+}
+
+priv fn Rebind.drop_key(mut me: Rebind, mut bindings: spaceman.toml_edit.Item, key: str) {
+    let comment = spaceman.config.remove_table_key(mut bindings, key)
+    me.detached = spaceman.config.merge_detached_comments(std.mem.take(mut me.detached), move comment)
+}
+
+/// Binds `chord`, under the comment that lost its own binding, if any.
+priv fn insert_binding(mut bindings: spaceman.toml_edit.Item, chord: spaceman.shortcuts.Chord, command: str, mut detached: Option<str>) {
+    let key = chord.source()
+    bindings.insert(key, spaceman.toml_edit.Item.from_str(command))
+    if std.mem.take(mut detached) is .Some(comment) { spaceman.config.prepend_key_comment(mut bindings, key, comment) }
+}
 
 /// Sets the modifiers every built-in shortcut holds. A built-in shortcut unbound with
 /// `none` stays unbound on its new chord; fixed chords (such as Scratchpad's `alt+\`)
 /// stay put because they do not follow `modifier`.
-pub fn Doc.set_shortcut_modifier(mut me: Doc, modifier: spaceman.shortcuts.Modifiers) { me.set_shortcut_modifier(modifier) }
+pub fn Doc.set_shortcut_modifier(mut me: Doc, modifier: spaceman.shortcuts.Modifiers) {
+    let shortcuts = me.shortcuts()
+    let old = shortcuts.modifier
+    if old == modifier { return }
+    if shortcuts.defaults {
+        let named = me.named_workspaces()
+        let (at, bindings) = me.bindings_place()
+        let header = me.bindings_header(at, bindings)
+        let detached = rebase_bindings(mut me.doc.root.entries[at].item.entries[bindings].item, old, modifier, named)
+        if detached is .Some(comment) { me.splice_detached_after_table(header, comment) }
+    }
+    let at = promote_table_at(mut me.doc.root, "shortcuts", true)
+    if modifier == spaceman.shortcuts.Modifiers.OPTION {
+        me.remove_key_in_table(["shortcuts"], "modifier")
+    } else {
+        set_table_item(mut me.doc.root.entries[at].item, "modifier", spaceman.toml_edit.Item.from_str(modifier.source()))
+    }
+    me.tidy_shortcuts()
+}
+
+/// Moves the built-in chords that `[shortcuts.bindings]` unbinds or overrides from `old`'s
+/// modifiers to `modifier`'s, and returns a comment that lost its binding.
+priv fn rebase_bindings(
+    mut bindings: spaceman.toml_edit.Item,
+    old: spaceman.shortcuts.Modifiers,
+    modifier: spaceman.shortcuts.Modifiers,
+    named: [spaceman.WorkspaceId]
+) -> Option<str> {
+    let unbound = bound_keys(bindings, .Unbound)
+    let overridden = bound_keys(bindings, .Bound)
+    let suppressed: Vec<spaceman.shortcuts.Chord> = []
+    let detached: Option<str> = .None
+    for key in unbound {
+        let .Ok(chord) = spaceman.shortcuts.parse_chord(key) else { continue }
+        if !spaceman.shortcuts.is_built_in_chord(chord, old, named) { continue }
+        let comment = spaceman.config.remove_table_key(mut bindings, key)
+        detached = spaceman.config.merge_detached_comments(move detached, move comment)
+        suppressed.push(chord)
+    }
+    for key in overridden {
+        if spaceman.shortcuts.parse_chord(key) is .Ok(chord) && spaceman.shortcuts.is_built_in_chord(chord, old, named) {
+            suppressed.push(chord)
+        }
+    }
+    for chord in suppressed {
+        let .Some(moved) = spaceman.shortcuts.rebased_built_in(chord, old, modifier) else { continue }
+        if find_chord(bindings, moved).is_none() { insert_binding(mut bindings, moved, "none", mut detached) }
+    }
+    detached
+}
 
 /// Back to the built-in shortcuts: `[shortcuts]` leaves the file, keeping
 /// `option_click_keep_visible` if configured in `config.toml`.
-pub fn Doc.reset_shortcuts(mut me: Doc) { me.reset_shortcuts() }
+pub fn Doc.reset_shortcuts(mut me: Doc) {
+    if me.doc.root.get("shortcuts") is .Some(table) && table.contains_key("option_click_keep_visible") {
+        me.remove_key_in_table(["shortcuts"], "defaults")
+        me.remove_key_in_table(["shortcuts"], "modifier")
+        me.remove_subtable("shortcuts", "bindings")
+        me.tidy_shortcuts()
+    } else {
+        me.cached_shortcuts = .None
+        me.remove_table("shortcuts")
+    }
+}
 
-/// Drops a `[shortcuts.bindings]` or `[shortcuts]` table an edit emptied.
-pub fn Doc.tidy_shortcuts(mut me: Doc) { me.tidy_shortcuts() }
+/// Where `[shortcuts]` is among the file's entries and `bindings` among its, after making
+/// both tables with headers when they are not.
+pub fn Doc.bindings_place(mut me: Doc) -> (u64, u64) {
+    let at = promote_table_at(mut me.doc.root, "shortcuts", true)
+    (at, promote_table_at(mut me.doc.root.entries[at].item, "bindings", false))
+}
+
+/// The header the bindings are written under.
+pub fn Doc.bindings_header(me: Doc, at: u64, bindings: u64) -> Option<i64> {
+    let own = spaceman.config.explicit_table_position(me.doc.root.entries[at].item.entries[bindings].item)
+    if own.is_some() { own } else { spaceman.config.explicit_table_position(me.doc.root.entries[at].item) }
+}
+
+/// Drops a `[shortcuts.bindings]` or `[shortcuts]` table an edit emptied, and forgets what the
+/// table said before the edit.
+pub fn Doc.tidy_shortcuts(mut me: Doc) {
+    me.cached_shortcuts = .None
+    let bindings_empty = if me.doc.root.get("shortcuts") is .Some(table) && table.get("bindings") is .Some(bindings) {
+        bindings.is_table_like() && bindings.is_empty()
+    } else { false }
+    if bindings_empty { me.remove_subtable("shortcuts", "bindings") }
+    if me.doc.root.get("shortcuts") is .Some(table) && table.is_table_like() && table.is_empty() { me.remove_table("shortcuts") }
+}
+
+/// Where `parent[name]` is, as a table with a header. An inline table is promoted cleanly: the
+/// comments and blank lines above its key move above the new header, so they are never written
+/// inside `[...]`.
+priv fn promote_table_at(mut parent: spaceman.toml_edit.Item, name: str, implicit_if_missing: bool) -> u64 {
+    let at = parent.ensure(name, spaceman.toml_edit.Item { implicit: implicit_if_missing })
+    if parent.entries[at].item.is_table() { return at }
+    let above = parent.entries[at].key.leaf.prefix.clone()
+    parent.entries[at].key.leaf.clear()
+    let old = std.mem.replace(mut parent.entries[at].item, spaceman.toml_edit.Item.table())
+    if old.is_inline_table() {
+        let after = old.decor.suffix.clone()
+        parent.entries[at].item = old.into_table()
+        if above is .Some(text) && !text.is_empty() { parent.entries[at].item.decor.prefix = above }
+        if after is .Some(text) && !text.trim().is_empty() { parent.entries[at].item.decor.suffix = after }
+    }
+    at
+}
+
+/// Which bindings [[bound_keys]] lists.
+priv enum Bound {
+    /// Those of this command.
+    Same(str)
+    /// Those of any command.
+    Bound
+    /// Those set to `none`.
+    Unbound
+}
+
+/// The keys of the bindings `wanted` names.
+priv fn bound_keys(bindings: spaceman.toml_edit.Item, wanted: Bound) -> Vec<str> {
+    let target: Option<spaceman.shortcuts.Command> = match wanted {
+        .Same(command) => spaceman.shortcuts.parse_command(command).ok() ?? .None
+        _ => .None
+    }
+    let out: Vec<str> = []
+    for entry in bindings.entries {
+        let .Some(source) = entry.item.as_str() else { continue }
+        let .Ok(command) = spaceman.shortcuts.parse_command(source) else { continue }
+        let listed = match wanted {
+            .Same(_) => command.is_some() && command == target
+            .Bound => command.is_some()
+            .Unbound => command.is_none()
+        }
+        if listed { out.push(entry.key.name.clone()) }
+    }
+    out
+}
+
+/// The key that spells `chord`, however it is written (`alt+h`, `Option + H`).
+priv fn find_chord(bindings: spaceman.toml_edit.Item, chord: spaceman.shortcuts.Chord) -> Option<str> {
+    for entry in bindings.entries {
+        if spaceman.shortcuts.parse_chord(entry.key.name) == .Ok(chord) { return .Some(entry.key.name.clone()) }
+    }
+    .None
+}
 
 /// Whether removing `chord` from `[shortcuts.bindings]` would re-expose an implicit shortcut
 /// (a built-in default under `shortcuts.defaults`, or a fixed Scratchpad chord).
-pub fn is_implicit_shortcut(
+priv fn is_implicit_shortcut(
     chord: spaceman.shortcuts.Chord,
     shortcuts: spaceman.shortcuts.Shortcuts,
     named: [spaceman.WorkspaceId]
-) -> bool { spaceman.agent.rules.is_implicit_shortcut(chord, shortcuts, named) }
+) -> bool {
+    (shortcuts.defaults && spaceman.shortcuts.is_built_in_chord(chord, shortcuts.modifier, named))
+        || (shortcuts.scratchpad && is_scratchpad_chord(chord))
+}
 
-pub fn is_scratchpad_chord(chord: spaceman.shortcuts.Chord) -> bool { spaceman.agent.rules.is_scratchpad_chord(chord) }
+priv fn is_scratchpad_chord(chord: spaceman.shortcuts.Chord) -> bool {
+    chord.key == .Character('\\') && !chord.modifiers.control && !chord.modifiers.command && chord.modifiers.option
+}

@@ -4,12 +4,66 @@
 namespace spaceman.agent.rules
 
 /// The spacing the file asks for; a missing or out-of-range key reads as its fallback.
-pub fn Doc.spacing(me: Doc) -> spaceman.spacing.Spacing { me.spacing() }
+pub fn Doc.spacing(me: Doc) -> spaceman.spacing.Spacing {
+    let outer = me.outer()
+    let spacing = spaceman.spacing.Spacing.NONE
+    for key in spaceman.spacing.SpacingKey.ALL {
+        let written = if me.spacing_integer(key) is .Some(raw) { key.check(raw).ok() } else { Option<i32>.None }
+        key.set(mut spacing, written ?? key.fallback(outer))
+    }
+    spacing
+}
 
 /// Writes every spacing key whose value changes, removing the ones that need no key. The
 /// rest stay as the file has them: an edge that follows `gaps.outer` keeps following it, and
 /// an explicit zero keeps overriding it.
-pub fn Doc.set_spacing(mut me: Doc, spacing: spaceman.spacing.Spacing) { me.set_spacing(spacing) }
+pub fn Doc.set_spacing(mut me: Doc, spacing: spaceman.spacing.Spacing) {
+    let current = me.spacing()
+    let outer = me.outer()
+    for key in spaceman.spacing.SpacingKey.ALL {
+        let value = key.get(spacing)
+        if key.get(current) == value { continue }
+        let item = if key.is_written(value, outer) { Option.Some(spaceman.toml_edit.Item.from_integer(value.to_i64())) } else { Option<spaceman.toml_edit.Item>.None }
+        match key.gap_name() {
+            .Some(name) => me.set_gap(name, move item)
+            .None => me.set_setting(key.path(), move item)
+        }
+    }
+}
 
 /// `gaps.outer`, if the file sets one in range.
-pub fn Doc.outer(me: Doc) -> Option<i32> { me.outer() }
+pub fn Doc.outer(me: Doc) -> Option<i32> {
+    let raw = me.setting("gaps")?.get("outer")?.as_integer()?
+    spaceman.spacing.check_outer(raw).ok()
+}
+
+pub fn Doc.spacing_integer(me: Doc, key: spaceman.spacing.SpacingKey) -> Option<i64> {
+    match key.gap_name() {
+        .Some(name) => me.setting("gaps")?.get(name)?.as_integer()
+        .None => me.setting_integer(key.path())
+    }
+}
+
+/// Sets `name` in `[settings.gaps]`, or removes it (and the tables it empties) for `None`.
+pub fn Doc.set_gap(mut me: Doc, name: str, move item: Option<spaceman.toml_edit.Item>) {
+    let .Some(item) = move item else {
+        me.remove_key_in_table(["settings", "gaps"], name)
+        if me.setting("gaps") is .Some(gaps) && gaps.is_table_like() && gaps.is_empty() { me.remove_subtable("settings", "gaps") }
+        if me.doc.root.get("settings") is .Some(settings) && settings.is_table_like() && settings.is_empty() {
+            me.remove_table("settings")
+        }
+        return
+    }
+    let at = me.doc.root.ensure("settings", spaceman.toml_edit.Item { implicit: true })
+    if !me.doc.root.entries[at].item.is_table_like() { me.doc.root.entries[at].item = spaceman.toml_edit.Item.table() }
+    let position = me.doc.root.entries[at].item.position
+    let nested = me.setting("gaps") is .Some(gaps) && gaps.is_table_like()
+    if !nested { me.doc.root.entries[at].item.insert("gaps", spaceman.toml_edit.Item.table()) }
+    let .Some(gaps) = me.doc.root.entries[at].item.index_of("gaps") else { return }
+    // Sharing `[settings]`'s place draws it right after its parent, not at the file's end.
+    let unplaced = me.doc.root.entries[at].item.entries[gaps].item.position.is_none()
+    if unplaced && me.doc.root.entries[at].item.entries[gaps].item.is_table() {
+        me.doc.root.entries[at].item.entries[gaps].item.position = position
+    }
+    set_table_item(mut me.doc.root.entries[at].item.entries[gaps].item, name, move item)
+}
