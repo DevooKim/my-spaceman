@@ -9,7 +9,14 @@ pub fn WorkspaceRuntime.column_width_focused(
     change: spaceman.column_width.ColumnWidthChange,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.column_width_focused(change, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let status = me.edit_columns(
+        { mut engine, window, settings => engine.change_column_width(window, change, settings) },
+        outputs,
+        cancelled
+    )?
+    status.ok_or(WorkerError.from_str("Column widths change only in a Scroll workspace whose columns keep their own widths (scroll_visible_columns unset)"))
+}
 
 /// `resize grow|shrink` (`Some(direction)`) or `resize width POINTS` on a Scroll column with
 /// its own width. None when the focused tile has no column width to change, and the resize
@@ -20,7 +27,20 @@ pub fn WorkspaceRuntime.resize_column(
     points: i32,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.resize_column(direction, points, outputs, cancelled) }
+) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    if !me.columns_keep_widths() { return .Ok(.None) }
+    me.edit_columns(
+        { mut engine, window, settings =>
+            let change = match direction {
+                .Some(direction) => spaceman.column_width.ColumnWidthChange.Step(direction)
+                .None => spaceman.column_width.ColumnWidthChange.To(cell_units(settings, points))
+            }
+            engine.change_column_width(window, change, settings)
+        },
+        outputs,
+        cancelled
+    )
+}
 
 /// `balance` on the focused tile's Scroll strip ([`crate::Engine::balance_columns`]). None
 /// when its columns have no widths of their own.
@@ -28,12 +48,30 @@ pub fn WorkspaceRuntime.balance_columns(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.balance_columns(outputs, cancelled) }
+) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    if !me.columns_keep_widths() { return .Ok(.None) }
+    let known = me.minimum_sizes.clone()
+    let status = me.balance_columns_once(outputs, cancelled)?
+    // The first write can show that a window needs more: the others share what that leaves.
+    if me.minimum_sizes == known || cancelled.load(std.sync.Ordering.Acquire) { return .Ok(status) }
+    me.balance_columns_once(outputs, cancelled)
+}
+
+priv fn WorkspaceRuntime.balance_columns_once(
+    mut me: WorkspaceRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    me.edit_columns({ mut engine, _, settings => engine.balance_columns(settings) }, outputs, cancelled)
+}
 
 /// Whether the focused tile is in a Scroll workspace whose columns keep their own widths.
-pub fn WorkspaceRuntime.columns_keep_widths(
-    mut me: WorkspaceRuntime
-) -> bool needs { WorkspaceBackend } { me.columns_keep_widths() }
+pub fn WorkspaceRuntime.columns_keep_widths(mut me: WorkspaceRuntime) -> bool needs { WorkspaceBackend } {
+    me.config.scroll_visible_columns().is_none()
+        && me.current_focus() is .Some(window)
+        && me.workspaces.workspace_of(window) is .Some(workspace)
+        && me.config.layout_for(workspace) == .Scroll
+}
 
 /// Change column widths with `edit`, given the focused window, and write the workspace at
 /// once. `edit` says whether it changed anything, or None where there is no width to change.
@@ -42,7 +80,23 @@ pub fn WorkspaceRuntime.edit_columns(
     edit: (mut spaceman.Engine, spaceman.PhysicalWindowId, spaceman.Settings) -> Option<bool>,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.edit_columns(edit, outputs, cancelled) }
+) -> Result<Option<CycleStatus>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (window, workspace) = me.focused_active_workspace(outputs, cancelled, false)?
+    me.workspaces.deck(workspace).require_split("resizing").map_err(WorkerError.from_str)?
+    let output = output_for(me.workspaces, workspace, outputs)
+    let settings = me.layout_settings(workspace, output)
+    // My Spaceman: the strip slides to its new places (MY-139).
+    let shot = me.strip_shot(workspace, output)
+    let .Some(changed) = edit(mut me.workspaces.engines[workspace.index()], window, settings) else { return .Ok(.None) }
+    if !changed { return .Ok(.Some(me.status(0, outputs))) }
+    me.slide_strip(shot, cancelled)
+    .Ok(.Some(me.relayout_persist(workspace, outputs, cancelled)?))
+}
 
 /// The strip units of a cell whose window is `points` wide.
-pub fn cell_units(settings: spaceman.Settings, points: i32) -> u32 { spaceman.app.cell_units(settings, points) }
+pub fn cell_units(settings: spaceman.Settings, points: i32) -> u32 {
+    let cell = settings.spacing.untile(spaceman.Rect { width: points }).width
+    let canvas = std.num.max(settings.canvas().width, 1).to_i64()
+    let units = (cell.to_i64() * spaceman.column_width.STRIP_UNIT.to_i64() + canvas / 2) / canvas
+    spaceman.fits_u32(std.num.max(units, 0)) ?? std.u32.MAX
+}

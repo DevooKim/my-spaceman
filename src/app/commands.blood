@@ -16,7 +16,26 @@ pub enum CommandOrigin {
 }
 
 /// The origin of a worker action dispatched from the app loop.
-pub fn CommandOrigin.of(action: WorkerAction) -> CommandOrigin { spaceman.app.CommandOrigin.of(action) }
+pub fn CommandOrigin.of(action: WorkerAction) -> CommandOrigin {
+    match action {
+        .SwitchWorkspace(_)
+        | .SwitchTarget { .. }
+        | .SwitcherBring { .. }
+        | .WorkspaceBackAndForth
+        | .MoveWorkspaceToDisplay(_)
+        | .CycleFocus
+        | .CycleFocusPrevious
+        | .FocusRecent
+        | .Focus(_)
+        | .MoveFocused(_)
+        | .MoveFocusedFollow(_)
+        | .StepWorkspace(_)
+        | .MoveFocusedStep { .. }
+        | .MoveTab { .. }
+        | .Column(_) => .Explicit
+        _ => .Passive
+    }
+}
 
 @derive(Copy)
 pub enum WorkspaceFocusOutcome {
@@ -25,14 +44,28 @@ pub enum WorkspaceFocusOutcome {
     Failed
 }
 
-pub fn rect_center(rect: spaceman.Rect) -> (i32, i32) { spaceman.app.rect_center(rect) }
+pub fn rect_center(rect: spaceman.Rect) -> (i32, i32) { (rect.x + rect.width / 2, rect.y + rect.height / 2) }
 
 pub fn WorkspaceRuntime.focus_window_frame(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     workspace: spaceman.WorkspaceId,
     output: spaceman.Rect
-) -> Option<spaceman.Rect> needs { WorkspaceBackend } { me.focus_window_frame(window, workspace, output) }
+) -> Option<spaceman.Rect> needs { WorkspaceBackend } {
+    // A tile that kept a different frame than it was given (a minimum
+    // size, an aspect ratio) is where the window is, not its tile (#418).
+    if me.frame_state[workspace.index()].constrained.get_cloned(window) is .Some((_, accepted)) {
+        return .Some(accepted)
+    }
+    let settings = me.layout_settings(workspace, output)
+    let placements = me.workspaces.engine(workspace).placements(settings)
+    me.workspaces.deck(workspace).place(mut placements, settings.single())
+    if spaceman.find_view(placements, { item => item.window == .Some(window) }) is .Some(placement) {
+        return .Some(placement.frame)
+    }
+    if WorkspaceBackend.window_server_frame(window) is .Some(frame) { return .Some(frame) }
+    WorkspaceBackend.frame(window).ok()
+}
 
 pub fn WorkspaceRuntime.follow_pointer_to(
     mut me: WorkspaceRuntime,
@@ -41,7 +74,21 @@ pub fn WorkspaceRuntime.follow_pointer_to(
     output: spaceman.Rect,
     focused_window: Option<spaceman.Rect>,
     outputs: spaceman.macos.DisplayOutputs
-) needs { WorkspaceBackend } { me.follow_pointer_to(origin, target_display_id, output, focused_window, outputs) }
+) needs { WorkspaceBackend } {
+    let mode = me.config.mouse_follows_focus()
+    if mode == .Off || origin == .Passive || WorkspaceBackend.any_mouse_button_down() { return }
+    let target_rect = focused_window ?? output
+    let target_display_id: view str = if focused_window is .Some(frame)
+        && outputs.display_at(rect_center(frame)) is .Some(display) { display.id } else { target_display_id }
+    let already_there = WorkspaceBackend.pointer_location() is .Some((x, y)) && match mode {
+        .Off => true
+        .Display => outputs.display_at((x, y)) is .Some(display) && display.id == target_display_id
+        .Window => target_rect.contains(x, y)
+    }
+    if already_there { return }
+    let point = rect_center(target_rect)
+    if WorkspaceBackend.warp_pointer(point) { me.focus.note_warp(point) }
+}
 
 pub fn WorkspaceRuntime.follow_pointer_for_workspace(
     mut me: WorkspaceRuntime,
@@ -50,14 +97,28 @@ pub fn WorkspaceRuntime.follow_pointer_for_workspace(
     output: spaceman.Rect,
     outcome: WorkspaceFocusOutcome,
     outputs: spaceman.macos.DisplayOutputs
-) needs { WorkspaceBackend } { me.follow_pointer_for_workspace(origin, workspace, output, outcome, outputs) }
+) needs { WorkspaceBackend } {
+    let target_display_id = outputs.resolve(me.workspaces.assignment(workspace)).id
+    match outcome {
+        .Focused(window) => {
+            let frame = me.focus_window_frame(window, workspace, output)
+            me.follow_pointer_to(origin, target_display_id, output, frame, outputs)
+        }
+        .Empty => me.follow_pointer_to(origin, target_display_id, output, .None, outputs)
+        .Failed => ()
+    }
+}
 
 pub fn WorkspaceRuntime.reorder_focused(
     mut me: WorkspaceRuntime,
     direction: spaceman.Direction,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.reorder_focused(direction, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (window, workspace) = me.focused_active_workspace(outputs, cancelled, true)?
+    let origin = CommandOrigin.Explicit
+    me.reorder_window(window, workspace, direction, outputs, cancelled, origin)
+}
 
 /// Swaps `window`, a tile of the visible `workspace`, with its neighbour toward
 /// `direction`, or moves it on that way. Off the workspace's edge it moves to the
@@ -70,7 +131,54 @@ pub fn WorkspaceRuntime.reorder_window(
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     origin: CommandOrigin
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.reorder_window(window, workspace, direction, move outputs, cancelled, origin) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    me.workspaces.deck(workspace).require_split("reordering").map_err(WorkerError.from_str)?
+    let windows = me.workspaces.engine(workspace).bound_windows()
+    let axis = me.workspaces.engine(workspace).root_axis()
+    let perpendicular = match axis {
+        .Horizontal => direction is .Down | .Up
+        .Vertical => direction is .Left | .Right
+    }
+    let tiles = me.direction_tiles(outputs, window)
+    let local_tiles = [tile for tile in tiles if tile.workspace == workspace]
+    if spaceman.navigation.target(local_tiles, window, direction) is .Some(target) {
+        let output = output_for(me.workspaces, workspace, outputs)
+        // My Spaceman: a pinned Scroll column keeps its place and its windows (MY-147).
+        let settings = me.layout_settings(workspace, output)
+        let engine = me.workspaces.engine(workspace)
+        if engine.pin_parts(window, target.window, settings) { return .Ok(me.status(0, outputs)) }
+        // My Spaceman: a Scroll strip slides to its new places (MY-139).
+        let shot = me.strip_shot(workspace, output)
+        if !me.workspaces.engines[workspace.index()].swap_windows(window, target.window) {
+            return .Ok(me.status(0, outputs))
+        }
+        me.slide_strip(shot, cancelled)
+        return me.relayout_persist(workspace, outputs, cancelled)
+    }
+    // My Spaceman: a Scroll workspace keeps its strip. Up and down past a column's end
+    // stack the tile into the neighboring column, or take it out of a stack.
+    if me.config.layout_for(workspace) == .Scroll && axis == .Horizontal && perpendicular {
+        // My Spaceman: the strip slides to its new places (MY-139).
+        let shot = me.strip_shot(workspace, output_for(me.workspaces, workspace, outputs))
+        if !me.workspaces.engines[workspace.index()].restack(window, direction) { return .Ok(me.status(0, outputs)) }
+        me.slide_strip(shot, cancelled)
+        return me.relayout_persist(workspace, outputs, cancelled)
+    }
+    if windows.len() >= 2
+        && perpendicular
+        && me.workspaces.engines[workspace.index()].create_implicit_split(window, direction) {
+        return me.relayout_persist(workspace, outputs, cancelled)
+    }
+    let candidates = me.empty_display_targets(outputs, tiles)
+    spaceman.extend(mut candidates, tiles)
+    let .Some(target) = spaceman.navigation.target(candidates, window, direction) else {
+        return .Ok(me.status(0, outputs))
+    }
+    let workspace = target.workspace
+    if origin == .Explicit { me.move_window_explicit(window, workspace, outputs, cancelled) } else {
+        me.move_window(window, workspace, outputs, cancelled)
+    }
+}
 
 /// A display whose workspace has no tiles offers no window to move toward,
 /// so its single-tile frame stands in for one. The stand-in's window id
@@ -79,19 +187,40 @@ pub fn WorkspaceRuntime.empty_display_targets(
     me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     tiles: [spaceman.NavigationTile]
-) -> Vec<spaceman.NavigationTile> { me.empty_display_targets(outputs, tiles) }
+) -> Vec<spaceman.NavigationTile> {
+    let targets: Vec<spaceman.NavigationTile> = []
+    for resolved in me.visible_workspaces(outputs) {
+        if !me.scope.manages_selector(resolved.selector) { continue }
+        if spaceman.find_view(tiles, { tile => tile.workspace == resolved.workspace }) is .Some(_) { continue }
+        let settings = me.layout_settings(resolved.workspace, resolved.output)
+        targets.push(spaceman.NavigationTile {
+            workspace: resolved.workspace,
+            window: spaceman.PhysicalWindowId {
+                app: spaceman.AppInstanceId { pid: -1, launched_at: 0 },
+                window_id: resolved.workspace.index().to_u32()
+            },
+            frame: settings.single(),
+            display: .Some(settings.usable())
+        })
+    }
+    targets
+}
 
 pub fn WorkspaceRuntime.cycle_focus(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.cycle_focus(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    me.cycle_focus_by(outputs, cancelled, false)
+}
 
 pub fn WorkspaceRuntime.cycle_focus_previous(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.cycle_focus_previous(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    me.cycle_focus_by(outputs, cancelled, true)
+}
 
 /// Steps through the workspace's tiles in stable order, then its floats,
 /// wrapping either way, so a workspace of floats (or one tile plus floats)
@@ -102,7 +231,20 @@ pub fn WorkspaceRuntime.cycle_focus_by(
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     backward: bool
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.cycle_focus_by(move outputs, cancelled, backward) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (focused, workspace) = me.focused_cycle_workspace(outputs, cancelled)?
+    let windows = me.shown_focus_candidates(workspace)
+    let len = windows.len()
+    let target = match windows.find_index({ item => item == focused }) {
+        .Some(_) if len < 2 => return .Ok(me.status(0, outputs))
+        .Some(index) if backward => windows[(index + len - 1) % len]
+        .Some(index) => windows[(index + 1) % len]
+        .None if len == 0 => return .Ok(me.status(0, outputs))
+        .None => windows[if backward { len - 1 } else { 0 }]
+    }
+    me.focus_tile(.Some(focused), target, outputs, .Explicit).map_err(WorkerError.from_str)?
+    .Ok(me.status(0, outputs))
+}
 
 /// The workspace whose ring window cycling walks. A focused pin away from its hidden home
 /// cycles the workspace shown on the display it is on, entering that ring at either end,
@@ -111,14 +253,38 @@ pub fn WorkspaceRuntime.focused_cycle_workspace(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<(spaceman.PhysicalWindowId, spaceman.WorkspaceId), WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.focused_cycle_workspace(outputs, cancelled) }
+) -> Result<(spaceman.PhysicalWindowId, spaceman.WorkspaceId), WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    if me.current_focus() is .Some(window)
+        && me.workspaces.is_pinned(window)
+        && me.workspaces.workspace_of_any(window) is .Some(home)
+        && !me.is_visible(home, outputs) {
+        // Its frame, not its home, says which display it is on: a pin can be dragged
+        // to another display without changing its home (#561).
+        let output = me.window_display_output(window, outputs)
+        let visible = me.visible_workspaces(outputs)
+        let on_display = if output is .Some(output) {
+            visible.find_index({ shown => shown.output == output })
+        } else { Option<u64>.None }
+        let shown = if on_display.is_some() { on_display } else {
+            let display_id: view str = outputs.resolve(me.workspaces.assignment(home)).id
+            visible.find_index({ shown => shown.display_id == display_id })
+        }
+        let shown = shown.ok_or(WorkerError.from_str("Focused window is not on an active workspace"))?
+        return .Ok((window, visible[shown].workspace))
+    }
+    me.focused_owner_workspace(outputs, cancelled)
+}
 
 pub fn WorkspaceRuntime.focused_active_workspace(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     refresh_if_unmanaged: bool
-) -> Result<(spaceman.PhysicalWindowId, spaceman.WorkspaceId), WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.focused_active_workspace(outputs, cancelled, refresh_if_unmanaged) }
+) -> Result<(spaceman.PhysicalWindowId, spaceman.WorkspaceId), WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let window = me.current_focus().ok_or(WorkerError.from_str("Focused window is unavailable"))?
+    let workspace = me.active_workspace_of(window, outputs, cancelled, refresh_if_unmanaged)?
+    .Ok((window, workspace))
+}
 
 /// The visible workspace that owns the focused window, as a tile or a
 /// float, for commands that act on the whole workspace.
@@ -126,7 +292,15 @@ pub fn WorkspaceRuntime.focused_owner_workspace(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<(spaceman.PhysicalWindowId, spaceman.WorkspaceId), WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.focused_owner_workspace(outputs, cancelled) }
+) -> Result<(spaceman.PhysicalWindowId, spaceman.WorkspaceId), WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let window = me.current_focus().ok_or(WorkerError.from_str("Focused window is unavailable"))?
+    if me.workspaces.workspace_of_any(window).is_none() { me.cycle(outputs.clone(), cancelled)? }
+    let workspace = me.workspaces.workspace_of_any(window).ok_or(WorkerError.from_str("Focused window is not managed by Spaceman"))?
+    if !me.is_visible(workspace, outputs) {
+        return .Err(WorkerError.from_str("Focused window is not on an active workspace"))
+    }
+    .Ok((window, workspace))
+}
 
 pub fn WorkspaceRuntime.active_workspace_of(
     mut me: WorkspaceRuntime,
@@ -134,25 +308,59 @@ pub fn WorkspaceRuntime.active_workspace_of(
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     refresh_if_unmanaged: bool
-) -> Result<spaceman.WorkspaceId, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.active_workspace_of(window, outputs, cancelled, refresh_if_unmanaged) }
+) -> Result<spaceman.WorkspaceId, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let workspace = match me.workspaces.workspace_of(window) {
+        .Some(workspace) => workspace
+        .None if refresh_if_unmanaged => {
+            me.cycle(outputs.clone(), cancelled)?
+            me.workspaces.workspace_of(window).ok_or(WorkerError.from_str("Focused window is not managed by Spaceman"))?
+        }
+        .None => return .Err(WorkerError.from_str("Focused window is not managed by Spaceman"))
+    }
+    if !me.is_visible(workspace, outputs) {
+        return .Err(WorkerError.from_str("Focused window is not on an active workspace"))
+    }
+    .Ok(workspace)
+}
 
 pub fn WorkspaceRuntime.remember_fullscreen_focus(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId
-) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } { me.remember_fullscreen_focus(workspace, window) }
+) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } {
+    if !me.workspaces.deck(workspace).is_monocle() { return .Ok(()) }
+    me.focus.settle_fullscreen(workspace)
+    me.workspaces.remember_focus(workspace, window)
+    me.persist_workspace_state_if_changed()
+}
 
 pub fn WorkspaceRuntime.toggle_layout(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.toggle_layout(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (_, workspace) = me.focused_owner_workspace(outputs, cancelled)?
+    if me.workspaces.deck(workspace).is_monocle() {
+        me.workspaces.set_deck(workspace, .Split)
+        me.fullscreen_left_at.insert(workspace, WorkspaceBackend.now())
+        let _ = me.fullscreen_set_aside.remove(workspace)
+        me.focus.settle_fullscreen(workspace)
+    }
+    me.workspaces.engines[workspace.index()].toggle_axis()
+    let axis = me.workspaces.engine(workspace).root_axis()
+    let status = me.relayout_persist(workspace, outputs, cancelled)?
+    status.hud = .Some(me.hud_for(workspace, UiHudKind.Layout { axis }, .None, outputs))
+    .Ok(status)
+}
 
 pub fn WorkspaceRuntime.toggle_fullscreen_layout(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.toggle_fullscreen_layout(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (window, workspace) = me.focused_owner_workspace(outputs, cancelled)?
+    me.toggle_fullscreen_with(window, workspace, outputs, cancelled)
+}
 
 /// Toggles `workspace`'s Fullscreen Layout with `window` in front.
 pub fn WorkspaceRuntime.toggle_fullscreen_with(
@@ -161,11 +369,27 @@ pub fn WorkspaceRuntime.toggle_fullscreen_with(
     workspace: spaceman.WorkspaceId,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.toggle_fullscreen_with(window, workspace, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    me.workspaces.remember_focus(workspace, window)
+    let deck = me.workspaces.deck(workspace).toggled()
+    me.workspaces.set_deck(workspace, deck)
+    let enabled = deck.is_monocle()
+    let _ = me.fullscreen_set_aside.remove(workspace)
+    if !enabled { me.fullscreen_left_at.insert(workspace, WorkspaceBackend.now()) }
+    me.focus.settle_fullscreen(workspace)
+    let status = me.relayout_persist(workspace, outputs, cancelled)?
+    status.hud = .Some(me.hud_for(workspace, UiHudKind.Fullscreen { enabled }, .None, outputs))
+    .Ok(status)
+}
 
 pub fn WorkspaceRuntime.relayout_persist(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.relayout_persist(workspace, outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    me.space_transition.departed_layouts.forget_active_return(workspace)
+    let layout = me.layout_workspace(workspace, output_for(me.workspaces, workspace, outputs), cancelled)
+    me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+    .Ok(me.status(layout.failed, outputs))
+}

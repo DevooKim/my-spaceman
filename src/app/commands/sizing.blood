@@ -9,7 +9,35 @@ pub fn WorkspaceRuntime.resize_focused(
     direction: spaceman.ResizeDirection,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.resize_focused(direction, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    // My Spaceman: a lone tile in a Scroll column grows or shrinks its column.
+    if me.resize_column(.Some(direction), 0, outputs, cancelled)? is .Some(status) { return .Ok(status) }
+    let start = EditStart.Unrecorded
+    let written: Option<CycleStatus> = .None
+    let rounds = learning_rounds(0)
+    let round: u64 = 0
+    while round < rounds {
+        let known = me.minimum_sizes.clone()
+        let .Some((workspace, status)) = me.try_edit_focused_split_from(
+            "resizing",
+            outputs,
+            cancelled,
+            mut start,
+            { mut engine, window, settings, minimums =>
+                engine.resize_focused_tile(window, direction, KEYBOARD_RESIZE_INCREMENT, settings, minimums)
+            }
+        )? else { break }
+        let tiles = me.workspaces.engine(workspace).bound_windows().len()
+        rounds = std.num.max(rounds, learning_rounds(tiles))
+        written = .Some(status)
+        // A grow or shrink is relative, so when its write reveals a minimum nobody knew,
+        // the refit around it moves seams the edit never touched. Make the same edit again
+        // from the same starting layout, now clamped by what was learned (#607).
+        if me.minimum_sizes == known || cancelled.load(std.sync.Ordering.Acquire) { break }
+        round += 1
+    }
+    .Ok(written ?? me.status(0, outputs))
+}
 
 pub fn WorkspaceRuntime.resize_focused_to(
     mut me: WorkspaceRuntime,
@@ -17,13 +45,54 @@ pub fn WorkspaceRuntime.resize_focused_to(
     points: i32,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.resize_focused_to(axis, points, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    // My Spaceman: `resize width` sets a Scroll column's width.
+    if axis == .Horizontal && me.resize_column(.None, points, outputs, cancelled)? is .Some(status) {
+        return .Ok(status)
+    }
+    let written: Option<CycleStatus> = .None
+    let rounds = learning_rounds(0)
+    let round: u64 = 0
+    while round < rounds {
+        let known = me.minimum_sizes.clone()
+        let .Some((workspace, status)) = me.try_edit_focused_split(
+            "resizing",
+            outputs,
+            cancelled,
+            { mut engine, window, settings, minimums =>
+                engine.resize_focused_tile_to(window, axis, points, settings, minimums)
+            }
+        )? else { break }
+        let tiles = me.workspaces.engine(workspace).bound_windows().len()
+        rounds = std.num.max(rounds, learning_rounds(tiles))
+        written = .Some(status)
+        // Writing the new split can reveal a sibling's minimum, and the refit around it
+        // takes space from the resized tile too. Ask again with what was learned so the
+        // request still lands when it fits (#492).
+        if me.minimum_sizes == known || cancelled.load(std.sync.Ordering.Acquire) { break }
+        round += 1
+    }
+    .Ok(written ?? me.status(0, outputs))
+}
 
 pub fn WorkspaceRuntime.balance_focused(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.balance_focused(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let split = me.try_edit_focused_split(
+        "balancing",
+        outputs,
+        cancelled,
+        { mut engine, window, settings, minimums => engine.balance_focused_parent(window, settings, minimums) }
+    )?
+    // My Spaceman: on a Scroll strip, a stack first, and once that is even the columns.
+    let status: Option<CycleStatus> = match move split {
+        .Some((_, status)) => .Some(status)
+        .None => me.balance_columns(outputs, cancelled)?
+    }
+    .Ok(status ?? me.status(0, outputs))
+}
 
 /// Apply a keyboard edit of the focused tile's split layout, then relayout and persist.
 /// `None` when it changed nothing and no layout was written. Fullscreen Layout has no split
@@ -34,7 +103,20 @@ pub fn WorkspaceRuntime.try_edit_focused_split(
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     edit: (mut spaceman.Engine, spaceman.PhysicalWindowId, spaceman.Settings, Map<spaceman.PhysicalWindowId, (i32, i32)>) -> bool
-) -> Result<Option<(spaceman.WorkspaceId, CycleStatus)>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.try_edit_focused_split(verb, outputs, cancelled, edit) }
+) -> Result<Option<(spaceman.WorkspaceId, CycleStatus)>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let start = EditStart.Current
+    me.try_edit_focused_split_from(verb, outputs, cancelled, mut start, edit)
+}
+
+/// The layout a keyboard edit starts from.
+pub enum EditStart {
+    /// The workspace's layout as it is.
+    Current
+    /// The same, recorded for the edits after it.
+    Unrecorded
+    /// The layout the first edit of this workspace started from.
+    Recorded { workspace: spaceman.WorkspaceId, layout: spaceman.runtime.LayoutSnapshot }
+}
 
 /// `try_edit_focused_split`, optionally from a fixed start: the first call records the
 /// workspace's layout in `start`, and later calls put it back before editing, so an edit
@@ -45,6 +127,27 @@ pub fn WorkspaceRuntime.try_edit_focused_split_from(
     verb: str,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
-    move start: Option<Option<(spaceman.WorkspaceId, spaceman.runtime.LayoutSnapshot)>>,
+    mut start: EditStart,
     edit: (mut spaceman.Engine, spaceman.PhysicalWindowId, spaceman.Settings, Map<spaceman.PhysicalWindowId, (i32, i32)>) -> bool
-) -> Result<Option<(spaceman.WorkspaceId, CycleStatus)>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.try_edit_focused_split_from(verb, outputs, cancelled, move start, edit) }
+) -> Result<Option<(spaceman.WorkspaceId, CycleStatus)>, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (window, workspace) = me.focused_active_workspace(outputs, cancelled, false)?
+    me.workspaces.deck(workspace).require_split(verb).map_err(WorkerError.from_str)?
+    let settings = me.layout_settings(workspace, output_for(me.workspaces, workspace, outputs))
+    let at = workspace.index()
+    let restored = false
+    match start {
+        .Current => ()
+        .Unrecorded => start = EditStart.Recorded { workspace, layout: me.workspaces.engines[at].layout_snapshot() }
+        .Recorded { workspace: first, layout } => {
+            if first != workspace { return .Ok(.None) }
+            me.workspaces.engines[at].restore_layout_snapshot(layout.clone())
+            restored = true
+        }
+    }
+    // After a restore the windows still show the earlier attempt, so write the layout even
+    // when the edit itself now changes nothing.
+    if !edit(mut me.workspaces.engines[at], window, settings, me.minimum_sizes) && !restored { return .Ok(.None) }
+    // An explicit size is written exactly, even a point or two away (#412).
+    let _ = me.exact_spacing_workspaces.insert(workspace)
+    .Ok(.Some((workspace, me.relayout_persist(workspace, outputs, cancelled)?)))
+}

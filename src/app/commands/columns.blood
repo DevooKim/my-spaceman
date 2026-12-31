@@ -8,7 +8,46 @@ pub fn WorkspaceRuntime.column_command(
     command: spaceman.column_command.ColumnCommand,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.column_command(command, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let (window, workspace) = me.focused_active_workspace(outputs, cancelled, false)?
+    if me.config.layout_for(workspace) != .Scroll {
+        return .Err(WorkerError.from_str("Column commands work only in a Scroll workspace"))
+    }
+    me.workspaces.deck(workspace).require_split("moving columns").map_err(WorkerError.from_str)?
+    let output = output_for(me.workspaces, workspace, outputs)
+    let settings = me.layout_settings(workspace, output)
+    // MY-139: the strip slides to its new places.
+    let shot = me.strip_shot(workspace, output)
+    let at = workspace.index()
+    let changed = match command {
+        .Center => me.workspaces.engines[at].center_column(window, settings)
+        .Move(to) => me.workspaces.engines[at].move_column(window, to, settings)
+        .ConsumeOrExpel(side) => me.workspaces.engines[at].consume_or_expel(window, side, settings)
+        .Pin => {
+            let pinned = me.workspaces.engines[at].toggle_column_pin(window, settings)
+            me.pin_notice = match pinned {
+                .None => .None
+                .Some(.None) => .Some("Column unpinned")
+                .Some(.Some(.Left)) => .Some("Column pinned to the left")
+                .Some(.Some(.Right)) => .Some("Column pinned to the right")
+            }
+            pinned.is_some()
+        }
+        .Focus(end) => {
+            if me.workspaces.engines[at].column_edge_window(end) is .Some(target) && target != window {
+                me.focus_tile(.Some(window), target, outputs, .Explicit).map_err(WorkerError.from_str)?
+            }
+            return .Ok(me.status(0, outputs))
+        }
+        .MoveTo(target) => return me.move_column_to(window, workspace, target, outputs, cancelled)
+    }
+    if changed {
+        me.slide_strip(shot, cancelled)
+        me.relayout_persist(workspace, outputs, cancelled)
+    } else {
+        .Ok(me.status(0, outputs))
+    }
+}
 
 /// `column move-to`: every tile of `window`'s column goes to `target` through the same path
 /// as `move`, the focused one last so focus is handed to a tile that stays. Into a Scroll
@@ -20,4 +59,19 @@ pub fn WorkspaceRuntime.move_column_to(
     target: spaceman.WorkspaceId,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.move_column_to(window, workspace, target, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let source_settings = me.layout_settings(workspace, output_for(me.workspaces, workspace, outputs))
+    let engine = me.workspaces.engine(workspace)
+    let windows = engine.column_windows(window)
+    let width = engine.column_width_units(window, source_settings)
+    for tile in windows {
+        if tile != window { let _ = me.move_window(tile, target, outputs.clone(), cancelled)? }
+    }
+    let status = me.move_window_explicit(window, target, outputs.clone(), cancelled)?
+    if me.config.layout_for(target) != .Scroll { return .Ok(status) }
+    let settings = me.layout_settings(target, output_for(me.workspaces, target, outputs))
+    if !me.workspaces.engines[target.index()].stack_column(windows, width, settings) { return .Ok(status) }
+    if me.is_visible(target, outputs) { return me.relayout_persist(target, outputs, cancelled) }
+    me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+    .Ok(status)
+}
