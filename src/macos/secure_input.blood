@@ -14,6 +14,21 @@ namespace spaceman.macos
 /// `kIOMainPortDefault`: the default IOKit main port.
 pub const IO_MAIN_PORT_DEFAULT: u32 = 0
 
+pub shareable extern service SecureInputState {
+    fn is_enabled() -> u8 = "IsSecureEventInputEnabled"
+    fn registry_root(main_port: u32) -> u32 = "IORegistryGetRootEntry"
+    fn registry_property(
+        entry: u32,
+        key: Ref<CFString>,
+        allocator: Option<std.ffi.Ptr<u8>>,
+        options: u32
+    ) -> Option<Owned<CFType>> = "IORegistryEntryCreateCFProperty"
+    fn release_entry(object: u32) -> i32 = "IOObjectRelease"
+    fn user_id() -> u32 = "getuid"
+    /// The length of the path written, 0 or less on failure.
+    fn path_of(pid: i32, @ptr mut buffer: [u8], size: u32) -> i32 = "proc_pidpath"
+}
+
 /// The process macOS reports holding Secure Event Input.
 ///
 /// macOS can misattribute it: when a background process holds Secure Input, the session often
@@ -27,17 +42,54 @@ pub struct Holder {
 }
 
 /// Whether any process in this login session holds Secure Event Input.
-pub fn enabled() -> bool needs { Native } { spaceman.macos.enabled() }
+pub fn enabled() -> bool needs { SecureInputState } { SecureInputState.is_enabled() != 0 }
 
 /// The process macOS reports holding Secure Event Input, or `None` when it reports none.
-pub fn holder() -> Option<Holder> needs { Native } { spaceman.macos.holder() }
+pub fn holder() -> Option<Holder> needs { Sys } {
+    let pid = holder_pid()?
+    let path = executable_path(pid)
+    .Some(Holder { pid, name: if path is .Some(path) { app_name(path) } else { .None } })
+}
 
 /// `kCGSSessionSecureInputPID` from this user's entry in the IORegistry root's
 /// `IOConsoleUsers`. The key is present only while Secure Input is held.
-pub fn holder_pid() -> Option<i32> needs { Native } { spaceman.macos.holder_pid() }
+pub fn holder_pid() -> Option<i32> needs { Sys } {
+    let root = SecureInputState.registry_root(IO_MAIN_PORT_DEFAULT)
+    if root == 0 { return .None }
+    let key = cf_string("IOConsoleUsers")
+    defer release(move key)
+    let property = SecureInputState.registry_property(root, key.borrow(), .None, 0)
+    let _ = SecureInputState.release_entry(root)
+    let users = cast_owned<CFArray>(property?)?
+    defer release(move users)
+    let pid_key = cf_string("kCGSSessionSecureInputPID")
+    defer release(move pid_key)
+    let uid_key = cf_string("kCGSSessionUserIDKey")
+    defer release(move uid_key)
+    let uid = SecureInputState.user_id().to_i64()
+    for user in cf_array_items<CFDictionary>(users.borrow()) {
+        let .Some(pid) = dictionary_number(user, pid_key.borrow()) else { continue }
+        // Another user's session holding Secure Input does not pause this one's shortcuts.
+        if (dictionary_number(user, uid_key.borrow()) ?? uid) != uid { continue }
+        return spaceman.fits_i32(pid).filter({ pid => pid > 0 })
+    }
+    .None
+}
 
-pub fn executable_path(pid: i32) -> Option<str> needs { Native } { spaceman.macos.executable_path(pid) }
+pub fn executable_path(pid: i32) -> Option<str> needs { SecureInputState } {
+    // `PROC_PIDPATHINFO_MAXSIZE`
+    let buffer = [0u8; 4096]
+    let length = SecureInputState.path_of(pid, mut buffer, 4096)
+    if length <= 0 { return .None }
+    let path = std.bytes.Bytes.new()
+    path.push_bytes(buffer[..length.to_u64()])
+    (try path.into_str()).ok()
+}
 
 /// The app an executable belongs to: its outermost `.app` bundle's name, else the file name.
 /// A helper inside an app (`Google Chrome.app/…/Google Chrome Helper.app/…`) names the app.
-pub fn app_name(path: str) -> Option<str> { spaceman.macos.app_name(path) }
+pub fn app_name(path: str) -> Option<str> {
+    let bundle = spaceman.find_map(path.split("/"), { part => spaceman.strip_suffix(part, ".app") })
+    if bundle is .Some(name) && name != "" { return bundle }
+    .Some(std.path.file_name_view(path)?.to_owned())
+}

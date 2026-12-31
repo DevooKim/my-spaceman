@@ -23,11 +23,28 @@ pub struct Hoards {
     pub raw: Map<u32, ListedWindow> = Map.new()
 }
 
+/// The [[Hoards]] of this process, and the listing that reads and renews them.
+pub shareable service HoardedWindows {
+    fn list(ids: [u32], onscreen: Set<u32>) -> Option<Vec<ListedWindow>>
+}
+
+pub layer HoardedWindows.Live(): HoardedWindows needs { Sys } {
+    let hoards: std.sync.Shared<std.sync.Mutex<Hoards>> = std.sync.Shared.new_mutex<Hoards>(Hoards {})
+    fn list(ids: [u32], onscreen: Set<u32>) -> Option<Vec<ListedWindow>> {
+        std.sync.Shared.with_mutex(hoards) { mut hoards =>
+            hoards.list(ids, onscreen, { asked => describe(asked) }, { pid => is_background(pid) })
+        }
+    }
+}
+
 /// Every window of the session, on screen or not, except the desktop's own.
-pub fn all_windows() -> Option<Vec<ListedWindow>> needs { Native } { spaceman.macos.all_windows() }
+pub fn all_windows() -> Option<Vec<ListedWindow>> needs { Native } {
+    let ids = window_ids(WINDOWS_ALL)?
+    HoardedWindows.list(ids, spaceman.set_of(window_ids(WINDOWS_ON_SCREEN)?))
+}
 
 /// The window `id`, on screen or not.
-pub fn window(id: u32) -> Option<ListedWindow> needs { Native } { spaceman.macos.window(id) }
+pub fn window(id: u32) -> Option<ListedWindow> needs { Sys } { spaceman.last(describe([id])?) }
 
 /// The windows `ids`, asking `describe` for each one that is not a remembered hidden window.
 /// One that comes on screen is forgotten, and hidden again it is described every time unless
@@ -38,14 +55,65 @@ pub fn Hoards.list(
     onscreen: Set<u32>,
     describe: ([u32]) -> Option<Vec<ListedWindow>>,
     is_background: (i32) -> bool
-) -> Option<Vec<ListedWindow>> { spaceman.todo() }
+) -> Option<Vec<ListedWindow>> {
+    let asked = [id for id in ids if onscreen.contains(id) || !me.raw.contains(id)]
+    if ids.len() - asked.len() < me.raw.len() {
+        // Some closed or came on screen.
+        let listed = spaceman.set_of(ids.to_vec())
+        me.raw.retain({ id, _ => listed.contains(id) && !onscreen.contains(id) })
+    }
+    let described = describe(asked)?
+    let windows = me.raw.values_view().to_vec()
+    let hidden: Map<i32, u64> = Map.new()
+    for listed in described {
+        if onscreen.contains(listed.window.id) { continue }
+        let at = hidden.ensure(listed.window.pid, 0)
+        let counts = hidden.values_view_mut()
+        counts[at] += 1
+    }
+    hidden.retain({ pid, count => count > HOARD && is_background(pid) })
+    if !hidden.is_empty() {
+        for listed in described {
+            if !onscreen.contains(listed.window.id) && hidden.contains(listed.window.pid) {
+                me.raw.insert(listed.window.id, listed)
+            }
+        }
+    }
+    windows.append_copy(described)
+    .Some(windows)
+}
 
-pub fn window_ids(
-    option: u32
-) -> Option<Vec<u32>> needs { Native } { spaceman.macos.window_ids(option) }
+pub fn window_ids(option: u32) -> Option<Vec<u32>> needs { Sys } {
+    let list = CoreGraphics.window_ids(option | WINDOWS_EXCLUDE_DESKTOP, 0)?
+    defer release(move list)
+    // The list holds the window IDs themselves in place of pointers.
+    .Some([CoreFoundation.array_word(list.borrow(), at).to_u32() for at in 0..CoreFoundation.array_len(list.borrow())])
+}
 
 /// Leaves out the windows of `ids` that are gone.
-pub fn describe(ids: [u32]) -> Option<Vec<ListedWindow>> needs { Native } { spaceman.macos.describe(ids) }
+pub fn describe(ids: [u32]) -> Option<Vec<ListedWindow>> needs { Sys } {
+    let windows: Vec<ListedWindow> = Vec.with_capacity(ids.len())
+    if ids.is_empty() { return .Some(windows) }
+    // Window IDs, not objects: the array gets no callbacks to retain them with.
+    let words = [id.to_u64() for id in ids]
+    let wanted = CoreFoundation.array_new(.None, words, .None)?
+    defer release(move wanted)
+    let descriptions = CoreGraphics.describe_windows(wanted.borrow())?
+    defer release(move descriptions)
+    for entry in cf_array_items<CFDictionary>(descriptions.borrow()) {
+        let .Some((pid, id, layer)) = window_server_entry(entry) else { continue }
+        let .Some(frame) = window_server_bounds(entry) else { continue }
+        windows.push(ListedWindow {
+            window: WindowServerWindow { pid, id, layer, frame }
+            alpha: window_server_alpha(entry)
+        })
+    }
+    .Some(windows)
+}
 
 /// Whether `pid` is an XPC service or another process that never shows in the Dock or `⌘Tab`.
-pub fn is_background(pid: i32) -> bool needs { Native } { spaceman.macos.is_background(pid) }
+pub fn is_background(pid: i32) -> bool needs { Sys } {
+    let .Some(app) = AppKit.app_with_pid(pid) else { return true }
+    defer release(move app)
+    app_policy(app.borrow()) == .Prohibited
+}

@@ -1,7 +1,7 @@
 /// Display discovery: each connected screen's stable ID, name and visible frame.
 namespace spaceman.macos
 
-pub fn main_output() -> Result<spaceman.Rect, SnapshotError> needs { Native } { spaceman.macos.main_output() }
+pub fn main_output() -> Result<spaceman.Rect, SnapshotError> needs { Sys } { .Ok(outputs()?.main().frame) }
 
 @derive(Eq, Show, std.Json)
 pub struct DisplayOutput {
@@ -208,14 +208,54 @@ pub fn DisplayOutputs.nearest_within(
     if nearest is .Some(i) { .Some(me.displays[i]) } else { .None }
 }
 
-pub fn outputs() -> Result<DisplayOutputs, SnapshotError> needs { Native } { spaceman.macos.outputs() }
+/// Every screen, the primary one with the menu bar first. Empty off the main thread.
+priv fn screens() -> Vec<ScreenInfo> needs { AppKit } {
+    let screens: Vec<ScreenInfo> = Vec.filled(8, ScreenInfo {})
+    let count = AppKit.screens(mut screens)
+    if count > screens.len() {
+        screens = Vec.filled(count, ScreenInfo {})
+        count = AppKit.screens(mut screens)
+    }
+    screens.truncate(count)
+    screens
+}
+
+pub fn outputs() -> Result<DisplayOutputs, SnapshotError> needs { Sys } {
+    if !AppKit.is_main_thread() { return .Err(.MainThreadRequired) }
+    let screens = screens()
+    let .Some(primary_height) = primary_screen_height(screens) else { return .Err(.MainScreenUnavailable) }
+    let displays: Vec<DisplayOutput> = Vec.with_capacity(screens.len())
+    for screen in screens {
+        let .Some(display_id) = screen_display_id(screen) else { return .Err(.MainScreenUnavailable) }
+        displays.push(DisplayOutput {
+            id: display_key(display_id)
+            name: owned_text(AppKit.screen_name(display_id)) ?? ""
+            frame: screen_output(screen, primary_height)
+            is_main: is_primary(screen)
+        })
+    }
+    DisplayOutputs.with_bounds(displays, [screen_rect(screen.frame, primary_height) for screen in screens])
+}
 
 /// Each display's top menu-bar strip, read live from `NSScreen` `frame()` and
 /// `visibleFrame()` without display-UUID lookups or `localizedName()` allocation.
 /// Main thread only; empty elsewhere or when no display reserves a menu bar.
-pub fn menu_bar_strips() -> Vec<spaceman.Rect> needs { Native } { spaceman.macos.menu_bar_strips() }
+pub fn menu_bar_strips() -> Vec<spaceman.Rect> needs { Sys } {
+    let screens = screens()
+    let strips: Vec<spaceman.Rect> = []
+    let .Some(primary_height) = primary_screen_height(screens) else { return strips }
+    for screen in screens {
+        let full = screen_rect(screen.frame, primary_height)
+        if menu_bar_strip(full, screen_output(screen, primary_height)) is .Some(strip) { strips.push(strip) }
+    }
+    strips
+}
 
-pub fn primary_screen_height(screens: [ScreenInfo]) -> Option<f64> { spaceman.macos.primary_screen_height(screens) }
+priv fn is_primary(screen: ScreenInfo) -> bool { screen.frame.origin == CGPoint {} }
+
+pub fn primary_screen_height(screens: [ScreenInfo]) -> Option<f64> {
+    .Some(spaceman.find(screens, { screen => is_primary(screen) })?.frame.size.height)
+}
 
 pub fn menu_bar_strip(full: spaceman.Rect, visible: spaceman.Rect) -> Option<spaceman.Rect> {
     let height = visible.y - full.y
@@ -225,44 +265,83 @@ pub fn menu_bar_strip(full: spaceman.Rect, visible: spaceman.Rect) -> Option<spa
 /// Counts online built-in and external displays via `CGGetOnlineDisplayList` and
 /// `CGDisplayIsBuiltin`, including displays in a hardware mirror set that `NSScreen::screens`
 /// collapses into one screen. Returns `None` when Core Graphics reports no online displays.
-pub fn display_topology() -> Option<DisplayTopology> needs { Native } { spaceman.macos.display_topology() }
+pub fn display_topology() -> Option<DisplayTopology> needs { Sys } {
+    let displays = online_displays()?
+    if displays.is_empty() { return .None }
+    .Some(DisplayTopology.from_builtin_flags([CoreGraphics.display_is_builtin(id) != 0 for id in displays]))
+}
 
 /// Whether no online display is awake: the lid is closed with no external display, or every
 /// display sleeps (including a background "dark" wake). Accessibility can stop reaching windows
 /// then, so its failures prove nothing about them (#739). A Core Graphics query failure fails
 /// awake so fallback refreshes are not suppressed.
-pub fn displays_asleep() -> bool needs { Native } { spaceman.macos.displays_asleep() }
+pub fn displays_asleep() -> bool needs { Sys } {
+    all_displays_asleep(online_displays(), { id => CoreGraphics.display_is_asleep(id) != 0 })
+}
 
-pub fn all_displays_asleep(online: Option<[u32]>, is_asleep: (u32) -> bool) -> bool {
+pub fn all_displays_asleep(online: Option<Vec<u32>>, is_asleep: (u32) -> bool) -> bool {
     online is .Some(displays) && displays.all({ id => is_asleep(id) })
 }
 
 /// Core Graphics IDs of the online displays, including hardware mirror set members.
-/// Returns `Some(vec![])` when Core Graphics succeeds with zero online displays (closed lid
+/// Returns an empty list when Core Graphics succeeds with zero online displays (closed lid
 /// with no external display), and `None` when `CGGetOnlineDisplayList` fails.
-pub fn online_displays() -> Option<Vec<u32>> needs { Native } { spaceman.macos.online_displays() }
+pub fn online_displays() -> Option<Vec<u32>> needs { Sys } {
+    let count: u32 = 0
+    if CoreGraphics.count_online_displays(0, .None, mut count) != 0 { return .None }
+    if count == 0 { return .Some([]) }
+    // Room for displays connected since the count.
+    let capacity = count + 4
+    let displays: Vec<u32> = Vec.filled(capacity.to_u64(), 0)
+    let filled: u32 = 0
+    if CoreGraphics.online_displays(capacity, mut displays, mut filled) != 0 { return .None }
+    displays.truncate(filled.to_u64())
+    .Some(displays)
+}
 
 /// Each connected display's Core Graphics ID, keyed by the ID `outputs` gives it. Main thread
 /// only; empty elsewhere.
-pub fn display_ids() -> Map<str, u32> needs { Native } { spaceman.macos.display_ids() }
+pub fn display_ids() -> Map<str, u32> needs { Sys } {
+    let ids: Map<str, u32> = Map.new()
+    for screen in screens() {
+        if screen_display_id(screen) is .Some(id) { ids.insert(display_key(id), id) }
+    }
+    ids
+}
 
 /// Each connected display's Core Graphics ID and full frame size in points, keyed by the ID
 /// `outputs` gives it. Main thread only; empty elsewhere.
-pub fn display_sizes() -> Map<str, (u32, (f32, f32))> needs { Native } { spaceman.macos.display_sizes() }
+pub fn display_sizes() -> Map<str, (u32, (f32, f32))> needs { Sys } {
+    let sizes: Map<str, (u32, (f32, f32))> = Map.new()
+    for screen in screens() {
+        let size = screen.frame.size
+        if screen_display_id(screen) is .Some(id) {
+            sizes.insert(display_key(id), (id, (size.width.to_f32(), size.height.to_f32())))
+        }
+    }
+    sizes
+}
 
-pub fn screen_display_id(screen: ScreenInfo) -> Option<u32> { spaceman.macos.screen_display_id(screen) }
+pub fn screen_display_id(screen: ScreenInfo) -> Option<u32> {
+    if screen.display_id == 0 { .None } else { .Some(screen.display_id) }
+}
 
-pub fn display_uuid(display_id: u32) -> Option<str> needs { Native } { spaceman.macos.display_uuid(display_id) }
+/// The ID a display keeps across restarts and ports, or its number for this session without one.
+priv fn display_key(display_id: u32) -> str needs { Sys } { display_uuid(display_id) ?? "$display_id" }
 
-pub fn screen_output(
-    screen: ScreenInfo,
-    primary_height: f64
-) -> spaceman.Rect { spaceman.macos.screen_output(screen, primary_height) }
+pub fn display_uuid(display_id: u32) -> Option<str> needs { Sys } {
+    let uuid = CoreGraphics.display_uuid(display_id)?
+    defer release(move uuid)
+    owned_text(CoreFoundation.uuid_text(.None, uuid.borrow()))
+}
 
-pub fn screen_rect(
-    rect: CGRect,
-    primary_height: f64
-) -> spaceman.Rect { spaceman.macos.screen_rect(rect, primary_height) }
+pub fn screen_output(screen: ScreenInfo, primary_height: f64) -> spaceman.Rect { screen_rect(screen.visible_frame, primary_height) }
+
+/// `rect` measured from the top of the primary screen, as Core Graphics and Accessibility do.
+pub fn screen_rect(rect: CGRect, primary_height: f64) -> spaceman.Rect {
+    let top = primary_height - rect.origin.y - rect.size.height
+    CGRect { origin: CGPoint { x: rect.origin.x, y: top }, size: rect.size }.rounded()
+}
 
 /// Non-negative distance along each axis from `(x, y)` to the closed pixel
 /// region covered by `rect`.

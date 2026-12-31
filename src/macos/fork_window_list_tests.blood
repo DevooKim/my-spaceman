@@ -1,0 +1,108 @@
+namespace spaceman.macos
+
+const HOARDER: i32 = 7
+
+const HOARD_APP: i32 = 8
+
+/// The app's first window ID.
+const APP_WINDOW: u32 = 10_000
+
+/// A session whose windows are at `x`, recording which IDs each listing describes.
+struct ListedSession {
+    hoards: Hoards
+    windows: Vec<(u32, i32)>
+    onscreen: Set<u32>
+    x: i32
+}
+
+fn ListedSession.new(hoarded: u32, app: u32) -> ListedSession {
+    let windows: Vec<(u32, i32)> = [(id, HOARDER) for id in 0..hoarded]
+    for id in 0..app { windows.push((APP_WINDOW + id, HOARD_APP)) }
+    ListedSession { hoards: Hoards {}, windows, onscreen: Set.new(), x: 0 }
+}
+
+/// The listed windows' `x` by ID, and how many windows were described for it.
+fn ListedSession.list(mut me: ListedSession) -> (Map<u32, i32>, u64) {
+    let described: u64 = 0
+    let ids: Vec<u32> = [id for (id, _) in me.windows]
+    let owners = spaceman.map_of(me.windows.clone())
+    let x = me.x
+    let listed = spaceman.unwrap(me.hoards.list(
+        ids,
+        me.onscreen,
+        { asked =>
+            described = asked.len()
+            .Some([listed_at(id, spaceman.at(owners, id), x) for id in asked])
+        },
+        { pid => pid == HOARDER }
+    ))
+    assert listed.len() == ids.len() // each window once
+    (spaceman.map_of([(item.window.id, item.window.frame.x) for item in listed]), described)
+}
+
+fn listed_at(id: u32, pid: i32, x: i32) -> ListedWindow {
+    ListedWindow {
+        window: WindowServerWindow { pid, id, layer: 0, frame: spaceman.Rect { x, y: 0, width: 100, height: 100 } },
+        alpha: 1.0
+    }
+}
+
+test "a background hoard is described once and still listed" {
+    let session = ListedSession.new(4_000, 200)
+    assert session.list().1 == 4_200
+    session.x = 50
+    let (frames, described) = session.list()
+    assert described == 200 // every window of an app, however many
+    assert frames.len() == 4_200
+    for id in APP_WINDOW..APP_WINDOW + 200 { assert spaceman.at(frames, id) == 50 }
+}
+
+test "a hoarded window on screen is described again" {
+    let session = ListedSession.new(100, 1)
+    let _ = session.list()
+    session.x = 50
+    let _ = session.onscreen.insert(3)
+    assert spaceman.at(session.list().0, 3) == 50
+    // Hidden again, it is one window of its process like any other.
+    session.x = 90
+    session.onscreen.clear()
+    assert spaceman.at(session.list().0, 3) == 90
+}
+
+test "a closed window leaves the hoard" {
+    let session = ListedSession.new(100, 1)
+    let _ = session.list()
+    session.windows.retain({ window => window.0 != 3 })
+    assert !session.list().0.contains(3)
+    assert session.hoards.raw.len() == 99
+}
+
+test "a few hidden windows are no hoard" {
+    let session = ListedSession.new(HOARD.to_u32(), 1)
+    let _ = session.list()
+    session.x = 50
+    assert session.list().0.values_view().all({ x => x == 50 })
+}
+
+test "describing windows by id agrees with the window server's own list" {
+    provide { Native } {
+        let all = spaceman.unwrap(all_windows())
+        assert !all.is_empty()
+        // Remembered or described again, the list names the same windows bar those that came or went.
+        let ids = spaceman.set_of([listed.window.id for listed in spaceman.unwrap(all_windows())])
+        let kept = all.count({ listed => ids.contains(listed.window.id) })
+        assert kept * 10 >= all.len() * 9
+        assert describe([]) == .Some([])
+        assert window(std.u32.MAX) == .None
+        let .Some(copied) = CoreGraphics.window_info(WINDOWS_EXCLUDE_DESKTOP, 0) else { return spaceman.unwritten() }
+        defer release(move copied)
+        let same: u64 = 0
+        let entries = cf_array_items<CFDictionary>(copied.borrow())
+        for entry in entries {
+            let (pid, id, layer) = spaceman.unwrap(window_server_entry(entry))
+            let expected = WindowServerWindow { pid, id, layer, frame: spaceman.unwrap(window_server_bounds(entry)) }
+            if spaceman.find(all, { listed => listed.window == expected }).is_some() { same += 1 }
+        }
+        assert same * 10 >= entries.len() * 9
+    }
+}

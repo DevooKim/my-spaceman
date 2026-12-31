@@ -6,7 +6,7 @@ namespace spaceman.macos
 /// Option held.
 pub linear struct KeyMonitor {
     pub tap: EventTap
-    /// The `std.hot` box of the [[Context]] the callback edits.
+    /// The `std.hot` box of the [[KeyContext]] the callback edits.
     pub context: u64
 }
 
@@ -32,7 +32,7 @@ pub enum TapDisabled {
     UserInput
 }
 
-pub struct Context {
+pub struct KeyContext {
     /// What was heard since the main loop last asked.
     pub heard: Vec<KeyEvent>
     pub tap: Option<Ref<CFMachPort>>
@@ -42,25 +42,103 @@ pub struct Context {
 
 /// The virtual key and Carbon modifiers a [`KeyMonitor`] reports when `chord` is pressed on the
 /// active keyboard layout, or `None` when the layout has no key for it.
-pub fn key_press(chord: spaceman.shortcuts.Chord) -> Option<(u32, u32)> { spaceman.macos.key_press(chord) }
+pub fn key_press(chord: spaceman.shortcuts.Chord) -> Option<(u32, u32)> { spaceman.hotkeys.key_press(chord) }
 
 /// Installs on the main run loop. Fails without Accessibility.
-pub fn KeyMonitor.install() -> Result<KeyMonitor, str> needs { Native } { spaceman.macos.KeyMonitor.install() }
+pub fn KeyMonitor.install() -> Result<KeyMonitor, str> needs { Native } {
+    let context = std.hot.box_new<KeyContext>(KeyContext { heard: [], tap: .None, held: 0 })
+    let mask = (1u64 << EVENT_KEY_DOWN.to_u64()) | (1u64 << EVENT_FLAGS_CHANGED.to_u64())
+    match move EventTap.install(.Session, .Tail, .ListenOnly, mask, KeyCallback.callback(), context, true) {
+        .Ok(tap) => {
+            std.hot.with_box_mut<KeyContext, ()>(context) { mut context => context.tap = .Some(tap.port()) }
+            .Ok(KeyMonitor { tap, context })
+        }
+        .Err(error) => {
+            std.hot.box_drop<KeyContext>(context)
+            .Err(match error {
+                .Refused => "the key press check needs Accessibility"
+                .NoSource => "could not listen for key presses"
+                .NoMainLoop => "the main run loop is unavailable"
+            })
+        }
+    }
+}
 
 /// What the monitor heard since the last call, oldest first.
-pub fn KeyMonitor.take_events(me: KeyMonitor) -> Vec<KeyEvent> { me.take_events() }
+pub fn KeyMonitor.take_events(me: KeyMonitor) -> Vec<KeyEvent> {
+    std.hot.with_box_mut<KeyContext, Vec<KeyEvent>>(me.context) { mut context => std.mem.take(mut context.heard) }
+}
 
-pub fn KeyMonitor.drop(move me: KeyMonitor) needs { Native } { spaceman.macos.KeyMonitor.drop(move me) }
+pub fn KeyMonitor.drop(move me: KeyMonitor) needs { Native } {
+    let KeyMonitor { tap, context } = me
+    tap.remove()
+    std.hot.box_drop<KeyContext>(context)
+}
 
-pub fn carbon_modifiers(flags: u64) -> u32 { spaceman.macos.carbon_modifiers(flags) }
+pub fn carbon_modifiers(flags: u64) -> u32 {
+    let modifiers: u32 = 0
+    if flags & FLAG_COMMAND != 0 { modifiers |= spaceman.hotkeys.COMMAND_KEY }
+    if flags & FLAG_SHIFT != 0 { modifiers |= spaceman.hotkeys.SHIFT_KEY }
+    if flags & FLAG_ALTERNATE != 0 { modifiers |= spaceman.hotkeys.OPTION_KEY }
+    if flags & FLAG_CONTROL != 0 { modifiers |= spaceman.hotkeys.CONTROL_KEY }
+    modifiers
+}
 
 /// What a modifier change from `was` to `now` means: `OptionDown` only on the change that
 /// presses Option, `CommandUp` only on the one that lets Command go.
-pub fn flags_changed(was: u32, now: u32) -> [Option<KeyEvent>; 2] { spaceman.macos.flags_changed(was, now) }
+pub fn flags_changed(was: u32, now: u32) -> [Option<KeyEvent>; 2] {
+    let pressed = now & ~was & spaceman.hotkeys.OPTION_KEY != 0
+    let released = was & ~now & spaceman.hotkeys.COMMAND_KEY != 0
+    [
+        if pressed { .Some(.OptionDown { modifiers: now }) } else { .None },
+        if released { .Some(.CommandUp) } else { .None }
+    ]
+}
 
-pub fn tap_callback(
+pub shareable extern service KeyCallback {
+    @c_symbol("spaceman_key_tap")
+    fn callback() -> std.ffi.CFn<fn(u64, u32, Ref<CGEvent>, u64) -> Option<Ref<CGEvent>>>
+}
+
+@c_fn("spaceman_key_tap")
+pub fn key_tap(
     _proxy: u64,
     event_type: u32,
     event: Ref<CGEvent>,
     context: u64
-) -> Option<Ref<CGEvent>> needs { Native } { spaceman.macos.tap_callback(_proxy, event_type, event, context) }
+) -> Option<Ref<CGEvent>> needs { CoreGraphics, RunLoops } {
+    let wake = std.hot.try_with_box_mut<KeyContext, bool>(context) { mut context => context.hear(event_type, event) }
+    // The end of a `⌘Tab` session cannot wait for the main loop's next tick.
+    if wake == .Some(true) { RunLoops.wake_main() }
+    .Some(event)
+}
+
+/// Keeps what `event` means for the main loop, and says whether Command came up.
+pub fn KeyContext.hear(mut me: KeyContext, event_type: u32, event: Ref<CGEvent>) -> bool needs { CoreGraphics } {
+    let disabled: Option<TapDisabled> = match event_type {
+        EVENT_TAP_DISABLED_BY_TIMEOUT => .Some(.Timeout)
+        EVENT_TAP_DISABLED_BY_USER_INPUT => .Some(.UserInput)
+        _ => .None
+    }
+    if disabled is .Some(reason) {
+        if me.tap is .Some(tap) { CoreGraphics.tap_enable(tap, true) }
+        // Modifiers may have changed while the tap was off; the agent's tick reads them.
+        me.held = 0
+        me.heard.push(.TapDisabled(reason))
+        return false
+    }
+    let modifiers = carbon_modifiers(CoreGraphics.event_flags(event))
+    if event_type == EVENT_FLAGS_CHANGED {
+        let meant = flags_changed(me.held, modifiers)
+        me.held = modifiers
+        for event in meant { if event is .Some(event) { me.heard.push(event) } }
+        return meant[1].is_some()
+    }
+    if event_type == EVENT_KEY_DOWN
+        && modifiers & spaceman.hotkeys.OPTION_KEY != 0
+        && CoreGraphics.event_i64(event, FIELD_KEYBOARD_AUTOREPEAT) == 0
+        && spaceman.fits_u32(CoreGraphics.event_i64(event, FIELD_KEYBOARD_KEYCODE)) is .Some(key_code) {
+        me.heard.push(.OptionChord { key_code, modifiers })
+    }
+    false
+}

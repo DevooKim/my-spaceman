@@ -1,0 +1,86 @@
+namespace spaceman.macos
+
+test "event flags become carbon modifiers" {
+    assert carbon_modifiers(
+        FLAG_ALTERNATE | FLAG_SHIFT
+    ) == spaceman.hotkeys.OPTION_KEY | spaceman.hotkeys.SHIFT_KEY
+    assert carbon_modifiers(FLAG_ALTERNATE | FLAG_ALPHA_SHIFT) == spaceman.hotkeys.OPTION_KEY
+}
+
+fn down(modifiers: u32) -> [Option<KeyEvent>; 2] { [.Some(.OptionDown { modifiers }), .None] }
+
+test "only the change that presses option reports it" {
+    assert flags_changed(0, spaceman.hotkeys.OPTION_KEY) == down(spaceman.hotkeys.OPTION_KEY)
+    // Adding Shift while Option is held, and letting go, report nothing.
+    assert flags_changed(spaceman.hotkeys.OPTION_KEY, spaceman.hotkeys.OPTION_KEY | spaceman.hotkeys.SHIFT_KEY) == [
+        .None,
+        .None
+    ]
+    assert flags_changed(spaceman.hotkeys.OPTION_KEY, 0) == [.None, .None]
+    // Pressing Control alone is not Option.
+    assert flags_changed(0, spaceman.hotkeys.CONTROL_KEY) == [.None, .None]
+    // Option joining Control reports, with Control in the modifiers.
+    assert flags_changed(
+        spaceman.hotkeys.CONTROL_KEY,
+        spaceman.hotkeys.CONTROL_KEY | spaceman.hotkeys.OPTION_KEY
+    ) == down(spaceman.hotkeys.CONTROL_KEY | spaceman.hotkeys.OPTION_KEY)
+}
+
+test "only the change that lets command go reports it" {
+    assert flags_changed(0, spaceman.hotkeys.COMMAND_KEY) == [.None, .None]
+    assert flags_changed(spaceman.hotkeys.COMMAND_KEY, spaceman.hotkeys.COMMAND_KEY | spaceman.hotkeys.SHIFT_KEY) == [
+        .None,
+        .None
+    ]
+    assert flags_changed(spaceman.hotkeys.COMMAND_KEY | spaceman.hotkeys.SHIFT_KEY, spaceman.hotkeys.SHIFT_KEY) == [
+        .None,
+        .Some(.CommandUp)
+    ]
+    // Swapping Command for Option at once reports both.
+    assert flags_changed(spaceman.hotkeys.COMMAND_KEY, spaceman.hotkeys.OPTION_KEY) == [
+        .Some(KeyEvent.OptionDown { modifiers: spaceman.hotkeys.OPTION_KEY }),
+        .Some(.CommandUp)
+    ]
+}
+
+shareable extern service TestKeyEvents {
+    fn new(source: Option<std.ffi.Ptr<u8>>, key_code: u16, down: bool) -> Option<Owned<CGEvent>> = "CGEventCreateKeyboardEvent"
+}
+
+/// An event of the kinds a tap passes, never posted.
+fn key_event(flags: u64, key_code: u16, repeated: bool) -> Owned<CGEvent> needs { CoreGraphics, TestKeyEvents } {
+    let .Some(event) = TestKeyEvents.new(.None, key_code, true) else { return spaceman.unreachable() }
+    CoreGraphics.set_event_flags(event.borrow(), flags)
+    CoreGraphics.set_event_i64(event.borrow(), FIELD_KEYBOARD_AUTOREPEAT, if repeated { 1 } else { 0 })
+    event
+}
+
+test "the monitor hears chords, modifiers and a tap turned off" {
+    provide { Sys, TestKeyEvents } {
+        let context = KeyContext { heard: [], tap: .None, held: 0 }
+        let option = key_event(FLAG_ALTERNATE, 18, false)
+        defer release(move option)
+        let repeat = key_event(FLAG_ALTERNATE, 18, true)
+        defer release(move repeat)
+        let plain = key_event(FLAG_SHIFT, 18, false)
+        defer release(move plain)
+        let command = key_event(FLAG_COMMAND, 0, false)
+        defer release(move command)
+        let none = key_event(0, 0, false)
+        defer release(move none)
+        assert !context.hear(EVENT_FLAGS_CHANGED, option.borrow())
+        assert !context.hear(EVENT_KEY_DOWN, option.borrow())
+        assert !context.hear(EVENT_KEY_DOWN, repeat.borrow())
+        assert !context.hear(EVENT_KEY_DOWN, plain.borrow())
+        assert !context.hear(EVENT_FLAGS_CHANGED, command.borrow())
+        assert context.hear(EVENT_FLAGS_CHANGED, none.borrow())
+        assert !context.hear(EVENT_FLAGS_CHANGED, command.borrow())
+        // The Command it had seen is forgotten with the tap.
+        assert !context.hear(EVENT_TAP_DISABLED_BY_TIMEOUT, none.borrow())
+        assert !context.hear(EVENT_FLAGS_CHANGED, none.borrow())
+        let modifiers = spaceman.hotkeys.OPTION_KEY
+        assert context.heard == [
+            .OptionDown { modifiers }, .OptionChord { key_code: 18, modifiers }, .CommandUp, .TapDisabled(.Timeout)
+        ]
+    }
+}
