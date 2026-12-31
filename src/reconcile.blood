@@ -4,16 +4,48 @@ pub const GHOSTTY_REPLACEMENT_SETTLE_CYCLES: u64 = 3
 
 namespace spaceman
 
-@derive(Eq, Default)
+@derive(Eq, Show, Default)
 pub struct ReconciliationEvidence {
+    /// Saved as [[Pairs]], like the frames below.
     pub previous_placements: Map<SlotId, Rect> = Map.new()
     /// Each slot's window frame as last observed. An app that clamps its
     /// window (a maximum size) never reaches the placement above, but its
     /// incoming native tab takes the frame the outgoing one had.
     pub previous_frames: Map<SlotId, Rect> = Map.new()
     /// Windows routed as brand-new standalone windows in the current cycle
-    /// (`#615`), excluded from native-tab slot replacement.
+    /// (`#615`), excluded from native-tab slot replacement. Not saved.
     pub non_tab_windows: Set<PhysicalWindowId> = Set.new()
+}
+
+/// [[ReconciliationEvidence]] as it is read back.
+@derive(std.Json)
+priv struct StoredEvidence {
+    previous_placements: Pairs<SlotId, Rect>
+    previous_frames: Pairs<SlotId, Rect>
+}
+
+impl std.Json for ReconciliationEvidence {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"previous_placements\":")
+        put_pairs(x.previous_placements, mut out, mut at)
+        if !x.previous_frames.is_empty() {
+            std.json.put(mut out, mut at, ",\"previous_frames\":")
+            put_pairs(x.previous_frames, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ReconciliationEvidence fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReconciliationEvidence fails { std.json.Bad } {
+        let StoredEvidence { previous_placements, previous_frames } = std.Json.from_json_at<StoredEvidence>(bytes, mut at, depth)?
+        let Pairs { map: placements } = previous_placements
+        let Pairs { map: frames } = previous_frames
+        ReconciliationEvidence { previous_placements: placements, previous_frames: frames }
+    }
+    fn absent() -> ReconciliationEvidence fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ReconciliationEvidence", found: .Missing }
+    }
 }
 
 /// Remember an accepted cycle's targets and the frames it observed for
@@ -22,7 +54,27 @@ pub fn ReconciliationEvidence.record(
     mut me: ReconciliationEvidence,
     observation: NativeObservation,
     result: Reconciliation
-) { me.record(observation, result) }
+) {
+    let targets: Map<SlotId, Rect> = Map.with_capacity(result.placements.len())
+    for placement in result.placements { targets.insert(placement.slot, placement.frame) }
+    me.previous_placements = targets
+    let slots = result.model.workspace.slots
+    me.previous_frames.retain({ id, _ => slots.any({ slot => slot.id == id }) })
+    for app in observation.applications {
+        let .Complete { windows, .. } = app else { continue }
+        for window in windows {
+            if spaceman.find_view(slots, { slot => slot.bound_window() == .Some(window.id) }) is .Some(slot) {
+                me.previous_frames.insert(slot.id, window.frame)
+            }
+        }
+    }
+}
+
+/// Whether `frame` is where the slot's window was asked to go or was last seen.
+priv fn ReconciliationEvidence.expects(me: ReconciliationEvidence, slot: SlotId, frame: Rect, tolerance: i32) -> bool {
+    (me.previous_placements.get_cloned(slot) is .Some(known) && frame.approximately_equals(known, tolerance))
+        || (me.previous_frames.get_cloned(slot) is .Some(known) && frame.approximately_equals(known, tolerance))
+}
 
 @derive(Copy, Eq, Show)
 pub struct Settings {
@@ -36,40 +88,81 @@ pub struct Settings {
     pub scroll: spaceman.config.ScrollSettings
 }
 
+/// [[Settings]] as JSON has them: what is at its default is left out.
+@derive(Copy, std.Json)
+priv struct StoredSettings {
+    output: Rect
+    frame_tolerance: i32 = spaceman.reconcile.DEFAULT_FRAME_TOLERANCE
+    @std.Json(omit_empty: true)
+    spacing: Option<spaceman.spacing.Spacing>
+    @std.Json(omit_empty: true)
+    layout: Option<spaceman.config.LayoutMode>
+    @std.Json(omit_empty: true)
+    scroll: Option<spaceman.config.ScrollSettings>
+}
+
+impl std.Json for Settings {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let stored = StoredSettings {
+            output: x.output,
+            frame_tolerance: x.frame_tolerance,
+            spacing: if x.spacing.is_none() { .None } else { .Some(x.spacing) },
+            layout: if x.layout == .Dwindle { .None } else { .Some(x.layout) },
+            scroll: if x.scroll.is_default() { .None } else { .Some(x.scroll) }
+        }
+        std.Json.to_json(stored, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Settings fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Settings fails { std.json.Bad } {
+        let stored = std.Json.from_json_at<StoredSettings>(bytes, mut at, depth)?
+        Settings {
+            output: stored.output,
+            frame_tolerance: stored.frame_tolerance,
+            spacing: stored.spacing ?? spaceman.spacing.Spacing.NONE,
+            layout: stored.layout ?? .Dwindle,
+            scroll: stored.scroll ?? spaceman.config.ScrollSettings.DEFAULT
+        }
+    }
+    fn absent() -> Settings fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Settings", found: .Missing }
+    }
+}
+
 namespace spaceman.reconcile
 
 pub const DEFAULT_FRAME_TOLERANCE: i32 = 2
 
-pub fn is_default_layout(layout: spaceman.config.LayoutMode) -> bool { spaceman.reconcile.is_default_layout(layout) }
-
 namespace spaceman
 
-pub fn Settings.for_output(output: Rect) -> Settings { spaceman.Settings.for_output(output) }
+pub fn Settings.for_output(output: Rect) -> Settings {
+    Settings {
+        output,
+        frame_tolerance: spaceman.reconcile.DEFAULT_FRAME_TOLERANCE,
+        spacing: spaceman.spacing.Spacing.NONE,
+        layout: .Dwindle,
+        scroll: spaceman.config.ScrollSettings.DEFAULT
+    }
+}
 
-pub fn Settings.spaced(me: Settings, spacing: spaceman.spacing.Spacing) -> Settings { me.spaced(spacing) }
+pub fn Settings.spaced(me: Settings, spacing: spaceman.spacing.Spacing) -> Settings { Settings { spacing, ..me } }
 
-pub fn Settings.with_layout(me: Settings, layout: spaceman.config.LayoutMode) -> Settings { me.with_layout(layout) }
+pub fn Settings.with_layout(me: Settings, layout: spaceman.config.LayoutMode) -> Settings {
+    Settings { layout, ..me }
+}
 
 /// My Spaceman: how the Scroll layout lays out its strip.
-pub fn Settings.with_scroll(
-    me: Settings,
-    scroll: spaceman.config.ScrollSettings
-) -> Settings { me.with_scroll(scroll) }
+pub fn Settings.with_scroll(me: Settings, scroll: spaceman.config.ScrollSettings) -> Settings {
+    Settings { scroll, ..me }
+}
 
 /// The rect the layout partitions: the output less its outer padding.
-pub fn Settings.usable(me: Settings) -> Rect { me.usable() }
+pub fn Settings.usable(me: Settings) -> Rect { me.spacing.usable(me.output) }
 
 /// The rect the layout tree partitions: [`crate::spacing::Spacing::canvas`].
-pub fn Settings.canvas(me: Settings) -> Rect { me.canvas() }
+pub fn Settings.canvas(me: Settings) -> Rect { me.spacing.canvas(me.usable()) }
 
 /// A lone tile's window frame: Fullscreen Layout's frame, and a single tiled window's.
-pub fn Settings.single(me: Settings) -> Rect { me.single() }
-
-namespace spaceman.reconcile
-
-pub fn default_frame_tolerance() -> i32 { spaceman.reconcile.default_frame_tolerance() }
-
-namespace spaceman
+pub fn Settings.single(me: Settings) -> Rect { me.spacing.single(me.usable()) }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct Placement {
@@ -90,7 +183,7 @@ pub enum Decision {
     MouseDownDeferred
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Reconciliation {
     pub model: Model
     pub placements: Vec<Placement>
@@ -104,7 +197,42 @@ pub fn reconcile(
     observation: spaceman.NativeObservation,
     evidence: spaceman.ReconciliationEvidence,
     settings: spaceman.Settings
-) -> spaceman.Reconciliation { spaceman.reconcile.reconcile(model, observation, evidence, settings) }
+) -> spaceman.Reconciliation {
+    let next = model.clone()
+    if observation.mouse_down {
+        reset_settling(mut next, observation.cycle, .None)
+        let placements = flat_placements(settings, next.workspace.slots)
+        return spaceman.Reconciliation { model: next, placements, decisions: [.MouseDownDeferred] }
+    }
+    let decisions: Vec<spaceman.Decision> = []
+    for app_observation in observation.applications {
+        match app_observation {
+            .Unavailable { app, error } => {
+                reset_settling(mut next, observation.cycle, .Some(app))
+                decisions.push(.ObservationUnavailable { app, error: error.clone() })
+            }
+            .Terminated { app } => {
+                remove_app(mut next, app, mut decisions)
+                let _ = next.continuity.remove(app)
+                decisions.push(.ApplicationTerminated { app })
+            }
+            .Complete { app, focused, windows } => {
+                let context = AppReconcileContext { focused, windows, cycle: observation.cycle, evidence, settings }
+                if !reconcile_unresolved(mut next, app.id, context, mut decisions) {
+                    reconcile_bound(mut next, app, context, mut decisions)
+                }
+                // A snapshot with no focused window (focus mid native-tab switch, or on a
+                // tab not listed yet) proves nothing about focus; keep the last one known so
+                // the incoming tab still replaces the outgoing one (#718).
+                if focused.is_some() {
+                    next.continuity.insert(app.id, spaceman.model.AppContinuity { previous_focused: focused })
+                }
+            }
+        }
+    }
+    let placements = flat_placements(settings, next.workspace.slots)
+    spaceman.Reconciliation { model: next, placements, decisions }
+}
 
 pub struct AppReconcileContext {
     pub focused: Option<spaceman.PhysicalWindowId>
@@ -114,18 +242,111 @@ pub struct AppReconcileContext {
     pub settings: spaceman.Settings
 }
 
+/// Bring an app whose tiles are all bound in step with its windows.
+priv fn reconcile_bound(
+    mut model: spaceman.Model,
+    app: spaceman.ObservedApplication,
+    context: AppReconcileContext,
+    mut decisions: Vec<spaceman.Decision>
+) {
+    let current: Set<spaceman.PhysicalWindowId> = Set.with_capacity(context.windows.len())
+    for window in context.windows { let _ = current.insert(window.id) }
+    let existing: Set<spaceman.PhysicalWindowId> = Set.new()
+    for slot in model.workspace.slots {
+        if slot.bound_window() is .Some(window) && window.app == app.id { let _ = existing.insert(window) }
+    }
+    let stale = [window for window in existing.items_view() if !current.contains(window)]
+    let new = [window for window in current.items_view() if !existing.contains(window)]
+    // Any app's native tab (Finder, Safari, Terminal...) can
+    // replace its window this way; only Ghostty also settles
+    // ambiguous evidence before retiring the slot.
+    if replacement_candidate(model, stale, new, context) {
+        for slot in mut model.workspace.slots {
+            if slot.bound_window() == .Some(stale[0]) {
+                slot.binding = .Bound(new[0])
+                decisions.push(.NativeTabReplaced { slot: slot.id, previous: stale[0], current: new[0] })
+                break
+            }
+        }
+    } else if app.bundle_id == "com.mitchellh.ghostty" && !stale.is_empty() && !new.is_empty() {
+        for slot in mut model.workspace.slots {
+            if slot.bound_window() is .Some(previous) && stale.contains(previous) {
+                slot.binding = .Unresolved { previous, candidates: new.clone(), since: context.cycle }
+            }
+        }
+        decisions.push(.NativeTabAmbiguous { app: app.id })
+    } else {
+        remove_windows(mut model, stale, mut decisions)
+        insert_windows(mut model, move new, mut decisions)
+    }
+}
+
 pub fn reconcile_unresolved(
     mut model: spaceman.Model,
     app: spaceman.AppInstanceId,
     context: AppReconcileContext,
     mut decisions: Vec<spaceman.Decision>
-) -> bool { spaceman.reconcile.reconcile_unresolved(mut model, app, context, mut decisions) }
+) -> bool {
+    let unresolved: Vec<u64> = []
+    for at in 0..model.workspace.slots.len() {
+        let slot = model.workspace.slots[at]
+        if slot.binding is .Unresolved { .. } && slot.belongs_to(app) { unresolved.push(at) }
+    }
+    if unresolved.is_empty() { return false }
+    let bound: Set<spaceman.PhysicalWindowId> = Set.new()
+    for slot in model.workspace.slots {
+        if slot.bound_window() is .Some(window) { let _ = bound.insert(window) }
+    }
+    let candidates = [window.id for window in context.windows if !bound.contains(window.id)]
+    if unresolved.len() == 1
+        && candidates.len() == 1
+        && context.focused == .Some(candidates[0])
+        && !context.evidence.non_tab_windows.contains(candidates[0]) {
+        let at = unresolved[0]
+        let slot = model.workspace.slots[at].id
+        if candidate_matches_target(slot, candidates[0], context) {
+            let previous = model.workspace.slots[at].identity_window()
+            model.workspace.slots[at].binding = .Bound(candidates[0])
+            decisions.push(.NativeTabReplaced { slot, previous, current: candidates[0] })
+            return true
+        }
+    }
+    let expired = unresolved.all({ at =>
+        model.workspace.slots[at].binding is .Unresolved { since, .. }
+            && context.cycle.saturating_sub(since) >= GHOSTTY_REPLACEMENT_SETTLE_CYCLES
+    })
+    if expired {
+        model.workspace.slots.retain({ slot =>
+            if slot.binding is .Unresolved { previous, .. } && previous.app == app {
+                decisions.push(.WindowRemoved { slot: slot.id, window: previous })
+                false
+            } else { true }
+        })
+        insert_windows(mut model, move candidates, mut decisions)
+        return true
+    }
+    for slot in mut model.workspace.slots {
+        if slot.binding is .Unresolved { previous, since, .. } && previous.app == app {
+            slot.binding = .Unresolved { previous, candidates: candidates.clone(), since }
+        }
+    }
+    decisions.push(.NativeTabAmbiguous { app })
+    true
+}
 
-pub fn reset_settling(
-    mut model: spaceman.Model,
-    cycle: u64,
-    app: Option<spaceman.AppInstanceId>
-) { spaceman.reconcile.reset_settling(mut model, cycle, app) }
+pub fn reset_settling(mut model: spaceman.Model, cycle: u64, app: Option<spaceman.AppInstanceId>) {
+    for slot in mut model.workspace.slots {
+        if app is .Some(app) && !slot.belongs_to(app) { continue }
+        restart_settling(mut slot.binding, cycle)
+    }
+}
+
+priv fn restart_settling(mut binding: spaceman.BindingState, cycle: u64) {
+    match move binding {
+        .Unresolved { previous, candidates, .. } => binding = .Unresolved { previous, candidates, since: cycle }
+        bound => binding = bound
+    }
+}
 
 /// Whether reconciling an app's `windows` against `model` would hand the app's one
 /// missing tile to its `focused` window as an unambiguous native-tab replacement.
@@ -139,7 +360,20 @@ pub fn replaces_native_tab(
     windows: [spaceman.ObservedWindow],
     unbound: [spaceman.PhysicalWindowId],
     focused: Option<spaceman.PhysicalWindowId>
-) -> bool { spaceman.reconcile.replaces_native_tab(model, evidence, settings, windows, unbound, focused) }
+) -> bool {
+    let app = match focused {
+        .Some(window) => window.app
+        .None => if unbound.len() == 0 { return false } else { unbound[0].app }
+    }
+    let stale: Vec<spaceman.PhysicalWindowId> = []
+    for slot in model.workspace.slots {
+        if !slot.belongs_to(app) { continue }
+        let .Some(bound) = slot.bound_window() else { return false }
+        if spaceman.find_view(windows, { window => window.id == bound }).is_none() { stale.push(bound) }
+    }
+    let context = AppReconcileContext { focused, windows, cycle: 0, evidence, settings }
+    replacement_candidate(model, stale, unbound, context)
+}
 
 /// Whether `candidate`, a window of its app that no slot holds yet, sits where one of the
 /// app's tiles is (that tile's target or last observed frame), while the tile's window is
@@ -153,7 +387,7 @@ pub fn native_tab_handoff_pending(
     settings: spaceman.Settings,
     candidate: spaceman.ObservedWindow,
     windows: [spaceman.ObservedWindow]
-) -> bool { spaceman.reconcile.native_tab_handoff_pending(model, evidence, settings, candidate, windows) }
+) -> bool { native_tab_handoff_target(model, evidence, settings, candidate, windows).is_some() }
 
 /// Like [`native_tab_handoff_pending`], returning the bound window of the
 /// matching tile when `candidate` sits at its frame.
@@ -163,14 +397,45 @@ pub fn native_tab_handoff_target(
     settings: spaceman.Settings,
     candidate: spaceman.ObservedWindow,
     windows: [spaceman.ObservedWindow]
-) -> Option<spaceman.PhysicalWindowId> { spaceman.reconcile.native_tab_handoff_target(model, evidence, settings, candidate, windows) }
+) -> Option<spaceman.PhysicalWindowId> {
+    let app = candidate.id.app
+    let slots = model.workspace.slots
+    if slots.any({ slot => slot.binding is .Unresolved { .. } && slot.belongs_to(app) }) { return .None }
+    let tolerance = settings.frame_tolerance
+    for slot in slots {
+        let .Some(bound) = slot.bound_window() else { continue }
+        if bound.app != app || !evidence.expects(slot.id, candidate.frame, tolerance) { continue }
+        let left = spaceman.find_view(windows, { window => window.id == bound })
+        if !(left is .Some(window) && !window.frame.approximately_equals(candidate.frame, tolerance)) {
+            return .Some(bound)
+        }
+    }
+    .None
+}
 
 pub fn replacement_candidate(
     model: spaceman.Model,
     stale: [spaceman.PhysicalWindowId],
     new: [spaceman.PhysicalWindowId],
     context: AppReconcileContext
-) -> bool { spaceman.reconcile.replacement_candidate(model, stale, new, context) }
+) -> bool {
+    if stale.len() != 1 || new.len() != 1 || context.evidence.non_tab_windows.contains(new[0]) { return false }
+    let outgoing = Option.Some(stale[0])
+    let .Some(slot) = spaceman.find_view(model.workspace.slots, { slot => slot.bound_window() == outgoing }) else {
+        return false
+    }
+    if !candidate_matches_target(slot.id, new[0], context) { return false }
+    // When focus already reached the incoming tab at the single missing slot's
+    // exact frame, accept even if `previous_focused` lagged or was never
+    // recorded on this workspace (e.g. after moving a tile or a CLI edit, #718/#763).
+    if context.focused == .Some(new[0]) { return true }
+    // When AX focus lagged (`None` or still on the outgoing tab), still accept
+    // a frame-matched single-slot replacement if `previous_focused` matches
+    // the outgoing tab or was never recorded.
+    if context.focused.is_some() && context.focused != outgoing { return false }
+    let known = model.continuity.get_cloned(stale[0].app) ?? spaceman.model.AppContinuity {}
+    known.previous_focused.is_none() || known.previous_focused == outgoing
+}
 
 /// The candidate sits where the slot's window was asked to go, or, when the
 /// app clamped that request, exactly where the outgoing window was last seen.
@@ -178,29 +443,53 @@ pub fn candidate_matches_target(
     slot: spaceman.SlotId,
     candidate: spaceman.PhysicalWindowId,
     context: AppReconcileContext
-) -> bool { spaceman.reconcile.candidate_matches_target(slot, candidate, context) }
+) -> bool {
+    spaceman.find_view(context.windows, { window => window.id == candidate }) is .Some(window)
+        && context.evidence.expects(slot, window.frame, context.settings.frame_tolerance)
+}
 
-pub fn remove_app(
-    mut model: spaceman.Model,
-    app: spaceman.AppInstanceId,
-    mut decisions: Vec<spaceman.Decision>
-) { spaceman.reconcile.remove_app(mut model, app, mut decisions) }
+pub fn remove_app(mut model: spaceman.Model, app: spaceman.AppInstanceId, mut decisions: Vec<spaceman.Decision>) {
+    model.workspace.slots.retain({ slot =>
+        if !slot.belongs_to(app) { return true }
+        if slot.bound_window() is .Some(window) { decisions.push(.WindowRemoved { slot: slot.id, window }) }
+        false
+    })
+}
 
 pub fn remove_windows(
     mut model: spaceman.Model,
     windows: [spaceman.PhysicalWindowId],
     mut decisions: Vec<spaceman.Decision>
-) { spaceman.reconcile.remove_windows(mut model, windows, mut decisions) }
+) {
+    model.workspace.slots.retain({ slot =>
+        if slot.bound_window() is .Some(window) && spaceman.contains(windows, window) {
+            decisions.push(.WindowRemoved { slot: slot.id, window })
+            false
+        } else { true }
+    })
+}
 
 pub fn insert_windows(
     mut model: spaceman.Model,
-    windows: [spaceman.PhysicalWindowId],
+    move windows: Vec<spaceman.PhysicalWindowId>,
     mut decisions: Vec<spaceman.Decision>
-) { spaceman.reconcile.insert_windows(mut model, windows, mut decisions) }
+) {
+    windows.sort_by_key({ window => window.window_id })
+    for window in windows {
+        let slot = spaceman.SlotId { raw: model.next_slot_id }
+        model.next_slot_id += 1
+        model.workspace.slots.push(.bound(slot, window))
+        decisions.push(.WindowInserted { slot, window })
+    }
+}
 
 /// An even row of the slots: what a model alone, with no layout tree, places.
 /// The engine replaces these with its own layout's placements.
-pub fn flat_placements(
-    settings: spaceman.Settings,
-    slots: [spaceman.Slot]
-) -> Vec<spaceman.Placement> { spaceman.reconcile.flat_placements(settings, slots) }
+pub fn flat_placements(settings: spaceman.Settings, slots: [spaceman.Slot]) -> Vec<spaceman.Placement> {
+    let row = spaceman.layout_tree.LayoutTree.flat(.Horizontal, [slot.id for slot in slots])
+    let cells = settings.spacing.place(settings.usable(), row.placements(settings.canvas()))
+    [
+        spaceman.Placement { slot: cells[at].0, window: slots[at].bound_window(), frame: cells[at].1 }
+        for at in 0..std.num.min(slots.len(), cells.len())
+    ]
+}

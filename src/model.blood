@@ -13,6 +13,7 @@ pub struct PhysicalWindowId {
 }
 
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent: true)
 pub struct SlotId {
     pub raw: u64
 }
@@ -66,11 +67,10 @@ pub struct Workspace {
 
 namespace spaceman
 
-// PORT: needs `impl std.Json` by hand
 @derive(Eq, Show)
 pub struct Model {
     pub workspace: spaceman.model.Workspace
-    // PORT: serde with = crate::serde_map
+    /// Saved as [[Pairs]].
     pub continuity: Map<AppInstanceId, spaceman.model.AppContinuity>
     pub next_slot_id: u64
 }
@@ -81,25 +81,50 @@ pub fn Model.initial() -> Model {
 
 impl Default for Model { fn default() -> Model { Model.initial() } }
 
+/// [[Model]] as it is read back.
+@derive(std.Json)
+priv struct StoredModel {
+    workspace: spaceman.model.Workspace
+    continuity: Pairs<AppInstanceId, spaceman.model.AppContinuity>
+    next_slot_id: u64
+}
+
+impl std.Json for Model {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"workspace\":")
+        std.Json.to_json(x.workspace, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"continuity\":")
+        put_pairs(x.continuity, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"next_slot_id\":")
+        std.Json.to_json(x.next_slot_id, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Model fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Model fails { std.json.Bad } {
+        let StoredModel { workspace, continuity, next_slot_id } = std.Json.from_json_at<StoredModel>(bytes, mut at, depth)?
+        let Pairs { map } = continuity
+        Model { workspace, continuity: map, next_slot_id }
+    }
+    fn absent() -> Model fails { std.json.Bad } { std.Json.absent<StoredModel>()?; Model.initial() }
+}
+
 pub fn Model.slot(me: Model, id: SlotId) -> Option<view Slot> {
-    spaceman.find_view(me.workspace.slots, { item => item.id == id })
+    spaceman.find_view(me.workspace.slots, { slot => slot.id == id })
 }
 
 pub fn Model.validate(me: Model) -> Result<(), str> {
-    let slot_ids = Set.new()
-    let windows = Set.new()
+    let slot_ids: Set<SlotId> = Set.new()
+    let windows: Set<PhysicalWindowId> = Set.new()
     for slot in me.workspace.slots {
         if !slot_ids.insert(slot.id) { return .Err("duplicate slot ID ${slot.id.raw}") }
         let window = slot.identity_window()
         if !windows.insert(window) { return .Err("window ${window.window_id} is owned more than once") }
-        match slot.binding {
-            .Bound(_) => ()
-            .Unresolved { previous, candidates, .. } => if candidates.any({ item => item.app != previous.app }) {
-                return .Err("slot ${slot.id.raw} has cross-application candidates")
-            }
+        if slot.binding is .Unresolved { previous, candidates, .. }
+            && candidates.any({ candidate => candidate.app != previous.app }) {
+            return .Err("slot ${slot.id.raw} has cross-application candidates")
         }
     }
-    if me.workspace.slots.any({ item => item.id.raw >= me.next_slot_id }) {
+    if me.workspace.slots.any({ slot => slot.id.raw >= me.next_slot_id }) {
         return .Err("next_slot_id does not exceed every existing slot ID")
     }
     .Ok(())

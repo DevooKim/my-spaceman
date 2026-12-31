@@ -31,11 +31,80 @@ pub fn WindowScope.discover(
     observation: spaceman.NativeObservation,
     window_id: u32,
     output: spaceman.Rect
-) -> Result<WindowScope, str> { spaceman.live.WindowScope.discover(observation, window_id, output) }
+) -> Result<WindowScope, str> {
+    for app in observation.applications {
+        if app is .Complete { app, windows, .. }
+            && spaceman.find_view(windows, { window => window.id.window_id == window_id }) is .Some(window) {
+            let others = [other.id.window_id for other in windows if other.id.window_id != window_id]
+            return .Ok(WindowScope {
+                app: app.id,
+                bundle_id: app.bundle_id.clone(),
+                frame: window.frame,
+                output,
+                anchor: window.frame,
+                excluded_window_ids: spaceman.set_of(others),
+                authorized_window_ids: spaceman.set_of([window_id]),
+                missing_cycles: 0
+            })
+        }
+    }
+    .Err("window $window_id is not currently eligible")
+}
 
 /// Narrows `observation` to the followed window. A window already followed stays in scope
 /// wherever it moves; an unknown one is taken only near the followed window's last frame.
-pub fn WindowScope.filter(
-    mut me: WindowScope,
-    mut observation: spaceman.NativeObservation
-) { me.filter(mut observation) }
+pub fn WindowScope.filter(mut me: WindowScope, mut observation: spaceman.NativeObservation) {
+    let applications = std.mem.take(mut observation.applications)
+    if applications.find_index({ app => app.app_id() == me.app }) is .Some(at)
+        && spaceman.remove_at(mut applications, at) is .Complete { app, focused, windows } {
+        if me.followed(focused, windows) is .Some((selected, frame)) {
+            let _ = me.authorized_window_ids.insert(selected.window_id)
+            me.anchor = frame
+            me.missing_cycles = 0
+            observation.applications = [
+                .Complete {
+                    app: app.clone(),
+                    focused: if focused == .Some(selected) { focused } else { .None },
+                    windows: [window.clone() for window in windows if window.id == selected]
+                }
+            ]
+            return
+        }
+    }
+    me.missing_cycles = me.missing_cycles.saturating_add(1)
+    observation.applications = [
+        if me.missing_cycles <= SETTLING_CYCLES {
+            spaceman.AppObservation.Unavailable { app: me.app, error: "scoped window is settling or absent" }
+        } else {
+            .Complete {
+                app: spaceman.ObservedApplication { id: me.app, bundle_id: me.bundle_id.clone() },
+                focused: .None,
+                windows: []
+            }
+        }
+    ]
+}
+
+/// Of the `windows` in scope: the focused one, else one followed before, else the only one.
+priv fn WindowScope.followed(
+    me: WindowScope,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [spaceman.ObservedWindow]
+) -> Option<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+    let known: Option<(spaceman.PhysicalWindowId, spaceman.Rect)> = .None
+    let first: Option<(spaceman.PhysicalWindowId, spaceman.Rect)> = .None
+    let count: u64 = 0
+    for window in windows {
+        let number = window.id.window_id
+        let authorized = me.authorized_window_ids.contains(number)
+        if !authorized
+            && (me.excluded_window_ids.contains(number)
+                || !window.frame.approximately_equals(me.anchor, REPLACEMENT_TOLERANCE)) { continue }
+        let found = (window.id, window.frame)
+        if focused == .Some(window.id) { return .Some(found) }
+        if authorized && known.is_none() { known = .Some(found) }
+        if first.is_none() { first = .Some(found) }
+        count += 1
+    }
+    if known.is_some() { known } else if count == 1 { first } else { .None }
+}

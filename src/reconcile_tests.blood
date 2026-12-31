@@ -1,0 +1,487 @@
+namespace spaceman.reconcile
+
+fn bound_slot(id: u64) -> spaceman.Slot {
+    spaceman.Slot {
+        id: spaceman.SlotId { raw: id },
+        binding: .Bound(spaceman.PhysicalWindowId { app: app(1, 1), window_id: id.to_u32() })
+    }
+}
+
+test "flat placements partition without gaps or rounding loss" {
+    let placements = flat_placements(
+        spaceman.Settings.for_output(spaceman.Rect { x: 10, y: 20, width: 101, height: 50 }),
+        [bound_slot(1), bound_slot(2), bound_slot(3)]
+    )
+    assert placements[0].frame.width == 33
+    assert placements[1].frame.x == 43
+    assert placements[1].frame.width == 34
+    assert placements[2].frame.x == 77
+    assert placements[2].frame.width == 34
+    assert placements[2].frame.x + placements[2].frame.width == 111
+}
+
+test "flat placements reserve unresolved slots" {
+    let unresolved = bound_slot(2)
+    unresolved.binding = spaceman.BindingState.Unresolved {
+        previous: spaceman.unwrap(unresolved.bound_window()),
+        candidates: [],
+        since: 4
+    }
+    let placements = flat_placements(
+        spaceman.Settings.for_output(spaceman.Rect { width: 100, height: 50 }),
+        [bound_slot(1), unresolved]
+    )
+    assert placements.len() == 2
+    assert placements[0].frame.width == 50
+    assert placements[1].frame.width == 50
+    assert placements[1].window == .None
+}
+
+test "weighted rows preserve cumulative weight rounding" {
+    let output = spaceman.Rect { x: 10, y: 20, width: 50, height: 101 }
+    let cells = spaceman.layout_tree.LayoutTree.weighted_flat(
+        .Vertical,
+        [(spaceman.SlotId { raw: 1 }, 2), (spaceman.SlotId { raw: 2 }, 3), (spaceman.SlotId { raw: 3 }, 5)]
+    ).placements(output)
+    assert cells[0].1.height == 20
+    assert cells[1].1.y == 40
+    assert cells[1].1.height == 30
+    assert cells[2].1.y == 70
+    assert cells[2].1.height == 51
+    assert cells[2].1.y + cells[2].1.height == 121
+}
+
+const OUTPUT: spaceman.Rect = spaceman.Rect { x: 0, y: 0, width: 1000, height: 800 }
+
+fn app(pid: i32, launched_at: u64) -> spaceman.AppInstanceId { spaceman.AppInstanceId { pid, launched_at } }
+
+fn window(app: spaceman.AppInstanceId, window_id: u32, frame: spaceman.Rect) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId { app, window_id },
+        frame,
+        resizable: true,
+        title: .None,
+        document: .None
+    }
+}
+
+fn complete(
+    app: spaceman.AppInstanceId,
+    bundle_id: str,
+    focused: Option<u32>,
+    move windows: Vec<spaceman.ObservedWindow>
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle_id.clone() },
+        focused: focused.map({ move window_id => spaceman.PhysicalWindowId { app, window_id } }),
+        windows
+    }
+}
+
+fn run(
+    model: spaceman.Model,
+    cycle: u64,
+    move applications: Vec<spaceman.AppObservation>
+) -> spaceman.Reconciliation {
+    reconcile(
+        model,
+        spaceman.NativeObservation { cycle, mouse_down: false, applications },
+        spaceman.ReconciliationEvidence.default(),
+        spaceman.Settings.for_output(OUTPUT)
+    )
+}
+
+test "initial observation inserts windows in id order" {
+    let app = app(10, 1)
+    let result = run(
+        spaceman.Model.default(),
+        1,
+        [complete(app, "com.example.Editor", .Some(4), [window(app, 4, OUTPUT), window(app, 2, OUTPUT)])]
+    )
+    let ids = [spaceman.unwrap(slot.bound_window()).window_id for slot in result.model.workspace.slots]
+    assert ids == [2, 4]
+    assert result.placements.len() == 2
+}
+
+test "ordinary churn preserves existing slot and appends new window" {
+    let app = app(10, 1)
+    let first = run(
+        spaceman.Model.default(),
+        1,
+        [complete(app, "com.example.Editor", .Some(1), [window(app, 1, OUTPUT), window(app, 2, OUTPUT)])]
+    )
+    let retained_slot = first.model.workspace.slots[1].id
+    let result = run(
+        first.model,
+        2,
+        [complete(app, "com.example.Editor", .Some(3), [window(app, 2, OUTPUT), window(app, 3, OUTPUT)])]
+    )
+    assert result.model.workspace.slots[0].id == retained_slot
+    assert spaceman.unwrap(result.model.workspace.slots[0].bound_window()).window_id == 2
+    assert spaceman.unwrap(result.model.workspace.slots[1].bound_window()).window_id == 3
+}
+
+test "unavailable app is preserved while another app reconciles" {
+    let unavailable = app(10, 1)
+    let available = app(20, 1)
+    let initial = run(
+        spaceman.Model.default(),
+        1,
+        [
+            complete(unavailable, "a", .Some(1), [window(unavailable, 1, OUTPUT)]),
+            complete(available, "b", .Some(2), [window(available, 2, OUTPUT)])
+        ]
+    )
+    let result = run(
+        initial.model,
+        2,
+        [
+            spaceman.AppObservation.Unavailable { app: unavailable, error: "timeout" },
+            complete(available, "b", .Some(3), [window(available, 3, OUTPUT)])
+        ]
+    )
+    assert result.model.workspace.slots.any({ slot => slot.bound_window() is .Some(window) && window.app == unavailable })
+    assert result.model.workspace.slots.any({ slot => slot.bound_window() is .Some(window) && window.window_id == 3 })
+}
+
+test "termination only removes the matching process incarnation" {
+    let old = app(10, 1)
+    let new = app(10, 2)
+    let initial = run(
+        spaceman.Model.default(),
+        1,
+        [
+            complete(old, "a", .Some(1), [window(old, 1, OUTPUT)]),
+            complete(new, "a", .Some(2), [window(new, 2, OUTPUT)])
+        ]
+    )
+    let result = run(initial.model, 2, [spaceman.AppObservation.Terminated { app: old }])
+    assert result.model.workspace.slots.len() == 1
+    assert spaceman.unwrap(result.model.workspace.slots[0].bound_window()).app == new
+}
+
+test "valid ghostty replacement preserves slot" {
+    let ghostty = app(10, 1)
+    let first = run(
+        spaceman.Model.default(),
+        1,
+        [complete(ghostty, "com.mitchellh.ghostty", .Some(1), [window(ghostty, 1, OUTPUT)])]
+    )
+    let slot = first.model.workspace.slots[0].id
+    let evidence = spaceman.ReconciliationEvidence { previous_placements: spaceman.map_of([(slot, OUTPUT)]) }
+    let result = reconcile(
+        first.model,
+        spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [complete(ghostty, "com.mitchellh.ghostty", .Some(2), [window(ghostty, 2, OUTPUT)])]
+        },
+        evidence,
+        spaceman.Settings.for_output(OUTPUT)
+    )
+    assert result.model.workspace.slots.len() == 1
+    assert result.model.workspace.slots[0].id == slot
+    assert spaceman.unwrap(result.model.workspace.slots[0].bound_window()).window_id == 2
+    assert result.decisions[0] is .NativeTabReplaced { .. }
+}
+
+test "finder tab replacement keeps its slot and place in the row" {
+    let finder = app(10, 1)
+    let calendar = app(20, 1)
+    let left = spaceman.Rect { width: 500, ..OUTPUT }
+    let right = spaceman.Rect { x: 500, width: 500, ..OUTPUT }
+    let first = run(
+        spaceman.Model.default(),
+        1,
+        [
+            complete(finder, "com.apple.finder", .Some(1), [window(finder, 1, left)]),
+            complete(calendar, "com.apple.iCal", .Some(2), [window(calendar, 2, right)])
+        ]
+    )
+    let order = [s.id for s in first.model.workspace.slots]
+    let evidence = spaceman.ReconciliationEvidence {
+        previous_placements: spaceman.map_of([(order[0], left), (order[1], right)])
+    }
+    let result = reconcile(
+        first.model,
+        spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [complete(finder, "com.apple.finder", .Some(3), [window(finder, 3, left)])]
+        },
+        evidence,
+        spaceman.Settings.for_output(OUTPUT)
+    )
+    let slots = result.model.workspace.slots
+    assert [s.id for s in slots] == order
+    assert spaceman.unwrap(slots[0].bound_window()).window_id == 3
+    assert spaceman.unwrap(slots[1].bound_window()).window_id == 2
+    assert result.decisions == [
+        spaceman.Decision.NativeTabReplaced {
+            slot: order[0],
+            previous: spaceman.PhysicalWindowId { app: finder, window_id: 1 },
+            current: spaceman.PhysicalWindowId { app: finder, window_id: 3 }
+        }
+    ]
+}
+
+/// A tab group with a maximum size never reaches its Fullscreen Layout frame:
+/// the incoming tab is recognized by the frame the outgoing tab was clamped to.
+fn clamped_tab_switch(incoming: spaceman.Rect) -> (Vec<spaceman.SlotId>, spaceman.Reconciliation) {
+    let tabs = app(10, 1)
+    let other = app(20, 1)
+    let clamped = spaceman.Rect { width: 600, height: 500, ..OUTPUT }
+    let observation = spaceman.NativeObservation {
+        cycle: 1,
+        mouse_down: false,
+        applications: [
+            complete(tabs, "com.example.tabs", .Some(1), [window(tabs, 1, clamped)]),
+            complete(other, "com.example.other", .Some(2), [window(other, 2, OUTPUT)])
+        ]
+    }
+    let first = run(spaceman.Model.default(), 1, observation.applications.clone())
+    let order = [s.id for s in first.model.workspace.slots]
+    let evidence = spaceman.ReconciliationEvidence.default()
+    evidence.record(observation, first)
+    // Fullscreen Layout asks both tiles for the whole display.
+    evidence.previous_placements = spaceman.map_of([(order[0], OUTPUT), (order[1], OUTPUT)])
+    let result = reconcile(
+        first.model,
+        spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [complete(tabs, "com.example.tabs", .Some(3), [window(tabs, 3, incoming)])]
+        },
+        evidence,
+        spaceman.Settings.for_output(OUTPUT)
+    )
+    (order, result)
+}
+
+test "clamped tab replacement keeps its slot at the outgoing frame" {
+    let (order, result) = clamped_tab_switch(spaceman.Rect { width: 600, height: 500, ..OUTPUT })
+    let slots = result.model.workspace.slots
+    assert [s.id for s in slots] == order
+    assert spaceman.unwrap(slots[0].bound_window()).window_id == 3
+    assert result.decisions == [
+        spaceman.Decision.NativeTabReplaced {
+            slot: order[0],
+            previous: spaceman.PhysicalWindowId { app: app(10, 1), window_id: 1 },
+            current: spaceman.PhysicalWindowId { app: app(10, 1), window_id: 3 }
+        }
+    ]
+}
+
+test "a window matching neither frame still gets a new slot" {
+    let (order, result) = clamped_tab_switch(spaceman.Rect { x: 100, width: 300, height: 300, ..OUTPUT })
+    let slots = result.model.workspace.slots
+    assert slots.len() == 2
+    assert slots[0].id == order[1]
+    assert slots[1].id != order[0]
+    assert spaceman.unwrap(slots[1].bound_window()).window_id == 3
+}
+
+test "ambiguous ghostty replacement reserves the slot without a write" {
+    let ghostty = app(10, 1)
+    let first = run(
+        spaceman.Model.default(),
+        1,
+        [complete(ghostty, "com.mitchellh.ghostty", .Some(1), [window(ghostty, 1, OUTPUT)])]
+    )
+    let result = run(
+        first.model,
+        2,
+        [
+            complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [window(ghostty, 2, spaceman.Rect { width: 500, ..OUTPUT })]
+            )
+        ]
+    )
+    assert result.model.workspace.slots[0].binding is .Unresolved { .. }
+    assert result.placements.len() == 1
+    assert result.placements[0].window == .None
+    assert result.placements[0].frame == OUTPUT
+    let retried = run(
+        result.model,
+        3,
+        [
+            complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [window(ghostty, 2, spaceman.Rect { width: 500, ..OUTPUT })]
+            )
+        ]
+    )
+    assert retried.model.workspace.slots.len() == 1
+    assert retried.model.workspace.slots[0].binding is .Unresolved { .. }
+}
+
+test "unresolved ghostty slot expires after bounded settling" {
+    let ghostty = app(10, 1)
+    let first = run(
+        spaceman.Model.default(),
+        1,
+        [complete(ghostty, "com.mitchellh.ghostty", .Some(1), [window(ghostty, 1, OUTPUT)])]
+    )
+    let settling = run(
+        first.model,
+        2,
+        [
+            complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [window(ghostty, 2, spaceman.Rect { width: 500, ..OUTPUT })]
+            )
+        ]
+    )
+    let still_settling = run(settling.model, 4, [complete(ghostty, "com.mitchellh.ghostty", .None, [])])
+    assert still_settling.model.workspace.slots.len() == 1
+    let expired = run(still_settling.model, 5, [complete(ghostty, "com.mitchellh.ghostty", .None, [])])
+    assert expired.model.workspace.slots.is_empty()
+    assert expired.decisions.len() == 1 && expired.decisions[0] is .WindowRemoved { .. }
+}
+
+test "incomplete observations do not advance ghostty settling" {
+    let ghostty = app(10, 1)
+    let first = run(
+        spaceman.Model.default(),
+        1,
+        [complete(ghostty, "com.mitchellh.ghostty", .Some(1), [window(ghostty, 1, OUTPUT)])]
+    )
+    let ambiguous = run(
+        first.model,
+        2,
+        [
+            complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [window(ghostty, 2, spaceman.Rect { width: 500, ..OUTPUT })]
+            )
+        ]
+    )
+    let mouse_down = reconcile(
+        ambiguous.model,
+        spaceman.NativeObservation { cycle: 7, mouse_down: true, applications: [] },
+        spaceman.ReconciliationEvidence.default(),
+        spaceman.Settings.for_output(OUTPUT)
+    )
+    let unavailable = run(
+        mouse_down.model,
+        8,
+        [spaceman.AppObservation.Unavailable { app: ghostty, error: "timed out" }]
+    )
+    let retried = run(
+        unavailable.model,
+        9,
+        [
+            complete(
+                ghostty,
+                "com.mitchellh.ghostty",
+                .Some(2),
+                [window(ghostty, 2, spaceman.Rect { width: 500, ..OUTPUT })]
+            )
+        ]
+    )
+    assert retried.model.workspace.slots.len() == 1
+    assert retried.model.workspace.slots[0].binding is .Unresolved { .. }
+}
+
+test "mouse down defers all model changes" {
+    let app = app(10, 1)
+    let model = spaceman.Model.default()
+    let result = reconcile(
+        model,
+        spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: true,
+            applications: [complete(app, "a", .Some(1), [window(app, 1, OUTPUT)])]
+        },
+        spaceman.ReconciliationEvidence.default(),
+        spaceman.Settings.for_output(OUTPUT)
+    )
+    assert result.model == model
+    assert result.decisions == [.MouseDownDeferred]
+}
+
+/// #706: an incoming native tab caught mid-handoff, at its tile's frame while the outgoing
+/// tab is still listed there or already gone, is pending; one opened anywhere else, or
+/// while the outgoing tab sits somewhere else, is not.
+test "a native tab handoff is pending only at its tiles frame" {
+    let tabs = app(10, 1)
+    let tile = spaceman.Rect { width: 620, ..OUTPUT }
+    let model = spaceman.Model {
+        workspace: spaceman.model.Workspace {
+            slots: [spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(window(tabs, 1, tile).id) }]
+        },
+        ..spaceman.Model.default()
+    }
+    let evidence = spaceman.ReconciliationEvidence {
+        previous_placements: spaceman.map_of([(spaceman.SlotId { raw: 1 }, tile)])
+    }
+    let settings = spaceman.Settings.for_output(OUTPUT)
+    let incoming = window(tabs, 2, tile)
+    assert pending([window(tabs, 1, tile), incoming.clone()], incoming, model, evidence, settings)
+    assert pending([incoming.clone()], incoming, model, evidence, settings)
+    let elsewhere = spaceman.Rect { x: 620, width: 380, ..OUTPUT }
+    let opened = window(tabs, 3, elsewhere)
+    assert !pending([window(tabs, 1, tile), opened.clone()], opened, model, evidence, settings)
+    assert !pending([window(tabs, 1, elsewhere), incoming.clone()], incoming, model, evidence, settings)
+}
+
+priv fn pending(
+    windows: [spaceman.ObservedWindow],
+    candidate: spaceman.ObservedWindow,
+    model: spaceman.Model,
+    evidence: spaceman.ReconciliationEvidence,
+    settings: spaceman.Settings
+) -> bool { native_tab_handoff_pending(model, evidence, settings, candidate, windows) }
+
+test "frame matched replacement succeeds without previous focused or with lagging focus" {
+    let tabs = app(10, 1)
+    let tile = spaceman.Rect { width: 620, ..OUTPUT }
+    // No continuity.previous_focused recorded on this workspace (#718/#763).
+    let model = spaceman.Model {
+        workspace: spaceman.model.Workspace {
+            slots: [spaceman.Slot { id: spaceman.SlotId { raw: 1 }, binding: .Bound(window(tabs, 1, tile).id) }]
+        },
+        ..spaceman.Model.default()
+    }
+    let evidence = spaceman.ReconciliationEvidence {
+        previous_placements: spaceman.map_of([(spaceman.SlotId { raw: 1 }, tile)])
+    }
+    let settings = spaceman.Settings.for_output(OUTPUT)
+    // Case 1: focused on incoming tab, previous_focused is None.
+    let res = reconcile(
+        model,
+        spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete(tabs, "com.example.tabs", .Some(2), [window(tabs, 2, tile)])]
+        },
+        evidence,
+        settings
+    )
+    assert res.model.workspace.slots.len() == 1
+    assert res.model.workspace.slots[0].id == spaceman.SlotId { raw: 1 }
+    assert spaceman.unwrap(res.model.workspace.slots[0].bound_window()).window_id == 2
+    // Case 2: focused lagged (None), outgoing window gone, incoming matches exact frame.
+    let res_lag = reconcile(
+        model,
+        spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [complete(tabs, "com.example.tabs", .None, [window(tabs, 2, tile)])]
+        },
+        evidence,
+        settings
+    )
+    assert res_lag.model.workspace.slots.len() == 1
+    assert res_lag.model.workspace.slots[0].id == spaceman.SlotId { raw: 1 }
+    assert spaceman.unwrap(res_lag.model.workspace.slots[0].bound_window()).window_id == 2
+}
