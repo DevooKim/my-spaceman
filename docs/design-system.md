@@ -185,21 +185,25 @@ Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
 - [`controls/tokens_tests.blood`](../agent/src/controls/tokens_tests.blood) checks the rails, the
   card widths and the concentric radii.
 - `scripts/design-tokens.sh`, run by `scripts/check`, finds colour literals, fonts, radii and sizes
-  written outside `controls/`. It skips tests and the custom-drawn surfaces listed above.
+  written outside `controls/`. It skips tests and the custom-drawn surfaces listed above. A file may
+  exceed zero only up to its ceiling in
+  [`scripts/design-token-exceptions.txt`](../scripts/design-token-exceptions.txt), which is empty
+  today. Ceilings only go down: `SPACEMAN_UPDATE_TOKEN_CEILINGS=1 scripts/design-tokens.sh`
+  rewrites the file and refuses to raise a number.
 - [`agent/src/state_tests.blood`](../agent/src/state_tests.blood) draws every Settings scene in
   Korean and fails when a sentence is still English.
 
 ## Verification
 
 ```sh
-blood build spaceman.agent.main -o /tmp/spaceman-agent
+scripts/blood build spaceman.agent.main -o /tmp/spaceman-agent
 # The named scenes (each area's `scenes`, gathered in agent/src/playground.blood):
 /tmp/spaceman-agent --list-scenes
 # One scene, with no window:
-/tmp/spaceman-agent --snap hud-customize /tmp/hud.png --size 920x660
-/tmp/spaceman-agent --snap general /tmp/general.png --theme light --language ko
+/tmp/spaceman-agent --scene hud-customize --snap /tmp/hud.png --size 920x660
+/tmp/spaceman-agent --scene general --snap /tmp/general.png --theme light --language ko
 # The window overlay over a mock desktop of light and dark windows (the `overlay*` scenes):
-/tmp/spaceman-agent --snap overlay-send /tmp/overlay.png --size 1440x900
+/tmp/spaceman-agent --scene overlay-send --snap /tmp/overlay.png --size 1440x900
 # Several scenes, sizes and themes into one folder (<scene>-<width>[-light].png):
 OUT=captures/after SIZES="860x580 920x660 1200x840" THEMES="dark light" \
   scripts/snap-set.sh general hud-customize layout rules workspaces shortcuts activity

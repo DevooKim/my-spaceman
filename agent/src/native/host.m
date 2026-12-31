@@ -1,12 +1,16 @@
-// The agent's AppKit ground that Blood's `ui` has no call for: the 25 ms pump and the fast wake
-// that keep running inside AppKit's nested loops (a tracking menu, a window being resized), the
-// wait between two turns of the UI loop, system appearance changes, and window attributes.
-// Everything runs on the main thread.
+// The agent's AppKit ground that Blood's `ui` has no call for: the 25 ms tick and the fast wake,
+// also inside AppKit's nested loops (a tracking menu, a window being resized), the wait between
+// two turns of the UI loop, system appearance changes, and window attributes. Everything runs on
+// the main thread.
 #import <AppKit/AppKit.h>
 
-// Runs one pump of the agent. The answer is one of PUMP_*.
-typedef uint32_t (*SpacemanPump)(uint64_t pump, uint32_t fast);
-enum { PUMP_IDLE = 0, PUMP_NEWS = 1, PUMP_BUSY = 2 };
+// Runs one pump of the agent from inside a nested loop.
+typedef void (*SpacemanPump)(uint64_t pump, uint32_t fast);
+
+// Why the UI loop's wait ended.
+enum { DUE_TURN = 1, DUE_TICK = 2, DUE_WAKE = 4 };
+// The subtype of the event that ends the wait.
+enum { END_WAIT = 0x5350 };
 
 // What changed since the UI loop last asked (`spaceman_host_changes`).
 enum { CHANGED_LOOK = 1, CHANGED_REOPEN = 2, CHANGED_DISPLAYS = 4 };
@@ -15,41 +19,41 @@ static SpacemanPump g_pump;
 static uint64_t g_pump_state;
 static CFRunLoopTimerRef g_timer;
 static CFRunLoopSourceRef g_wake;
-static bool g_deferred;
+static bool g_waiting;
+static uint32_t g_due;
 static uint32_t g_changes;
 
-// Ends the UI loop's `nextEventMatchingMask:`.
-static void end_wait(void) {
+// Gives the UI loop something to do: now if it waits, else at its next wait.
+static void due(uint32_t what) {
+    bool waits = g_waiting && !g_due;
+    g_due |= what;
+    if (!waits) return;
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
                                    modifierFlags:0 timestamp:0 windowNumber:0 context:nil
-                                         subtype:0 data1:0 data2:0]
+                                         subtype:END_WAIT data1:0 data2:0]
              atStart:NO];
 }
 
 static void changed(uint32_t what) {
     g_changes |= what;
-    end_wait();
+    due(DUE_TURN);
 }
 
 // Of the `spaceman` package's `native/main_wake.c`: the fast wake, from any thread.
 void spaceman_main_wake_install(CFRunLoopSourceRef source);
 void spaceman_main_wake(void);
 
-static void run_pump(uint32_t fast) {
-    if (!g_pump) return;
-    @autoreleasepool {
-        uint32_t answer = g_pump(g_pump_state, fast);
-        if (answer == PUMP_BUSY) {
-            // A pump is already running below a nested loop: run the fast path once it ends.
-            if (fast) g_deferred = true;
-            return;
-        }
-        // A wake means there is something to look at: a hotkey's work, or news from the worker.
-        if (fast || answer == PUMP_NEWS) end_wait();
-        if (g_deferred) {
-            g_deferred = false;
-            spaceman_main_wake();
-        }
+// The UI loop pumps the agent itself. It can't while AppKit runs a loop of its own inside one of
+// the UI's calls, which shows as another run loop mode, or as a tick that nobody took: the agent
+// is pumped from here then, and the windows take what it said when the nested loop ends.
+static void pump(uint32_t what) {
+    NSRunLoopMode mode = NSRunLoop.currentRunLoop.currentMode;
+    bool missed = what & g_due & DUE_TICK;
+    if ([mode isEqualToString:NSDefaultRunLoopMode] && !missed) {
+        due(what);
+    } else if (g_pump) {
+        @autoreleasepool { g_pump(g_pump_state, what == DUE_WAKE); }
+        g_due |= DUE_TURN;
     }
 }
 
@@ -57,12 +61,12 @@ static void follow_pointers(void);
 static void on_timer(CFRunLoopTimerRef timer, void *info) {
     (void)timer; (void)info;
     follow_pointers();
-    run_pump(0);
+    pump(DUE_TICK);
 }
-static void on_wake(void *info) { (void)info; run_pump(1); }
+static void on_wake(void *info) { (void)info; pump(DUE_WAKE); }
 
-void spaceman_host_start(SpacemanPump pump, uint64_t state, double interval, double tolerance) {
-    g_pump = pump;
+void spaceman_host_start(SpacemanPump nested, uint64_t state, double interval, double tolerance) {
+    g_pump = nested;
     g_pump_state = state;
     CFRunLoopSourceContext source = { .perform = on_wake };
     g_wake = CFRunLoopSourceCreate(NULL, 0, &source);
@@ -86,16 +90,29 @@ void spaceman_host_stop(void) {
         g_timer = NULL;
     }
     g_pump = NULL;
-    g_deferred = false;
 }
 
-// Sleeps until AppKit has an event for the next turn of the UI loop, or `ms` pass. Timers and
-// sources run meanwhile. Answers whether an event waits; it stays in the queue.
+static NSEvent *next_event(NSDate *until, BOOL dequeue) {
+    return [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:dequeue];
+}
+
+// Sleeps until there is something to do or `ms` pass; timers and sources run meanwhile. Answers
+// DUE_* flags, none when the time passed. AppKit's own events stay in the queue for `ui`.
 uint32_t spaceman_host_wait(uint64_t ms) {
     @autoreleasepool {
-        NSDate *until = ms ? [NSDate dateWithTimeIntervalSinceNow:(double)ms / 1000.0] : NSDate.distantPast;
-        return [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
-                                     inMode:NSDefaultRunLoopMode dequeue:NO] != nil;
+        NSEvent *event = nil;
+        if (!g_due) {
+            g_waiting = true;
+            event = next_event(ms ? [NSDate dateWithTimeIntervalSinceNow:(double)ms / 1000.0] : NSDate.distantPast, NO);
+            g_waiting = false;
+        }
+        if (event.type == NSEventTypeApplicationDefined && event.subtype == END_WAIT) {
+            next_event(NSDate.distantPast, YES);
+            event = nil;
+        }
+        uint32_t what = g_due | (event ? DUE_TURN : 0);
+        g_due = 0;
+        return what;
     }
 }
 
@@ -264,7 +281,7 @@ static void follow_pointers(void) {
     }
     if (!shows || NSEqualPoints(last, NSEvent.mouseLocation)) return;
     last = NSEvent.mouseLocation;
-    end_wait();
+    due(DUE_TURN);
 }
 
 // An overlay panel's level, and the parts of it (x, y from the top, width, height each) that take
