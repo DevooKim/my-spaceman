@@ -24,43 +24,105 @@ pub struct FloatSizeEntry {
     pub height: spaceman.geometry.FloatLength
 }
 
-/// One axis of `[[float_sizes]]`' `size`: points, or a `"N%"` string.
+/// One axis of `[[float_sizes]]`' `size`: points, or a `"N%"` string. `src/json.blood` has its JSON form.
 @derive(Eq, Show)
 pub enum RawFloatLength {
     Points(i64)
     Text(str)
 }
 
+impl spaceman.toml_edit.Read for RawFloatLength {
+    fn read(item: spaceman.toml_edit.Item) -> RawFloatLength fails { spaceman.toml_edit.Error } {
+        match item.kind {
+            .Integer(points) => .Points(points)
+            .String(text) => .Text(text.clone())
+            _ => fail item.error("data did not match any variant of untagged enum RawFloatLength")
+        }
+    }
+}
+
 /// A `[[float_sizes]]` entry as written.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
 pub struct RawFloatSize {
     pub bundle_id: str
+    @std.Json(default: true, omit_empty: true)
     pub title: Option<str>
+    @std.Json(default: true, omit_empty: true)
     pub title_contains: Option<str>
+    /// Width and height.
     pub size: Vec<RawFloatLength>
+}
+
+impl spaceman.toml_edit.Read for RawFloatSize {
+    fn read(item: spaceman.toml_edit.Item) -> RawFloatSize fails { spaceman.toml_edit.Error } {
+        let bundle_id: Option<str> = .None
+        let title: Option<str> = .None
+        let title_contains: Option<str> = .None
+        let size: Option<(RawFloatLength, RawFloatLength)> = .None
+        for at in item.fields("struct RawFloatSize")? {
+            let entry = item.entries[at]
+            match entry.key.name {
+                "bundle_id" => bundle_id = read(entry.item)?
+                "title" => title = read(entry.item)?
+                "title_contains" => title_contains = read(entry.item)?
+                "size" => size = read(entry.item)?
+                _ => fail entry.unknown_field(["bundle_id", "title", "title_contains", "size"])
+            }
+        }
+        let bundle_id = bundle_id ?? { fail item.missing_field("bundle_id") }
+        let (width, height) = size ?? { fail item.missing_field("size") }
+        RawFloatSize { bundle_id, title, title_contains, size: [width, height] }
+    }
 }
 
 /// Reads the `[settings]` keys and `[[float_sizes]]` entries.
 pub fn FloatSizing.parse(
-    percent: Option<[i64; 2]>,
-    max: Option<[i64; 2]>,
+    percent: Option<(i64, i64)>,
+    max: Option<(i64, i64)>,
     clamp_to_tile: bool,
     move entries: Vec<RawFloatSize>
-) -> Result<FloatSizing, str> { spaceman.config.FloatSizing.parse(percent, max, clamp_to_tile, move entries) }
+) -> Result<FloatSizing, str> {
+    // A bad `float_max_size` is reported before a bad `float_size_percent`.
+    let max = match max {
+        .Some(size) => (check_points("settings.float_max_size", size.0)?, check_points("settings.float_max_size", size.1)?)
+        .None => spaceman.geometry.FLOAT_LIFT_MAX
+    }
+    let percent = percent ?? spaceman.geometry.FLOAT_LIFT_PERCENT
+    let default = spaceman.geometry.FloatLift {
+        width: .Percent(check_percent("settings.float_size_percent", percent.0)?),
+        height: .Percent(check_percent("settings.float_size_percent", percent.1)?),
+        max: .Some(max),
+        clamp_to_tile
+    }
+    let parsed: Vec<FloatSizeEntry> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        let RawFloatSize { bundle_id, title, title_contains, size } = move entry
+        if validate_bundle_id(bundle_id) is .Err(reason) { return .Err("float_sizes bundle_id $reason") }
+        if title == .Some("") { return .Err("float_sizes title cannot be empty") }
+        if title_contains == .Some("") { return .Err("float_sizes title_contains cannot be empty") }
+        let matcher = WindowMatcher { bundle_id: .Some(bundle_id), title, title_contains: lowered(title_contains) }
+        if parsed.any({ existing => same_matcher(existing.matcher, matcher) }) {
+            return .Err("float_sizes has more than one entry for ${describe(matcher)}")
+        }
+        parsed.push(FloatSizeEntry { matcher, width: parse_length(size[0])?, height: parse_length(size[1])? })
+    }
+    .Ok(FloatSizing { default, entries: parsed })
+}
 
 /// The default lift (`[settings]`).
-pub fn FloatSizing.default_lift(me: FloatSizing) -> spaceman.geometry.FloatLift { me.default_lift() }
+pub fn FloatSizing.default_lift(me: FloatSizing) -> spaceman.geometry.FloatLift { me.default }
 
 /// Whether an entry for `bundle_id` looks at window titles, so matching needs the title.
-pub fn FloatSizing.needs_title(me: FloatSizing, bundle_id: str) -> bool { me.needs_title(bundle_id) }
+pub fn FloatSizing.needs_title(me: FloatSizing, bundle_id: str) -> bool {
+    me.entries.any({ entry => entry.matcher.matches_titles() && entry.matcher.covers(bundle_id) })
+}
 
 /// How a first float of `bundle_id`'s window titled `title` lifts: the first matching
 /// `[[float_sizes]]` entry's size, bounded only by the display, else the default.
-pub fn FloatSizing.lift_for(
-    me: FloatSizing,
-    bundle_id: str,
-    title: Option<view str>
-) -> spaceman.geometry.FloatLift { me.lift_for(bundle_id, title) }
+pub fn FloatSizing.lift_for(me: FloatSizing, bundle_id: str, title: Option<view str>) -> spaceman.geometry.FloatLift {
+    me.entry_lift(bundle_id, title) ?? me.default
+}
 
 /// The first matching `[[float_sizes]]` entry's size for `bundle_id`'s window titled
 /// `title`, if any: rule-floated and `float_new_windows` windows take only these.
@@ -68,18 +130,52 @@ pub fn FloatSizing.entry_lift(
     me: FloatSizing,
     bundle_id: str,
     title: Option<view str>
-) -> Option<spaceman.geometry.FloatLift> { me.entry_lift(bundle_id, title) }
+) -> Option<spaceman.geometry.FloatLift> {
+    let lower_title: Option<str> = if title is .Some(title) { .Some(std.text.lower(title)) } else { .None }
+    for entry in me.entries {
+        let matcher = entry.matcher
+        if !matcher.covers(bundle_id) { continue }
+        if matcher.title is .Some(wanted) && !(title is .Some(title) && title == wanted) { continue }
+        if matcher.title_contains is .Some(needle) && !(lower_title is .Some(lowered) && lowered.contains(needle)) { continue }
+        return .Some(spaceman.geometry.FloatLift { width: entry.width, height: entry.height, max: .None, clamp_to_tile: false })
+    }
+    .None
+}
 
-pub fn check_percent(key: str, value: i64) -> Result<i64, str> { spaceman.config.check_percent(key, value) }
+priv fn check_percent(key: str, value: i64) -> Result<i64, str> {
+    let (low, high) = FLOAT_PERCENT_RANGE
+    if value >= low && value <= high { return .Ok(value) }
+    .Err("$key must be between $low and $high percent, got $value")
+}
 
-pub fn check_points(key: str, value: i64) -> Result<i32, str> { spaceman.config.check_points(key, value) }
+priv fn check_points(key: str, value: i64) -> Result<i32, str> {
+    let (low, high) = FLOAT_POINTS_RANGE
+    if value >= low && value <= high { return .Ok(value.to_i32()) }
+    .Err("$key must be between $low and $high points, got $value")
+}
 
-pub fn parse_length(
-    length: RawFloatLength
-) -> Result<spaceman.geometry.FloatLength, str> { spaceman.config.parse_length(length) }
+priv fn parse_length(length: RawFloatLength) -> Result<spaceman.geometry.FloatLength, str> {
+    match length {
+        .Points(points) => .Ok(.Points(check_points("float_sizes size", points)?))
+        .Text(text) => {
+            let number = spaceman.strip_suffix(text.trim(), "%") ?? ""
+            let .Ok(value) = spaceman.parse_i64(number.trim()) else {
+                return .Err("float_sizes size must be points (1400) or a percentage (\"60%\"), got ${spaceman.quoted(text)}")
+            }
+            .Ok(.Percent(check_percent("float_sizes size", value)?))
+        }
+    }
+}
 
-pub fn same_matcher(left: WindowMatcher, right: WindowMatcher) -> bool { spaceman.config.same_matcher(left, right) }
+priv fn same_matcher(left: WindowMatcher, right: WindowMatcher) -> bool {
+    left.bundle_id is .Some(a) && right.bundle_id is .Some(b) && same_bundle_id(a, b)
+        && left.title == right.title
+        && left.title_contains == right.title_contains
+}
 
 /// Names an entry by its bundle ID and whether it matches titles, never the title itself:
 /// config errors can reach logs.
-pub fn describe(matcher: WindowMatcher) -> str { spaceman.config.describe(matcher) }
+priv fn describe(matcher: WindowMatcher) -> str {
+    let bundle = matcher.bundle_id ?? ""
+    if matcher.matches_titles() { "$bundle with the same title matcher" } else { "$bundle" }
+}

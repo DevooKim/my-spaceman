@@ -1,24 +1,23 @@
+/// Whole-file writes for the files Spaceman keeps: a crash leaves the old contents or the new.
 namespace spaceman.state_file
 
 /// Replaces `path` with `bytes` atomically: readers see the old file or the new
 /// one, never a partial write, and the new contents reach the disk before the
 /// rename does.
 ///
-/// This uses `fsync`, not Rust's `sync_all`, which on macOS is `F_FULLFSYNC`:
+/// This asks for an ordered flush, not a stable one, which on macOS is `F_FULLFSYNC`:
 /// that waits for the drive to flush its whole write cache, and under heavy
 /// disk load from other processes one call took seconds and stalled every
 /// workspace switch behind it.
-pub fn write_atomic(
-    path: str,
-    bytes: [u8]
-) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Process } { spaceman.state_file.write_atomic(path, bytes) }
+pub fn write_atomic(path: str, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try write_atomic_as(path, bytes, .KeepExisting)
+}
 
-/// Like [`write_atomic`], but the new file is readable and writable by its owner only (`0600`)
+/// Like [[write_atomic]], but the new file is readable and writable by its owner only (`0600`)
 /// from the moment it is created.
-pub fn write_atomic_owner_only(
-    path: str,
-    bytes: [u8]
-) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Process } { spaceman.state_file.write_atomic_owner_only(path, bytes) }
+pub fn write_atomic_owner_only(path: str, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try write_atomic_as(path, bytes, .OwnerOnly)
+}
 
 @derive(Copy)
 pub enum Mode {
@@ -27,19 +26,45 @@ pub enum Mode {
     OwnerOnly
 }
 
-pub fn write_atomic_as(
-    path: str,
-    bytes: [u8],
-    mode: Mode
-) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Process } { spaceman.state_file.write_atomic_as(path, bytes, mode) }
+priv fn write_atomic_as(path: str, bytes: [u8], mode: Mode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_of(path)
+    let is_new_parent = !spaceman.files.exists(parent)
+    std.sys.Fs.make_dir_all(parent)?
+    if is_new_parent && mode is .OwnerOnly { let _ = spaceman.files.set_mode(parent, 0o700) }
+    let temporary = temporary_path(parent, std.path.file_name(path) ?? "")
+    write_and_rename(path, temporary, bytes, mode) catch { error => {
+        let _ = spaceman.files.remove(temporary)
+        fail error
+    } }
+    // The rename is durable once the directory entry is.
+    let directory = std.sys.Fs.open(parent, .Read)?
+    defer std.sys.Fs.close_quiet(move directory)
+    std.sys.Fs.sync(directory, .Ordered)?
+}
 
-pub fn write_and_rename(
-    path: str,
-    temporary: str,
-    bytes: [u8],
-    mode: Mode
-) -> Result<(), std.sys.IoError> needs { std.sys.Fs } { spaceman.state_file.write_and_rename(path, temporary, bytes, mode) }
+/// The folder `path` is in; `.` when it names none.
+pub fn parent_of(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { "." } else { parent }
+}
 
-pub fn temporary_path(path: str) -> str needs { std.sys.Process } { spaceman.state_file.temporary_path(path) }
+priv fn write_and_rename(path: str, temporary: str, bytes: [u8], mode: Mode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open_mode: u32 = if mode is .OwnerOnly { 0o600 } else { 0o666 }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, open_mode)?
+    {
+        errdefer std.sys.Fs.close_quiet(move file)
+        if mode is .KeepExisting && spaceman.files.stat(path) is .Ok(found) {
+            std.sys.set_file_mode(file, found.mode.to_u32() & 0o7777)?
+        }
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Ordered)?
+    }
+    std.sys.Fs.close(move file)?
+    std.sys.Fs.rename(temporary, path)?
+}
 
-pub fn fsync(file: spaceman.Foreign) -> Result<(), std.sys.IoError> { spaceman.state_file.fsync(file) }
+/// A name beside the file that no other write uses.
+priv fn temporary_path(parent: str, name: str) -> str needs { std.sys.Fs } {
+    let (process, id) = std.sys.Fs.temp_seed(name)
+    std.path.join(parent, ".$name.$process.$id.tmp")
+}

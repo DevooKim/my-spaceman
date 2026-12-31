@@ -1,0 +1,129 @@
+namespace spaceman.app
+
+fn temp_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let directory = std.path.join(std.sys.temp_dir(), "spaceman-state-writer-$name-${std.sys.Process.pid()}")
+    let _ = spaceman.files.remove_tree(directory)
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(directory))
+    directory
+}
+
+test "writes the latest contents and flushes" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Live } {
+        let directory = temp_dir("latest")
+        let path = std.path.join(directory, "state.json")
+        let writer = StateWriter.spawn()
+        for value in 0..50 {
+            writer.write(path, "$value", "test")
+        }
+        assert writer.flush(spaceman.seconds(10))
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "49"
+        writer.close()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "failed write is retried once storage recovers" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Live } {
+        let directory = temp_dir("retry")
+        let path = std.path.join(directory, "workspace-state.json")
+        let writer = StateWriter.spawn()
+        let timeout = spaceman.seconds(2)
+        writer.write(path, "previous", "workspace")
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "previous"
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o500))
+        writer.write(path, "latest", "workspace")
+        assert !writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "previous"
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o700))
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "latest"
+        writer.write(path, "control", "workspace")
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "control"
+        writer.close()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "newer write supersedes a failed snapshot" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Live } {
+        let directory = temp_dir("supersede")
+        let path = std.path.join(directory, "workspace-state.json")
+        let writer = StateWriter.spawn()
+        let timeout = spaceman.seconds(2)
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o500))
+        writer.write(path, "stale", "workspace")
+        assert !writer.flush(timeout)
+        writer.write(path, "newer", "workspace")
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o700))
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "newer"
+        writer.close()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "inline writer retries failed writes on flush" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Live } {
+        let directory = temp_dir("inline")
+        let path = std.path.join(directory, "workspace-state.json")
+        let writer = StateWriter.inline()
+        let timeout = spaceman.seconds(2)
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o500))
+        writer.write(path, "latest", "workspace")
+        assert !writer.flush(timeout)
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o700))
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "latest"
+        writer.close()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "owner only writes set mode 0600 including after retry" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Live } {
+        let directory = temp_dir("owner-only")
+        let path = std.path.join(directory, "window-memory.json")
+        spaceman.unwrap_ok(spaceman.files.write_bytes(path, std.bytes.of_str("old")))
+        spaceman.unwrap_ok(spaceman.files.set_mode(path, 0o644))
+        let writer = StateWriter.spawn()
+        let timeout = spaceman.seconds(2)
+        writer.write_owner_only(path, "first", "window memory")
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "first"
+        assert spaceman.unwrap_ok(spaceman.files.stat(path)).mode.to_u32() & 0o777 == 0o600
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o500))
+        writer.write_owner_only(path, "retried", "window memory")
+        assert !writer.flush(timeout)
+        spaceman.unwrap_ok(spaceman.files.set_mode(directory, 0o700))
+        assert writer.flush(timeout)
+        assert spaceman.unwrap_ok(spaceman.files.read_text(path)) == "retried"
+        assert spaceman.unwrap_ok(spaceman.files.stat(path)).mode.to_u32() & 0o777 == 0o600
+        writer.close()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "closing writes what still waits" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Live } {
+        let directory = temp_dir("close")
+        let writer = StateWriter.spawn()
+        for name in ["a", "b", "c"] { writer.write(std.path.join(directory, name), name.clone(), "test") }
+        writer.close()
+        assert spaceman.unwrap_ok(spaceman.files.list(directory)).len() == 3
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "without threads the writer writes at once" {
+    provide { spaceman.Log.Null, std.sys.Host, std.sys.Threads.Denied } {
+        let directory = temp_dir("denied")
+        let path = std.path.join(directory, "state.json")
+        let writer = StateWriter.spawn()
+        writer.write(path, "now", "test")
+        assert spaceman.files.read_text(path) == .Ok("now")
+        writer.close()
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}

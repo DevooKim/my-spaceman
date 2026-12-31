@@ -7,27 +7,64 @@ namespace spaceman.config
 /// Locks the resolved target's parent directory via `flock(2)` so atomic renames
 /// of the config file never swap the locked inode and no sidecar lock file is
 /// left behind (for example inside a dotfiles repository).
-pub struct ConfigLock {
-    pub _dir: spaceman.Foreign
+pub linear struct ConfigLock { priv directory: std.os.Fd }
+
+pub fn ConfigLock.release(move me: ConfigLock) needs { std.sys.Fs } {
+    let ConfigLock { directory } = move me
+    std.sys.Fs.close_quiet(move directory)
 }
+
+priv const MAX_SYMLINK_DEPTH: u64 = 40
 
 /// Resolves symbolic links at `path` so config locking and atomic saves operate
 /// on the target file instead of replacing the symbolic link itself.
-pub fn resolve_write_target(
-    path: str
-) -> Result<str, std.sys.IoError> needs { std.sys.Fs } { spaceman.config.resolve_write_target(path) }
+pub fn resolve_write_target(path: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    match spaceman.files.lstat(path) {
+        .Ok(found) if found.kind is .Symlink => ()
+        .Err(error) if !(error.kind is .NotFound) => return .Err(error.clone())
+        _ => return .Ok(path.clone())
+    }
+    match spaceman.files.resolve(path) {
+        .Err(error) if error.kind is .NotFound => ()
+        .Ok(resolved) => return .Ok(resolved.clone())
+        .Err(error) => return .Err(error.clone())
+    }
+    // The link dangles: follow it one step at a time to the file it would create.
+    let current = path.clone()
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match spaceman.files.lstat(current) {
+            .Ok(found) if found.kind is .Symlink => ()
+            .Err(error) if !(error.kind is .NotFound) => return .Err(error.clone())
+            _ => return .Ok(current)
+        }
+        let target = spaceman.files.read_link(current)?
+        if std.path.is_abs(target) { current = target; continue }
+        let parent = spaceman.state_file.parent_of(current)
+        let base = std.sys.Fs.resolve(parent) ?? parent
+        current = std.path.join(base, target)
+    }
+    .Err(spaceman.files.error(.Other(std.os.ELOOP), path))
+}
 
 /// Acquires an exclusive advisory lock for editing the config file at `path`.
-pub fn lock_config(
-    path: str
-) -> Result<ConfigLock, std.sys.IoError> needs { std.sys.Fs } { spaceman.config.lock_config(path) }
+pub fn lock_config(path: str) -> Result<ConfigLock, std.sys.IoError> needs { std.sys.Fs } {
+    let parent = spaceman.state_file.parent_of(resolve_write_target(path)?)
+    try lock_directory(parent)
+}
+
+priv fn lock_directory(path: str) -> ConfigLock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    let directory = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move directory)
+    std.sys.Fs.lock(directory, .Exclusive)?
+    ConfigLock { directory }
+}
 
 /// Atomically replaces the config file at `path`, following symbolic links so a
 /// symlinked `config.toml` stays linked to its updated target.
-pub fn write_config_atomic(
-    path: str,
-    bytes: [u8]
-) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Process } { spaceman.config.write_config_atomic(path, bytes) }
+pub fn write_config_atomic(path: str, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    spaceman.state_file.write_atomic(resolve_write_target(path)?, bytes)
+}
 
 /// Atomically updates `workspace`'s display assignment in `path`, clearing the
 /// `[[workspaces]]` override when it returns to the built-in default (while
@@ -37,53 +74,164 @@ pub fn save_workspace_monitor_at(
     path: str,
     workspace: spaceman.WorkspaceId,
     selector: spaceman.DisplaySelector
-) -> Result<Config, str> needs { std.sys.Fs, std.sys.Process } { spaceman.config.save_workspace_monitor_at(path, workspace, selector) }
+) -> Result<Config, str> needs { std.sys.Fs } {
+    let lock = match move lock_config(path) {
+        .Ok(lock) => lock
+        .Err(error) => return .Err("failed to lock $path: ${spaceman.files.reason(error)}")
+    }
+    defer lock.release()
+    let source = match spaceman.files.read_text(path) {
+        .Ok(source) => { parse_path(path, source)?; source.clone() }
+        .Err(error) if error.kind is .NotFound => "version = 1\n"
+        .Err(error) => return .Err("failed to read $path: ${spaceman.files.reason(error)}")
+    }
+    let document = match move spaceman.toml_edit.Document.parse(source) {
+        .Ok(document) => document
+        .Err(error) => return .Err("$path: $error")
+    }
+    let clear = selector == spaceman.Workspaces.default_assignment(workspace)
+        && (workspace.number().is_some()
+            || has_entry(document.root, "rules", workspace, "workspace")
+            || has_entry(document.root, "workspaces", workspace, "launch"))
+    if clear { clear_workspace_monitor(mut document, workspace) } else {
+        let monitor = selector.as_str().to_owned()
+        set_workspace_monitor(mut document.root, workspace, monitor)
+    }
+    let rendered = "$document"
+    let parsed = match move Config.parse(rendered) {
+        .Ok(parsed) => parsed
+        .Err(error) => return .Err("refusing to write invalid config.toml: $error")
+    }
+    if write_config_atomic(path, std.bytes.of_str(rendered)) is .Err(error) {
+        return .Err("failed to write $path: ${spaceman.files.reason(error)}")
+    }
+    .Ok(parsed)
+}
 
-/// Whether `workspace`'s entry in `workspaces` sets `launch`.
-pub fn has_launch(
-    doc: spaceman.Foreign,
-    workspace: spaceman.WorkspaceId
-) -> bool { spaceman.config.has_launch(doc, workspace) }
+/// Whether an entry of `section`, in either `[[section]]` or inline `section = [...]` form, names
+/// `workspace` and has `key`.
+priv fn has_entry(root: spaceman.toml_edit.Item, section: str, workspace: spaceman.WorkspaceId, key: str) -> bool {
+    root.get(section) is .Some(entries)
+        && entries.items.any({ entry => names_workspace(entry, workspace) && entry.contains_key(key) })
+}
 
-/// Whether any `[[rules]]` entry names `workspace`.
-pub fn routes_to(
-    doc: spaceman.Foreign,
-    workspace: spaceman.WorkspaceId
-) -> bool { spaceman.config.routes_to(doc, workspace) }
+priv fn names_workspace(entry: spaceman.toml_edit.Item, workspace: spaceman.WorkspaceId) -> bool {
+    entry.get("workspace") is .Some(value) && workspace_of(value) == .Some(workspace)
+}
 
-pub fn workspace_of(item: spaceman.Foreign) -> Option<spaceman.WorkspaceId> { spaceman.config.workspace_of(item) }
+/// The workspace a `workspace` key names.
+pub fn workspace_of(item: spaceman.toml_edit.Item) -> Option<spaceman.WorkspaceId> {
+    let workspace: spaceman.WorkspaceId = read(item) catch { _ => return .None }
+    .Some(workspace)
+}
 
-pub fn workspace_value(workspace: spaceman.WorkspaceId) -> spaceman.Foreign { spaceman.config.workspace_value(workspace) }
+/// `workspace` as a `workspace` key names it.
+pub fn workspace_value(workspace: spaceman.WorkspaceId) -> spaceman.toml_edit.Item {
+    match workspace.number() {
+        .Some(number) => spaceman.toml_edit.Item.from_integer(number.to_i64())
+        .None => spaceman.toml_edit.Item.from_str("$workspace")
+    }
+}
 
-/// Sets (`Some`) or removes (`None`) `workspace`'s entry in `workspaces`, in
-/// either `[[workspaces]]` or inline `workspaces = [...]` form.
-pub fn set_workspace_monitor(
-    mut doc: spaceman.Foreign,
-    workspace: spaceman.WorkspaceId,
-    monitor: Option<view str>
-) { spaceman.config.set_workspace_monitor(mut doc, workspace, monitor) }
+/// Sets the `monitor` of `workspace`'s entry in `workspaces`, adding the entry when there is none,
+/// in either `[[workspaces]]` or inline `workspaces = [...]` form.
+priv fn set_workspace_monitor(mut root: spaceman.toml_edit.Item, workspace: spaceman.WorkspaceId, monitor: str) {
+    let at = root.ensure("workspaces", spaceman.toml_edit.Item.array_of_tables())
+    let is_inline = root.entries[at].item.is_array()
+    if root.entries[at].item.items.find_index({ entry => names_workspace(entry, workspace) }) is .Some(found) {
+        set_value(mut root.entries[at].item.items[found], monitor)
+        return
+    }
+    let entry = if is_inline { spaceman.toml_edit.Item.inline_table() } else { spaceman.toml_edit.Item.table() }
+    entry.insert("workspace", workspace_value(workspace))
+    entry.insert("monitor", spaceman.toml_edit.Item.from_str(monitor))
+    root.entries[at].item.items.push(entry)
+}
+
+/// Replaces `monitor`'s value, keeping the whitespace and trailing comment around it.
+priv fn set_value(mut entry: spaceman.toml_edit.Item, monitor: str) {
+    let value = spaceman.toml_edit.Item.from_str(monitor)
+    match entry.index_of("monitor") {
+        .Some(at) => {
+            value.decor = entry.entries[at].item.decor.clone()
+            entry.entries[at].item = value
+        }
+        .None => entry.insert("monitor", value)
+    }
+}
+
+/// Removes the `monitor` of `workspace`'s entry in `workspaces`, and the entry with it unless it
+/// also sets `launch`.
+priv fn clear_workspace_monitor(mut document: spaceman.toml_edit.Document, workspace: spaceman.WorkspaceId) {
+    let .Some(at) = document.root.index_of("workspaces") else { return }
+    let is_inline = document.root.entries[at].item.is_array()
+    let .Some(found) = document.root.entries[at].item.items.find_index({ entry => names_workspace(entry, workspace) }) else { return }
+    if document.root.entries[at].item.items[found].contains_key("launch") {
+        let _ = document.root.entries[at].item.items[found].remove("monitor")
+        if is_inline { document.root.entries[at].item.items[found].fmt() }
+        return
+    }
+    let removed = spaceman.remove_at(mut document.root.entries[at].item.items, found)
+    let is_empty = document.root.entries[at].item.items.is_empty()
+    let comment = comment_lines(removed.decor.prefix ?? "")
+    if is_inline {
+        if comment is .Some(comment) {
+            if found < document.root.entries[at].item.items.len() {
+                prepend(mut document.root.entries[at].item.items[found].decor, comment)
+            } else {
+                document.root.entries[at].item.trailing = "$comment${document.root.entries[at].item.trailing}"
+            }
+        }
+        if is_empty { remove_inline_workspaces(mut document) }
+        return
+    }
+    if is_empty { let _ = document.root.remove("workspaces") }
+    if comment is .Some(comment) { keep_comment(mut document, removed.position, comment) }
+}
 
 /// Drops an emptied inline `workspaces = []`, moving the comments it still holds (a comment set
 /// off above the key, and any left inside the brackets) to the next root key, the first table
 /// header, or the end of the file, as Settings does.
-pub fn remove_inline_workspaces(mut doc: spaceman.Foreign) { spaceman.config.remove_inline_workspaces(mut doc) }
-
-/// Replaces `monitor`'s value, keeping the whitespace and trailing comment around it.
-pub fn set_value(mut table: spaceman.Foreign, monitor: str) { spaceman.config.set_value(mut table, monitor) }
+priv fn remove_inline_workspaces(mut document: spaceman.toml_edit.Document) {
+    let .Some(at) = document.root.index_of("workspaces") else { return }
+    let next_key = next_value_key_after(document.root, "workspaces")
+    let removed = spaceman.remove_at(mut document.root.entries, at)
+    let comment = comment_lines(removed.key.leaf.prefix ?? "") ?? ""
+    if removed.item.trailing.contains("#") { comment.push(removed.item.trailing) }
+    if !comment.contains("#") { return }
+    let lines = [line.trim().clone() for line in comment.split("\n")]
+    let text = std.text.join(lines, "\n").trim_matches("\n")
+    if next_key is .Some(next_key) && document.root.index_of(next_key) is .Some(next) {
+        prepend(mut document.root.entries[next].key.leaf, "$text\n")
+    } else if !prepend_to_next_header(mut document.root, .None, "\n$text\n") {
+        keep_comment(mut document, .None, "$text\n")
+    }
+}
 
 /// The comments in a removed entry's leading whitespace that a blank line sets off from it, as
 /// Settings keeps them; a comment directly above the entry goes with it.
-pub fn comment_lines(prefix: Option<view spaceman.Foreign>) -> Option<str> { spaceman.config.comment_lines(prefix) }
+priv fn comment_lines(prefix: str) -> Option<str> {
+    let end = last_blank_line_end(prefix)?
+    let kept = prefix[..end].trim_end()
+    if kept.contains("#") { .Some("$kept\n") } else { .None }
+}
 
-pub fn prepend(mut decor: spaceman.Foreign, comment: str) { spaceman.config.prepend(mut decor, comment) }
+priv fn prepend(mut decor: spaceman.toml_edit.Decor, comment: str) {
+    decor.prefix = .Some("$comment${decor.prefix ?? ""}")
+}
 
 /// Moves the comments above a removed `[[workspaces]]` table onto the table that
 /// followed it, or to the end of the file.
-pub fn keep_comment(
-    mut doc: spaceman.Foreign,
-    removed: Option<i64>,
-    comment: str
-) { spaceman.config.keep_comment(mut doc, removed, comment) }
+priv fn keep_comment(mut document: spaceman.toml_edit.Document, removed: Option<i64>, comment: str) {
+    if removed.is_some() && prepend_to_next_header(mut document.root, removed, comment) { return }
+    let start: u64 = 0
+    while start < comment.len() && (comment.byte(start) == '\n' || comment.byte(start) == '\r') { start += 1 }
+    document.trailing = "\n${comment[start..]}${document.trailing}"
+}
 
-/// The header table that comes first after document position `after`.
-pub fn next_table(mut table: spaceman.Foreign, after: i64) -> Option<spaceman.Foreign> { spaceman.config.next_table(mut table, after) }
+/// Puts `comment` right above the first header after document position `after`, with no blank line
+/// of its own between them.
+priv fn prepend_to_next_header(mut root: spaceman.toml_edit.Item, after: Option<i64>, comment: str) -> bool {
+    let .Some(target) = min_table_position(root, after) else { return false }
+    edit_header_decor(mut root, target) { mut decor => prepend(mut decor, comment) }
+}

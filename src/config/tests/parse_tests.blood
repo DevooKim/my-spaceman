@@ -1,0 +1,465 @@
+namespace spaceman.config
+
+fn window(title: Option<str>) -> spaceman.ObservedWindow {
+    spaceman.ObservedWindow {
+        id: spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: 1 },
+        frame: spaceman.Rect.default(),
+        resizable: true,
+        title: title.clone(),
+        document: .None
+    }
+}
+
+test "ordered rules match all supplied fields" {
+    let config = parsed("version = 1\n\n[[rules]]\nbundle_id = \"com.example.App\"\ntitle = \"Settings\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.App\"\naction = \"route\"\nworkspace = 7\n")
+    assert config.patch("com.example.App", window(.Some("Settings"))) == DispositionPatch.from_window_disposition(.Floating)
+    assert config.patch("com.example.app", window(.Some("Settings"))) == DispositionPatch.from_window_disposition(.Floating)
+    assert config.has_title_rules("com.example.app")
+    assert config.patch("com.example.App", window(.Some("Document"))) == DispositionPatch.from_window_disposition(.Route(numbered(7)))
+}
+
+test "tile rule parses and rejects a workspace" {
+    let config = parsed("version = 1\n[[rules]]\nbundle_id = 'com.apple.systempreferences'\naction = 'tile'")
+    assert config.patch("com.apple.systempreferences", window(.None)) == DispositionPatch.from_window_disposition(.Tiled)
+    assert config.patch("com.example.Other", window(.None)) == DispositionPatch.NONE
+    assert refusal("version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'tile'\nworkspace = 2") == "tile rule cannot specify workspace"
+}
+
+test "built in float defaults apply only after user rules" {
+    let defaults = parsed("version = 1")
+    assert defaults.patch("com.apple.Stickies", window(.None)) == DispositionPatch.from_window_disposition(.Floating)
+    assert defaults.patch("com.apple.Safari", window(.None)) == DispositionPatch.NONE
+    let tiled = parsed("version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'tile'")
+    assert tiled.patch("com.apple.Stickies", window(.None)) == DispositionPatch.from_window_disposition(.Tiled)
+    assert tiled.patch("com.apple.calculator", window(.None)) == DispositionPatch.from_window_disposition(.Floating)
+}
+
+test "pin rule parses and rejects a workspace" {
+    let config = parsed("version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'pin'")
+    assert config.patch("com.apple.Stickies", window(.None)) == DispositionPatch.from_window_disposition(.Pinned)
+    assert refusal("version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'pin'\nworkspace = 2") == "pin rule cannot specify workspace"
+}
+
+test "route windows key is route only and routes every window when all" {
+    let rule = "[[rules]]\nbundle_id = 'com.google.Chrome'\naction = 'route'\nworkspace = 4"
+    assert !parsed("version = 1\n$rule\n").routes_every_window("com.google.Chrome", window(.Some("tab")))
+    assert !parsed("version = 1\n$rule\nwindows = 'first'\n").routes_every_window("com.google.Chrome", window(.Some("tab")))
+    assert parsed("version = 1\n$rule\nwindows = 'all'\n").routes_every_window("com.google.Chrome", window(.Some("tab")))
+    let float = "version = 1\n[[rules]]\nbundle_id = 'com.example.a'\naction = 'float'\nwindows = 'all'"
+    let error = refusal(float)
+    assert error == "float rule cannot specify windows"
+    assert Config.parse("version = 1\n$rule\nwindows = 'some'\n").is_err()
+}
+
+test "title contains matches case insensitively in memory" {
+    let config = parsed("version = 1\n\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"WORK —\"\naction = \"route\"\nworkspace = 2\n\n[[rules]]\ntitle_contains = \"Claude\"\naction = \"route\"\nworkspace = 3\n")
+    let two = spaceman.WorkspaceId.TWO
+    let three = numbered(3)
+    assert config.patch("com.apple.Safari", window(.Some("Work — Pull Request #42"))) == DispositionPatch.from_window_disposition(.Route(two))
+    assert config.patch("com.apple.Safari", window(.Some("Fix layout - claude"))) == DispositionPatch.from_window_disposition(.Route(three))
+    assert config.patch("com.apple.Safari", window(.Some("Personal"))) == DispositionPatch.NONE
+    assert config.patch("com.apple.Safari", window(.None)) == DispositionPatch.NONE
+    assert config.routes_every_window("com.apple.Safari", window(.Some("work — notes")))
+    assert refusal("version = 1\n[[rules]]\ntitle = ''\naction = 'float'") == "title cannot be empty"
+    assert refusal("version = 1\n[[rules]]\ntitle_contains = ''\naction = 'float'") == "title_contains cannot be empty"
+}
+
+test "rejects invalid rules and workspaces" {
+    assert Config.parse("version = 2").is_err()
+    assert Config.parse("version = 1\n[[rules]]\naction = 'float'").is_err()
+    assert Config.parse("version = 1\n[[rules]]\nbundle_id = 'Safari'\naction = 'float'").is_err()
+    assert Config.parse("version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'\nworkspace = 11").is_err()
+    assert Config.parse("version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'\nworkspace = 'AA'").is_err()
+}
+
+test "workspace order accepts numbers and letters in the given order" {
+    let config = parsed("version = 1\n[settings]\nworkspace_order = [1, \"Q\", \"w\", \"10\", \"E\"]")
+    assert config.workspace_order() == [
+        spaceman.WorkspaceId.ONE,
+        lettered('Q'),
+        lettered('W'),
+        numbered(10),
+        lettered('E')
+    ]
+    assert parsed("version = 1").workspace_order().is_empty()
+}
+
+test "workspace order rejects duplicate and unknown workspaces" {
+    let duplicate = refusal("version = 1\n[settings]\nworkspace_order = [\"Q\", \"W\", \"q\"]")
+    assert duplicate.contains("workspace Q appears more than once in settings.workspace_order")
+    let numbered = refusal("version = 1\n[settings]\nworkspace_order = [3, \"3\"]")
+    assert numbered.contains("workspace 3 appears more than once")
+    let unknown = refusal("version = 1\n[settings]\nworkspace_order = [\"AA\"]")
+    assert unknown.contains("workspace must be 1 through 10 or A through Z")
+}
+
+test "accepts named workspace routes and assignments" {
+    let config = parsed("version = 1\n[[rules]]\nbundle_id = \"ai.opencode.desktop\"\naction = \"route\"\nworkspace = \"D\"\n[[workspaces]]\nworkspace = \"D\"\nmonitor = \"main\"\n")
+    assert config.patch("ai.opencode.desktop", window(.None)) == DispositionPatch.from_window_disposition(.Route(lettered('D')))
+    assert config.named_workspaces() == [
+        lettered('D'),
+        lettered('D')
+    ]
+}
+
+test "rejects obsolete keyboard mapping override" {
+    assert Config.parse("version = 1\nkey_mapping = 'dvorak'").is_err()
+}
+
+test "parses hud setting with enabled default" {
+    assert Config {}.hud()
+    assert parsed("version = 1").hud()
+    assert parsed("version = 1\n[settings]\n").hud()
+    assert !parsed("version = 1\n[settings]\nhud = false\n").hud()
+    assert Config.parse("version = 1\n[settings]\nunknown = true\n").is_err()
+}
+
+test "parses hud style with icons default" {
+    assert Config {}.hud_style() == .Icons
+    assert parsed("version = 1").hud_style() == .Icons
+    assert parsed("version = 1\n[settings]\nhud = false\n").hud_style() == .Icons
+    let cases: Vec<HudStyle> = [.Layouts, .Icons]
+    for style in cases {
+        let source = "version = 1\n[settings]\nhud_style = ${spaceman.quoted(style.as_str())}\n"
+        assert parsed(source).hud_style() == style
+        assert HudStyle.parse(style.as_str()) == .Some(style)
+    }
+    assert Config.parse("version = 1\n[settings]\nhud_style = \"grid\"\n").is_err()
+    assert Config.parse("version = 1\n[settings]\nhud_style = true\n").is_err()
+    assert HudStyle.parse("Icons") == .None
+}
+
+test "parses hud position with bottom default" {
+    assert Config {}.hud_position() == .Bottom
+    assert parsed("version = 1").hud_position() == .Bottom
+    assert parsed("version = 1\n[settings]\nhud = false\n").hud_position() == .Bottom
+    let cases: Vec<HudPosition> = [.Bottom, .Top]
+    for position in cases {
+        let source = "version = 1\n[settings]\nhud_position = ${spaceman.quoted(position.as_str())}\n"
+        assert parsed(source).hud_position() == position
+        assert HudPosition.parse(position.as_str()) == .Some(position)
+    }
+    assert Config.parse("version = 1\n[settings]\nhud_position = \"center\"\n").is_err()
+    assert Config.parse("version = 1\n[settings]\nhud_position = true\n").is_err()
+    assert HudPosition.parse("Top") == .None
+}
+
+test "saving a workspace monitor keeps hud position" {
+    provide { std.sys.Host } {
+        let (saved, written) = resaved("version = 1\n[settings]\nhud_position = \"top\"\n", spaceman.WorkspaceId.TWO, .Secondary)
+        assert saved.hud_position() == .Top
+        assert written.contains("hud_position = \"top\"")
+    }
+}
+
+test "parses layout with dwindle default" {
+    assert Config {}.layout() == .Dwindle
+    assert parsed("version = 1").layout() == .Dwindle
+    assert parsed("version = 1\n[settings]\nhud = false\n").layout() == .Dwindle
+    let cases: Vec<LayoutMode> = [.Dwindle, .Columns]
+    for mode in cases {
+        let source = "version = 1\n[settings]\nlayout = ${spaceman.quoted(mode.as_str())}\n"
+        assert parsed(source).layout() == mode
+        assert LayoutMode.parse(mode.as_str()) == .Some(mode)
+    }
+    assert Config.parse("version = 1\n[settings]\nlayout = \"bsp\"\n").is_err()
+    assert Config.parse("version = 1\n[settings]\nlayout = true\n").is_err()
+    assert LayoutMode.parse("Dwindle") == .None
+}
+
+test "saving a workspace monitor keeps layout" {
+    provide { std.sys.Host } {
+        let (saved, written) = resaved("version = 1\n[settings]\nlayout = \"columns\"\n", spaceman.WorkspaceId.TWO, .Secondary)
+        assert saved.layout() == .Columns
+        assert written.contains("layout = \"columns\"")
+    }
+}
+
+test "parses labs with the scratchpad off by default" {
+    let items: Vec<str> = ["version = 1", "version = 1\n[labs]\n"]
+    for source in items {
+        let config = parsed(source)
+        assert !config.labs().scratchpad
+        assert !config.shortcuts().scratchpad
+    }
+    assert !Config {}.labs().scratchpad
+    let config = parsed("version = 1\n[labs]\nscratchpad = true\n")
+    assert config.labs().scratchpad
+    assert config.shortcuts().scratchpad
+    assert Config.parse("version = 1\n[labs]\nwarp_drive = true\n").is_err()
+    assert Config.parse("version = 1\n[labs]\nscratchpad = 1\n").is_err()
+}
+
+test "parses config with all eleven retired labs without error" {
+    let source = "version = 1\n[labs]\n        portrait_edge_rows = true\n        physical_displays = true\n        recent_focus = true\n        swipe_switch = true\n        empty_workspace_focus = true\n        float_follows_display = true\n        workspace_steps = true\n        four_finger_swipe = true\n        single_window_height = true\n        route_all_windows = true\n        menu_bar_icon_style = true\n"
+    let config = parsed(source)
+    assert config.swipe_fingers() == .Four
+    assert !config.labs().activity
+    assert !config.labs().scratchpad
+}
+
+test "parses labs with activity off by default" {
+    let items: Vec<str> = ["version = 1", "version = 1\n[labs]\n"]
+    for source in items {
+        let config = parsed(source)
+        assert !config.labs().activity
+        assert !config.labs().enabled(.Activity)
+    }
+    assert !Config {}.labs().activity
+    let config = parsed("version = 1\n[labs]\nactivity = true\n")
+    assert config.labs().activity
+    assert config.labs().enabled(.Activity)
+    assert !config.labs().enabled(.Scratchpad)
+    // Both switches share the table.
+    let both = parsed("version = 1\n[labs]\nscratchpad = true\nactivity = true\n")
+    assert both.labs().enabled(.Scratchpad)
+    assert both.labs().enabled(.Activity)
+    assert !both.labs().enabled(.FocusFollowsMouse)
+}
+
+test "lab features round trip their keys" {
+    for feature in LabFeature.ALL {
+        assert LabFeature.parse(feature.key()) == .Some(feature)
+    }
+    assert spaceman.unwrap(LabFeature.parse("activity")).key() == "activity"
+    assert LabFeature.parse("scroll") == .None
+    assert LabFeature.parse("") == .None
+}
+
+test "saving a workspace monitor keeps the labs table" {
+    provide { std.sys.Host } {
+        let (saved, written) = resaved("version = 1\n[labs]\nscratchpad = true\n", spaceman.WorkspaceId.ONE, .Secondary)
+        assert saved.labs().scratchpad
+        assert parsed(written).labs().scratchpad
+    }
+}
+
+test "parses update channel with stable default" {
+    assert Config {}.update_channel() == .Stable
+    assert parsed("version = 1").update_channel() == .Stable
+    let cases: Vec<UpdateChannel> = [.Stable, .Dev]
+    for channel in cases {
+        let source = "version = 1\n[settings]\nupdate_channel = ${spaceman.quoted(channel.as_str())}\n"
+        assert parsed(source).update_channel() == channel
+        assert UpdateChannel.parse(channel.as_str()) == .Some(channel)
+    }
+    assert Config.parse("version = 1\n[settings]\nupdate_channel = \"beta\"\n").is_err()
+}
+
+test "parses mouse follows focus with off default" {
+    assert Config {}.mouse_follows_focus() == .Off
+    assert parsed("version = 1").mouse_follows_focus() == .Off
+    let cases: Vec<MouseFollowsFocus> = [.Off, .Display, .Window]
+    for mode in cases {
+        let source = "version = 1\n[settings]\nmouse_follows_focus = ${spaceman.quoted(mode.as_str())}\n"
+        assert parsed(source).mouse_follows_focus() == mode
+        assert MouseFollowsFocus.parse(mode.as_str()) == .Some(mode)
+    }
+    assert Config.parse("version = 1\n[settings]\nmouse_follows_focus = \"monitor\"\n").is_err()
+    assert Config.parse("version = 1\n[settings]\nmouse_follows_focus = true\n").is_err()
+    assert MouseFollowsFocus.parse("Display") == .None
+}
+
+test "menu bar icon applies directly" {
+    assert Config {}.menu_bar_icon() == .Full
+    let cases: Vec<MenuBarIcon> = [.Full, .Compact, .Off]
+    for icon in cases {
+        let source = "version = 1\n[settings]\nmenu_bar_icon = ${spaceman.quoted(icon.as_str())}\n"
+        assert parsed(source).menu_bar_icon() == icon
+        assert MenuBarIcon.parse(icon.as_str()) == .Some(icon)
+    }
+    assert Config.parse("version = 1\n[settings]\nmenu_bar_icon = \"tiny\"\n").is_err()
+}
+
+test "saving a workspace monitor keeps mouse follows focus" {
+    provide { std.sys.Host } {
+        let (saved, _) = resaved("version = 1\n[settings]\nmouse_follows_focus = \"display\"\n", spaceman.WorkspaceId.TWO, .Secondary)
+        assert saved.mouse_follows_focus() == .Display
+    }
+}
+
+test "saving a workspace monitor keeps the workspace order" {
+    provide { std.sys.Host } {
+        let (saved, _) = resaved("version = 1\n[settings]\nworkspace_order = [1, \"Q\", \"W\"]\n", spaceman.WorkspaceId.TWO, .Secondary)
+        assert saved.workspace_order() == [
+            spaceman.WorkspaceId.ONE,
+            lettered('Q'),
+            lettered('W')
+        ]
+    }
+}
+
+test "save workspace monitor persists overrides and clears built in defaults" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "spaceman-config-save-${std.sys.Process.pid()}-${now()}")
+        let path = std.path.join(dir, "config.toml")
+        let saved = spaceman.unwrap_ok(save_workspace_monitor_at(path, spaceman.WorkspaceId.ONE, .Secondary))
+        let workspaces = spaceman.Workspaces.default()
+        saved.configure_workspaces(mut workspaces)
+        assert workspaces.assignment(spaceman.WorkspaceId.ONE) == .Secondary
+        let written = spaceman.unwrap_ok(spaceman.files.read_text(path))
+        assert written.contains("monitor = \"secondary\"")
+        let reset = spaceman.unwrap_ok(save_workspace_monitor_at(path, spaceman.WorkspaceId.ONE, .Main))
+        reset.configure_workspaces(mut workspaces)
+        assert workspaces.assignment(spaceman.WorkspaceId.ONE) == .Main
+        let written = spaceman.unwrap_ok(spaceman.files.read_text(path))
+        assert !written.contains("[[workspaces]]")
+        let named = lettered('D')
+        let kept = spaceman.unwrap_ok(save_workspace_monitor_at(path, named, .Main))
+        assert kept.named_workspaces() == [named]
+        let written = spaceman.unwrap_ok(spaceman.files.read_text(path))
+        assert written.contains("workspace = \"D\"")
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "save workspace monitor preserves symlink target without sidecar files" {
+    provide { std.sys.Host } {
+        let dir = temp_folder("symlink")
+        let target = std.path.join(dir, "dotfiles.toml")
+        let link = std.path.join(dir, "config.toml")
+        spaceman.unwrap_ok(spaceman.files.write(target, "version = 1\n"))
+        spaceman.unwrap_ok(spaceman.files.symlink("dotfiles.toml", link))
+        let _ = spaceman.unwrap_ok(save_workspace_monitor_at(link, spaceman.WorkspaceId.TWO, .Secondary))
+        assert spaceman.unwrap_ok(spaceman.files.lstat(link)).kind is .Symlink
+        let written = spaceman.unwrap_ok(spaceman.files.read_text(target))
+        assert written.contains("monitor = \"secondary\"")
+        assert spaceman.unwrap_ok(spaceman.files.list(dir)).len() == 2
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "spacing defaults to none and parses every key" {
+    assert Config {}.spacing().is_none()
+    assert parsed("version = 1").spacing().is_none()
+    assert parsed("version = 1\n[settings]\nhud = false\n").spacing().is_none()
+    let config = parsed("version = 1\n[settings]\nsingle_window_max_width = 1600\n[settings.gaps]\ninner = 8\ntop = 32\nbottom = 4\nleft = 0\nright = 128\n")
+    assert config.spacing() == spaceman.spacing.Spacing {
+        inner: 8,
+        top: 32,
+        bottom: 4,
+        left: 0,
+        right: 128,
+        single_window_max_width: 1600,
+        single_window_max_height: 0
+    }
+    let height = "version = 1\n[settings]\nsingle_window_max_height = 1050\n"
+    assert parsed(height).spacing().single_window_max_height == 1050
+    let partial = parsed("version = 1\n[settings.gaps]\ninner = 12\n")
+    assert partial.spacing().inner == 12
+    assert partial.spacing().top == 0
+}
+
+test "spacing rejects out of range and unknown keys with clear messages" {
+    let items: Vec<(str, str)> = [
+        ("[settings.gaps]\ninner = -1", "settings.gaps.inner must be between 0 and 48 px, got -1"),
+        ("[settings.gaps]\ninner = 49", "settings.gaps.inner must be between 0 and 48 px, got 49"),
+        ("[settings.gaps]\ntop = 129", "settings.gaps.top must be between 0 and 128 px, got 129"),
+        ("[settings.gaps]\nright = -4", "settings.gaps.right must be between 0 and 128 px, got -4"),
+        (
+            "[settings]\nsingle_window_max_width = 100",
+            "settings.single_window_max_width must be 0 (off) or between 320 and 16384 px, got 100"
+        ),
+        (
+            "[settings]\nsingle_window_max_width = 99999",
+            "settings.single_window_max_width must be 0 (off) or between 320 and 16384 px, got 99999"
+        ),
+        (
+            "[settings]\nsingle_window_max_height = 200",
+            "settings.single_window_max_height must be 0 (off) or between 320 and 16384 px, got 200"
+        )
+    ]
+    for item in items {
+        let error = refusal("version = 1\n${item.0}\n")
+        assert error == item.1
+    }
+    assert Config.parse("version = 1\n[settings.gaps]\nvertical = 4\n").is_err()
+    assert Config.parse("version = 1\n[settings.gaps]\ninner = 1.5\n").is_err()
+}
+
+/// Top, bottom, left and right as `gaps` (the keys under `[settings.gaps]`) resolve them.
+fn edges(gaps: str) -> Vec<i32> {
+    let source = "version = 1\n[settings.gaps]\n$gaps\n"
+    let spacing = parsed(source).spacing()
+    [key.get(spacing) for key in spaceman.spacing.SpacingKey.EDGES]
+}
+
+test "outer pads only the edges the file leaves out" {
+    assert edges("inner = 6\nouter = 8\ntop = 0") == [0, 8, 8, 8]
+    assert edges("outer = 8") == [8, 8, 8, 8]
+    assert edges("outer = 128") == [128, 128, 128, 128]
+    assert edges("outer = 8\ntop = 1\nbottom = 2\nleft = 3\nright = 4") == [1, 2, 3, 4]
+    assert edges("outer = 8\ntop = 0\nbottom = 0\nleft = 0\nright = 0") == [0, 0, 0, 0]
+    // It pads edges only, and an unset or zero `outer` leaves them where they were.
+    let gaps = "version = 1\n[settings.gaps]\nouter = 8\n"
+    let spacing = parsed(gaps).spacing()
+    assert (spacing.inner, spacing.single_window_max_width) == (0, 0)
+    assert edges("top = 32\nright = 12") == [32, 0, 0, 12]
+    assert edges("outer = 0\ntop = 32\nright = 12") == [32, 0, 0, 12]
+}
+
+test "outer takes the same range as an edge" {
+    let cases: Vec<(str, str)> = [
+        ("outer = -1", "settings.gaps.outer must be between 0 and 128 px, got -1"),
+        ("outer = 129", "settings.gaps.outer must be between 0 and 128 px, got 129"),
+        (
+            "outer = 129\ntop = 1\nbottom = 2\nleft = 3\nright = 4",
+            "settings.gaps.outer must be between 0 and 128 px, got 129"
+        ),
+        ("outer = 8\ntop = 129", "settings.gaps.top must be between 0 and 128 px, got 129")
+    ]
+    for item in cases {
+        let error = Config.parse("version = 1\n[settings.gaps]\n${item.0}\n")
+        assert spaceman.unwrap_err(error) == item.1
+    }
+    let cases: Vec<str> = ["8.0", "\"8\"", "true"]
+    for outer in cases {
+        let source = "version = 1\n[settings.gaps]\nouter = $outer\n"
+        assert Config.parse(source).is_err()
+    }
+}
+
+test "saving a workspace monitor keeps spacing" {
+    provide { std.sys.Host } {
+        let (saved, written) = resaved("version = 1\n[settings]\nsingle_window_max_width = 1440\n[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\nleft = 20\n", spaceman.WorkspaceId.TWO, .Secondary)
+        assert saved.spacing().inner == 6
+        assert saved.spacing().left == 20
+        assert saved.spacing().single_window_max_width == 1440
+        // The shorthand stays a shorthand.
+        assert written.contains("[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\nleft = 20\n")
+    }
+}
+
+test "saving a workspace monitor keeps shortcuts" {
+    provide { std.sys.Host } {
+        let (saved, _) = resaved("version = 1\n[shortcuts]\ndefaults = false\n[shortcuts.bindings]\n\"alt+left\" = \"move-direction left\"\n", spaceman.WorkspaceId.TWO, .Secondary)
+        assert !saved.shortcuts().defaults
+        assert saved.shortcuts().bindings.len() == 1
+    }
+}
+
+test "shortcuts default to built ins and reject bad bindings" {
+    assert parsed("version = 1").shortcuts() == spaceman.shortcuts.Shortcuts.default()
+    let items: Vec<(str, str)> = [
+        ("[shortcuts.bindings]\n\"super+q\" = \"float\"", "unknown modifier"),
+        ("[shortcuts.bindings]\n\"alt+q\" = \"close\"", "unknown command"),
+        ("[shortcuts]\ndefaults = false", "needs at least one binding"),
+        ("[shortcuts]\nmode = \"replace\"", "unknown field")
+    ]
+    for item in items {
+        let error = refusal("version = 1\n${item.0}")
+        assert error.contains(item.1)
+    }
+}
+
+/// A global shortcut fires in every app, so a chord without cmd, ctrl, or alt would eat
+/// ordinary typing. Unbinding is the only exception, and it never registers a chord.
+test "shortcuts never bind a plain or shift only key" {
+    let cases: Vec<str> = ["\"h\"", "\"shift+h\"", "\"shift+left\"", "\"shift+/\"", "\"shift+1\"", "\"space\""]
+    for chord in cases {
+        let source = "version = 1\n[shortcuts.bindings]\n$chord = \"float\""
+        let error = refusal(source)
+        assert error.contains("needs at least one of alt, cmd, or ctrl")
+    }
+    assert Config.parse("version = 1\n[shortcuts.bindings]\n\"alt+h\" = \"none\"").is_ok()
+}

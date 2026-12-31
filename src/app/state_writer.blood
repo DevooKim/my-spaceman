@@ -7,92 +7,224 @@ namespace spaceman.app
 ///
 /// Parked-window frames don't go through here: they must be on disk before a
 /// window moves off-screen, so they stay synchronous.
-pub struct StateWriter {
-    pub shared: Shared
-    /// False when the thread couldn't start; writes then happen inline.
-    pub threaded: bool
+pub linear struct StateWriter {
+    priv queue: Shared<Mutex<Queue>>
+    /// The thread that writes; none when it couldn't start, and writes then happen inline.
+    priv thread: Option<WriterThread>
 }
 
-pub struct Shared {
-    pub queue: Queue = Queue {}
-    pub changed: spaceman.Foreign
+/// The thread, and how it and its owner tell each other the queue changed. A signal says only
+/// "look again", so one waiting signal is enough and a second is dropped.
+priv linear struct WriterThread {
+    handle: std.sys.Thread<()>
+    changed: std.sync.Sink<()>
+    written: std.sync.Channel<()>
 }
 
-pub const RETRY_BASE: u64 = spaceman.seconds(5)
-
-pub const RETRY_MAX: u64 = spaceman.seconds(60)
-
-pub struct PendingWrite {
-    pub bytes: Vec<u8>
-    pub label: str
-    pub owner_only: bool
+/// What the thread owns.
+priv linear struct Worker {
+    queue: Shared<Mutex<Queue>>
+    changed: std.sync.Channel<()>
+    written: std.sync.Sink<()>
 }
 
-pub struct FailedWrite {
-    pub bytes: Vec<u8>
-    pub label: str
-    pub owner_only: bool
-    pub attempt: u64
+pub const RETRY_BASE: u64 = 5_000_000_000
+pub const RETRY_MAX: u64 = 60_000_000_000
+
+priv struct PendingWrite {
+    text: str
+    label: str
+    owner_only: bool
+}
+
+priv struct FailedWrite {
+    write: PendingWrite
+    attempt: u64
 }
 
 @derive(Default)
-pub struct Queue {
-    pub pending: std.BTreeMap<str, PendingWrite> = std.BTreeMap.new()
-    pub failed: std.BTreeMap<str, FailedWrite> = std.BTreeMap.new()
-    pub attempts: u64 = 0
-    pub writing: bool = false
-    pub closed: bool = false
+priv struct Queue {
+    pending: std.BTreeMap<str, PendingWrite> = std.BTreeMap.new()
+    failed: std.BTreeMap<str, FailedWrite> = std.BTreeMap.new()
+    attempts: u64 = 0
+    writing: bool = false
+    closed: bool = false
 }
 
-pub fn Queue.requeue_failed_through(
-    mut me: Queue,
-    retry_before: u64
-) -> bool { me.requeue_failed_through(retry_before) }
+/// Puts back every write that failed at or before attempt `last`, unless newer contents wait.
+priv fn Queue.requeue_failed_through(mut me: Queue, last: u64) -> bool {
+    let paths: Vec<str> = []
+    me.failed.for_each({ path, failed => if failed.attempt <= last { paths.push(path.clone()) } })
+    for path in paths {
+        let failed = spaceman.unwrap(me.failed.remove(path))
+        if !me.pending.contains(path) { me.pending.insert(path.clone(), failed.write) }
+    }
+    !paths.is_empty()
+}
 
-pub fn StateWriter.spawn() -> StateWriter needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.app.StateWriter.spawn() }
+pub fn StateWriter.spawn() -> StateWriter
+    needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Threads }
+{
+    let queue = Shared.new_mutex<Queue>(Queue {})
+    let changed = std.sync.Channel.new<()>(1)
+    let written = std.sync.Channel.new<()>(1)
+    let signal = changed.sink()
+    let worker = Worker { queue: queue.share(), changed: move changed, written: written.sink() }
+    match move std.sys.Thread.spawn(move worker, std.sys.Thread.Options { name: .Some("spaceman-state-writer") }, run) {
+        .Ok(handle) => StateWriter {
+            queue: move queue,
+            thread: .Some(WriterThread { handle: move handle, changed: move signal, written: move written })
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            spaceman.Log.line("state writer unavailable, writing inline: ${spaceman.files.reason(error)}")
+            arg.close()
+            signal.release()
+            std.sync.Channel.release(move written)
+            StateWriter { queue: move queue, thread: .None }
+        }
+    }
+}
+
+/// A writer without a thread, which writes before `write` returns.
+pub fn StateWriter.inline() -> StateWriter { StateWriter { queue: Shared.new_mutex<Queue>(Queue {}), thread: .None } }
+
+/// Ends the thread once it has written what waits.
+pub fn StateWriter.close(move me: StateWriter) {
+    let StateWriter { queue, thread } = move me
+    queue.with_mutex({ mut queue => queue.closed = true })
+    match move thread {
+        .Some(running) => {
+            let WriterThread { handle, changed, written } = move running
+            changed.release()
+            handle.join()
+            std.sync.Channel.release(move written)
+        }
+        .None => {}
+    }
+    queue.release_mutex()
+}
 
 pub fn StateWriter.write(
     me: StateWriter,
-    move path: str,
-    move bytes: Vec<u8>,
-    move label: str
-) needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.write(move path, move bytes, move label) }
+    path: str,
+    move text: str,
+    label: str
+) needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    me.enqueue(path, PendingWrite { text, label: label.clone(), owner_only: false })
+}
 
-/// Like [`Self::write`], but writes the file atomically with mode `0600`.
+/// Like [[StateWriter.write]], but writes the file atomically with mode `0600`.
 pub fn StateWriter.write_owner_only(
     me: StateWriter,
-    move path: str,
-    move bytes: Vec<u8>,
-    move label: str
-) needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.write_owner_only(move path, move bytes, move label) }
+    path: str,
+    move text: str,
+    label: str
+) needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    me.enqueue(path, PendingWrite { text, label: label.clone(), owner_only: true })
+}
 
-pub fn StateWriter.enqueue(
+priv fn StateWriter.enqueue(
     me: StateWriter,
-    move path: str,
-    move bytes: Vec<u8>,
-    move label: str,
-    owner_only: bool
-) needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.enqueue(move path, move bytes, move label, owner_only) }
+    path: str,
+    move write: PendingWrite
+) needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    me.queue.with_mutex({ mut queue =>
+        let _ = queue.failed.remove(path)
+        queue.pending.insert(path.clone(), write)
+    })
+    match me.thread {
+        .Some(running) => { let _ = running.changed.try_send(()) }
+        .None => while write_next(me.queue) {}
+    }
+}
 
 /// Retries any previously failed snapshots and waits up to `timeout` for
 /// every queued write to land. Returns `false` if any writes remain pending
 /// or still failed.
-pub fn StateWriter.flush(
-    me: StateWriter,
-    timeout: u64
-) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { me.flush(timeout) }
+pub fn StateWriter.flush(me: StateWriter, timeout: u64) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    let retry_before = me.queue.with_mutex({ mut queue => queue.attempts })
+    let deadline = std.sys.Clock.now() + timeout
+    loop {
+        let (requeued, idle, clean) = me.queue.with_mutex({ mut queue =>
+            let requeued = queue.requeue_failed_through(retry_before)
+            (requeued, queue.pending.is_empty() && !queue.writing, queue.failed.is_empty())
+        })
+        if idle { return clean }
+        let .Some(running) = me.thread else {
+            while write_next(me.queue) {}
+            continue
+        }
+        if requeued { let _ = running.changed.try_send(()) }
+        let now = std.sys.Clock.now()
+        if now > deadline { return false }
+        let _ = running.written.recv_timeout(deadline - now)
+    }
+}
 
-pub fn StateWriter.drop(mut me: StateWriter) { me.drop() }
+priv fn Worker.close(move me: Worker) {
+    let Worker { queue, changed, written } = move me
+    std.sync.Channel.release(move changed)
+    written.release()
+    queue.release_mutex()
+}
 
-pub fn Shared.lock(me: Shared) -> Queue { me.lock() }
+/// Writes the first waiting file, on the calling thread. Returns `false` when none waits.
+priv fn write_next(queue: Shared<Mutex<Queue>>) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    let next = queue.with_mutex({ mut queue =>
+        let next = queue.pending.pop_first()
+        if next.is_some() { queue.attempts += 1; queue.writing = true }
+        (next, queue.attempts)
+    })
+    let (.Some(waiting), attempt) = move next else { return false }
+    let (path, write) = move waiting
+    let ok = write_file(path, write)
+    queue.with_mutex({ mut queue =>
+        queue.writing = false
+        if !ok && !queue.pending.contains(path) { queue.failed.insert(path, FailedWrite { write, attempt }) }
+    })
+    true
+}
 
-pub fn run(
-    shared: Shared
-) needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.app.run(shared) }
+/// Writes files as they come, and those that failed again after a while, longer each time.
+priv fn run(move worker: Worker) needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    let retry_delay = RETRY_BASE
+    let next_retry: Option<u64> = .None
+    loop {
+        if write_next(worker.queue) {
+            let _ = worker.written.try_send(())
+            continue
+        }
+        let (closed, has_failed) = worker.queue.with_mutex({ mut queue => (queue.closed, !queue.failed.is_empty()) })
+        if closed { break }
+        if !has_failed {
+            next_retry = .None
+            retry_delay = RETRY_BASE
+            worker.changed.recv() ?? ()
+            continue
+        }
+        let now = std.sys.Clock.now()
+        let retry_at = next_retry ?? now + retry_delay
+        next_retry = .Some(retry_at)
+        if now < retry_at {
+            let _ = worker.changed.recv_timeout(retry_at - now)
+            continue
+        }
+        let _ = worker.queue.with_mutex({ mut queue => queue.requeue_failed_through(queue.attempts) })
+        next_retry = .None
+        retry_delay = std.num.min(retry_delay * 2, RETRY_MAX)
+    }
+    worker.close()
+}
 
-pub fn write(
-    path: str,
-    bytes: [u8],
-    label: str,
-    owner_only: bool
-) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.app.write(path, bytes, label, owner_only) }
+priv fn write_file(path: str, write: PendingWrite) -> bool needs { spaceman.Log, std.sys.Clock, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    let bytes = std.bytes.of_str(write.text)
+    let result = if write.owner_only { spaceman.state_file.write_atomic_owner_only(path, bytes) } else {
+        spaceman.state_file.write_atomic(path, bytes)
+    }
+    if result is .Err(error) { spaceman.Log.line("failed to write ${write.label} state: ${spaceman.files.reason(error)}") }
+    let elapsed = std.sys.Clock.now() - started
+    if elapsed >= spaceman.millis(500) { spaceman.Log.line("slow ${write.label} state write: ${elapsed / 1_000_000}ms") }
+    result.is_ok()
+}

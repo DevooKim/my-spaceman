@@ -36,21 +36,79 @@ pub struct WorkspaceSettings {
     pub tile_only: Vec<(spaceman.WorkspaceId, Vec<str>)> = []
 }
 
-pub fn WorkspaceSettings.parse(
-    move raw: Vec<RawWorkspaceSettings>
-) -> Result<WorkspaceSettings, str> { spaceman.config.WorkspaceSettings.parse(move raw) }
+pub fn WorkspaceSettings.parse(move raw: Vec<RawWorkspaceSettings>) -> Result<WorkspaceSettings, str> {
+    let settings = WorkspaceSettings { entries: Vec.with_capacity(raw.len()) }
+    for entry in move raw {
+        let RawWorkspaceSettings { workspace, layout, single_window_max_width, single_window_max_height, tile_only } = move entry
+        if settings.entries.any({ existing => existing.0 == workspace }) {
+            return .Err("workspace_settings has more than one entry for workspace $workspace")
+        }
+        if layout.is_none() && single_window_max_width.is_none() && single_window_max_height.is_none() && tile_only.is_none() {
+            return .Err("workspace_settings for workspace $workspace must set layout, single_window_max_width, single_window_max_height, or tile_only")
+        }
+        if move tile_only is .Some(apps) {
+            for bundle_id in apps {
+                if validate_bundle_id(bundle_id) is .Err(error) {
+                    return .Err("workspace_settings tile_only for workspace $workspace: bundle ID ${spaceman.quoted(bundle_id)} $error")
+                }
+            }
+            settings.tile_only.push((workspace, apps))
+        }
+        settings.entries.push((workspace, Overrides {
+            layout,
+            single_window_max_width: check_size(workspace, .SingleWindowMaxWidth, single_window_max_width)?,
+            single_window_max_height: check_size(workspace, .SingleWindowMaxHeight, single_window_max_height)?
+        }))
+    }
+    .Ok(settings)
+}
 
-pub fn WorkspaceSettings.overrides(
-    me: WorkspaceSettings,
-    workspace: spaceman.WorkspaceId
-) -> Overrides { me.overrides(workspace) }
+priv fn check_size(
+    workspace: spaceman.WorkspaceId,
+    key: spaceman.spacing.SpacingKey,
+    value: Option<i64>
+) -> Result<Option<i32>, str> {
+    let .Some(value) = value else { return .Ok(.None) }
+    if key.check(value) is .Ok(checked) { return .Ok(.Some(checked)) }
+    .Err("workspace_settings ${key.path()} for workspace $workspace must be 0 (off) or between 320 and 16384, got $value")
+}
+
+impl spaceman.toml_edit.Read for RawWorkspaceSettings {
+    fn read(item: spaceman.toml_edit.Item) -> RawWorkspaceSettings fails { spaceman.toml_edit.Error } {
+        let workspace: Option<spaceman.WorkspaceId> = .None
+        let layout: Option<LayoutMode> = .None
+        let single_window_max_width: Option<i64> = .None
+        let single_window_max_height: Option<i64> = .None
+        let tile_only: Option<Vec<str>> = .None
+        for at in item.fields("struct RawWorkspaceSettings")? {
+            let entry = item.entries[at]
+            match entry.key.name {
+                "workspace" => workspace = read(entry.item)?
+                "layout" => layout = read(entry.item)?
+                "single_window_max_width" => single_window_max_width = read(entry.item)?
+                "single_window_max_height" => single_window_max_height = read(entry.item)?
+                "tile_only" => tile_only = read(entry.item)?
+                _ => fail entry.unknown_field(["workspace", "layout", "single_window_max_width", "single_window_max_height", "tile_only"])
+            }
+        }
+        RawWorkspaceSettings {
+            workspace: workspace ?? { fail item.missing_field("workspace") },
+            layout, single_window_max_width, single_window_max_height, tile_only
+        }
+    }
+}
+
+pub fn WorkspaceSettings.overrides(me: WorkspaceSettings, workspace: spaceman.WorkspaceId) -> Overrides {
+    for entry in me.entries { if entry.0 == workspace { return entry.1 } }
+    Overrides {}
+}
 
 /// `workspace`'s layout, else `global`.
 pub fn WorkspaceSettings.layout(
     me: WorkspaceSettings,
     workspace: spaceman.WorkspaceId,
     global: LayoutMode
-) -> LayoutMode { me.layout(workspace, global) }
+) -> LayoutMode { me.overrides(workspace).layout ?? global }
 
 /// Whether a new window of `bundle_id` opens floating on `workspace`: the workspace sets
 /// `tile_only` and the app is not on it.
@@ -58,11 +116,23 @@ pub fn WorkspaceSettings.floats_unlisted(
     me: WorkspaceSettings,
     workspace: spaceman.WorkspaceId,
     bundle_id: str
-) -> bool { me.floats_unlisted(workspace, bundle_id) }
+) -> bool {
+    for entry in me.tile_only {
+        if entry.0 == workspace { return !entry.1.any({ listed => same_bundle_id(listed, bundle_id) }) }
+    }
+    false
+}
 
 /// `global` spacing with `workspace`'s lone-window size, where it sets one.
 pub fn WorkspaceSettings.spacing(
     me: WorkspaceSettings,
     workspace: spaceman.WorkspaceId,
     global: spaceman.spacing.Spacing
-) -> spaceman.spacing.Spacing { me.spacing(workspace, global) }
+) -> spaceman.spacing.Spacing {
+    let overrides = me.overrides(workspace)
+    spaceman.spacing.Spacing {
+        single_window_max_width: overrides.single_window_max_width ?? global.single_window_max_width,
+        single_window_max_height: overrides.single_window_max_height ?? global.single_window_max_height,
+        ..global
+    }
+}

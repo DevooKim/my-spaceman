@@ -1,24 +1,37 @@
 namespace spaceman.config
 
 /// Wall-clock duration since the Unix epoch.
-pub fn now() -> u64 needs { std.sys.Clock } { spaceman.config.now() }
+pub fn now() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+}
 
 /// Optional `SPACEMAN_MANAGED_DISPLAY` override read at startup.
-pub fn managed_display_env() -> Result<Option<str>, str> needs { std.sys.Env } { spaceman.config.managed_display_env() }
+pub fn managed_display_env() -> Result<Option<str>, str> needs { std.sys.Env } {
+    let value = std.sys.Env.var_strict("SPACEMAN_MANAGED_DISPLAY") catch { _ => return .Err("SPACEMAN_MANAGED_DISPLAY must be valid UTF-8") }
+    .Ok(value)
+}
 
 /// When the config file last changed, or `None` while it doesn't exist.
-pub fn modified() -> Option<u64> needs { std.sys.Env, std.sys.Fs } { spaceman.config.modified() }
+pub fn modified() -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    if spaceman.files.stat(config_path()?) is .Ok(found) { .Some(found.modified.ns.to_u64()) } else { .None }
+}
 
-pub fn config_path() -> Option<str> needs { std.sys.Env } { spaceman.config.config_path() }
+/// `config.toml`'s path: `SPACEMAN_CONFIG`, else in the support folder.
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    let set = std.sys.Env.var("SPACEMAN_CONFIG")
+    if set.is_some() { set } else { application_support_path("config.toml") }
+}
 
-pub fn application_support_path(
-    file: str
-) -> Option<str> needs { std.sys.Env } { spaceman.config.application_support_path(file) }
+/// `file`'s path in the support folder: `SPACEMAN_APPLICATION_SUPPORT`, else under `HOME`.
+pub fn application_support_path(file: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SPACEMAN_APPLICATION_SUPPORT") is .Some(directory) { return .Some(std.path.join(directory, file)) }
+    let home = std.sys.Env.var("HOME")?
+    .Some(std.path.join(std.path.join(home, "Library/Application Support/Spaceman"), file))
+}
 
 pub const PAUSED_AFTER_SKIP_FILE: str = "paused-after-skip"
 
-pub const FIRST_RUN_STATE_MARKERS: [str; 8] = FIRST_RUN_MARKERS
-
+/// The files an install that has run before leaves in the support folder.
 pub const FIRST_RUN_MARKERS: [str; 8] = [
     "onboarding-complete",
     "onboarding-step",
@@ -32,39 +45,77 @@ pub const FIRST_RUN_MARKERS: [str; 8] = [
 
 /// Whether the user skipped or dismissed the first-run setup tour before arranging, keeping
 /// Spaceman paused across launches until they resume and confirm their arrangement.
-pub fn paused_after_skip() -> bool needs { std.sys.Env, std.sys.Fs } { spaceman.config.paused_after_skip() }
+pub fn paused_after_skip() -> bool needs { std.sys.Env, std.sys.Fs } {
+    application_support_path(PAUSED_AFTER_SKIP_FILE) is .Some(path) && spaceman.files.is_file(path)
+}
 
-pub fn paused_after_skip_at(
-    directory: str
-) -> bool needs { std.sys.Fs } { spaceman.config.paused_after_skip_at(directory) }
+pub fn paused_after_skip_at(directory: str) -> bool needs { std.sys.Fs } {
+    spaceman.files.is_file(std.path.join(directory, PAUSED_AFTER_SKIP_FILE))
+}
 
-pub fn record_paused_after_skip() needs { std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.config.record_paused_after_skip() }
+pub fn record_paused_after_skip() needs { spaceman.Log, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = application_support_path(PAUSED_AFTER_SKIP_FILE) else { return }
+    if record_paused_after_skip_at(spaceman.state_file.parent_of(path)) is .Err(error) {
+        spaceman.Log.line("could not record $PAUSED_AFTER_SKIP_FILE: $error")
+    }
+}
 
-pub fn record_paused_after_skip_at(
-    directory: str
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } { spaceman.config.record_paused_after_skip_at(directory) }
+pub fn record_paused_after_skip_at(directory: str) -> Result<(), str> needs { std.sys.Fs } {
+    write_owner_only(std.path.join(directory, PAUSED_AFTER_SKIP_FILE), "1\n")
+}
 
-pub fn clear_paused_after_skip() needs { std.sys.Env, std.sys.Fs } { spaceman.config.clear_paused_after_skip() }
+priv fn write_owner_only(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    match spaceman.state_file.write_atomic_owner_only(path, std.bytes.of_str(text)) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(spaceman.files.reason(error))
+    }
+}
 
-pub fn clear_paused_after_skip_at(
-    directory: str
-) needs { std.sys.Fs } { spaceman.config.clear_paused_after_skip_at(directory) }
+pub fn clear_paused_after_skip() needs { std.sys.Env, std.sys.Fs } {
+    if application_support_path(PAUSED_AFTER_SKIP_FILE) is .Some(path) { let _ = spaceman.files.remove(path) }
+}
+
+pub fn clear_paused_after_skip_at(directory: str) needs { std.sys.Fs } {
+    let _ = spaceman.files.remove(std.path.join(directory, PAUSED_AFTER_SKIP_FILE))
+}
 
 pub const FIRST_RUN_CTRL_ALT_CONFIG: str = "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n"
 
-pub fn is_missing(path: str) -> bool needs { std.sys.Fs } { spaceman.config.is_missing(path) }
+pub fn is_missing(path: str) -> bool needs { std.sys.Fs } {
+    spaceman.files.lstat(path) is .Err(error) && error.kind is .NotFound
+}
 
 /// Seeds `config.toml` with `modifier = "ctrl+alt"` on a brand-new install when the active
 /// keyboard layout relies on Option to type ASCII punctuation. Custom `SPACEMAN_CONFIG` paths,
 /// existing `config.toml` files, and existing installs are left untouched.
-pub fn seed_first_run_config() -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { spaceman.config.seed_first_run_config() }
+pub fn seed_first_run_config() -> Result<bool, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SPACEMAN_CONFIG").is_some() { return .Ok(false) }
+    let .Some(config_path) = application_support_path("config.toml") else { return .Ok(false) }
+    seed_first_run_config_at(spaceman.state_file.parent_of(config_path), config_path) {
+        spaceman.keyboard_layout.LayoutSnapshot.current() is .Ok(layout) && layout.option_types_ascii_punctuation()
+    }
+}
 
 pub fn seed_first_run_config_at(
     support_dir: str,
     config_path: str,
     option_types_punctuation: () -> bool
-) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } { spaceman.config.seed_first_run_config_at(support_dir, config_path, option_types_punctuation) }
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if !is_missing(config_path) { return .Ok(false) }
+    for marker in FIRST_RUN_MARKERS { if !is_missing(std.path.join(support_dir, marker)) { return .Ok(false) } }
+    if !option_types_punctuation() { return .Ok(false) }
+    write_owner_only(config_path, FIRST_RUN_CTRL_ALT_CONFIG)?
+    .Ok(true)
+}
 
-pub fn load_path(path: str) -> Result<Config, str> needs { std.sys.Fs } { spaceman.config.load_path(path) }
+pub fn load_path(path: str) -> Result<Config, str> needs { std.sys.Fs } {
+    match spaceman.files.read_text(path) {
+        .Ok(source) => parse_path(path, source)
+        .Err(error) => .Err("failed to read $path: ${spaceman.files.reason(error)}")
+    }
+}
 
-pub fn parse_path(path: str, source: str) -> Result<Config, str> { spaceman.config.parse_path(path, source) }
+/// [[Config.parse]] with the path in front of what is wrong.
+pub fn parse_path(path: str, source: str) -> Result<Config, str> {
+    match Config.parse(source) { .Ok(config) => .Ok(config), .Err(error) => .Err("$path: $error") }
+}

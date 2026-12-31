@@ -1,0 +1,98 @@
+namespace spaceman.config
+
+test "workspace launch accepts optional monitor and enables named workspace" {
+    let config = parsed("version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n\n[[workspaces]]\nworkspace = \"M\"\nmonitor = \"secondary\"\nlaunch = \"com.apple.Music\"\n\n[[workspaces]]\nworkspace = \"G\"\nlaunch = \"com.granola.app\"\n")
+    let m = lettered('M')
+    let g = lettered('G')
+    assert config.workspace_launch(spaceman.WorkspaceId.TWO) == .Some("com.tinyspeck.slackmacgap")
+    assert config.workspace_launch(m) == .Some("com.apple.Music")
+    assert config.workspace_launch(g) == .Some("com.granola.app")
+    assert config.workspace_launch(spaceman.WorkspaceId.ONE) == .None
+    let workspaces = spaceman.Workspaces.default()
+    config.configure_workspaces(mut workspaces)
+    assert workspaces.assignment(spaceman.WorkspaceId.TWO) == .Main
+    assert workspaces.assignment(m) == .Secondary
+    assert workspaces.assignment(g) == .Main
+    assert workspaces.is_enabled(m)
+    assert workspaces.is_enabled(g)
+    assert config.named_workspaces() == [m, g]
+}
+
+test "workspace launch validates bundle identifiers and requires monitor or launch" {
+    let empty_entry = Config.parse("version = 1\n[[workspaces]]\nworkspace = 2\n")
+    assert spaceman.unwrap_err(empty_entry) == "workspace 2 must specify monitor or launch"
+    let cases: Vec<str> = [
+        "",
+        "   ",
+        "Safari",
+        ".com.apple.Safari",
+        "com.apple.Safari.",
+        "com..Safari",
+        "-a",
+        "/Applications/Safari.app",
+        "com.apple.Safari --args",
+        "com.apple.Safari;rm",
+        "com.apple.Safari\nnext",
+        "_invalid.start",
+        "com.prusa3d.slic3r//",
+        "com.prusa3d/slic3r",
+        "/"
+    ]
+    for bad in cases {
+        let source = "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = ${spaceman.toml_edit.quoted_value(bad)}\n"
+        assert Config.parse(source).is_err()
+    }
+    let long = "com.${"a".repeat(252)}"
+    assert validate_bundle_id(long).is_err()
+    assert validate_bundle_id("io.github.user_name.my-app2").is_ok()
+}
+
+test "bundle id with one trailing slash is valid" {
+    // PrusaSlicer reports `com.prusa3d.slic3r/` (#979); a rule for it must not break config.
+    assert validate_bundle_id("com.prusa3d.slic3r/").is_ok()
+    let source = "version = 1\n[[rules]]\nbundle_id = \"com.prusa3d.slic3r/\"\naction = \"float\"\n"
+    assert Config.parse(source).is_ok()
+}
+
+test "save workspace monitor preserves launch when clearing monitor override" {
+    provide { std.sys.Host } {
+        let (saved, written) = resaved("version = 1\n\n[[workspaces]]\nworkspace = 2\nmonitor = \"secondary\"\nlaunch = \"com.tinyspeck.slackmacgap\"\n", spaceman.WorkspaceId.TWO, .Main)
+        assert saved.workspace_launch(spaceman.WorkspaceId.TWO) == .Some("com.tinyspeck.slackmacgap")
+        assert !written.contains("monitor")
+        assert written.contains("launch = \"com.tinyspeck.slackmacgap\"")
+    }
+}
+
+test "workspace launch accepts multi app arrays validates duplicates and preserves single string format" {
+    let config = parsed("version = 1\n\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\", \"com.brave.Browser\"]\n\n[[workspaces]]\nworkspace = \"R\"\nlaunch = [\"com.mitchellh.ghostty\"]\n")
+    let r = lettered('R')
+    assert config.workspace_launch(spaceman.WorkspaceId.TWO) == .Some("com.tinyspeck.slackmacgap")
+    assert config.workspace_launches(spaceman.WorkspaceId.TWO) == ["com.tinyspeck.slackmacgap"]
+    assert config.workspace_launch(spaceman.WorkspaceId.THREE) == .Some("com.mitchellh.ghostty")
+    assert config.workspace_launches(spaceman.WorkspaceId.THREE) == [
+        "com.mitchellh.ghostty",
+        "com.apple.Notes",
+        "com.brave.Browser"
+    ]
+    assert config.workspace_launches(r) == ["com.mitchellh.ghostty"]
+    assert config.workspace_launches(spaceman.WorkspaceId.ONE) == []
+    assert config.named_workspaces() == [r]
+    // Empty array is rejected.
+    let empty_arr = Config.parse("version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = []\n")
+    assert spaceman.unwrap_err(empty_arr) == "workspace 2 launch cannot be empty"
+    // Invalid bundle ID inside an array is rejected.
+    let bad_member = Config.parse("version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"not a bundle\"]\n")
+    assert spaceman.unwrap_err(bad_member).contains("workspace 2 launch")
+    // Case-insensitive duplicate bundle IDs in an array are rejected.
+    let dup = Config.parse("version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.brave.Browser\", \"COM.BRAVE.BROWSER\"]\n")
+    assert spaceman.unwrap_err(dup) == "workspace 2 launch lists \"COM.BRAVE.BROWSER\" more than once"
+    // Single-element WorkspaceLaunch serializes as a plain string, multi-element as an array.
+    let single = spaceman.unwrap_ok(WorkspaceLaunch.try_new(spaceman.WorkspaceId.TWO, ["com.brave.Browser"]))
+    assert spaceman.encode(single) == "\"com.brave.Browser\""
+    let multi = spaceman.unwrap_ok(WorkspaceLaunch.try_new(spaceman.WorkspaceId.THREE, ["com.mitchellh.ghostty", "com.apple.Notes"]))
+    assert spaceman.encode(multi) == "[\"com.mitchellh.ghostty\",\"com.apple.Notes\"]"
+    assert spaceman.toml_edit.to_string_pretty(LaunchHolder { launch: single }) == "launch = \"com.brave.Browser\"\n"
+}
+
+@derive(std.Json)
+priv struct LaunchHolder { launch: WorkspaceLaunch }

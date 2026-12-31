@@ -1,0 +1,169 @@
+namespace spaceman.config
+
+priv const COMMENTED: str = "# My Spaceman config.\nversion = 1\n\n[settings]\n# Columns on this Mac.\nlayout = \"columns\"\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.apple.Safari\"\n# action = \"float\"\n"
+
+/// `config.example.toml`'s text.
+fn example() -> str needs { std.sys.Fs } { spaceman.unwrap_ok(spaceman.files.read_text("config.example.toml")) }
+
+/// The file's text after each of `steps` saves a workspace's display.
+fn save(
+    name: str,
+    source: str,
+    steps: [(spaceman.WorkspaceId, spaceman.DisplaySelector)]
+) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folder = temp_folder(name)
+    let path = std.path.join(folder, "config.toml")
+    spaceman.unwrap_ok(spaceman.files.write(path, source))
+    let saved: Vec<str> = []
+    for step in steps {
+        let _ = spaceman.unwrap_ok(save_workspace_monitor_at(path, step.0, step.1))
+        saved.push(spaceman.unwrap_ok(spaceman.files.read_text(path)))
+    }
+    spaceman.unwrap_ok(spaceman.files.remove_tree(folder))
+    saved
+}
+
+fn lost_comments(source: str, saved: str) -> Vec<str> {
+    [line.clone() for line in source.lines() if (line.trim_start().starts_with("#") && !saved.contains(line.trim()))]
+}
+
+test "moving a workspace and back keeps comments" {
+    provide { std.sys.Host } {
+        let saved = save(
+            "comments",
+            COMMENTED,
+            [(spaceman.WorkspaceId.ONE, .Secondary), (spaceman.WorkspaceId.ONE, .Main)]
+        )
+        assert lost_comments(COMMENTED, saved[0]).is_empty()
+        assert saved[0].contains("[[workspaces]]\nworkspace = 1\nmonitor = \"secondary\"\n")
+        assert saved[1] == COMMENTED
+    }
+}
+
+test "editing an existing entry keeps its comments" {
+    provide { std.sys.Host } {
+        let source = "version = 1\n\n# Office layout.\n\n# Left desk.\n[[workspaces]]\n# Left screen.\nworkspace = 2\nmonitor = \"secondary\" # for now\n\n# Notes.\n[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\n"
+        let saved = save("existing", source, [(spaceman.WorkspaceId.TWO, spaceman.DisplaySelector.parse("left"))])
+        assert saved[0].contains("monitor = \"left\" # for now")
+        assert lost_comments(source, saved[0]).is_empty()
+        let saved = save("removed", source, [(spaceman.WorkspaceId.TWO, .Main), (spaceman.WorkspaceId.THREE, .Main)])
+        // As in Settings: a comment set off by a blank line stays; one directly above a removed
+        // entry, or inside it, goes with it.
+        for line in ["# Office layout.", "# Notes."] {
+            assert saved[0].contains(line)
+        }
+        for line in ["# Left desk.", "# Left screen."] {
+            assert !saved[0].contains(line)
+        }
+        let _ = parsed(saved[0])
+        assert saved[1] == "version = 1\n\n# Office layout.\n"
+    }
+}
+
+test "inline workspaces keep their form" {
+    provide { std.sys.Host } {
+        let source = "version = 1\nworkspaces = [\n  # desks\n\n  # left desk\n  { workspace = 2, monitor = \"secondary\" },\n]\n"
+        let saved = save(
+            "inline",
+            source,
+            [(spaceman.WorkspaceId.THREE, .Secondary), (spaceman.WorkspaceId.TWO, .Main)]
+        )
+        assert saved[0].contains("{ workspace = 3, monitor = \"secondary\" }")
+        assert lost_comments(source, saved[0]).is_empty()
+        assert !saved[1].contains("workspace = 2")
+        assert saved[1].contains("# desks")
+        assert !saved[1].contains("# left desk")
+        for text in saved {
+            let _ = parsed(text)
+        }
+    }
+}
+
+test "removing the last inline entry keeps comments set off from it" {
+    provide { std.sys.Host } {
+        let source = "version = 1\n\n# Display note.\n\nworkspaces = [\n  { workspace = 1, monitor = \"secondary\" },\n]\n"
+        let saved = save("inline-last", source, [(spaceman.WorkspaceId.ONE, .Main)])
+        assert saved[0] == "version = 1\n\n# Display note.\n"
+        let _ = parsed(saved[0])
+        // Comments left inside the brackets move out too, above the next table; one directly
+        // above the removed entry goes with it.
+        let source = "version = 1\n\n# Display note.\n\nworkspaces = [\n  # spare\n\n  # desk\n  { workspace = 1, monitor = \"secondary\" },\n  # later\n]\n\n[settings]\nlayout = \"columns\"\n"
+        let saved = save("inline-table", source, [(spaceman.WorkspaceId.ONE, .Main)])
+        assert !saved[0].contains("workspaces")
+        assert !saved[0].contains("# desk")
+        for line in ["# Display note.", "# spare", "# later"] {
+            assert saved[0].contains("$line\n")
+        }
+        assert (saved[0].find("# later") ?? 0) < (saved[0].find("[settings]") ?? 0)
+        let config = parsed(saved[0])
+        assert config.layout() == .Columns
+    }
+}
+
+test "a named workspace without a route keeps its entry" {
+    provide { std.sys.Host } {
+        let a = lettered('A')
+        let source = "version = 1\n\n[[workspaces]]\nworkspace = \"A\"\nmonitor = \"secondary\"\n"
+        let saved = save("named", source, [(a, .Main)])
+        assert saved[0].contains("workspace = \"A\"\nmonitor = \"main\"")
+        let routed = "$source\n[[rules]]\nbundle_id = \"com.example.x\"\naction = \"route\"\nworkspace = \"A\"\n"
+        let saved = save("routed", routed, [(a, .Main)])
+        assert !saved[0].contains("[[workspaces]]")
+    }
+}
+
+test "saving a workspace monitor keeps title contains rules" {
+    provide { std.sys.Host } {
+        let source = "version = 1\n[[rules]]\nbundle_id = \"com.apple.Safari\"\ntitle_contains = \"Work\"\naction = \"float\"\n"
+        let (_, saved) = resaved(source, spaceman.WorkspaceId.ONE, .Secondary)
+        assert saved.contains("title_contains = \"Work\"")
+        assert saved.contains("monitor = \"secondary\"")
+        let (_, saved) = resaved(example(), spaceman.WorkspaceId.ONE, .Secondary)
+        assert saved.contains("title_contains = \"Work —\"")
+    }
+}
+
+test "config example round trips keeping every comment and commented rules" {
+    provide { std.sys.Host } {
+        let example = example()
+        let saved = save(
+            "example-round-trip",
+            example,
+            [(spaceman.WorkspaceId.ONE, .Secondary), (spaceman.WorkspaceId.ONE, .Main)]
+        )
+        for text in saved {
+            assert lost_comments(example, text).is_empty()
+            assert text.contains("# [shortcuts]")
+            assert text.contains("# [labs]")
+            let _ = parsed(text)
+        }
+        assert saved[0].contains("workspace = 1\nmonitor = \"secondary\"\n")
+        assert !saved[1].contains("workspace = 1\nmonitor = \"secondary\"")
+        assert saved[1] == example
+    }
+}
+
+test "a launch list outlives its display, inline or not" {
+    provide { std.sys.Host } {
+        let entry = "workspace = 2\nmonitor = \"secondary\"\nlaunch = \"com.apple.Notes\"\n"
+        let (_, saved) = resaved("version = 1\n[[workspaces]]\n$entry", spaceman.WorkspaceId.TWO, .Main)
+        assert saved == "version = 1\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.apple.Notes\"\n"
+        let inline = "version = 1\nworkspaces = [{ workspace = 2, monitor = \"secondary\", launch = \"com.apple.Notes\" }]\n"
+        let (_, saved) = resaved(inline, spaceman.WorkspaceId.TWO, .Main)
+        assert saved == "version = 1\nworkspaces = [{ workspace = 2, launch = \"com.apple.Notes\" }]\n"
+    }
+}
+
+test "a dangling link leads to the file it would create" {
+    provide { std.sys.Host } {
+        let folder = temp_folder("dangling")
+        let (first, second) = (std.path.join(folder, "a.toml"), std.path.join(folder, "b.toml"))
+        spaceman.unwrap_ok(spaceman.files.symlink("b.toml", first))
+        spaceman.unwrap_ok(spaceman.files.symlink("c.toml", second))
+        let target = spaceman.unwrap_ok(resolve_write_target(first))
+        assert target.ends_with("/c.toml") && !spaceman.files.exists(target)
+        spaceman.unwrap_ok(write_config_atomic(first, std.bytes.of_str("version = 1\n")))
+        assert spaceman.files.read_text(first) == .Ok("version = 1\n")
+        spaceman.unwrap_ok(spaceman.files.remove_tree(folder))
+    }
+}
