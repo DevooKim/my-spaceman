@@ -21,17 +21,50 @@ pub struct AppliedFrame {
     pub at: u64
 }
 
-pub fn AppliedFrame.is_settling(
-    me: AppliedFrame,
-    target: spaceman.Rect,
-    now: u64
-) -> bool { me.is_settling(target, now) }
+pub fn AppliedFrame.is_settling(me: AppliedFrame, target: spaceman.Rect, now: u64) -> bool {
+    me.target == target && now.saturating_sub(me.at) < ASYNC_BOUNCE_SETTLE
+}
 
 pub fn WorkspaceRuntime.record_results(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     results: [spaceman.macos.ApplyResult]
-) needs { spaceman.Log, WorkspaceBackend } { me.record_results(workspace, results) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let now = WorkspaceBackend.now()
+    let displays = me.displays.known_outputs()
+    for result in results { me.frame_state[workspace.index()].record_result(workspace, result, displays, now) }
+}
+
+/// Notes what writing one window's frame on `workspace` came to.
+priv fn WorkspaceFrameState.record_result(
+    mut me: WorkspaceFrameState,
+    workspace: spaceman.WorkspaceId,
+    result: spaceman.macos.ApplyResult,
+    displays: Option<view spaceman.macos.DisplayOutputs>,
+    now: u64
+) needs { spaceman.Log } {
+    let window = result.window
+    match result.outcome {
+        .Applied => {
+            let _ = me.constrained.remove(window)
+            if me.apply_attempts.get_cloned(window) is .Some(attempt) && attempt.0 != result.target {
+                let _ = me.apply_attempts.remove(window)
+            }
+            me.applied.insert(window, AppliedFrame { target: result.target, at: now })
+        }
+        .Gone => me.remove_window(window)
+        .Deferred => { let _ = me.applied.remove(window) }
+        .Constrained | .Unavailable => {
+            let _ = me.applied.remove(window)
+            if result.outcome is .Constrained
+                && result.actual is .Some(actual)
+                && !clamped_to_departed_display(displays, result.target, actual) {
+                me.constrained.insert(window, (result.target, actual))
+            }
+            record_apply_attempt(mut me.apply_attempts, workspace, window, result.target)
+        }
+    }
+}
 
 /// macOS fits a size write to the display a window is on when the write
 /// lands: a window moved onto a taller display keeps the bottom edge of the
@@ -42,11 +75,90 @@ pub fn clamped_to_departed_display(
     displays: Option<view spaceman.macos.DisplayOutputs>,
     target: spaceman.Rect,
     actual: spaceman.Rect
-) -> bool { spaceman.app.clamped_to_departed_display(displays, target, actual) }
+) -> bool {
+    let .Some(displays) = displays else { return false }
+    if !actual.position_approximately_equals(target, DISPLAY_EDGE_TOLERANCE)
+        || actual.height + DISPLAY_EDGE_TOLERANCE >= target.height { return false }
+    let bottom = actual.y + actual.height
+    displays.frames().any({ display =>
+        !display.contains_center(target) && (display.y + display.height - bottom).abs() <= DISPLAY_EDGE_TOLERANCE
+    })
+}
 
 pub fn record_apply_attempt(
     mut attempts: Map<spaceman.PhysicalWindowId, (spaceman.Rect, u8)>,
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) needs { spaceman.Log } { spaceman.app.record_apply_attempt(mut attempts, workspace, window, target) }
+) needs { spaceman.Log } {
+    let at = attempts.ensure(window, (target, 0))
+    let previous = attempts.values_view()[at]
+    let count: u8 = if previous.0 == target { previous.1 } else { 0 }
+    let entries = attempts.values_view_mut()
+    entries[at] = (target, count.saturating_add(1))
+    if count == APPLY_ATTEMPT_LIMIT - 1 {
+        spaceman.Log.line("workspace $workspace: freezing $window after $APPLY_ATTEMPT_LIMIT bounced/rejected applications for $target")
+    }
+}
+
+/// Compares where `window` was `observed` with the `target` frame its tile has now, on the
+/// display with the full bounds `screen`: keeps a frame the app insists on as constrained, and
+/// drops what is known about older targets.
+pub fn WorkspaceFrameState.read_back(
+    mut me: WorkspaceFrameState,
+    workspace: spaceman.WorkspaceId,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    observed: spaceman.Rect,
+    screen: spaceman.Rect,
+    tolerance: i32,
+    now: u64
+) needs { spaceman.Log } {
+    if observed.approximately_equals(target, tolerance) {
+        let settling = me.applied.get_cloned(window) is .Some(applied) && applied.is_settling(target, now)
+        if !settling { me.remove_window(window) }
+        return
+    }
+    if me.constrained.get_cloned(window) is .Some(known) && known.0 != target { let _ = me.constrained.remove(window) }
+    if me.apply_attempts.get_cloned(window) is .Some(attempt) && attempt.0 != target {
+        let _ = me.apply_attempts.remove(window)
+    }
+    // A window that kept its size but left this display was moved
+    // there, not refused its frame: the next write brings it back (#392).
+    let moved_away = observed.size_approximately_equals(target, tolerance) && !screen.contains_center(observed)
+    // A late clamp (an Electron aspect ratio) only resizes the window
+    // where it was put; a frame whose top-left corner moved too is
+    // the app placing the window itself, not refusing its tile, so it
+    // is written again, within the usual attempt limit (#723).
+    let clamped_in_place = observed.position_approximately_equals(target, tolerance)
+    if me.applied.remove(window) is .Some(applied) && applied.target == target && !moved_away {
+        if clamped_in_place { me.constrained.insert(window, (target, observed)) }
+        record_apply_attempt(mut me.apply_attempts, workspace, window, target)
+    }
+    if me.is_frozen(window, target) { let _ = me.constrained.ensure(window, (target, observed)) }
+}
+
+/// Whether the app refused `target` for `window` often enough to stop asking.
+priv fn WorkspaceFrameState.is_frozen(
+    me: WorkspaceFrameState,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect
+) -> bool {
+    me.apply_attempts.get_cloned(window) is .Some(attempt) && attempt.0 == target && attempt.1 >= APPLY_ATTEMPT_LIMIT
+}
+
+/// Whether writing `target` to `window`, last `observed` there, can still change anything: the
+/// app neither refused it too often nor already answered it with the frame the window has.
+pub fn WorkspaceFrameState.may_apply(
+    me: WorkspaceFrameState,
+    window: spaceman.PhysicalWindowId,
+    target: spaceman.Rect,
+    observed: Option<spaceman.Rect>,
+    tolerance: i32
+) -> bool {
+    if me.is_frozen(window, target) { return false }
+    !(me.constrained.get_cloned(window) is .Some(known)
+        && known.0 == target
+        && observed is .Some(seen)
+        && seen.approximately_equals(known.1, tolerance))
+}

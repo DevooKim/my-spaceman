@@ -35,11 +35,10 @@ pub fn WorkspaceRuntime.project_deck(
     settings: spaceman.Settings
 ) {
     let deck = me.workspaces.deck(workspace)
-    if deck == .Split { return }
+    if deck is .Split { return }
     deck.place(mut placements, settings.single())
-    let index = workspace.index()
     for placement in placements {
-        me.workspaces.engines[index].record_placement_target(placement.slot, placement.frame)
+        me.workspaces.engines[workspace.index()].record_placement_target(placement.slot, placement.frame)
     }
 }
 
@@ -56,25 +55,19 @@ pub fn WorkspaceRuntime.fullscreen_tiles_before(
     let empty = me.slots_empty(workspace)
     let monocle = me.workspaces.deck(workspace).is_monocle()
     let bound = me.workspaces.engine(workspace).bound_windows()
-    if me.fullscreen_set_aside.index_of_opt(workspace) is .Some(at) {
-        let slots = me.fullscreen_set_aside.values_view_mut()
-        let keep = if slots[at].held && !empty {
-            let returned = bound.any({ item => slots[at].windows.contains(item) })
+    if me.fullscreen_set_aside.remove(workspace) is .Some(tiles) {
+        let keep = tiles.held || monocle
+        if tiles.held && !empty {
+            let returned = bound.any({ window => tiles.windows.contains(window) })
             if returned {
-                slots[at].held = false
-                for window in bound {
-                    let _ = slots[at].windows.remove(window)
-                }
+                tiles.held = false
+                for window in bound { let _ = tiles.windows.remove(window) }
                 spaceman.Log.line("fullscreen layout: a set-aside window was routed back to workspace $workspace; resuming")
                 me.workspaces.set_deck(workspace, .Monocle)
             }
-            returned
-                && !slots[at].windows.is_empty()
-        } else {
-            slots[at].held
-                || monocle
+            keep = returned && !tiles.windows.is_empty()
         }
-        if !keep { let _ = me.fullscreen_set_aside.remove(workspace) }
+        if keep { me.fullscreen_set_aside.insert(workspace, tiles) }
     }
     if me.workspaces.deck(workspace).is_monocle() { bound } else { [] }
 }
@@ -82,41 +75,32 @@ pub fn WorkspaceRuntime.fullscreen_tiles_before(
 /// After a reconciliation of `workspace`, before its intents are pruned:
 /// resume Fullscreen Layout when a held window returned, and record
 /// Fullscreen Layout tiles that left by a hide or minimize. `before` is
-/// [`Self::fullscreen_tiles_before`].
+/// [`Self.fullscreen_tiles_before`].
 pub fn WorkspaceRuntime.settle_fullscreen_set_aside(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     before: [spaceman.PhysicalWindowId],
     inserted: [spaceman.PhysicalWindowId]
 ) needs { spaceman.Log, WorkspaceBackend } {
-    if me.fullscreen_set_aside.index_of_opt(workspace) is .Some(at) {
-        let slots = me.fullscreen_set_aside.values_view_mut()
-        if slots[at].held && !inserted.is_empty() {
-            if !inserted.any({ item => slots[at].windows.contains(item) }) {
-                let _ = me.fullscreen_set_aside.remove(workspace)
-                return
-            }
-            slots[at].held = false
+    if me.fullscreen_set_aside.remove(workspace) is .Some(tiles) {
+        if tiles.held && !inserted.is_empty() {
+            if !inserted.any({ window => tiles.windows.contains(window) }) { return }
+            tiles.held = false
             spaceman.Log.line("fullscreen layout: a set-aside window returned to workspace $workspace; resuming")
             me.workspaces.set_deck(workspace, .Monocle)
         }
-        for window in inserted {
-            let _ = slots[at].windows.remove(window)
-        }
-        if slots[at].windows.is_empty() { let _ = me.fullscreen_set_aside.remove(workspace) }
+        for window in inserted { let _ = tiles.windows.remove(window) }
+        if !tiles.windows.is_empty() { me.fullscreen_set_aside.insert(workspace, tiles) }
     }
     if before.is_empty() { return }
-    let bound = {
-        let out: Set<spaceman.PhysicalWindowId> = Set.new()
-        for item in me.workspaces.engine(workspace).bound_windows() {
-            let _ = out.insert(item)
+    let bound = spaceman.set_of(me.workspaces.engine(workspace).bound_windows())
+    let set_aside: Vec<spaceman.PhysicalWindowId> = []
+    for window in before {
+        if bound.contains(window) { continue }
+        if WorkspaceBackend.confirms_set_aside(window) || WorkspaceBackend.confirms_native_fullscreen(window) {
+            set_aside.push(window)
         }
-        out
     }
-    let set_aside = [window for window in before if !bound.contains(window) && (WorkspaceBackend.confirms_set_aside(
-        window
-    )
-        || WorkspaceBackend.confirms_native_fullscreen(window))]
     me.note_set_aside_tiles(workspace, set_aside)
 }
 
@@ -127,20 +111,20 @@ pub fn WorkspaceRuntime.settle_fullscreen_set_aside(
 pub fn WorkspaceRuntime.note_set_aside_tiles(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
-    move set_aside: Vec<spaceman.PhysicalWindowId>
+    set_aside: [spaceman.PhysicalWindowId]
 ) needs { spaceman.Log } {
     let empty = me.slots_empty(workspace)
     if set_aside.is_empty() {
         if empty { let _ = me.fullscreen_set_aside.remove(workspace) }
         return
     }
-    let at = me.fullscreen_set_aside.ensure_default(workspace)
-    let slots = me.fullscreen_set_aside.values_view_mut()
-    spaceman.extend_set(mut slots[at].windows, set_aside)
+    let tiles = me.fullscreen_set_aside.remove(workspace) ?? SetAsideTiles.default()
+    for window in set_aside { let _ = tiles.windows.insert(window) }
     if empty {
-        slots[at].held = true
-        spaceman.Log.line("fullscreen layout: workspace $workspace emptied by hide, minimize or native fullscreen; holding the mode for ${slots[at].windows.len()} window(s)")
+        tiles.held = true
+        spaceman.Log.line("fullscreen layout: workspace $workspace emptied by hide, minimize or native fullscreen; holding the mode for ${tiles.windows.len()} window(s)")
     }
+    me.fullscreen_set_aside.insert(workspace, tiles)
 }
 
 pub fn WorkspaceRuntime.slots_empty(me: WorkspaceRuntime, workspace: spaceman.WorkspaceId) -> bool {

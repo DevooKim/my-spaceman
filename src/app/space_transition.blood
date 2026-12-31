@@ -51,15 +51,22 @@ pub struct SpaceTransitionState {
     pub cycle_started_at: Option<u64> = .None
 }
 
-pub fn SpaceTransitionState.activation_until(
-    me: SpaceTransitionState,
-    now: u64
-) -> Option<u64> { me.activation_until(now) }
+pub fn SpaceTransitionState.activation_until(me: SpaceTransitionState, now: u64) -> Option<u64> {
+    let (started, _) = me.activation_hold?
+    let until = started + SPACE_TRANSITION_SETTLE
+    if now < until { .Some(until) } else { .None }
+}
 
-pub fn SpaceTransitionState.mission_control_until(
-    me: SpaceTransitionState,
-    now: u64
-) -> Option<u64> { me.mission_control_until(now) }
+pub fn SpaceTransitionState.mission_control_until(me: SpaceTransitionState, now: u64) -> Option<u64> {
+    if me.mission_control_until is .Some(until) && now < until { .Some(until) } else { .None }
+}
+
+/// The later of two moments that may each be unknown.
+priv fn later(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.max(x, y))
+}
 
 /// When a reported macOS Space change or trackpad swipe settles, while one
 /// is known. A trackpad swipe between desktops brings the arriving desktop's
@@ -70,11 +77,20 @@ pub fn SpaceTransitionState.mission_control_until(
 /// longer than the one after a reported change (#572).
 pub fn WorkspaceRuntime.space_transition_settled_at(
     mut me: WorkspaceRuntime
-) -> Option<u64> needs { WorkspaceBackend } { me.space_transition_settled_at() }
+) -> Option<u64> needs { WorkspaceBackend } {
+    let changed = WorkspaceBackend.active_space_changed_at().map({ move at => at + SPACE_TRANSITION_SETTLE })
+    let gesture = WorkspaceBackend.space_gesture_at().map({ move at => at + SPACE_GESTURE_SETTLE })
+    later(changed, gesture)
+}
 
-pub fn WorkspaceRuntime.space_transition_until(
-    mut me: WorkspaceRuntime
-) -> Option<u64> needs { WorkspaceBackend } { me.space_transition_until() }
+pub fn WorkspaceRuntime.space_transition_until(mut me: WorkspaceRuntime) -> Option<u64> needs { WorkspaceBackend } {
+    let now = WorkspaceBackend.now()
+    let reported_or_gesture = me.space_transition_settled_at()
+    let activation = me.space_transition.activation_until(now)
+    let mission_control = me.space_transition.mission_control_until(now)
+    let until = later(later(reported_or_gesture, activation), mission_control)?
+    if now < until { .Some(until) } else { .None }
+}
 
 /// Updates the Mission Control / App Exposé / Show Desktop hold from the
 /// live overlay surface and any main-thread sighting, holding while the
@@ -82,17 +98,50 @@ pub fn WorkspaceRuntime.space_transition_until(
 pub fn WorkspaceRuntime.probe_mission_control(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) needs { WorkspaceBackend } { me.probe_mission_control(outputs) }
+) needs { WorkspaceBackend } {
+    let now = WorkspaceBackend.now()
+    if WorkspaceBackend.mission_control_active(outputs) {
+        me.space_transition.mission_control_active = true
+        me.space_transition.mission_control_seen_at = .Some(now)
+        me.space_transition.mission_control_until = .Some(now + MISSION_CONTROL_RECHECK)
+        return
+    }
+    if std.mem.take(mut me.space_transition.mission_control_active)
+        && std.mem.take(mut me.space_transition.mission_control_seen_at) is .Some(seen_at) {
+        // While open, rechecks run every `MISSION_CONTROL_RECHECK`, so exit
+        // happened no later than `seen_at + MISSION_CONTROL_RECHECK`: a fast
+        // exit still gets its full `MISSION_CONTROL_SETTLE`, while a longer
+        // Space slide (700 ms) has already outlasted it.
+        let exit_at = std.num.min(now, seen_at + MISSION_CONTROL_RECHECK)
+        me.space_transition.mission_control_until = .Some(exit_at + MISSION_CONTROL_SETTLE)
+    }
+    if WorkspaceBackend.mission_control_at() is .Some(seen_at) {
+        let settle_until = seen_at + MISSION_CONTROL_SETTLE
+        if now < settle_until {
+            me.space_transition.mission_control_until = later(me.space_transition.mission_control_until, .Some(settle_until))
+        }
+    }
+    if me.space_transition.mission_control_until is .Some(until) && now >= until {
+        me.space_transition.mission_control_until = .None
+    }
+}
 
 pub fn WorkspaceRuntime.mission_control_until(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<u64> needs { WorkspaceBackend } { me.mission_control_until(outputs) }
+) -> Option<u64> needs { WorkspaceBackend } {
+    me.probe_mission_control(outputs)
+    me.space_transition.mission_control_until(WorkspaceBackend.now())
+}
 
 pub fn WorkspaceRuntime.active_space_hold(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<u64> needs { WorkspaceBackend } { me.active_space_hold(outputs) }
+) -> Option<u64> needs { WorkspaceBackend } {
+    me.probe_mission_control(outputs)
+    if !me.space_transition.mission_control_active { me.probe_activation_space_transition(outputs) }
+    me.space_transition_until()
+}
 
 /// Probes whether an application activation has begun a cross-Space desktop
 /// slide that macOS has not yet reported via `NSWorkspace` (#745). Normal
@@ -102,7 +151,99 @@ pub fn WorkspaceRuntime.active_space_hold(
 pub fn WorkspaceRuntime.probe_activation_space_transition(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) needs { WorkspaceBackend } { me.probe_activation_space_transition(outputs) }
+) needs { WorkspaceBackend } {
+    let .Some(settled_at) = me.space_transition.settled_at else { return }
+    if (WorkspaceBackend.active_space_changed_at() is .Some(at) && at >= settled_at)
+        || (WorkspaceBackend.space_gesture_at() is .Some(at) && at >= settled_at) {
+        // macOS already reported a Space change (or saw a swipe gesture)
+        // since the last settled cycle; its own settle governs the slide.
+        me.space_transition.activation_hold = .None
+        return
+    }
+    let now = WorkspaceBackend.now()
+    if me.space_transition.activation_hold is .Some((started, held_app)) {
+        if now >= started + SPACE_TRANSITION_SETTLE {
+            me.space_transition.activation_hold = .None
+        } else {
+            let frontmost = WorkspaceBackend.frontmost_application()
+            let focused = WorkspaceBackend.focused_window()
+            if frontmost == .Some(held_app) && focused is .Some(window) && window.app == held_app {
+                me.space_transition.probed = .Some((frontmost, focused))
+                if !me.space_transition.settled_offscreen.contains(window.window_id) {
+                    me.space_transition.activation_hold = .None
+                }
+            }
+            return
+        }
+    }
+    if me.space_transition.settled_offscreen.is_empty() { return }
+    let frontmost = WorkspaceBackend.frontmost_application()
+    let focused = WorkspaceBackend.focused_window()
+    let pair = (frontmost, focused)
+    if me.space_transition.probed == .Some(pair) { return }
+    let frontmost_changed = frontmost.is_some() && frontmost != me.space_transition.settled_frontmost
+    let focused_changed = focused.is_some() && focused != me.space_transition.settled_focused
+    if !frontmost_changed && !focused_changed { return }
+    let .Some(app) = frontmost else { return }
+    if me.focus.in_flight(now) is .Some(request)
+        && (request.target.app == app || focused == .Some(request.target)) { return }
+    if me.app_recently_set_aside(app)
+        || (WorkspaceBackend.application_unhidden_at() is .Some(at) && now.saturating_sub(at) < APP_UNHIDE_GRACE) {
+        return
+    }
+    if me.space_transition.settled_focused is .Some(previous)
+        && previous.app == app
+        && WorkspaceBackend.confirms_set_aside(previous) { return }
+    if focused is .Some(window) && window.app == app {
+        if !me.focus_came_from_elsewhere(window, outputs) { return }
+    } else if !frontmost_changed || !me.windows_are_elsewhere(app, outputs) { return }
+    me.space_transition.probed = .Some(pair)
+    me.space_transition.activation_hold = .Some((now, app))
+}
+
+/// Whether the focused `window` was off screen when the last cycle settled and is no window
+/// Spaceman shows or hides itself, so macOS is sliding to its desktop.
+priv fn WorkspaceRuntime.focus_came_from_elsewhere(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> bool needs { WorkspaceBackend } {
+    if !me.space_transition.settled_offscreen.contains(window.window_id)
+        || me.space_transition.settled_onscreen.contains(window.window_id) { return false }
+    let off_desktop_float = me.omitted_windows.get_cloned(window) is .Some(omission) && omission.is_off_desktop()
+    if !off_desktop_float
+        && (me.workspaces.workspace_of_any(window).is_some()
+            || me.workspaces.scratchpad().contains(window)
+            || me.parked.contains_key(window)) { return false }
+    let shown_with: Vec<spaceman.PhysicalWindowId> = []
+    for resolved in me.visible_workspaces(outputs) {
+        for shown in me.workspaces.windows(resolved.workspace) { if shown.app == window.app { shown_with.push(shown) } }
+    }
+    // A native tab replaces an ordered-out visible window on this Space.
+    let replaces_tab = !shown_with.is_empty()
+        && WorkspaceBackend.onscreen_window_frames() is .Some(onscreen)
+        && onscreen.contains(window.window_id)
+        && shown_with.any({ shown => !onscreen.contains(shown.window_id) })
+    !replaces_tab
+}
+
+/// Whether every window the last settled cycle knew of `app` was off screen, on no workspace.
+priv fn WorkspaceRuntime.windows_are_elsewhere(
+    mut me: WorkspaceRuntime,
+    app: spaceman.AppInstanceId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> bool needs { WorkspaceBackend } {
+    for resolved in me.visible_workspaces(outputs) {
+        if me.workspaces.windows(resolved.workspace).any({ window => window.app == app }) { return false }
+    }
+    if me.workspaces.workspace_for_app(app).is_some() { return false }
+    let onscreen = me.space_transition.settled_onscreen
+    owns_any(app, me.space_transition.settled_offscreen) && (onscreen.is_empty() || !owns_any(app, onscreen))
+}
+
+priv fn owns_any(app: spaceman.AppInstanceId, window_ids: Set<u32>) -> bool needs { WorkspaceBackend } {
+    WorkspaceBackend.window_owners(window_ids).values_view().any({ owner => owner == app })
+}
 
 /// Records the settled desktop's frontmost app, focus, on-screen/off-screen
 /// WindowServer partitions (#745), and known `.optionAll` window IDs (#615).
@@ -113,7 +254,25 @@ pub fn WorkspaceRuntime.record_settled_window_server(
     server_frames: Option<view Map<u32, spaceman.Rect>>,
     onscreen_frames: Option<view Map<u32, spaceman.Rect>>,
     observation: spaceman.NativeObservation
-) needs { WorkspaceBackend } { me.record_settled_window_server(frontmost, focused, server_frames, onscreen_frames, observation) }
+) needs { WorkspaceBackend } {
+    if server_frames is .Some(frames) {
+        let known = spaceman.set_of(frames.keys())
+        for window in spaceman.live.observed_frames(observation).keys_view() { let _ = known.insert(window.window_id) }
+        me.space_transition.known_server_windows = .Some(known)
+    }
+    me.space_transition.settled_at = .Some(WorkspaceBackend.now())
+    me.space_transition.settled_frontmost = frontmost
+    me.space_transition.settled_focused = focused
+    me.space_transition.probed = .None
+    me.space_transition.activation_hold = .None
+    if server_frames is .Some(server) && onscreen_frames is .Some(onscreen) {
+        me.space_transition.settled_onscreen = spaceman.set_of(onscreen.keys())
+        me.space_transition.settled_offscreen = spaceman.set_of([id for id in server.keys_view() if !onscreen.contains(id)])
+    } else {
+        me.space_transition.settled_onscreen.clear()
+        me.space_transition.settled_offscreen.clear()
+    }
+}
 
 /// Whether `window` has positive WindowServer or native-tab-group evidence
 /// of continuing an existing tab group rather than being a freshly opened
@@ -128,14 +287,18 @@ pub fn WorkspaceRuntime.has_positive_tab_evidence(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     focused: Option<spaceman.PhysicalWindowId>
-) -> bool needs { WorkspaceBackend } { me.has_positive_tab_evidence(window, focused) }
+) -> bool needs { WorkspaceBackend } {
+    if !WorkspaceBackend.tracks_all_window_ids() { return true }
+    let .Some(known) = me.space_transition.known_server_windows else { return true }
+    if known.contains(window.window_id) { return true }
+    focused == .Some(window) && WorkspaceBackend.window_has_multiple_tabs(window)
+}
 
 /// Whether the last settled cycle saw `window_id` known to the window
 /// server but off screen, on another desktop or hidden.
-pub fn WorkspaceRuntime.settled_offscreen(
-    me: WorkspaceRuntime,
-    window_id: u32
-) -> bool { me.settled_offscreen(window_id) }
+pub fn WorkspaceRuntime.settled_offscreen(me: WorkspaceRuntime, window_id: u32) -> bool {
+    me.space_transition.settled_offscreen.contains(window_id)
+}
 
 /// Runs one background cycle, judging its Space-arrival decisions at the
 /// time it started rather than after its Accessibility snapshot (#860).
@@ -143,7 +306,13 @@ pub fn WorkspaceRuntime.cycle(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.cycle(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let started = WorkspaceBackend.now()
+    let outer = std.mem.replace(mut me.space_transition.cycle_started_at, .Some(started))
+    let status = me.run_cycle(move outputs, cancelled)
+    me.space_transition.cycle_started_at = outer
+    status
+}
 
 /// Whether a macOS Space slide settled moments ago. The first cycles after
 /// it see the desktop it brought on screen; a window it ordered out is on
@@ -151,9 +320,11 @@ pub fn WorkspaceRuntime.cycle(
 /// judged at the cycle's start, so one that began within the arrival window
 /// keeps treating its observation as the arrival however long the
 /// Accessibility snapshot took (#860).
-pub fn WorkspaceRuntime.space_slide_just_settled(
-    mut me: WorkspaceRuntime
-) -> bool needs { WorkspaceBackend } { me.space_slide_just_settled() }
+pub fn WorkspaceRuntime.space_slide_just_settled(mut me: WorkspaceRuntime) -> bool needs { WorkspaceBackend } {
+    let .Some(settled) = me.space_transition_settled_at() else { return false }
+    let at = me.space_transition.cycle_started_at ?? WorkspaceBackend.now()
+    at < settled + SLIDE_ARRIVAL_WINDOW
+}
 
 /// Whether a parked window of the frontmost app that is back on screen was
 /// put there by macOS or the app rather than summoned by the user. Leaving an
@@ -167,7 +338,14 @@ pub fn WorkspaceRuntime.space_slide_just_settled(
 pub fn WorkspaceRuntime.returned_by_space_slide(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> bool needs { WorkspaceBackend } { me.returned_by_space_slide(window) }
+) -> bool needs { WorkspaceBackend } {
+    let focused = WorkspaceBackend.focused_window()
+    if focused == .Some(window) { return false }
+    me.space_slide_just_settled()
+        || (focused is .Some(other)
+            && other.app == window.app
+            && WorkspaceBackend.confirms_native_fullscreen(other))
+}
 
 /// The status of a background cycle held back by a Space slide. Nothing
 /// was observed or written; the app loop retiles once the slide settles.
@@ -175,7 +353,14 @@ pub fn WorkspaceRuntime.defer_for_space_transition(
     me: WorkspaceRuntime,
     until: u64,
     outputs: spaceman.macos.DisplayOutputs
-) -> CycleStatus needs { spaceman.Log, WorkspaceBackend } { me.defer_for_space_transition(until, outputs) }
+) -> CycleStatus needs { spaceman.Log, WorkspaceBackend } {
+    let left = until.saturating_sub(WorkspaceBackend.now())
+    spaceman.Log.line("space transition: holding layout for ${left / 1_000_000}ms")
+    let status = me.status(0, outputs)
+    status.close_recheck = .Some(until)
+    status.space_hold_until = .Some(until)
+    status
+}
 
 /// A focus follow that failed while macOS was sliding between Spaces
 /// (Cmd+Tab out of a native fullscreen app) failed because of the slide,
@@ -184,4 +369,19 @@ pub fn WorkspaceRuntime.defer_for_space_transition(
 /// heal to re-home onto the workspace on screen. Returns whether it did.
 pub fn WorkspaceRuntime.retry_follow_after_space_change(
     mut me: WorkspaceRuntime
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.retry_follow_after_space_change() }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(started) = me.focus.failed_follow_at() else { return false }
+    if WorkspaceBackend.now().saturating_sub(started) >= FAILED_FOLLOW_RETRY_WINDOW {
+        me.focus.forget_failed_follow()
+        return false
+    }
+    let .Some(changed) = WorkspaceBackend.active_space_changed_at() else { return false }
+    if changed + SPACE_TRANSITION_SETTLE <= started {
+        // That slide had settled before the follow began.
+        return false
+    }
+    me.focus.forget_failed_follow()
+    spaceman.Log.line("focus follow: retrying after a macOS Space change interrupted it")
+    me.clear_suppressed_focus()
+    true
+}

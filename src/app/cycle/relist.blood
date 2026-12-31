@@ -19,11 +19,14 @@ pub struct SettledOmission {
 }
 
 /// Whether `record` still waits to be observed steadily, scheduling a wake for when it will be.
-pub fn waits(
-    mut record: SettledOmission,
-    now: u64,
-    mut recheck: Option<u64>
-) -> bool { spaceman.app.waits(mut record, now, mut recheck) }
+pub fn waits(mut record: SettledOmission, now: u64, mut recheck: Option<u64>) -> bool {
+    let since = record.relisted_since ?? now
+    record.relisted_since = .Some(since)
+    let steady_at = since + OMISSION_SETTLE
+    if now >= steady_at { return false }
+    recheck_by(mut recheck, steady_at)
+    true
+}
 
 /// Remembers `window`, released this cycle after a settled omission while on screen.
 pub fn WorkspaceRuntime.note_settled_omission(
@@ -31,7 +34,14 @@ pub fn WorkspaceRuntime.note_settled_omission(
     window: spaceman.PhysicalWindowId,
     manual_float: bool,
     pinned: bool
-) { me.note_settled_omission(window, manual_float, pinned) }
+) {
+    let _ = me.settled_omissions.ensure(window, SettledOmission {
+        manual_float,
+        pinned,
+        held_on: .None,
+        relisted_since: .None
+    })
+}
 
 /// Drops records of windows that settled elsewhere, closed, or whose app exited, and
 /// restarts the steady wait of a window omitted again. A held float the user moved or
@@ -40,7 +50,34 @@ pub fn WorkspaceRuntime.sweep_settled_omissions(
     mut me: WorkspaceRuntime,
     observation: spaceman.NativeObservation,
     server_snapshot: Option<view Map<u32, spaceman.Rect>>
-) { me.sweep_settled_omissions(observation, server_snapshot) }
+) {
+    for entry in std.mem.take(mut me.settled_omissions).into_entries() {
+        let (window, record) = entry
+        if !may_exist(server_snapshot, window) { continue }
+        match me.workspaces.residency(window) {
+            .None => record.held_on = .None
+            .Some(.Floating { workspace, cause: .Automatic, pin }) if record.held_on.is_some() => {
+                if record.held_on != .Some(workspace) || pin.by_hand {
+                    me.workspaces.float(window, workspace, .Manual)
+                    continue
+                }
+            }
+            .Some(_) => continue
+        }
+        let terminated = false
+        for application in observation.applications {
+            if application.app_id() != window.app { continue }
+            match application {
+                .Terminated { .. } => terminated = true
+                .Complete { windows, .. } => {
+                    if !windows.any({ observed => observed.id == window }) { record.relisted_since = .None }
+                }
+                .Unavailable { .. } => ()
+            }
+        }
+        if !terminated { me.settled_omissions.insert(window, record) }
+    }
+}
 
 /// Floats `window`, a released tile about to tile beside its app's tile again, where it is
 /// on the workspace showing it until it is observed steadily. A tile rule or a released
@@ -52,7 +89,24 @@ pub fn WorkspaceRuntime.float_relisted_in_place(
     app_owns_tiled: bool,
     visible: [ResolvedWorkspace],
     mut recheck: Option<u64>
-) -> Option<FrozenWindowAffinity> needs { spaceman.Log, WorkspaceBackend } { me.float_relisted_in_place(window, tile_rule, app_owns_tiled, visible, mut recheck) }
+) -> Option<FrozenWindowAffinity> needs { spaceman.Log, WorkspaceBackend } {
+    let record = me.settled_omissions.get_cloned(window.id)?
+    if record.manual_float { return .None }
+    if tile_rule || !app_owns_tiled || me.is_released_tile(window.id) {
+        let _ = me.settled_omissions.remove(window.id)
+        return .None
+    }
+    let workspace = display_holding(visible, window.frame)?.workspace
+    if !waits(mut record, WorkspaceBackend.now(), mut recheck) {
+        let _ = me.settled_omissions.remove(window.id)
+        return .None
+    }
+    record.held_on = .Some(workspace)
+    me.settled_omissions.insert(window.id, record)
+    spaceman.Log.line("${window.id} listed again after a settled omission; floating it in place on workspace $workspace until steady")
+    me.workspaces.float(window.id, workspace, .Automatic)
+    .Some(.Floating)
+}
 
 /// Whether `window` keeps floating in place: held on its workspace, not yet observed
 /// steadily there. Its wait restarts while that workspace is hidden.
@@ -61,11 +115,28 @@ pub fn WorkspaceRuntime.keeps_relisted_float(
     window: spaceman.PhysicalWindowId,
     visible: [ResolvedWorkspace],
     mut recheck: Option<u64>
-) -> bool needs { WorkspaceBackend } { me.keeps_relisted_float(window, visible, mut recheck) }
+) -> bool needs { WorkspaceBackend } {
+    let now = WorkspaceBackend.now()
+    let .Some(record) = me.settled_omissions.get_cloned(window) else { return false }
+    let .Some(held_on) = record.held_on else { return false }
+    if !shows(visible, held_on) {
+        record.relisted_since = .None
+    } else if !waits(mut record, now, mut recheck) {
+        let _ = me.settled_omissions.remove(window)
+        return false
+    }
+    me.settled_omissions.insert(window, record)
+    true
+}
 
 /// For `window`, a manual float released after a settled omission and now listed again:
 /// whether it was pinned by hand, so it floats again with that pin. Consumes the record.
 pub fn WorkspaceRuntime.revive_manual_float(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> Option<bool> { me.revive_manual_float(window) }
+) -> Option<bool> {
+    let record = me.settled_omissions.get_cloned(window)?
+    if !record.manual_float { return .None }
+    let _ = me.settled_omissions.remove(window)
+    .Some(record.pinned)
+}

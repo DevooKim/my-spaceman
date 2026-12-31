@@ -9,7 +9,9 @@ pub fn WorkspaceRuntime.switch_for_offscreen_modal(
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>,
     dialog: spaceman.PhysicalWindowId
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.switch_for_offscreen_modal(workspace, move outputs, cancelled, dialog) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    me.switch_impl(workspace, move outputs, cancelled, .KeepFocus, .Passive, .Some(dialog))
+}
 
 /// Rescues off-screen modals for apps whose windows were restored during a workspace switch
 /// (plus an explicit off-screen modal follow target, if any), returning `(rescued_ids, failed)`.
@@ -21,7 +23,53 @@ pub fn WorkspaceRuntime.rescue_switch_modals(
     offscreen_modal: Option<spaceman.PhysicalWindowId>,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> (Set<u32>, u64) needs { spaceman.Log, WorkspaceBackend } { me.rescue_switch_modals(parked_outgoing, restored, live_incoming, offscreen_modal, output, outputs) }
+) -> (Set<u32>, u64) needs { spaceman.Log, WorkspaceBackend } {
+    me.prune_parked_app_dialogs(.Some(outputs))
+    for parked in parked_outgoing { me.clear_recently_restored_if_hidden(parked.app, outputs) }
+    let rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    for window in restored {
+        if spaceman.contains(live_incoming, window) && !WorkspaceBackend.confirms_set_aside(window) {
+            let _ = rescue_apps.ensure(window.app, output)
+            me.note_restored_app(window.app, output)
+        }
+    }
+    if offscreen_modal is .Some(dialog) && me.has_live_parent(dialog, live_incoming) {
+        let _ = rescue_apps.ensure(dialog.app, output)
+        me.note_restored_app(dialog.app, output)
+    }
+    let attempted: Set<u32> = Set.new()
+    let report = RescueReport {}
+    let failed: u64 = 0
+    if !rescue_apps.is_empty() {
+        me.prune_parked_app_dialogs(.Some(outputs))
+        me.clear_departure_guard_for_returning_apps(rescue_apps)
+        failed = me.rescue_offscreen_app_windows_inner(rescue_apps, outputs, mut attempted, mut report, .Strict)
+    }
+    // If `rescue_offscreen_app_windows_inner` did not attempt the explicit follow target
+    // (parent closed/set aside during reveal, or skipped by `parked_app_dialogs`), validate
+    // and rescue the focused dialog itself onto `output` without adding `dialog.app` to
+    // `recently_restored_apps` or touching any sibling windows parked on other workspaces.
+    if offscreen_modal is .Some(dialog) && !attempted.contains(dialog.window_id) {
+        let (on_screen, missed) = me.rescue_single_offscreen_dialog(dialog, output, outputs)
+        if on_screen { let _ = report.confirmed.insert(dialog.window_id) }
+        failed += missed
+    }
+    (report.confirmed, failed)
+}
+
+/// Whether one of `incoming` can show as the window `dialog` belongs to.
+priv fn WorkspaceRuntime.has_live_parent(
+    mut me: WorkspaceRuntime,
+    dialog: spaceman.PhysicalWindowId,
+    incoming: [spaceman.PhysicalWindowId]
+) -> bool needs { WorkspaceBackend } {
+    for window in incoming {
+        if window.app == dialog.app && !me.stays_on_screen(window) && !WorkspaceBackend.confirms_set_aside(window) {
+            return true
+        }
+    }
+    false
+}
 
 /// Validates and rescues a single explicit off-screen `dialog` onto `target_display` without
 /// modifying `recently_restored_apps` or touching sibling windows of `dialog.app`.
@@ -31,7 +79,32 @@ pub fn WorkspaceRuntime.rescue_single_offscreen_dialog(
     dialog: spaceman.PhysicalWindowId,
     target_display: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> (bool, u64) needs { spaceman.Log, WorkspaceBackend } { me.rescue_single_offscreen_dialog(dialog, target_display, outputs) }
+) -> (bool, u64) needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(found) = WorkspaceBackend.modal_window_frame(dialog) else { return (false, 0) }
+    let (frame, layer) = found
+    let display = WorkspaceRuntime.connected_display_for(target_display, outputs)
+    match WorkspaceBackend.is_rescuable_offscreen_window(dialog) {
+        .Ok(true) => ()
+        .Ok(false) => return (false, 0)
+        .Err(_) => return (false, 1)
+    }
+    if me.config.has_ignore_rules() {
+        match me.stale_window_ignored(dialog, frame) {
+            .Some(false) => ()
+            .Some(true) => return (false, 0)
+            .None => return (false, 1)
+        }
+    }
+    if !WorkspaceRuntime.is_offscreen_modal_geometry(frame, outputs.screens(), display) { return (false, 0) }
+    let target = spaceman.geometry.center_on(frame, display)
+    let outcome = WorkspaceBackend.set_position(dialog, target)
+    spaceman.Log.line("rescue off-screen dialog $dialog (layer $layer) from $frame to $target (${spaceman.variant_name(outcome)})")
+    match outcome {
+        .Applied | .Constrained => (true, 0)
+        .Gone => (false, 0)
+        .Unavailable | .Deferred => (false, 1)
+    }
+}
 
 /// Keeps focus on a rescued off-screen modal dialog when it was confirmed rescued onto screen
 /// (or is a live, rescuable, on-screen dialog for a non-set-aside app on `workspace`) and
@@ -43,7 +116,51 @@ pub fn WorkspaceRuntime.preserve_rescued_dialog_focus(
     live_incoming: [spaceman.PhysicalWindowId],
     workspace: spaceman.WorkspaceId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<WorkspaceFocusOutcome> needs { WorkspaceBackend } { me.preserve_rescued_dialog_focus(dialog, rescued_dialogs, live_incoming, workspace, outputs) }
+) -> Option<WorkspaceFocusOutcome> needs { WorkspaceBackend } {
+    let window = dialog?
+    if !rescued_dialogs.contains(window.window_id) && !me.shows_with_parent(window, live_incoming, workspace, outputs) {
+        return .None
+    }
+    if !WorkspaceBackend.focus_window(window) { return .None }
+    me.focus.end_request()
+    me.clear_suppressed_focus()
+    me.focus.note_shown_focus(window, workspace)
+    me.focus.settle_fullscreen(workspace)
+    .Some(.Focused(window))
+}
+
+/// Whether `dialog` is a live, rescuable dialog on `workspace`'s display, where one of
+/// `live_incoming` shows as its parent.
+priv fn WorkspaceRuntime.shows_with_parent(
+    mut me: WorkspaceRuntime,
+    dialog: spaceman.PhysicalWindowId,
+    live_incoming: [spaceman.PhysicalWindowId],
+    workspace: spaceman.WorkspaceId,
+    outputs: spaceman.macos.DisplayOutputs
+) -> bool needs { WorkspaceBackend } {
+    let output = output_for(me.workspaces, workspace, outputs)
+    let server_frames: Option<Option<Map<u32, spaceman.Rect>>> = .None
+    let has_live_parent = false
+    for live in live_incoming {
+        if live.app == dialog.app
+            && me.is_visible_unhidden_window_cached(live, .None, mut server_frames)
+            && (!me.stays_on_screen(live)
+                || me.pinned_window_display_cached(live, workspace, .None, mut server_frames, outputs) == output) {
+            has_live_parent = true
+            break
+        }
+    }
+    if !has_live_parent { return false }
+    let .Some(found) = WorkspaceBackend.modal_window_frame(dialog) else { return false }
+    let frame = found.0
+    let screen = match outputs.displays().find_index({ display => display.frame == output }) {
+        .Some(at) => outputs.screens()[at]
+        .None => output
+    }
+    if !screen.contains_center(frame) && !output.contains_center(frame) { return false }
+    if !(WorkspaceBackend.is_rescuable_offscreen_window(dialog) is .Ok(true)) { return false }
+    !me.config.has_ignore_rules() || me.stale_window_ignored(dialog, frame) == .Some(false)
+}
 
 /// Rescues any off-screen modal dialog belonging to `windows` (or an explicit
 /// `offscreen_modal` follow target, rescued standalone when its app is not in `windows`) that
@@ -57,7 +174,49 @@ pub fn WorkspaceRuntime.rescue_blocking_modals(
     offscreen_modal: Option<spaceman.PhysicalWindowId>,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) needs { spaceman.Log, WorkspaceBackend } { me.rescue_blocking_modals(windows, required_in, exclude, offscreen_modal, output, outputs) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    let eligible_windows: Set<spaceman.PhysicalWindowId> = Set.new()
+    for window in windows {
+        if required_in is .Some(allowed) && !spaceman.contains(allowed, window) { continue }
+        if spaceman.contains(exclude, window)
+            || me.inaccessible_since.contains(window)
+            || WorkspaceBackend.confirms_set_aside(window) { continue }
+        let _ = rescue_apps.ensure(window.app, output)
+        let _ = eligible_windows.insert(window)
+    }
+    let attempted: Set<u32> = Set.new()
+    let report = RescueReport {}
+    if !rescue_apps.is_empty() {
+        // `rollback_switch` calls `guard_reported_focus()` just before this runs; bypass
+        // `DepartureGuard` for this rollback while keeping unrelated parked siblings' dialogs
+        // untouched via `eligible_windows`.
+        let _ = me.rescue_offscreen_app_windows_inner(
+            rescue_apps,
+            outputs,
+            mut attempted,
+            mut report,
+            .BlockingRollback { eligible_parents: eligible_windows, explicit_modal: offscreen_modal }
+        )
+    }
+    if offscreen_modal is .Some(dialog)
+        && !attempted.contains(dialog.window_id)
+        && !rescue_apps.contains(dialog.app) {
+        let (_, missed) = me.rescue_single_offscreen_dialog(dialog, output, outputs)
+        if missed > 0 { let _ = report.failed.insert(dialog.window_id) }
+    }
+    if me.focus.guarded_window() is .Some(guarded)
+        && report.failed.contains(guarded.window_id)
+        && me.workspaces.workspace_of_any(guarded).is_none()
+        && !me.workspaces.scratchpad().contains(guarded) {
+        let keeps_parent = me.parked_app_dialogs.get_cloned(guarded.window_id) is .Some(parent)
+            && !eligible_windows.contains(parent)
+            && offscreen_modal != .Some(guarded)
+        if !keeps_parent { me.focus.mark_modal_rescue_pending() }
+    }
+    for app in rescue_apps.keys_view() { me.clear_recently_restored_if_hidden(app, outputs) }
+    if offscreen_modal is .Some(dialog) { me.clear_recently_restored_if_hidden(dialog.app, outputs) }
+}
 
 /// Reconciles `recently_restored_apps` and rescues off-screen modals after
 /// `move_workspace_to_display` commits its new display visibility. Reconciles existing
@@ -72,7 +231,32 @@ pub fn WorkspaceRuntime.reconcile_moved_workspace_modals(
     source_output: spaceman.Rect,
     target_output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.reconcile_moved_workspace_modals(restored_source, restored_moved_floating, parked_displaced, moved_ws, source_output, target_output, outputs) }
+) -> u64 needs { spaceman.Log, WorkspaceBackend } {
+    me.prune_parked_app_dialogs(.Some(outputs))
+    for window in parked_displaced { me.clear_recently_restored_if_hidden(window.app, outputs) }
+    for window in me.workspaces.windows(moved_ws) { me.clear_recently_restored_if_hidden(window.app, outputs) }
+    for window in me.workspaces.scratchpad().shown_on(moved_ws) { me.clear_recently_restored_if_hidden(window.app, outputs) }
+    let rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    for window in restored_source { me.note_moved_app(window, source_output, mut rescue_apps) }
+    for window in restored_moved_floating { me.note_moved_app(window, target_output, mut rescue_apps) }
+    if rescue_apps.is_empty() { return 0 }
+    me.prune_parked_app_dialogs(.Some(outputs))
+    me.clear_departure_guard_for_returning_apps(rescue_apps)
+    let rescued: Set<u32> = Set.new()
+    me.rescue_offscreen_app_windows(rescue_apps, outputs, mut rescued)
+}
+
+/// Notes that `window`, unless it is minimized or hidden, came back on `display`.
+priv fn WorkspaceRuntime.note_moved_app(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    display: spaceman.Rect,
+    mut rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect>
+) needs { WorkspaceBackend } {
+    if WorkspaceBackend.confirms_set_aside(window) { return }
+    me.note_restored_app(window.app, display)
+    let _ = rescue_apps.ensure(window.app, display)
+}
 
 /// Focuses a rescued (or explicit) incoming modal dialog after a workspace switch, falling
 /// back to `focus_workspace_entry` without re-guarding a returning unmanaged child modal whose
@@ -88,9 +272,64 @@ pub fn WorkspaceRuntime.focus_after_switch_modals(
     reported_focused_before: Option<spaceman.PhysicalWindowId>,
     frontmost_before: Option<spaceman.AppInstanceId>,
     outputs: spaceman.macos.DisplayOutputs
-) -> WorkspaceFocusOutcome needs { spaceman.Log, WorkspaceBackend } { me.focus_after_switch_modals(workspace, live_incoming, restored, parked_outgoing, offscreen_modal, rescued_dialogs, reported_focused_before, frontmost_before, outputs) }
+) -> WorkspaceFocusOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let incoming_modal_reported = reported_focused_before is .Some(reported)
+        && (offscreen_modal == .Some(reported)
+            || (me.workspaces.workspace_of_any(reported).is_none()
+                && !me.workspaces.scratchpad().contains(reported)
+                && !me.stays_on_screen(reported)
+                && !me.parked_app_dialogs.contains(reported.window_id)
+                && restored.any({ window => window.app == reported.app && spaceman.contains(live_incoming, window) })
+                && !parked_outgoing.any({ window => window.app == reported.app })))
+    let dialog = match offscreen_modal {
+        .Some(_) => offscreen_modal
+        .None => reported_focused_before.filter({ window => rescued_dialogs.contains(window.window_id) })
+    }
+    if me.preserve_rescued_dialog_focus(dialog, rescued_dialogs, live_incoming, workspace, outputs) is .Some(outcome) {
+        return outcome
+    }
+    let reported = reported_focused_before
+    let frontmost = frontmost_before
+    if incoming_modal_reported {
+        reported = .None
+        frontmost = frontmost_before.filter({ app => parked_outgoing.any({ parked => parked.app == app }) })
+    }
+    me.focus_workspace_entry(workspace, live_incoming, reported, frontmost, true, outputs)
+}
 
 pub fn WorkspaceRuntime.clear_departure_guard_for_returning_apps(
     mut me: WorkspaceRuntime,
     returning_apps: Map<spaceman.AppInstanceId, spaceman.Rect>
-) { me.clear_departure_guard_for_returning_apps(returning_apps) }
+) {
+    release_returning_dialogs(mut me.focus, returning_apps, me.workspaces, me.parked, me.parked_app_dialogs)
+}
+
+priv fn release_returning_dialogs(
+    mut focus: FocusTracker,
+    returning_apps: Map<spaceman.AppInstanceId, spaceman.Rect>,
+    workspaces: spaceman.Workspaces,
+    parked: ParkTable,
+    parked_app_dialogs: Map<u32, spaceman.PhysicalWindowId>
+) {
+    if focus.guarded_window() is .Some(window)
+        && is_returning_dialog(window, returning_apps, workspaces, parked, parked_app_dialogs) { focus.clear_guard() }
+    focus.prune_stale_matching({ window =>
+        is_returning_dialog(window, returning_apps, workspaces, parked, parked_app_dialogs)
+    })
+}
+
+/// Whether `window` is an unmanaged dialog of an app that comes back on screen.
+priv fn is_returning_dialog(
+    window: spaceman.PhysicalWindowId,
+    returning_apps: Map<spaceman.AppInstanceId, spaceman.Rect>,
+    workspaces: spaceman.Workspaces,
+    parked: ParkTable,
+    parked_app_dialogs: Map<u32, spaceman.PhysicalWindowId>
+) -> bool {
+    returning_apps.contains(window.app)
+        && workspaces.workspace_of_any(window).is_none()
+        && !workspaces.scratchpad().contains(window)
+        && !workspaces.is_pinned(window)
+        && !parked.is_exempt(window)
+        && !parked_app_dialogs.contains(window.window_id)
+}

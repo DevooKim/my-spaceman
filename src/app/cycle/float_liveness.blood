@@ -3,7 +3,7 @@ namespace spaceman.app
 
 /// Retires floats belonging to exited apps or resident apps the window server
 /// no longer lists. Apps with an `AppObservation::Complete` entry are known to
-/// be running and are checked per-window by [`Self::sweep_complete_app_floats`],
+/// be running and are checked per-window by [`Self.sweep_complete_app_floats`],
 /// avoiding a per-app LaunchServices lookup (`Terminated` and `Unavailable`
 /// still probe `is_process_running`).
 pub fn WorkspaceRuntime.sweep_floating_apps(
@@ -12,20 +12,16 @@ pub fn WorkspaceRuntime.sweep_floating_apps(
     server_snapshot: Option<view Map<u32, spaceman.Rect>>,
     mut onscreen_frames: Option<Option<Map<u32, spaceman.Rect>>>
 ) needs { spaceman.Log, WorkspaceBackend } {
-    if spaceman.nth(me.workspaces.floating_entries(), 0).is_none() { return }
-    let complete_apps = Set.new()
-    let observed_apps = Set.with_capacity(observation.applications.len())
+    let floats = me.workspaces.floating_entries()
+    if floats.is_empty() { return }
+    let complete_apps: Set<spaceman.AppInstanceId> = Set.new()
+    let observed_apps: Set<spaceman.AppInstanceId> = Set.with_capacity(observation.applications.len())
     for application in observation.applications {
         let _ = observed_apps.insert(application.app_id())
         if application is .Complete { app, .. } { let _ = complete_apps.insert(app.id) }
     }
-    let floating_apps = {
-        let out: Set<spaceman.AppInstanceId> = Set.new()
-        for item in me.workspaces.floating_entries() {
-            let _ = out.insert(item.0.app)
-        }
-        out
-    }
+    let floating_apps: Set<spaceman.AppInstanceId> = Set.new()
+    for item in floats { let _ = floating_apps.insert(item.0.app) }
     for app in floating_apps.items_view() {
         if complete_apps.contains(app) { continue }
         if !WorkspaceBackend.is_process_running(app) {
@@ -34,7 +30,7 @@ pub fn WorkspaceRuntime.sweep_floating_apps(
                 spaceman.Log.line("keeping floating $app: incarnation lookup failed but the window server still lists its windows")
                 continue
             }
-            let parked = []
+            let parked: Vec<spaceman.PhysicalWindowId> = []
             for window in windows {
                 spaceman.Log.line("forget floating $window: app exited")
                 if me.parked.contains_key(window) { parked.push(window) }
@@ -51,12 +47,12 @@ pub fn WorkspaceRuntime.sweep_floating_apps(
                     if me.parked.summon_destination(window).is_none() { let _ = me.omitted_windows.remove(window) }
                 } else if server_snapshot is .Some(frames) {
                     if frames.contains(window.window_id) {
-                        if me.omitted_windows.get_cloned(window) is .Some(value) && value.is_off_desktop()
+                        // Left on another macOS desktop (#768).
+                        let off_desktop = (me.omitted_windows.get_view(window) is .Some(omission) && omission.is_off_desktop())
                             || (me.space_slide_just_settled()
                                 && !WorkspaceBackend.confirms_set_aside(window)
-                                && me.omitted_float_is_on_another_desktop(window, frames, mut onscreen_frames)) {
-                            // Left on another macOS desktop (#768).
-                        } else { let _ = me.omitted_windows.remove(window) }
+                                && me.omitted_float_is_on_another_desktop(window, frames, mut onscreen_frames))
+                        if !off_desktop { let _ = me.omitted_windows.remove(window) }
                     } else {
                         spaceman.Log.line("forget floating $window: not in window server and not parked")
                         me.retire_floating_window(window)
@@ -79,10 +75,9 @@ pub fn WorkspaceRuntime.sweep_complete_app_floats(
     mut handoff_recheck: Option<u64>,
     mut window_owners: Map<u32, Option<spaceman.AppInstanceId>>
 ) needs { spaceman.Log, WorkspaceBackend } {
-    let floating_windows = me.workspaces.floating_windows_for_app(app.id)
-    for window in floating_windows {
+    for window in me.workspaces.floating_windows_for_app(app.id) {
         let pending_summon = me.parked.summon_destination(window).is_some()
-        if windows.any({ item => item.id == window }) || (me.parked.contains_key(window) && !pending_summon) {
+        if windows.any({ observed => observed.id == window }) || (me.parked.contains_key(window) && !pending_summon) {
             let _ = me.omitted_windows.remove(window)
         } else if server_frames.contains(window.window_id) && WorkspaceBackend.confirms_set_aside(window) {
             // Minimized (⌘M) or its app hidden (⌘H): set aside, not closed. It
@@ -99,20 +94,13 @@ pub fn WorkspaceRuntime.sweep_complete_app_floats(
         } else if me.omitted_float_is_on_another_desktop(window, server_frames, mut onscreen_frames) {
             // Left on the desktop a Space slide left; its omission entry
             // remembers that until the window is observed again (#768).
-        } else if me.omitted_float_awaits_incoming_tab(
-            window,
-            server_frames,
-            mut handoff_recheck,
-            mut window_owners
-        ) {
+        } else if me.omitted_float_awaits_incoming_tab(window, server_frames, mut handoff_recheck, mut window_owners) {
             // Ordered out while another tab of its group is still settling (#765).
         } else if server_snapshot.is_some()
             && !me.omitted_float_is_settling(window, mut onscreen_frames, mut handoff_recheck) {
             spaceman.Log.line("forget floating $window: not observed and not parked")
             let manual_on_screen = me.workspaces.residency(window) is .Some(.Floating { cause: .Manual, .. })
-                && ((if onscreen_frames is .Some(value) {
-                    value
-                } else { Option<Map<u32, spaceman.Rect>>.None }) is .Some(frames) && frames.contains(window.window_id))
+                && onscreen_frames is .Some(.Some(frames)) && frames.contains(window.window_id)
             let pinned = me.workspaces.is_pinned_by_hand(window)
             me.retire_floating_window(window)
             if manual_on_screen { me.note_settled_omission(window, true, pinned) }
@@ -127,26 +115,21 @@ pub fn WorkspaceRuntime.forget_exited_apps_on_hidden_workspaces(
     mut me: WorkspaceRuntime,
     visible: [ResolvedWorkspace]
 ) needs { spaceman.Log, WorkspaceBackend } {
-    let running = Map.new()
+    let running: Map<spaceman.AppInstanceId, bool> = Map.new()
     for workspace in spaceman.WorkspaceId.all_slots() {
-        if visible.any({ item => item.workspace == workspace }) { continue }
-        let apps = {
-            let out: Set<spaceman.AppInstanceId> = Set.new()
-            for item in me.workspaces.app_instances(workspace) {
-                let _ = out.insert(item)
+        if shows(visible, workspace) { continue }
+        for app in spaceman.set_of(me.workspaces.app_instances(workspace)).items_view() {
+            let alive = match running.get_cloned(app) {
+                .Some(known) => known
+                .None => {
+                    let found = WorkspaceBackend.is_process_running(app)
+                    running.insert(app, found)
+                    found
+                }
             }
-            out
-        }
-        for app in apps.items_view() {
-            let at = running.ensure(app, WorkspaceBackend.is_process_running(app))
-            let slots = running.values_view_mut()
-            let at = running.ensure(app, WorkspaceBackend.is_process_running(app))
-            let slots = running.values_view_mut()
-            let alive = slots[at]
             if alive { continue }
-            let windows = [slot.identity_window() for slot in me.workspaces.engine(workspace).model().workspace.slots if slot.belongs_to(
-                app
-            )]
+            let slots = me.workspaces.engine(workspace).model().workspace.slots
+            let windows = [slot.identity_window() for slot in slots if slot.belongs_to(app)]
             // A failed incarnation lookup is not proof of exit (#735). A window ID
             // belongs to the process that created it and dies with it, so the window
             // server itself (read directly, without asking `NSRunningApplication`)
@@ -160,13 +143,11 @@ pub fn WorkspaceRuntime.forget_exited_apps_on_hidden_workspaces(
             me.note_departure(app)
             let canvas = me.known_workspace_canvas(workspace)
             let _ = me.workspaces.forget_app_with(workspace, app, me.config.layout_for(workspace), canvas)
-            for window in windows {
-                me.forget_window(workspace, window)
-            }
+            for window in windows { me.forget_window(workspace, window) }
             let _ = me.known_apps[workspace.index()].remove(app)
             spaceman.Log.line("workspace $workspace: forgot $app: app exited while hidden (${windows.len()} tile(s))")
-            let parked = [window for window in windows if me.parked.contains_key(window)]
-            let _ = me.restore_windows(parked)
+            windows.retain({ window => me.parked.contains_key(window) })
+            let _ = me.restore_windows(windows)
         }
     }
 }
@@ -183,4 +164,7 @@ pub fn WorkspaceRuntime.retire_floating_window(mut me: WorkspaceRuntime, window:
 pub fn WorkspaceRuntime.window_server_lists_app_window(
     mut me: WorkspaceRuntime,
     windows: [spaceman.PhysicalWindowId]
-) -> bool needs { WorkspaceBackend } { windows.any({ item => WorkspaceBackend.window_server_frame(item).is_some() }) }
+) -> bool needs { WorkspaceBackend } {
+    for window in windows { if WorkspaceBackend.window_server_frame(window).is_some() { return true } }
+    false
+}

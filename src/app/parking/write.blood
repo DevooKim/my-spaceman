@@ -39,21 +39,35 @@ pub fn WorkspaceRuntime.park_from_recovery(
     window: spaceman.PhysicalWindowId,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_from_recovery(window, output, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(original) = me.parked.get(window) else { return .Applied }
+    if me.stays_on_screen(window) { return .Applied }
+    let displays = outputs.frames()
+    let park_output = WorkspaceRuntime.display_for_frame(original, displays) ?? output
+    let target = spaceman.geometry.parked_frame_clear_of(park_output, displays, outputs.screens(), original)
+    let outcome = WorkspaceBackend.set_parked_position(window, target)
+    let _ = me.omitted_windows.remove(window)
+    spaceman.Log.line("park from recovery: $window from $original (${spaceman.variant_name(outcome)})")
+    outcome
+}
 
 pub fn WorkspaceRuntime.park_window(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_window(window, output, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    me.park_window_toward_inner(window, output, .Keep, outputs, true)
+}
 
 pub fn WorkspaceRuntime.park_window_without_dialog_capture(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_window_without_dialog_capture(window, output, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    me.park_window_toward_inner(window, output, .Keep, outputs, false)
+}
 
 /// Park a window that is moving to a hidden workspace on another display.
 /// It parks off the edge of the display it currently occupies (falling
@@ -68,7 +82,9 @@ pub fn WorkspaceRuntime.park_window_across(
     from: spaceman.Rect,
     to: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_window_across(window, from, to, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    me.park_window_toward(window, from, .Across(from, to), outputs)
+}
 
 /// Park a window that is joining a hidden workspace with its recovery
 /// frame at `remembered` (position and size), so showing the workspace
@@ -79,7 +95,9 @@ pub fn WorkspaceRuntime.park_window_at(
     from: spaceman.Rect,
     remembered: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_window_at(window, from, remembered, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    me.park_window_toward(window, from, .At(remembered), outputs)
+}
 
 pub fn WorkspaceRuntime.park_window_toward(
     mut me: WorkspaceRuntime,
@@ -87,7 +105,9 @@ pub fn WorkspaceRuntime.park_window_toward(
     output: spaceman.Rect,
     relocate: Relocate,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_window_toward(window, output, relocate, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    me.park_window_toward_inner(window, output, relocate, outputs, true)
+}
 
 pub fn WorkspaceRuntime.park_window_toward_inner(
     mut me: WorkspaceRuntime,
@@ -96,7 +116,24 @@ pub fn WorkspaceRuntime.park_window_toward_inner(
     relocate: Relocate,
     outputs: spaceman.macos.DisplayOutputs,
     capture_departing: bool
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_window_toward_inner(window, output, relocate, outputs, capture_departing) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let plan = match me.plan_park(window, output, relocate, outputs, .None) {
+        .Ok(.Some(plan)) => plan
+        .Ok(.None) => return .Applied
+        .Err(outcome) => return outcome
+    }
+    let departing: Vec<DepartingDialog> = if capture_departing {
+        let from_display = WorkspaceRuntime.display_for_frame(plan.frame, outputs.frames()) ?? output
+        me.capture_departing_app_dialogs([window], from_display, .None, outputs)
+    } else { [] }
+    if !me.record_recovery(window, plan.recovery) { return .Unavailable }
+    let outcome = me.write_park(plan)
+    if outcome is .Applied && capture_departing {
+        me.record_parked_app_dialogs(departing, [window])
+        me.clear_recently_restored_if_hidden(window.app, outputs)
+    }
+    outcome
+}
 
 /// Read where parking `window` hides it and which recovery frame that
 /// records, writing nothing. `Ok(None)`: there is nothing to hide (the
@@ -112,7 +149,71 @@ pub fn WorkspaceRuntime.plan_park(
     relocate: Relocate,
     outputs: spaceman.macos.DisplayOutputs,
     server_frames: Option<view Map<u32, spaceman.Rect>>
-) -> Result<Option<ParkPlan>, spaceman.macos.ApplyOutcome> needs { spaceman.Log, WorkspaceBackend } { me.plan_park(window, output, relocate, outputs, server_frames) }
+) -> Result<Option<ParkPlan>, spaceman.macos.ApplyOutcome> needs { spaceman.Log, WorkspaceBackend } {
+    if me.stays_on_screen(window) { return .Ok(.None) }
+    let ax_frame = match WorkspaceBackend.frame(window) {
+        .Ok(frame) => frame
+        .Err(.Gone) => {
+            if !me.parked.contains_key(window) || me.confirm_gone(window) { return .Err(.Gone) }
+            // A parked window the window server still lists stays parked with
+            // its recovery frame and workspace; forgetting it as closed would
+            // strand its record unowned and halt every cycle (#844).
+            spaceman.Log.line("park skip: $window already parked and unreachable")
+            return .Ok(.None)
+        }
+        .Err(.Unavailable) => return .Err(.Unavailable)
+    }
+    // Prefer the window server's frame: Accessibility reads can be stale
+    // right after a move, which would misclassify the window and record a
+    // wrong recovery frame.
+    let server = match server_frames {
+        .Some(frames) => frames.get_cloned(window.window_id)
+        .None => WorkspaceBackend.window_server_frame(window)
+    }
+    let frame = server ?? ax_frame
+    let was_parked = me.parked.contains_key(window)
+    let displays = outputs.frames()
+    let recovery_frame = if !spaceman.geometry.shows_on(frame, displays) && !was_parked {
+        if !spaceman.geometry.shows_on(frame, me.displays.lost_displays())
+            || me.workspaces.workspace_of_any(window).is_none()
+            || WorkspaceBackend.confirms_set_aside(window) {
+            // The app keeps this window off-screen itself (or it is minimized
+            // / hidden). There is nothing to hide and no on-screen frame worth
+            // recording for recovery.
+            spaceman.Log.line("park skip: $window already off-screen at $frame")
+            return .Ok(.None)
+        }
+        spaceman.geometry.onto_displays(frame, [], output)
+    } else if !was_parked && me.strip_overhang.accepts(window, frame) {
+        // My Spaceman: a Scroll tile its strip put past a free edge comes back whole on its
+        // display (MY-139).
+        onto_own_display(frame, displays, output)
+    } else {
+        frame
+    }
+    let original = me.parked.get(window) ?? recovery_frame
+    let recovery = match relocate {
+        .At(remembered) => remembered
+        .Across(from, to) => {
+            let leaves = from != to
+                && (from.contains_center(original) || WorkspaceRuntime.display_for_frame(original, displays) == .Some(from))
+            if leaves { translate_frame_to_output(original, from, to) } else { original }
+        }
+        .Keep => original
+    }
+    // Park off the display the window currently occupies (falling back to
+    // `output` when already off-screen) so macOS does not clamp a
+    // cross-display write back on-screen. Use the window's current size so
+    // a grown window leaves nothing showing.
+    let park_output = WorkspaceRuntime.display_for_frame(frame, displays) ?? output
+    let park_size = spaceman.Rect {
+        width: std.num.max(frame.width, ax_frame.width),
+        height: std.num.max(frame.height, ax_frame.height),
+        ..frame
+    }
+    let parked = spaceman.geometry.parked_frame_clear_of(park_output, displays, outputs.screens(), park_size)
+    .Ok(.Some(ParkPlan { window, frame, was_parked, original, recovery, parked }))
+}
 
 /// Move a planned window off screen. Its recovery frame must already be
 /// durable. A write that does not land puts the window back where it
@@ -120,4 +221,23 @@ pub fn WorkspaceRuntime.plan_park(
 pub fn WorkspaceRuntime.write_park(
     mut me: WorkspaceRuntime,
     plan: ParkPlan
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.write_park(plan) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let window = plan.window
+    let outcome = WorkspaceBackend.set_parked_position(window, plan.parked)
+    spaceman.Log.line("park: $window from ${plan.recovery} (${spaceman.variant_name(outcome)})")
+    if outcome is .Applied {
+        me.parked.park_applied_from(window, WorkspaceBackend.now(), plan.frame)
+        let _ = me.omitted_windows.remove(window)
+    } else {
+        // Undo onto the frame it had, not the display it was heading to.
+        // If reverting the durable record fails, `record_recovery` already rolled
+        // `me.parked` back to what remains on disk (`plan.recovery`); never
+        // diverge memory from disk by inserting an unpersisted frame.
+        if plan.recovery != plan.original { let _ = me.record_recovery(window, plan.original) }
+        if !plan.was_parked {
+            let target = me.restore_target(plan.original)
+            let _ = me.restore_window_to(window, target)
+        }
+    }
+    outcome
+}

@@ -1,5 +1,5 @@
 /// The Scratchpad Lab's native side: hiding windows in the scratchpad, summoning them onto the
-/// focused display, and keeping the pure [`crate::scratchpad`] model honest as windows close,
+/// focused display, and keeping the pure `spaceman.scratchpad` model honest as windows close,
 /// workspaces switch, or the Lab is turned off.
 ///
 /// Hidden scratchpad windows are parked with the same durable recovery frames as inactive
@@ -15,14 +15,84 @@ pub fn WorkspaceRuntime.scratchpad_command(
     command: spaceman.scratchpad.ScratchpadCommand,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.scratchpad_command(command, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    if !me.config.labs().scratchpad { return .Err(WorkerError.from_str(LAB_OFF.clone())) }
+    match command {
+        .Toggle => me.toggle_scratchpad(outputs, cancelled)
+        .Mark => me.mark_scratchpad(move outputs, cancelled)
+    }
+}
 
 /// Send the focused window to the scratchpad, or take a shown scratchpad window out of it.
 pub fn WorkspaceRuntime.mark_scratchpad(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.mark_scratchpad(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let .Some(window) = me.current_focus() else { return .Err(WorkerError.from_str("Focused window is unavailable")) }
+    if me.workspaces.scratchpad().entry(window) is .Some(entry) {
+        return match entry.shown_on {
+            .Some(workspace) => me.release_from_scratchpad(window, workspace, move outputs, cancelled)
+            .None => .Err(WorkerError.from_str("Focused window is already hidden in the scratchpad"))
+        }
+    }
+    if me.workspaces.workspace_of_any(window).is_none() {
+        // A window observed for the first time may not be bound yet.
+        let _ = me.cycle(outputs.clone(), cancelled)?
+    }
+    let .Some(home) = me.workspaces.workspace_of_any(window) else {
+        return .Err(WorkerError.from_str("Focused window is not managed by Spaceman"))
+    }
+    // A pin shows on whichever workspace its display shows, which need not be its home, and
+    // stays on screen through every park, so it hides from there without its pin (#659).
+    let pinned = me.workspaces.is_pinned(window)
+    let workspace = if pinned {
+        let visible = me.visible_workspaces(outputs)
+        let .Some(shown) = me.shown_workspace_for(window, visible, outputs) else {
+            return .Err(WorkerError.from_str("Focused window is not on an active workspace"))
+        }
+        shown.workspace
+    } else { home }
+    if !me.is_visible(workspace, outputs) {
+        return .Err(WorkerError.from_str("Focused window is not on an active workspace"))
+    }
+    if me.parked.is_exempt(window) {
+        return .Err(WorkerError.from_str("Focused window keeps moving itself back on screen, so it cannot be hidden"))
+    }
+    // A floating window keeps its size; a tile gets the default summon size.
+    let size: Option<(i32, i32)> =
+        if me.workspaces.floating_workspace_of(window).is_some() { live_size(window) } else { .None }
+    let output = output_for(me.workspaces, workspace, outputs)
+    // Parked while its workspace still owns it: the recovery frame is durable before the
+    // window leaves the screen, and a crash before ownership changes restores it in place.
+    let canvas = me.layout_settings(workspace, output).canvas()
+    // The Scratchpad drops a float's record, pin included, once it is hidden. A rule pin
+    // is judged again on the next observation; only a hand pin needs putting back.
+    let pinned_by_hand = pinned && me.workspaces.unpin(window)
+    if pinned {
+        me.workspaces.set_rule_pinned(window, false)
+        me.workspaces.own_floating(window, workspace)
+    }
+    match me.park_window(window, output, outputs) {
+        .Applied if me.parked.contains_key(window) => ()
+        .Gone => {
+            me.forget_window_on(workspace, window, canvas)
+            return .Err(WorkerError.from_str("Focused window has closed"))
+        }
+        _ => {
+            if pinned { me.workspaces.own_floating(window, home) }
+            if pinned_by_hand { let _ = me.workspaces.pin(window) }
+            return .Err(WorkerError.from_str("Focused window could not be moved off-screen"))
+        }
+    }
+    me.forget_window_on(workspace, window, canvas)
+    let _ = me.workspaces.stash(window, size)
+    spaceman.Log.line("scratchpad: hid $window from workspace $workspace")
+    let layout = me.layout_workspace(workspace, output, cancelled)
+    me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+    me.focus_after_scratchpad(workspace, [window])
+    .Ok(me.status(layout.failed, outputs))
+}
 
 /// A shown scratchpad window leaves the scratchpad and joins the tiles of the workspace it
 /// is shown on, or floats there when a rule or its size keeps it out of the tiles. One
@@ -33,14 +103,32 @@ pub fn WorkspaceRuntime.release_from_scratchpad(
     workspace: spaceman.WorkspaceId,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.release_from_scratchpad(window, workspace, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    // A summon still landing becomes an ordinary restore.
+    me.parked.cancel_summon(window)
+    spaceman.Log.line("scratchpad: released $window on workspace $workspace")
+    if me.keeps_floating(window, outputs).is_some() {
+        me.workspaces.float(window, workspace, .Automatic)
+        me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+        return .Ok(me.status(0, outputs))
+    }
+    me.tile_in_place(window, workspace, outputs, cancelled)
+}
 
 /// Hide the scratchpad window shown on the focused display's workspace, or summon the next one.
 pub fn WorkspaceRuntime.toggle_scratchpad(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.toggle_scratchpad(outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let scratchpad = me.workspaces.scratchpad()
+    if scratchpad.is_empty() { return .Err(WorkerError.from_str("Scratchpad is empty")) }
+    let target = me.scratchpad_target(outputs).map_err(WorkerError.from_str)?
+    let shown = scratchpad.shown_on(target.workspace)
+    if !shown.is_empty() { return me.hide_scratchpad(shown, target, outputs) }
+    let .Some(window) = scratchpad.next_for(target.workspace) else { return .Err(WorkerError.from_str("Scratchpad is empty")) }
+    me.summon_scratchpad(window, target, outputs, cancelled)
+}
 
 /// The visible workspace a toggle acts on: the one showing on the display the
 /// focused float (pinned or not, #556/#652) or unmanaged window sits on, else the
@@ -49,7 +137,12 @@ pub fn WorkspaceRuntime.toggle_scratchpad(
 pub fn WorkspaceRuntime.scratchpad_target(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> Result<ResolvedWorkspace, str> needs { WorkspaceBackend } { me.scratchpad_target(outputs) }
+) -> Result<ResolvedWorkspace, str> needs { WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    visible.retain({ resolved => me.scope.manages_selector(resolved.selector) })
+    let (target, _) = me.focused_visible_workspace(visible, outputs)?
+    .Ok(target)
+}
 
 pub fn WorkspaceRuntime.summon_scratchpad(
     mut me: WorkspaceRuntime,
@@ -57,7 +150,58 @@ pub fn WorkspaceRuntime.summon_scratchpad(
     target: ResolvedWorkspace,
     outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.summon_scratchpad(window, target, outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let size = me.workspaces.scratchpad().entry(window).and_then({ move entry => entry.size })
+    let frame = spaceman.scratchpad.summon_frame(target.output, size)
+    let recovery = me.parked.record(window).cloned()
+    let expected = me.restore_target(frame)
+    match me.write_restore_position(window, expected) {
+        .Applied => ()
+        .Gone => {
+            spaceman.Log.line("scratchpad: $window closed while hidden")
+            me.leave_scratchpad(window)
+            me.persist_removal_or_rollback(window, move recovery)
+            return me.toggle_scratchpad(outputs, cancelled)
+        }
+        outcome => {
+            if outcome == .Unavailable {
+                me.rescue_blocking_modals([window], .None, [], .None, target.output, outputs)
+            }
+            return .Err(WorkerError.from_str("Scratchpad window could not be shown"))
+        }
+    }
+    let placement = spaceman.Placement { slot: spaceman.SlotId { raw: 0 }, window: .Some(window), frame }
+    let settings = me.layout_settings(target.workspace, target.output)
+    let failed = failed_results(WorkspaceBackend.apply_managed([placement], settings, cancelled))
+    me.workspaces.show_scratchpad(window, target.workspace)
+    me.prune_parked_app_dialogs(.Some(outputs))
+    if me.focus.guarded_window() == .Some(window) { me.focus.clear_guard() }
+    if !WorkspaceBackend.confirms_set_aside(window) {
+        me.note_restored_app(window.app, target.output)
+        let rescue_apps = spaceman.map_of([(window.app, target.output)])
+        me.clear_departure_guard_for_returning_apps(rescue_apps)
+        let rescued: Set<u32> = Set.new()
+        failed += me.rescue_offscreen_app_windows(rescue_apps, outputs, mut rescued)
+    }
+    // Like any restore, the recovery frame is retired only once the window server
+    // confirms the window arrived at its centered summon frame; until then its owner's
+    // cycles confirm or retry the centered destination rather than the former tile frame.
+    if me.parked.contains_key(window) {
+        if arrived(window, expected) {
+            let record = me.commit_unparked(window)
+            me.persist_removal_or_rollback(window, move record)
+        } else {
+            me.parked.summon_written(window, frame, WorkspaceBackend.now())
+        }
+    }
+    if !me.focus_scratchpad_target(window, []) { spaceman.Log.line("scratchpad: could not focus $window") }
+    me.record_focused_workspace(target.workspace)
+    spaceman.Log.line("scratchpad: showed $window on workspace ${target.workspace}")
+    me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+    let status = me.status(failed, outputs)
+    status.hud = .Some(me.hud_for(target.workspace, .Workspace, .None, outputs))
+    .Ok(status)
+}
 
 /// Confirms an arrived scratchpad summon or promotes its pending target over
 /// the stale pre-summon tile recovery frame before moving the float to another
@@ -65,7 +209,14 @@ pub fn WorkspaceRuntime.summon_scratchpad(
 pub fn WorkspaceRuntime.settle_pending_summon_for_move(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) needs { spaceman.Log, WorkspaceBackend } { me.settle_pending_summon_for_move(window) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(summon) = me.parked.summon_destination(window) else { return }
+    let expected = me.restore_target(summon)
+    if me.parked.contains_key(window) {
+        let _ = me.finish_scratchpad_summon(window, summon, true)
+        if me.parked.contains_key(window) { let _ = me.record_recovery(window, expected) }
+    }
+}
 
 /// Confirms or retries a summoned scratchpad window's centered destination without
 /// replacing it with the old parked recovery frame.
@@ -74,14 +225,57 @@ pub fn WorkspaceRuntime.finish_scratchpad_summon(
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect,
     retry_throttled: bool
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.finish_scratchpad_summon(window, target, retry_throttled) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(recovery) = me.parked.record(window).cloned() else { return .Applied }
+    let target = me.restore_target(target)
+    let outcome = spaceman.macos.ApplyOutcome.Applied
+    if !arrived(window, target) {
+        if retry_throttled { return .Applied }
+        // Applied keeps the summon pending (and throttles the next retry)
+        // until the window server confirms the window arrived.
+        outcome = me.write_restore_position(window, target)
+        if outcome is .Applied && !arrived(window, target) { return .Applied }
+    }
+    if outcome is .Applied | .Gone {
+        let _ = me.commit_unparked(window)
+        me.persist_removal_or_rollback(window, .Some(recovery))
+    }
+    outcome
+}
+
+/// Whether the window server has `window` at the summon frame `target`.
+priv fn arrived(window: spaceman.PhysicalWindowId, target: spaceman.Rect) -> bool needs { WorkspaceBackend } {
+    WorkspaceBackend.window_server_frame(window) is .Some(actual)
+        && actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE)
+}
+
+/// The size `window` has now, when Accessibility reads it.
+priv fn live_size(window: spaceman.PhysicalWindowId) -> Option<(i32, i32)> needs { WorkspaceBackend } {
+    if WorkspaceBackend.frame(window) is .Ok(frame) { .Some((frame.width, frame.height)) } else { .None }
+}
 
 pub fn WorkspaceRuntime.hide_scratchpad(
     mut me: WorkspaceRuntime,
     windows: [spaceman.PhysicalWindowId],
     target: ResolvedWorkspace,
     outputs: spaceman.macos.DisplayOutputs
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } { me.hide_scratchpad(windows, target, outputs) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let failed: u64 = 0
+    for window in windows {
+        let size = live_size(window)
+        match me.park_scratchpad_window(window, target.output, outputs) {
+            .Applied => {
+                me.workspaces.hide_scratchpad(window, size)
+                me.clear_recently_restored_if_hidden(window.app, outputs)
+            }
+            .Gone => ()
+            _ => failed += 1
+        }
+    }
+    me.persist_workspace_state_if_changed().map_err(WorkerError.from_str)?
+    me.focus_after_scratchpad(target.workspace, windows)
+    .Ok(me.status(failed, outputs))
+}
 
 /// Park a shown scratchpad window; the caller then hides it. A closed window leaves the
 /// scratchpad (`Gone`); any other failure leaves it shown.
@@ -90,22 +284,72 @@ pub fn WorkspaceRuntime.park_scratchpad_window(
     window: spaceman.PhysicalWindowId,
     output: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.park_scratchpad_window(window, output, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let already_parked_not_summoned = me.parked.contains_key(window) && me.parked.summon_destination(window).is_none()
+    let already_hidden = already_parked_not_summoned
+        && WorkspaceBackend.window_server_frame(window) is .Some(frame)
+        && !spaceman.geometry.shows_on(frame, outputs.frames())
+    if !already_hidden {
+        let outcome = if already_parked_not_summoned {
+            me.park_window_without_dialog_capture(window, output, outputs)
+        } else { me.park_window(window, output, outputs) }
+        match outcome {
+            .Applied if me.parked.contains_key(window) => ()
+            .Gone => {
+                me.leave_scratchpad(window)
+                me.workspaces.forget_floating(window)
+                return .Gone
+            }
+            .Applied => return .Unavailable
+            outcome => return outcome
+        }
+    }
+    spaceman.Log.line("scratchpad: hid $window")
+    .Applied
+}
 
 /// `window` left the scratchpad; a summon still landing becomes an ordinary restore.
-pub fn WorkspaceRuntime.leave_scratchpad(
-    mut me: WorkspaceRuntime,
-    window: spaceman.PhysicalWindowId
-) { me.leave_scratchpad(window) }
+pub fn WorkspaceRuntime.leave_scratchpad(mut me: WorkspaceRuntime, window: spaceman.PhysicalWindowId) {
+    let _ = me.workspaces.leave_scratchpad(window)
+    me.parked.cancel_summon(window)
+}
 
-pub fn WorkspaceRuntime.clear_scratchpad(mut me: WorkspaceRuntime) { me.clear_scratchpad() }
+pub fn WorkspaceRuntime.clear_scratchpad(mut me: WorkspaceRuntime) {
+    for window in me.workspaces.clear_scratchpad() { me.parked.cancel_summon(window) }
+}
 
 /// Hand focus back to the workspace's tiles once a scratchpad window leaves the screen.
 pub fn WorkspaceRuntime.focus_after_scratchpad(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     hidden: [spaceman.PhysicalWindowId]
-) needs { spaceman.Log, WorkspaceBackend } { me.focus_after_scratchpad(workspace, hidden) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let reported = WorkspaceBackend.focused_window()
+    let frontmost = WorkspaceBackend.frontmost_application()
+    let shown_here = reported is .Some(window)
+        && !spaceman.contains(hidden, window)
+        && (me.workspaces.workspace_of_any(window) == .Some(workspace) || me.stays_on_screen(window))
+        && me.is_visible_unhidden_window(window)
+    let preferred = me.workspaces.preferred_focus(workspace)
+    let target = if preferred.is_some() { preferred } else {
+        spaceman.nth(me.workspaces.engine(workspace).bound_windows(), 0)
+    }
+    if target is .Some(next) {
+        if !me.focus_scratchpad_target(next, hidden) {
+            spaceman.Log.line("scratchpad: could not focus $next on workspace $workspace")
+            me.focus.end_request()
+        }
+    } else { me.focus.end_request() }
+    if shown_here || (target.is_some() && reported == target) {
+        me.clear_suppressed_focus()
+        return
+    }
+    let left = spaceman.nth(hidden, 0)
+    me.guard_departure(
+        if reported.is_some() { reported } else { left },
+        if frontmost.is_some() { frontmost } else { left.map({ move window => window.app }) }
+    )
+}
 
 /// Requests focus on `target` and records the request so immediate
 /// follow-up commands address `target` while Accessibility still reports the
@@ -114,7 +358,11 @@ pub fn WorkspaceRuntime.focus_scratchpad_target(
     mut me: WorkspaceRuntime,
     target: spaceman.PhysicalWindowId,
     extra_stale: [spaceman.PhysicalWindowId]
-) -> bool needs { WorkspaceBackend } { me.focus_scratchpad_target(target, extra_stale) }
+) -> bool needs { WorkspaceBackend } {
+    let left: Vec<Option<spaceman.PhysicalWindowId>> = [WorkspaceBackend.focused_window()]
+    for window in extra_stale { left.push(.Some(window)) }
+    me.request_focus(target, move left)
+}
 
 /// After every worker command: hide windows whose workspace was switched away (i3 keeps them
 /// hidden until summoned again), let go of hidden windows that closed or came back on screen
@@ -125,4 +373,80 @@ pub fn WorkspaceRuntime.focus_scratchpad_target(
 pub fn WorkspaceRuntime.sync_scratchpad(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.sync_scratchpad(outputs) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    let scratchpad = me.workspaces.scratchpad()
+    if scratchpad.is_empty() { return false }
+    if !me.config.labs().scratchpad {
+        let hidden = scratchpad.hidden()
+        let restored_any = !hidden.is_empty()
+        let displays = outputs.frames()
+        let candidate_displays: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.with_capacity(hidden.len())
+        for window in hidden {
+            let display = me.recovery_target(window).and_then({ move target =>
+                spaceman.geometry.display_for_frame(target, displays, 1)
+            })
+            candidate_displays.insert(window, display ?? outputs.main().frame)
+        }
+        me.clear_scratchpad()
+        spaceman.Log.line("scratchpad: Lab off; restoring ${hidden.len()} window(s)")
+        let (_, eligible) = me.restore_windows_reporting(hidden, true)
+        let rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+        for window in eligible {
+            if candidate_displays.get_cloned(window) is .Some(display) {
+                let _ = rescue_apps.ensure(window.app, display)
+                me.note_restored_app(window.app, display)
+            }
+        }
+        if !rescue_apps.is_empty() {
+            me.prune_parked_app_dialogs(.Some(outputs))
+            me.clear_departure_guard_for_returning_apps(rescue_apps)
+            let rescued: Set<u32> = Set.new()
+            let _ = me.rescue_offscreen_app_windows(rescue_apps, outputs, mut rescued)
+        }
+        return restored_any
+    }
+    let visible = visible_workspaces(me.visible_workspaces(outputs))
+    let closed: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    let hid = false
+    for entry in scratchpad.entries() {
+        let window = entry.window
+        match entry.shown_on {
+            .Some(workspace) if visible.contains(workspace) => ()
+            .Some(workspace) => {
+                let output = output_for(me.workspaces, workspace, outputs)
+                // Prefer the window's live (or pending-summon) size over `me.parked`:
+                // when a workspace switch happens before a delayed summon is confirmed,
+                // `me.parked` still holds the pre-summon tile recovery frame (#258).
+                let size = live_size(window)
+                if size.is_none() { size = size_known_to(me.parked, window) }
+                if me.park_scratchpad_window(window, output, outputs) == .Applied {
+                    me.workspaces.hide_scratchpad(window, size)
+                    me.clear_recently_restored_if_hidden(window.app, outputs)
+                    hid = true
+                }
+            }
+            // Back on screen by other means (healed, recovered): an ordinary window.
+            .None if !me.parked.contains_key(window) => me.leave_scratchpad(window)
+            .None => {
+                if WorkspaceBackend.is_process_running(window.app)
+                    && (WorkspaceBackend.window_server_frame(window).is_some()
+                        || !(WorkspaceBackend.frame(window) is .Err(.Gone))) { continue }
+                spaceman.Log.line("scratchpad: $window closed while hidden")
+                if me.commit_unparked(window) is .Some(record) { closed.push((window, record)) }
+                me.leave_scratchpad(window)
+            }
+        }
+    }
+    me.persist_removals_or_rollback(move closed)
+    if hid && me.persist_workspace_state_if_changed() is .Err(error) {
+        spaceman.Log.line("scratchpad: could not persist workspace state: $error")
+    }
+    hid
+}
+
+/// The size a pending summon gives `window`, or else the one it was parked with.
+priv fn size_known_to(parked: ParkTable, window: spaceman.PhysicalWindowId) -> Option<(i32, i32)> {
+    let summoned = parked.summon_destination(window)
+    let frame = if summoned.is_some() { summoned? } else { parked.get(window)? }
+    .Some((frame.width, frame.height))
+}

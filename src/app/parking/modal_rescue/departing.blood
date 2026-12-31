@@ -14,7 +14,11 @@ pub struct DepartingDialog {
     pub min_staying_dist: Option<i64>
 }
 
-pub fn squared_center_dist(a: spaceman.Rect, b: spaceman.Rect) -> i64 { spaceman.app.squared_center_dist(a, b) }
+pub fn squared_center_dist(a: spaceman.Rect, b: spaceman.Rect) -> i64 {
+    let dx = a.x.to_i64() + a.width.to_i64() / 2 - (b.x.to_i64() + b.width.to_i64() / 2)
+    let dy = a.y.to_i64() + a.height.to_i64() / 2 - (b.y.to_i64() + b.height.to_i64() / 2)
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+}
 
 /// Retains a `parked_app_dialogs` entry only while its parent is genuinely parked in a hidden
 /// state (not actively `Restoring` on this Space, hidden if Scratchpad, not pinned, and owned
@@ -23,7 +27,44 @@ pub fn squared_center_dist(a: spaceman.Rect, b: spaceman.Rect) -> i64 { spaceman
 pub fn WorkspaceRuntime.prune_parked_app_dialogs(
     mut me: WorkspaceRuntime,
     outputs: Option<view spaceman.macos.DisplayOutputs>
-) needs { WorkspaceBackend } { me.prune_parked_app_dialogs(outputs) }
+) needs { WorkspaceBackend } {
+    if me.parked_app_dialogs.is_empty() { return }
+    let now = WorkspaceBackend.now()
+    let shown: Set<spaceman.WorkspaceId> = if outputs is .Some(connected) {
+        visible_workspaces(me.visible_workspaces(connected))
+    } else { Set.new() }
+    let dialogs = std.mem.take(mut me.parked_app_dialogs)
+    dialogs.retain({ _, parent => me.is_hidden_parent(parent, shown) })
+    me.parked_app_dialogs = dialogs
+    if outputs is .Some(connected) {
+        let settled: Vec<spaceman.PhysicalWindowId> = []
+        me.parked_app_dialogs.for_each({ dialog_id, parent =>
+            if !me.parked.settling(parent, now) {
+                settled.push(spaceman.PhysicalWindowId { app: parent.app, window_id: dialog_id })
+            }
+        })
+        for dialog in settled {
+            if me.display_containing_modal(dialog, connected).is_some() {
+                let _ = me.parked_app_dialogs.remove(dialog.window_id)
+            }
+        }
+    }
+}
+
+/// Whether `parent` is parked and hidden while the displays show the workspaces in `shown`.
+priv fn WorkspaceRuntime.is_hidden_parent(
+    me: WorkspaceRuntime,
+    parent: spaceman.PhysicalWindowId,
+    shown: Set<spaceman.WorkspaceId>
+) -> bool {
+    if !me.parked.contains_key(parent) { return false }
+    if me.parked.is_restoring(parent) && !me.inaccessible_since.contains(parent) { return false }
+    if me.workspaces.scratchpad().entry(parent) is .Some(entry) {
+        return match entry.shown_on { .Some(workspace) => !shown.contains(workspace), .None => true }
+    }
+    if me.stays_on_screen(parent) { return false }
+    match me.workspaces.workspace_of_any(parent) { .Some(workspace) => !shown.contains(workspace), .None => false }
+}
 
 /// Captures unmanaged dialogs currently centered on the screen containing `display` that
 /// belong to any app in `parking`, along with the distance to the nearest non-parking visible
@@ -34,7 +75,42 @@ pub fn WorkspaceRuntime.capture_departing_app_dialogs(
     display: spaceman.Rect,
     departing_workspace: Option<spaceman.WorkspaceId>,
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<DepartingDialog> needs { WorkspaceBackend } { me.capture_departing_app_dialogs(parking, display, departing_workspace, outputs) }
+) -> Vec<DepartingDialog> needs { WorkspaceBackend } {
+    me.prune_parked_app_dialogs(.Some(outputs))
+    let leaving = [window for window in parking if !me.stays_on_screen(window)]
+    if leaving.is_empty() { return [] }
+    let .Some(candidates) = WorkspaceBackend.modal_window_candidates() else { return [] }
+    let screen = spaceman.find(outputs.screens(), { item => item.contains_center(display) }) ?? display
+    let visible = me.visible_workspaces(outputs)
+    let server_frames: Option<Option<Map<u32, spaceman.Rect>>> = .None
+    let departing: Vec<DepartingDialog> = []
+    for candidate in candidates {
+        let dialog = candidate.window
+        if (!screen.contains_center(candidate.frame) && !display.contains_center(candidate.frame))
+            || me.parked.contains_key(dialog)
+            || me.workspaces.is_pinned(dialog)
+            || me.workspaces.scratchpad().contains(dialog)
+            || me.workspaces.workspace_of_any(dialog).is_some() { continue }
+        if !leaving.any({ window => window.app == dialog.app }) { continue }
+        let min_staying_dist = me.nearest_staying_sibling_dist(
+            dialog.app,
+            candidate.frame,
+            leaving,
+            display,
+            departing_workspace,
+            visible,
+            mut server_frames,
+            outputs
+        )
+        departing.push(DepartingDialog {
+            dialog_id: dialog.window_id,
+            app: dialog.app,
+            frame: candidate.frame,
+            min_staying_dist
+        })
+    }
+    departing
+}
 
 pub fn WorkspaceRuntime.nearest_staying_sibling_dist(
     mut me: WorkspaceRuntime,
@@ -46,16 +122,81 @@ pub fn WorkspaceRuntime.nearest_staying_sibling_dist(
     visible: [ResolvedWorkspace],
     mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<i64> needs { WorkspaceBackend } { me.nearest_staying_sibling_dist(app, dialog_frame, parking, display, departing_workspace, visible, mut server_frames, outputs) }
+) -> Option<i64> needs { WorkspaceBackend } {
+    let siblings: Vec<spaceman.PhysicalWindowId> = []
+    for resolved in visible {
+        if resolved.output != display { continue }
+        for window in me.workspaces.windows(resolved.workspace) {
+            if window.app == app && !spaceman.contains(parking, window) && !me.stays_on_screen(window) { siblings.push(window) }
+        }
+        if departing_workspace == .Some(resolved.workspace) { continue }
+        for entry in me.workspaces.scratchpad().entries() {
+            if entry.shown_on == .Some(resolved.workspace)
+                && entry.window.app == app
+                && !spaceman.contains(parking, entry.window) { siblings.push(entry.window) }
+        }
+    }
+    let live_siblings: Vec<spaceman.PhysicalWindowId> = []
+    for window in siblings {
+        if me.is_visible_unhidden_window_cached(window, .None, mut server_frames) { live_siblings.push(window) }
+    }
+    for home in spaceman.WorkspaceId.all_slots() {
+        for window in me.workspaces.windows(home) {
+            if window.app == app
+                && !spaceman.contains(parking, window)
+                && me.stays_on_screen(window)
+                && me.is_visible_unhidden_window_cached(window, .None, mut server_frames)
+                && me.pinned_window_display_cached(window, home, .None, mut server_frames, outputs) == display {
+                live_siblings.push(window)
+            }
+        }
+    }
+    let nearest: Option<i64> = .None
+    for window in live_siblings {
+        let .Some(frame) = cached_server_frame(window, mut server_frames) else { continue }
+        let dist = squared_center_dist(frame, dialog_frame)
+        nearest = .Some(match nearest { .Some(least) => std.num.min(least, dist), .None => dist })
+    }
+    nearest
+}
 
 /// Attributes captured departing child dialogs to the actually-parked window of the same app
 /// whose pre-park frame center is nearest each dialog's pre-park center, without stealing from
 /// a strictly closer non-parking visible sibling or a strictly closer already-parked parent.
 pub fn WorkspaceRuntime.record_parked_app_dialogs(
     mut me: WorkspaceRuntime,
-    move departing: Vec<DepartingDialog>,
+    departing: [DepartingDialog],
     parked_done: [spaceman.PhysicalWindowId]
-) needs { WorkspaceBackend } { me.record_parked_app_dialogs(move departing, parked_done) }
+) needs { WorkspaceBackend } {
+    let now = WorkspaceBackend.now()
+    for item in departing {
+        let nearest = spaceman.min_by_key(parked_done, { window =>
+            if window.app == item.app && me.parked.contains_key(window) {
+                Option.Some((me.pre_park_dist(window, item.frame, now), window.window_id))
+            } else { .None }
+        })
+        let .Some(parent) = nearest else { continue }
+        let dist = me.pre_park_dist(parent, item.frame, now)
+        if item.min_staying_dist is .Some(staying) && staying < dist { continue }
+        if me.parked_app_dialogs.get_cloned(item.dialog_id) is .Some(existing)
+            && existing != parent
+            && me.parked.contains_key(existing)
+            && me.parked.settling(existing, now)
+            && me.pre_park_dist(existing, item.frame, now) < dist { continue }
+        me.parked_app_dialogs.insert(item.dialog_id, parent)
+    }
+}
+
+/// How far the center of `frame` is from where parked `window` was on screen.
+priv fn WorkspaceRuntime.pre_park_dist(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    now: u64
+) -> i64 {
+    let before = match me.parked.settling_from(window, now) { .Some(from) => Option.Some(from), .None => me.parked.get(window) }
+    match before { .Some(shown) => squared_center_dist(shown, frame), .None => std.i64.MAX }
+}
 
 /// Returns the usable display frame containing `window`'s live CG center (or `None` if
 /// `window` is off every connected screen).
@@ -63,7 +204,15 @@ pub fn WorkspaceRuntime.display_containing_modal(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Option<spaceman.Rect> needs { WorkspaceBackend } { me.display_containing_modal(window, outputs) }
+) -> Option<spaceman.Rect> needs { WorkspaceBackend } {
+    let (frame, _) = WorkspaceBackend.modal_window_frame(window)?
+    let displays = outputs.displays()
+    let screens = outputs.screens()
+    for i in 0..displays.len() {
+        if screens[i].contains_center(frame) || displays[i].frame.contains_center(frame) { return .Some(displays[i].frame) }
+    }
+    .None
+}
 
 /// Whether `app` has any unparked/restoring, non-set-aside window (other than `exclude`)
 /// currently visible on `display` (active workspace, shown Scratchpad, or pinned float).
@@ -73,7 +222,10 @@ pub fn WorkspaceRuntime.has_visible_unhidden_window_of_app_on_display(
     exclude: Option<spaceman.PhysicalWindowId>,
     display: spaceman.Rect,
     outputs: spaceman.macos.DisplayOutputs
-) -> bool needs { WorkspaceBackend } { me.has_visible_unhidden_window_of_app_on_display(app, exclude, display, outputs) }
+) -> bool needs { WorkspaceBackend } {
+    let server_frames: Option<Option<Map<u32, spaceman.Rect>>> = .None
+    me.has_visible_unhidden_window_of_app_on_display_cached(app, exclude, display, mut server_frames, outputs)
+}
 
 pub fn WorkspaceRuntime.has_visible_unhidden_window_of_app_on_display_cached(
     mut me: WorkspaceRuntime,
@@ -82,4 +234,21 @@ pub fn WorkspaceRuntime.has_visible_unhidden_window_of_app_on_display_cached(
     display: spaceman.Rect,
     mut server_frames: Option<Option<Map<u32, spaceman.Rect>>>,
     outputs: spaceman.macos.DisplayOutputs
-) -> bool needs { WorkspaceBackend } { me.has_visible_unhidden_window_of_app_on_display_cached(app, exclude, display, mut server_frames, outputs) }
+) -> bool needs { WorkspaceBackend } {
+    for resolved in me.visible_workspaces(outputs) {
+        if resolved.output != display { continue }
+        for window in me.app_windows_shown_with(app, resolved.workspace) {
+            if exclude != .Some(window) && me.is_visible_unhidden_window_cached(window, .None, mut server_frames) { return true }
+        }
+    }
+    for home in spaceman.WorkspaceId.all_slots() {
+        for window in me.workspaces.windows(home) {
+            if window.app == app
+                && exclude != .Some(window)
+                && me.stays_on_screen(window)
+                && me.is_visible_unhidden_window_cached(window, .None, mut server_frames)
+                && me.pinned_window_display_cached(window, home, .None, mut server_frames, outputs) == display { return true }
+        }
+    }
+    false
+}

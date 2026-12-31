@@ -1,6 +1,6 @@
 /// Salvaging a `parked-windows.json` that no longer reads whole.
 ///
-/// The file is a JSON array of `[window, recovery frame]` pairs (`crate::serde_map`). One bad
+/// The file is a JSON array of `[window, recovery frame]` pairs ([[spaceman.Pairs]]). One bad
 /// pair used to stop startup, and with it the restoration of every other parked window. When
 /// the file is still a JSON array, each pair that reads as a parked window is kept; the rest
 /// (and any repeat of a window already kept) go to a mode-`0600` quarantine file beside it
@@ -13,25 +13,92 @@ namespace spaceman.app
 pub const QUARANTINE_SLOTS: u64 = 100
 
 /// An unreadable file's entries split into parked windows and everything else.
-@derive(Eq, Show)
 pub struct Salvage {
     pub kept: Map<spaceman.PhysicalWindowId, spaceman.Rect>
-    pub quarantined: Vec<spaceman.Foreign>
+    pub quarantined: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct Quarantine {
+    entries: Vec<std.json.Value>
+    error: str
+    source: str
 }
 
 /// Splits a JSON array into the entries that read as parked windows and the rest. `None`
 /// when `bytes` are not a JSON array at all.
-pub fn salvage(bytes: [u8]) -> Option<Salvage> { spaceman.app.salvage(bytes) }
+pub fn salvage(bytes: [u8]) -> Option<Salvage> {
+    let file = std.json.Value.parse_bytes(bytes) catch { _ => return .None }
+    if !file.is_array() { return .None }
+    let kept: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.with_capacity(file.len())
+    let quarantined: Vec<std.json.Value> = []
+    for i in 0..file.len() {
+        let .Some(entry) = file.at_view(i) else { break }
+        match parked_window(entry) {
+            // A repeat can't be told from the first: keep the first, quarantine the repeat.
+            .Some((window, frame)) if !kept.contains(window) => kept.insert(window, frame)
+            _ => quarantined.push(entry.to_owned())
+        }
+    }
+    .Some(Salvage { kept, quarantined })
+}
+
+/// The window and recovery frame `entry` holds, when it is a `[window, frame]` pair.
+priv fn parked_window(entry: std.json.Value) -> Option<(spaceman.PhysicalWindowId, spaceman.Rect)> {
+    if !entry.is_array() || entry.len() != 2 { return .None }
+    let window = spaceman.decode<spaceman.PhysicalWindowId>(entry.at_view(0)?.encode()).ok()?
+    let frame = spaceman.decode<spaceman.Rect>(entry.at_view(1)?.encode()).ok()?
+    .Some((window, frame))
+}
 
 /// Reads the parked windows at `path`, salvaging a damaged file as the module docs describe.
 pub fn load_parked_file(
     path: str
-) -> Result<Map<spaceman.PhysicalWindowId, spaceman.Rect>, str> needs { spaceman.Log, std.sys.Fs, std.sys.Process } { spaceman.app.load_parked_file(path) }
+) -> Result<Map<spaceman.PhysicalWindowId, spaceman.Rect>, str> needs { spaceman.Log, std.sys.Fs, std.sys.Process } {
+    let bytes = match spaceman.files.read(path) {
+        .Ok(bytes) => bytes
+        .Err(error) if error.kind is .NotFound => return .Ok(Map.new())
+        .Err(error) => return .Err("failed to read parked-window state: ${spaceman.files.reason(error)}")
+    }
+    let error = match try std.json.decode_bytes<spaceman.Pairs<spaceman.PhysicalWindowId, spaceman.Rect>>(bytes) {
+        .Ok(parked) => return .Ok(parked.map)
+        .Err(bad) => "parked-window state is invalid: $bad"
+    }
+    let .Some(found) = salvage(bytes) else { return .Err(error) }
+    let Salvage { kept, quarantined } = move found
+    let moved = quarantined.len()
+    let quarantine = match quarantine(path, error, move quarantined) {
+        .Ok(file) => file
+        .Err(cause) => return .Err("$error; could not quarantine its unreadable entries: ${spaceman.files.reason(cause)}")
+    }
+    spaceman.Log.line("$error; restoring ${kept.len()} parked windows and moving $moved unreadable entries to ${std.path.file_name(quarantine) ?? ""}")
+    // The quarantine holds the rest, so the file may now hold only what reads.
+    let whole = spaceman.Pairs { map: kept }
+    if spaceman.state_file.write_atomic(path, std.bytes.of_str(spaceman.encode(whole))) is .Err(cause) {
+        spaceman.Log.line("could not rewrite salvaged parked-window state: ${spaceman.files.reason(cause)}")
+    }
+    .Ok(whole.map)
+}
 
 /// Writes `entries` to the first free `<stem>.corrupt[.N].json` beside `path`, owner-only,
 /// and returns where. Never replaces an earlier quarantine.
 pub fn quarantine(
     path: str,
     error: str,
-    entries: [spaceman.Foreign]
-) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Process } { spaceman.app.quarantine(path, error, entries) }
+    move entries: Vec<std.json.Value>
+) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Process } {
+    let source = std.path.file_name(path) ?? ""
+    let stem = if spaceman.rsplit_once(source, ".") is .Some(parts) { parts.0 } else { source }
+    let folder = std.path.parent(path) ?? ""
+    for slot in 1..=QUARANTINE_SLOTS {
+        let name = if slot == 1 { "$stem.corrupt.json" } else { "$stem.corrupt.$slot.json" }
+        let target = std.path.join(folder, name)
+        if spaceman.files.exists(target) { continue }
+        let body = spaceman.encode(Quarantine { entries, error: error.clone(), source })
+        let pretty = std.json.format_pretty(body) ?? body
+        spaceman.state_file.write_atomic_owner_only(target, std.bytes.of_str(pretty))?
+        return .Ok(target)
+    }
+    // Every quarantine file name is taken.
+    .Err(spaceman.files.error(.Exists, std.path.join(folder, "$stem.corrupt.json")))
+}

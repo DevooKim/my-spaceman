@@ -7,18 +7,26 @@ namespace spaceman.app
 /// snapshot must not retire a slot.
 pub const OMISSION_SETTLE: u64 = spaceman.seconds(2)
 
+/// What one cycle saw, for reconciling each display with it.
 pub struct ReconcileDisplayContext {
     pub observation: view spaceman.NativeObservation
     pub affinity_policy: view FrozenAffinityPolicy
     pub pre_focus: Option<spaceman.PhysicalWindowId>
     pub server_frames: Option<view Map<u32, spaceman.Rect>>
     pub onscreen_frames: Option<view Map<u32, spaceman.Rect>>
-    pub window_owners: Map<u32, Option<spaceman.AppInstanceId>>
     pub cancelled: view std.sync.Atomic<bool>
-    pub failed: u64
-    pub close_recheck: Option<u64>
-    pub fullscreen_hud: Option<spaceman.WorkspaceId>
-    pub applied_any: bool
+}
+
+/// What the displays of one cycle came to so far.
+@derive(Default)
+pub struct CycleTally {
+    pub failed: u64 = 0
+    pub close_recheck: Option<u64> = .None
+    pub fullscreen_hud: Option<spaceman.WorkspaceId> = .None
+    pub applied_any: bool = false
+    /// Per-cycle memoization of `WorkspaceBackend.window_owners` queries so
+    /// multiple omitted windows share one WindowServer lookup per window ID.
+    pub window_owners: Map<u32, Option<spaceman.AppInstanceId>> = Map.new()
 }
 
 /// One background cycle; see `cycle`, which times it for Space slides.
@@ -26,7 +34,260 @@ pub fn WorkspaceRuntime.run_cycle(
     mut me: WorkspaceRuntime,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.run_cycle(move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let tally = CycleTally.default()
+    if cancelled.load(std.sync.Ordering.Acquire) { return .Err(.Cancelled) }
+    me.focus.note_pointer(WorkspaceBackend.pointer_location())
+    if me.active_space_hold(outputs) is .Some(until) { return .Ok(me.defer_for_space_transition(until, outputs)) }
+    if !WorkspaceBackend.mouse_down() { me.abandon_gesture(.Some(outputs), cancelled) }
+    me.prune_recently_restored_apps()
+    me.prune_parked_app_dialogs(.Some(outputs))
+    me.follow_displays(outputs)
+    me.settle_empty_choice(outputs)
+    me.reconcile_recently_restored_for_outputs(outputs)
+    let already_rescued: Set<u32> = Set.new()
+    // Parking is durable before workspace ownership. A crash between those
+    // writes must not strand an unowned window behind an otherwise valid state.
+    // Hidden scratchpad windows are unowned on purpose until summoned.
+    tally.failed += me.recover_unowned_parked(mut already_rescued).map_err(WorkerError.from_str)?
+    let visible = me.visible_workspaces(outputs)
+    let frontmost = WorkspaceBackend.frontmost_application()
+    let focused = WorkspaceBackend.focused_window()
+    let focused_is_frontmost = focused is .Some(window) && !(frontmost is .Some(app) && window.app != app)
+    // One window-server snapshot serves every authoritative-frame check in
+    // this cycle; per-window queries would each copy the full window list.
+    let server_snapshot = WorkspaceBackend.window_server_frames()
+    // A guard lasts until Accessibility reports a different focus, and a
+    // report a focus request in flight explains is no focus change at all:
+    // it must neither switch a display nor rewrite history (#399).
+    let _ = me.retry_follow_after_space_change()
+    if focused_is_frontmost && focused is .Some(reported) { me.reclaim_from_sibling(reported, visible) }
+    let suppressed = me.focus.holds_back(WorkspaceBackend.now(), focused, frontmost, focused_is_frontmost)
+    let (offscreen_unmanaged_focus, focus_workspace) = me.resolve_cycle_focus_target(
+        suppressed,
+        focused,
+        frontmost,
+        focused_is_frontmost,
+        visible,
+        spaceman.borrowed(server_snapshot),
+        mut already_rescued,
+        mut tally.failed,
+        outputs
+    )
+    if !suppressed
+        && offscreen_unmanaged_focus.is_none()
+        && focus_workspace is .Some(workspace)
+        && !shows(visible, workspace)
+        && me.guard_set_aside_sibling_focus(
+            focused,
+            frontmost,
+            workspace,
+            visible,
+            outputs,
+            spaceman.borrowed(server_snapshot)
+        ) { suppressed = true }
+    if !suppressed {
+        me.clear_suppressed_focus()
+        // Only an accepted report reorders the Desk Switcher's history.
+        if focused.is_some() { me.focus.note_focus_at(WorkspaceBackend.now()) }
+        if focused_is_frontmost && focused is .Some(reported) { me.note_mru_focus(reported) }
+        me.note_shown_focus(
+            if focused_is_frontmost { focused } else { .None },
+            frontmost,
+            focus_workspace,
+            visible,
+            spaceman.borrowed(server_snapshot)
+        )
+        if focus_workspace is .Some(workspace) {
+            if !shows(visible, workspace) {
+                let input = if WorkspaceBackend.recent_input() is .Some(recent) { "$recent" } else { "input unknown" }
+                spaceman.Log.line("focus follow: ${spaceman.some_or_none(focused)} (frontmost ${spaceman.some_or_none(frontmost)}) -> workspace $workspace ($input)")
+                let dialog: Option<spaceman.PhysicalWindowId> =
+                    if offscreen_unmanaged_focus is .Some(modal) { .Some(modal.0) } else { .None }
+                return me.follow_focus(workspace, dialog, move outputs, cancelled)
+            }
+            // Focus moved to a workspace already on screen, such as a click
+            // on another display. Option+Tab goes back from here.
+            me.record_focused_workspace(workspace)
+        }
+    }
+    if focused.is_none() { me.settle_empty_desktop_click(visible, outputs) }
+    for resolved in visible { me.workspaces.seed_display_front(resolved.display_id, resolved.selector) }
+    let no_frames: Map<u32, spaceman.Rect> = Map.new()
+    let server_frames = listed_or(spaceman.borrowed(server_snapshot), no_frames)
+    // Recovery records this cycle did not create: a hidden tab group's outgoing tab may
+    // only hand over its tile when it was on screen going in (#753).
+    let parked_before: Set<spaceman.PhysicalWindowId> = Set.with_capacity(me.parked.len())
+    for window in me.parked.keys_view() { let _ = parked_before.insert(window) }
+    me.pin_parked_windows_by_rule()
+    if cancelled.load(std.sync.Ordering.Acquire) { return .Err(.Cancelled) }
+    if offscreen_unmanaged_focus is .Some(modal) && (!suppressed || me.focus.allows_modal_rescue_retry()) {
+        let target_display = if focus_workspace is .Some(workspace) {
+            output_for(me.workspaces, workspace, outputs)
+        } else if me.recently_restored_apps.get_cloned(modal.0.app) is .Some(restored) {
+            WorkspaceRuntime.connected_display_for(restored.0, outputs)
+        } else { outputs.main().frame }
+        tally.failed += me.rescue_focused_modal(
+            modal.0,
+            modal.1,
+            target_display,
+            focus_workspace,
+            visible,
+            outputs,
+            mut already_rescued
+        )
+    }
+    me.restore_visible(visible, outputs, mut already_rescued, cancelled, mut tally.failed)
+    if cancelled.load(std.sync.Ordering.Acquire) { return .Err(.Cancelled) }
+    me.recover_stale_parked_windows(outputs, server_frames, parked_before, already_rescued)
+    tally.fullscreen_hud = me.park_inactive(outputs, visible, server_frames, cancelled, mut tally.failed)
+    me.recover_stranded_visible(outputs, visible, server_frames, cancelled, mut tally.failed)
+    if cancelled.load(std.sync.Ordering.Acquire) { return .Err(.Cancelled) }
+    let observation = snapshot_or_cancel(outputs, cancelled)?
+    if me.recover_observed_unowned_parked(observation, mut already_rescued, mut tally.failed).map_err(WorkerError.from_str)? {
+        observation = snapshot_or_cancel(outputs, cancelled)?
+        if me.has_observed_unowned_parked(observation) {
+            return .Err(WorkerError.from_str("Recovery pending for observed unowned parked window(s)"))
+        }
+    }
+    me.note_listed_focus(observation)
+    let affinity_policy = me.freeze_window_affinities(
+        observation,
+        visible,
+        outputs,
+        spaceman.borrowed(server_snapshot),
+        parked_before,
+        mut tally.window_owners
+    ).map_err(WorkerError.from_str)?
+    me.route_before_reconcile(mut affinity_policy, observation, visible, outputs, mut tally.failed)
+    if affinity_policy.fullscreen_hud is .Some(workspace) { tally.fullscreen_hud = .Some(workspace) }
+    // Taken after the Accessibility snapshot so a window listed here was
+    // on screen no earlier than the snapshot that may have omitted it.
+    let onscreen_snapshot = WorkspaceBackend.onscreen_window_frames()
+    tally.close_recheck = affinity_policy.handoff_recheck
+    let pre_focus: Option<spaceman.PhysicalWindowId> = if focused_is_frontmost { me.effective_focus(focused) } else { .None }
+    let context = ReconcileDisplayContext {
+        observation,
+        affinity_policy,
+        pre_focus,
+        server_frames: spaceman.borrowed(server_snapshot),
+        onscreen_frames: spaceman.borrowed(onscreen_snapshot),
+        cancelled
+    }
+    for resolved in visible {
+        if !me.scope.manages_selector(resolved.selector) { continue }
+        me.reconcile_display(resolved, context, mut tally).map_err(WorkerError.from_str)?
+    }
+    let attempted_focus_restore: Set<spaceman.WorkspaceId> = Set.new()
+    for resolved in visible {
+        if !me.focus.restores_fullscreen(resolved.workspace) { continue }
+        let _ = attempted_focus_restore.insert(resolved.workspace)
+        if me.workspaces.preferred_focus(resolved.workspace) is .Some(window) && !WorkspaceBackend.confirms_set_aside(window) {
+            let restored = if focus_workspace == .Some(resolved.workspace) {
+                WorkspaceBackend.focus_window(window)
+            } else { WorkspaceBackend.raise_window(window) }
+            if !restored { tally.failed += 1 }
+        }
+        me.focus.settle_fullscreen(resolved.workspace)
+    }
+    // New tiles split the effectively focused tile: a report that lags a
+    // focus command must not move the split back to the tile it left (#411).
+    let remembered_focus = me.resolve_focus(focused)
+    if focused_is_frontmost
+        && remembered_focus is .Some(window)
+        && me.workspaces.workspace_of(window) is .Some(workspace) {
+        me.workspaces.engines[workspace.index()].remember_insertion_focus(window)
+        if me.workspaces.deck(workspace).is_monocle()
+            && !attempted_focus_restore.contains(workspace)
+            && shows(visible, workspace) { me.workspaces.remember_focus(workspace, window) }
+    }
+    me.record_window_memory(server_frames, observation)
+    me.prune_float_frames()
+    me.settle_pending_launches(affinity_policy.launch_candidates)
+    // Creation can wake the worker before CG orders the window on screen.
+    // Only a recent create/activation on the main thread enables retries.
+    let missing_frontmost_window = frontmost.filter({ app =>
+        if focused is .Some(window) && window.app == app {
+            !affinity_policy.windows.contains(window)
+        } else {
+            !affinity_policy.windows.keys_view().any({ window => window.app == app })
+        }
+    })
+    me.record_settled_window_server(
+        frontmost,
+        focused,
+        spaceman.borrowed(server_snapshot),
+        spaceman.borrowed(onscreen_snapshot),
+        observation
+    )
+    me.cycle_cues_cache = .Some(CycleCuesCache {
+        onscreen_frames: if tally.applied_any { .None } else { onscreen_snapshot },
+        mission_control_clear: true
+    })
+    me.journal.observation = .Some(observation)
+    let _ = me.persist_workspace_state_if_changed()
+    let status = me.status_for_visible(tally.failed, visible, outputs)
+    if tally.fullscreen_hud is .Some(workspace) && me.is_stacked_fullscreen(workspace) {
+        status.hud = .Some(me.hud_for(workspace, .Fullscreen { enabled: true }, .None, outputs))
+    }
+    if tally.close_recheck is .Some(deadline) { recheck_by(mut status.close_recheck, deadline) }
+    status.missing_frontmost_window = missing_frontmost_window
+    me.settle_tab_detach(move status, outputs, cancelled)
+}
+
+/// Switches to `workspace`, where focus went on its own, showing the off-screen `dialog` that
+/// has it, if one does.
+priv fn WorkspaceRuntime.follow_focus(
+    mut me: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+    dialog: Option<spaceman.PhysicalWindowId>,
+    move outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend } {
+    let follow_started = WorkspaceBackend.now()
+    // A follow answers focus the user already moved: the pointer stays.
+    let followed = match dialog {
+        .Some(modal) => me.switch_for_offscreen_modal(workspace, outputs.clone(), cancelled, modal)
+        .None => me.switch_with(workspace, outputs.clone(), cancelled, .KeepFocus, .Passive)
+    }
+    // An activation (or a finished drag) cancels background
+    // cycles, often the very one this follow answers (a
+    // notification click). A cancelled follow lets the next cycle
+    // follow again; a switch that fails for any other reason keeps
+    // focus suppressed so it can't loop, unless a macOS Space
+    // slide explains the failure.
+    if followed is .Err(.Cancelled) {
+        me.clear_suppressed_focus()
+    } else if followed.is_err() {
+        me.focus.follow_failed(follow_started)
+        if me.retry_follow_after_space_change() {
+            let until = me.space_transition_until() ?? WorkspaceBackend.now() + SPACE_TRANSITION_SETTLE
+            return .Ok(me.defer_for_space_transition(until, outputs))
+        }
+    }
+    followed
+}
+
+/// One Accessibility snapshot of every app, which `cancelled` may stop.
+priv fn snapshot_or_cancel(
+    outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<spaceman.NativeObservation, WorkerError> needs { WorkspaceBackend } {
+    match WorkspaceBackend.snapshot_unless_cancelled(0, outputs, cancelled) {
+        .Ok(.Some(observation)) => .Ok(observation)
+        .Ok(.None) => .Err(.Cancelled)
+        .Err(error) => .Err(WorkerError.from_str("Observation error: $error"))
+    }
+}
+
+/// The frames in `snapshot`, or the empty `none` when the window server could not be read.
+pub fn listed_or(
+    snapshot: Option<view Map<u32, spaceman.Rect>>,
+    none: Map<u32, spaceman.Rect>
+) -> view Map<u32, spaceman.Rect> {
+    if snapshot is .Some(frames) { return frames }
+    none
+}
 
 /// Bookkeeping shared by every path that moves a window between workspaces.
 pub fn WorkspaceRuntime.clear_relocation_evidence(
@@ -34,13 +295,204 @@ pub fn WorkspaceRuntime.clear_relocation_evidence(
     source: spaceman.WorkspaceId,
     target: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId
-) { me.clear_relocation_evidence(source, target, window) }
+) {
+    me.frame_state[source.index()].remove_window(window)
+    me.frame_state[target.index()].remove_window(window)
+}
 
 pub fn WorkspaceRuntime.reconcile_display(
     mut me: WorkspaceRuntime,
     resolved: ResolvedWorkspace,
-    move context: ReconcileDisplayContext
-) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } { me.reconcile_display(resolved, move context) }
+    context: ReconcileDisplayContext,
+    mut tally: CycleTally
+) -> Result<(), str> needs { spaceman.Log, WorkspaceBackend } {
+    let affinity_policy = context.affinity_policy
+    let server_frames = context.server_frames
+    let onscreen_frames = context.onscreen_frames
+    let workspace = resolved.workspace
+    let at = workspace.index()
+    let output = resolved.output
+    // A new window centered over this display's Dock or menu-bar strip is
+    // on this display, though outside its tiling area (#394).
+    let screen = resolved.screen
+    // My Spaceman: the strip as it stood, to slide from (MY-139).
+    let shot = me.strip_shot(workspace, output)
+    me.workspaces.engines[at].invalidate()
+    let ticket = me.workspaces.engines[at].begin_cycle()
+    let scoped_observation = me.scope_observation_for_display(
+        context.observation,
+        ticket.cycle,
+        workspace,
+        screen,
+        affinity_policy
+    )
+    let settings = me.layout_settings(workspace, output)
+    me.guard_omitted_windows_with_cache(
+        workspace,
+        mut scoped_observation,
+        server_frames,
+        onscreen_frames,
+        mut tally.close_recheck,
+        mut tally.window_owners
+    )
+    let observed_frames = spaceman.live.observed_frames(scoped_observation)
+    let apps_with_window_server_evidence = me.apps_with_window_server_evidence(
+        workspace,
+        scoped_observation,
+        observed_frames,
+        server_frames,
+        onscreen_frames,
+        mut tally.close_recheck,
+        mut tally.window_owners
+    )
+    spaceman.live.add_absent_applications_with(
+        mut scoped_observation,
+        mut me.known_apps[at],
+        { app => WorkspaceBackend.is_process_running(app) },
+        { app => server_frames.is_none() || apps_with_window_server_evidence.contains(app) }
+    )
+    let non_tab_windows: Set<spaceman.PhysicalWindowId> = Set.new()
+    affinity_policy.windows.for_each({ window, affinity =>
+        if affinity is .ExplicitRoute(_) | .DetachedTab(_) { let _ = non_tab_windows.insert(window) }
+    })
+    let fullscreen_before = me.fullscreen_tiles_before(workspace)
+    let fullscreen_positions = me.native_fullscreen_positions(workspace, scoped_observation)
+    let departing_space = me.capture_departing_space(resolved, scoped_observation, settings, server_frames, onscreen_frames)
+    let restored = me.try_restore_departed_space(
+        resolved,
+        SpaceReturnContext {
+            ticket,
+            departing: departing_space.is_some(),
+            scoped_observation,
+            settings,
+            non_tab_windows,
+            pre_focus: context.pre_focus,
+            server_frames,
+            onscreen_frames
+        }
+    )?
+    let restored_space = restored.is_some()
+    let restored_decisions: Vec<spaceman.Decision> = []
+    let added_decisions: Vec<spaceman.Decision> = []
+    if move restored is .Some(restore) {
+        if restore.spacing_changed { settings.frame_tolerance = 0 }
+        restored_decisions = restore.restored_decisions
+        added_decisions = restore.added_decisions
+    } else {
+        added_decisions = me.accept_scoped_observation(
+            workspace,
+            ticket,
+            scoped_observation,
+            settings,
+            move non_tab_windows
+        )?.decisions
+    }
+    me.commit_departing_space(move departing_space)
+    me.settle_native_fullscreen_positions(workspace, move fullscreen_positions, server_frames)
+    me.log_binding_decisions(workspace, restored_decisions, affinity_policy)
+    me.log_binding_decisions(workspace, added_decisions, affinity_policy)
+    let floated_deferred = me.float_inserted_deferred(
+        workspace,
+        added_decisions,
+        affinity_policy.deferred_default_floats,
+        server_frames
+    )
+    let inserted: Vec<spaceman.PhysicalWindowId> = []
+    for decision in added_decisions {
+        if decision is .WindowInserted { window, .. } && !floated_deferred.contains(window) { inserted.push(window) }
+    }
+    for window in inserted { me.place_inserted(window, workspace, affinity_policy.windows.get_cloned(window)) }
+    if !restored_space { me.settle_fullscreen_set_aside(workspace, fullscreen_before, inserted) }
+    if !inserted.is_empty() && me.workspaces.deck(workspace).is_monocle() { tally.fullscreen_hud = .Some(workspace) }
+    let bound = spaceman.set_of(me.workspaces.engine(workspace).bound_windows())
+    me.workspaces.prune_intents(workspace)
+    me.clear_fullscreen_restore_if_inactive(workspace)
+    me.released_set_aside_tiles.retain({ window => !bound.contains(window) })
+    me.frame_state[at].retain_windows(bound)
+    me.minimum_sizes.retain({ window, _ => me.workspaces.workspace_of(window).is_some() })
+    let _ = me.claim_and_sync_ghost_stage(workspace, settings.canvas())
+    let _ = me.workspaces.engines[at].fit_minimums(settings, me.minimum_sizes)
+    // My Spaceman: a Scroll workspace keeps the focused tile's column in view.
+    if context.pre_focus is .Some(focused) { let _ = me.workspaces.engines[at].scroll_to(focused, settings) }
+    let placements = me.workspaces.engine(workspace).placements(settings)
+    for placement in placements {
+        me.workspaces.engines[at].record_placement_target(placement.slot, placement.frame)
+    }
+    me.project_deck(workspace, mut placements, settings)
+    let now = WorkspaceBackend.now()
+    if !scoped_observation.mouse_down {
+        for placement in placements {
+            if placement.window is .Some(window) && observed_frames.get_cloned(window) is .Some(observed) {
+                me.frame_state[at].read_back(
+                    workspace,
+                    window,
+                    placement.frame,
+                    observed,
+                    screen,
+                    settings.frame_tolerance,
+                    now
+                )
+            }
+        }
+    }
+    // My Spaceman: a Scroll strip slides to its new places, and every window it moved is
+    // written, wherever it was seen (MY-139).
+    let slid: Set<spaceman.PhysicalWindowId> = Set.new()
+    if shot is .Some(before) && !scoped_observation.mouse_down {
+        slid = me.slide_strip_seen(before, observed_frames, context.cancelled)
+    }
+    placements.retain({ placement =>
+        placement.window is .Some(window)
+            && (slid.contains(window)
+                || spaceman.live.needs_application(placement, observed_frames, settings.frame_tolerance))
+            && me.frame_state[at].may_apply(
+                window,
+                placement.frame,
+                observed_frames.get_cloned(window),
+                settings.frame_tolerance
+            )
+    })
+    if placements.is_empty() { return .Ok(()) }
+    tally.applied_any = true
+    // My Spaceman: a Scroll workspace writes the tiles in view first.
+    let results = me.apply_in_view_first(workspace, placements, settings, { batch =>
+        WorkspaceBackend.apply_observed(batch, settings, context.cancelled)
+    })
+    me.record_results(workspace, results)
+    // A tile still parked (its workspace revealed by a config reload, its
+    // restore not yet confirmed) is on screen now: retire its recovery
+    // frame, or a restore retry writes it back over the tile (#701).
+    me.retire_laid_out(results)
+    let initially_failed = failed_results(results)
+    tally.failed += match me.refit_minimum_sizes(workspace, output, move results, context.cancelled) {
+        .Some(refitted) => refitted.failed
+        .None => initially_failed
+    }
+    .Ok(())
+}
+
+/// Notes why `window`, a new tile of `workspace`, is there, and gives it focus when it opened
+/// on the focused empty display.
+priv fn WorkspaceRuntime.place_inserted(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    workspace: spaceman.WorkspaceId,
+    affinity: Option<FrozenWindowAffinity>
+) needs { WorkspaceBackend } {
+    let source: spaceman.journal.PlacementSource = match affinity {
+        .Some(.ExplicitRoute(_)) => .Rule
+        .Some(.Inferred(_)) => .Recall
+        .Some(.CurrentDisplay | .FocusedEmptyDisplay(_)) | .None => .Active
+        .Some(_) => return
+    }
+    if me.workspaces.workspace_of(window) is .Some(owner) { me.note_placement(window, source, owner) }
+    if affinity is .Some(.FocusedEmptyDisplay(_)) {
+        me.focus.set_empty_choice(.None)
+        me.record_focused_workspace(workspace)
+        let reported = WorkspaceBackend.focused_window()
+        if reported != .Some(window) { let _ = me.request_focus(window, [reported]) }
+    }
+}
 
 /// Slot-identity changes are the events that explain "my window moved"; the
 /// steady-state decisions (unavailable, deferred) would only add noise.
@@ -49,4 +501,22 @@ pub fn WorkspaceRuntime.log_binding_decisions(
     workspace: spaceman.WorkspaceId,
     decisions: [spaceman.Decision],
     affinity_policy: FrozenAffinityPolicy
-) needs { spaceman.Log } { me.log_binding_decisions(workspace, decisions, affinity_policy) }
+) needs { spaceman.Log } {
+    for decision in decisions {
+        match decision {
+            .WindowInserted { slot, window } => {
+                let bundle = me.bundle_id(window.app) ?? "unknown"
+                let affinity = spaceman.some_or_none(affinity_policy.windows.get_cloned(window))
+                spaceman.Log.line("workspace $workspace: bound $window ($bundle, $affinity) to slot SlotId(${slot.raw})")
+            }
+            .WindowRemoved { slot, window } => {
+                let bundle = me.bundle_id(window.app) ?? "unknown"
+                spaceman.Log.line("workspace $workspace: retired slot SlotId(${slot.raw}) ($window / $bundle absent)")
+            }
+            .NativeTabReplaced { slot, previous, current } =>
+                spaceman.Log.line("workspace $workspace: slot SlotId(${slot.raw}) $previous -> $current")
+            .ApplicationTerminated { app } => spaceman.Log.line("workspace $workspace: $app terminated")
+            .NativeTabAmbiguous { .. } | .ObservationUnavailable { .. } | .MouseDownDeferred => ()
+        }
+    }
+}

@@ -26,7 +26,28 @@ pub fn WorkspaceRuntime.hand_float_to_incoming_tab(
     focused: Option<spaceman.PhysicalWindowId>,
     windows: [spaceman.ObservedWindow],
     server_frames: Map<u32, spaceman.Rect>
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.hand_float_to_incoming_tab(bundle_id, outgoing, focused, windows, server_frames) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    let pending_summon = me.parked.summon_destination(outgoing)
+    let listed = server_frames.get_cloned(outgoing.window_id)
+    if (listed.is_none() && pending_summon.is_none()) || me.space_slide_just_settled() { return false }
+    let candidates = [window.id for window in windows if (listed is .Some(frame) && me.is_unowned_tab_at(bundle_id, window, frame))
+        || (pending_summon is .Some(frame) && me.is_unowned_tab_at(bundle_id, window, frame))]
+    if candidates.len() != 1 { return false }
+    let incoming = candidates[0]
+    if !me.has_positive_tab_evidence(incoming, focused) || !me.workspaces.hand_float_to(outgoing, incoming) {
+        return false
+    }
+    if pending_summon.is_some() {
+        // The summoned group is already on screen showing `incoming`;
+        // retire `outgoing`'s pending summon recovery record so it is not
+        // left behind as an unowned parked window (#765).
+        let record = me.commit_unparked(outgoing)
+        me.persist_removal_or_rollback(outgoing, record)
+    }
+    spaceman.Log.line("native tab $incoming takes the float of $outgoing")
+    let _ = me.tab_handoffs.remove(incoming)
+    true
+}
 
 /// When `window`, owned by nothing yet, opened at the frame of one of its app's floats
 /// that is still listed: the deadline its hold ends, so the outgoing tab can leave the
@@ -36,7 +57,16 @@ pub fn WorkspaceRuntime.hold_float_tab_handoff(
     bundle_id: str,
     window: spaceman.ObservedWindow,
     windows: [spaceman.ObservedWindow]
-) -> Option<u64> needs { spaceman.Log, WorkspaceBackend } { me.hold_float_tab_handoff(bundle_id, window, windows) }
+) -> Option<u64> needs { spaceman.Log, WorkspaceBackend } {
+    if !me.is_unowned_tab_at(bundle_id, window, window.frame) || me.space_slide_just_settled() { return .None }
+    let float = spaceman.find_view(windows, { other =>
+        other.id != window.id
+            && me.workspaces.floating_workspace_of(other.id).is_some()
+            && (!me.parked.contains_key(other.id) || me.parked.summon_destination(other.id).is_some())
+            && other.frame.approximately_equals(window.frame, spaceman.reconcile.DEFAULT_FRAME_TOLERANCE)
+    })?.id
+    me.begin_tab_handoff_hold(window.id, "the float $float")
+}
 
 /// Whether `window` is owned by nothing, not parked, not ignored, and at `frame`.
 pub fn WorkspaceRuntime.is_unowned_tab_at(
@@ -44,4 +74,9 @@ pub fn WorkspaceRuntime.is_unowned_tab_at(
     bundle_id: str,
     window: spaceman.ObservedWindow,
     frame: spaceman.Rect
-) -> bool { me.is_unowned_tab_at(bundle_id, window, frame) }
+) -> bool {
+    window.frame.approximately_equals(frame, spaceman.reconcile.DEFAULT_FRAME_TOLERANCE)
+        && me.workspaces.residency(window.id).is_none()
+        && !me.parked.contains_key(window.id)
+        && !me.config.patch(bundle_id, window).is_ignored()
+}

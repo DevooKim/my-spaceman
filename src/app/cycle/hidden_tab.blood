@@ -33,4 +33,51 @@ pub fn WorkspaceRuntime.claim_hidden_tab_tile(
     windows: [spaceman.ObservedWindow],
     evidence: HiddenTabEvidence,
     mut onscreen: Option<Option<Map<u32, spaceman.Rect>>>
-) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, WorkspaceBackend } { me.claim_hidden_tab_tile(bundle_id, incoming, focused, windows, evidence, mut onscreen) }
+) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, WorkspaceBackend } {
+    if !me.is_unowned_tab_at(bundle_id, incoming, incoming.frame) { return .None }
+    // Tiles of this app on hidden workspaces that were on screen going into this cycle
+    // (Pause restored them) and that the snapshot does not list. Their last on-screen
+    // frame, which this cycle's parking recorded if it parked them, starts at the
+    // incoming tab's origin.
+    let candidates: Vec<(spaceman.WorkspaceId, spaceman.PhysicalWindowId)> = []
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        if shows(evidence.visible, workspace) { continue }
+        for window in me.workspaces.windows(workspace) {
+            if window.app == incoming.id.app
+                && !evidence.parked_before.contains(window)
+                && me.workspaces.workspace_of(window) == .Some(workspace)
+                && !windows.any({ observed => observed.id == window })
+                && evidence.server_frames.get_cloned(window.window_id) is .Some(listed)
+                && at_origin(me.parked.get(window) ?? listed, incoming) { candidates.push((workspace, window)) }
+        }
+    }
+    if candidates.len() != 1 { return .None }
+    let (workspace, outgoing) = candidates[0]
+    // Only one unowned window of the app may sit at that origin: the incoming tab.
+    if windows.any({ other =>
+        other.id != incoming.id
+            && at_origin(other.frame, incoming)
+            && me.workspaces.residency(other.id).is_none()
+            && !me.parked.contains_key(other.id)
+    }) { return .None }
+    // A parked window is still on screen to the window server, just off every display;
+    // an inactive tab is ordered out. Minimized or hidden windows are set aside instead.
+    read_onscreen_frames(mut onscreen)
+    let .Some(.Some(shown)) = onscreen else { return .None }
+    if shown.contains(outgoing.window_id) || WorkspaceBackend.confirms_set_aside(outgoing) { return .None }
+    if !me.has_positive_tab_evidence(incoming.id, focused) || !me.hand_slot_to(outgoing, incoming.id) { return .None }
+    spaceman.Log.line("native tab ${incoming.id} takes the tile of $outgoing on hidden workspace $workspace")
+    // Any recovery record the outgoing tab has was written by this cycle's parking from
+    // the frame Pause had just restored, which its group now shows through the incoming
+    // tab; selecting the outgoing tab again shows it at the group's frame. Left in place,
+    // it would be an unowned recovery entry Accessibility cannot restore. The incoming
+    // tab parks with its own frame like any hidden tile.
+    let record = me.commit_unparked(outgoing)
+    me.persist_removal_or_rollback(outgoing, record)
+    let _ = me.tab_handoffs.remove(incoming.id)
+    .Some(workspace)
+}
+
+priv fn at_origin(frame: spaceman.Rect, incoming: spaceman.ObservedWindow) -> bool {
+    frame.position_approximately_equals(incoming.frame, spaceman.reconcile.DEFAULT_FRAME_TOLERANCE)
+}

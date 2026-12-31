@@ -1,0 +1,112 @@
+namespace spaceman.app
+
+priv fn salvaged_window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 7, launched_at: 9 }, window_id: id }
+}
+
+priv fn salvaged_frame(x: i32) -> spaceman.Rect { spaceman.Rect { x, y: 20, width: 400, height: 300 } }
+
+priv fn salvage_entry(id: u32, x: i32) -> str {
+    "[${spaceman.encode(salvaged_window(id))},${spaceman.encode(salvaged_frame(x))}]"
+}
+
+priv fn salvage_directory(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let directory = std.path.join(std.sys.temp_dir(), "spaceman-parked-salvage-$name-${std.sys.Process.pid()}")
+    let _ = spaceman.files.remove_tree(directory)
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(directory))
+    directory
+}
+
+/// Two parked windows among text, a bad frame, and a repeat of the first.
+priv fn damaged_parked_file() -> str {
+    let bad = r#"[{"app":{"pid":7,"launched_at":9},"window_id":2},{"x":"wide"}]"#
+    "[${salvage_entry(1, 10)},\"not an entry\",$bad,${salvage_entry(3, 30)},${salvage_entry(1, 99)}]"
+}
+
+priv fn readable_parked_windows() -> Map<spaceman.PhysicalWindowId, spaceman.Rect> {
+    spaceman.map_of([(salvaged_window(1), salvaged_frame(10)), (salvaged_window(3), salvaged_frame(30))])
+}
+
+priv fn quarantined_entries(path: str) -> u64 needs { std.sys.Fs } {
+    let body = std.json.Value.parse(spaceman.unwrap_ok(spaceman.files.read_text(path))) catch { _ => return 0 }
+    spaceman.unwrap(body.get_view("entries")).len()
+}
+
+test "valid entries are kept and the rest set aside" {
+    let text = damaged_parked_file()
+    assert spaceman.decode<spaceman.Pairs<spaceman.PhysicalWindowId, spaceman.Rect>>(text).is_err()
+    let found = spaceman.unwrap(salvage(std.bytes.of_str(text)))
+    assert found.kept == readable_parked_windows()
+    let set_aside = [entry.encode() for entry in found.quarantined]
+    assert set_aside.len() == 3 && set_aside[0] == "\"not an entry\"" && set_aside[2] == salvage_entry(1, 99)
+    assert set_aside[1].contains("wide")
+}
+
+test "bytes that are not a json array salvage nothing" {
+    let items: Vec<str> = ["not json", "[[{\"app\":", "{\"window\": 1}", ""]
+    for text in items { assert salvage(std.bytes.of_str(text)).is_none() }
+}
+
+test "a damaged file boots with its valid windows and quarantines the rest" {
+    provide { std.sys.Host, spaceman.Log.Null } {
+        let directory = salvage_directory("quarantine")
+        let path = std.path.join(directory, "parked-windows.json")
+        spaceman.unwrap_ok(spaceman.files.write(path, damaged_parked_file()))
+        assert spaceman.unwrap_ok(load_parked_file(path)) == readable_parked_windows()
+
+        let quarantine = std.path.join(directory, "parked-windows.corrupt.json")
+        assert spaceman.unwrap_ok(spaceman.files.stat(quarantine)).mode.to_u32() & 0o777 == 0o600
+        let body = std.json.Value.parse(spaceman.unwrap_ok(spaceman.files.read_text(quarantine)))?
+        assert body.get("source")?.as_str() == .Some("parked-windows.json")
+        assert spaceman.unwrap(body.get("error")?.as_str()).contains("invalid")
+        assert quarantined_entries(quarantine) == 3
+
+        // The file now reads whole, so the next launch neither salvages nor quarantines again.
+        let whole = std.json.decode<spaceman.Pairs<spaceman.PhysicalWindowId, spaceman.Rect>>(
+            spaceman.unwrap_ok(spaceman.files.read_text(path))
+        )?
+        assert whole.map == readable_parked_windows()
+        assert spaceman.unwrap_ok(load_parked_file(path)) == readable_parked_windows()
+        assert spaceman.unwrap_ok(spaceman.files.list(directory)).len() == 2
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "an earlier quarantine is never replaced" {
+    provide { std.sys.Host, spaceman.Log.Null } {
+        let directory = salvage_directory("earlier")
+        let path = std.path.join(directory, "parked-windows.json")
+        let earlier = std.path.join(directory, "parked-windows.corrupt.json")
+        spaceman.unwrap_ok(spaceman.files.write(earlier, "earlier"))
+        spaceman.unwrap_ok(spaceman.files.write(path, damaged_parked_file()))
+        let _ = spaceman.unwrap_ok(load_parked_file(path))
+        assert spaceman.files.read_text(earlier) == .Ok("earlier")
+        assert quarantined_entries(std.path.join(directory, "parked-windows.corrupt.2.json")) == 3
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "an unrecoverable file is refused and left untouched" {
+    provide { std.sys.Host, spaceman.Log.Null } {
+        let directory = salvage_directory("refused")
+        let path = std.path.join(directory, "parked-windows.json")
+        spaceman.unwrap_ok(spaceman.files.write(path, "[[{\"app\": truncated"))
+        assert spaceman.unwrap_err(load_parked_file(path)).contains("parked-window state is invalid")
+        assert spaceman.files.read_text(path) == .Ok("[[{\"app\": truncated")
+        assert spaceman.unwrap_ok(spaceman.files.list(directory)).len() == 1
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}
+
+test "a missing or whole file loads as before" {
+    provide { std.sys.Host, spaceman.Log.Null } {
+        let directory = salvage_directory("whole")
+        let path = std.path.join(directory, "parked-windows.json")
+        assert spaceman.unwrap_ok(load_parked_file(path)).is_empty()
+        let parked = spaceman.Pairs { map: spaceman.map_of([(salvaged_window(4), salvaged_frame(40))]) }
+        spaceman.unwrap_ok(spaceman.files.write(path, spaceman.encode(parked)))
+        assert spaceman.unwrap_ok(load_parked_file(path)) == parked.map
+        assert spaceman.unwrap_ok(spaceman.files.list(directory)).len() == 1
+        spaceman.unwrap_ok(spaceman.files.remove_tree(directory))
+    }
+}

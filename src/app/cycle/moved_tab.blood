@@ -29,7 +29,13 @@ pub fn WorkspaceRuntime.note_departed_tile(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     source: spaceman.WorkspaceId
-) needs { WorkspaceBackend } { me.note_departed_tile(window, source) }
+) needs { WorkspaceBackend } {
+    let frames = me.workspaces.engine(source).known_frames(window)
+    if frames.is_empty() { return }
+    let at = WorkspaceBackend.now()
+    me.departed_tiles.retain({ _, departed => at.saturating_sub(departed.at) < MOVED_TAB_SETTLE })
+    me.departed_tiles.insert(window, DepartedTile { frames, at })
+}
 
 /// When `incoming`, a window of its app's Complete snapshot `windows` that nothing owns,
 /// is the tab its group showed in place of a tile just moved away: hands it that tile and
@@ -42,4 +48,40 @@ pub fn WorkspaceRuntime.claim_moved_tab_tile(
     windows: [spaceman.ObservedWindow],
     server_frames: Map<u32, spaceman.Rect>,
     mut onscreen: Option<Option<Map<u32, spaceman.Rect>>>
-) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, WorkspaceBackend } { me.claim_moved_tab_tile(bundle_id, incoming, windows, server_frames, mut onscreen) }
+) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, WorkspaceBackend } {
+    if me.departed_tiles.is_empty() || !me.has_positive_tab_evidence(incoming.id, .None) { return .None }
+    let now = WorkspaceBackend.now()
+    me.departed_tiles.retain({ _, departed => now.saturating_sub(departed.at) < MOVED_TAB_SETTLE })
+    let candidates: Vec<(spaceman.WorkspaceId, spaceman.PhysicalWindowId)> = []
+    me.departed_tiles.for_each({ outgoing, departed =>
+        if outgoing.app == incoming.id.app
+            && !windows.any({ observed => observed.id == outgoing })
+            && server_frames.contains(outgoing.window_id)
+            && !me.parked.contains_key(outgoing)
+            && me.is_unowned_tab_at_any(bundle_id, incoming, departed.frames)
+            && me.workspaces.workspace_of(outgoing) is .Some(workspace) { candidates.push((workspace, outgoing)) }
+    })
+    if candidates.len() != 1 { return .None }
+    let (workspace, outgoing) = candidates[0]
+    // Only one window of the app nothing owns may sit where the tile was: the incoming tab.
+    let left = spaceman.at_view(me.departed_tiles, outgoing).frames
+    if windows.any({ other => other.id != incoming.id && me.is_unowned_tab_at_any(bundle_id, other, left) }) { return .None }
+    // An inactive tab is ordered out; a minimized window or one of a hidden app is set
+    // aside, and keeps its tile.
+    read_onscreen_frames(mut onscreen)
+    let .Some(.Some(shown)) = onscreen else { return .None }
+    if shown.contains(outgoing.window_id) || WorkspaceBackend.confirms_set_aside(outgoing) { return .None }
+    if !me.hand_slot_to(outgoing, incoming.id) { return .None }
+    let _ = me.departed_tiles.remove(outgoing)
+    let _ = me.tab_handoffs.remove(incoming.id)
+    spaceman.Log.line("native tab ${incoming.id} takes the tile of $outgoing, just moved to workspace $workspace")
+    .Some(workspace)
+}
+
+/// Whether `window` is a tab nothing owns at one of `frames`.
+priv fn WorkspaceRuntime.is_unowned_tab_at_any(
+    me: WorkspaceRuntime,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+    frames: [spaceman.Rect]
+) -> bool { frames.any({ frame => me.is_unowned_tab_at(bundle_id, window, frame) }) }

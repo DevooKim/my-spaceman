@@ -16,7 +16,87 @@ pub fn WorkspaceRuntime.route_before_reconcile(
     visible: [ResolvedWorkspace],
     outputs: spaceman.macos.DisplayOutputs,
     mut failed: u64
-) needs { spaceman.Log, WorkspaceBackend } { me.route_before_reconcile(mut policy, observation, visible, outputs, mut failed) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let frames = spaceman.live.observed_frames(observation)
+    let routes: Vec<(spaceman.PhysicalWindowId, spaceman.WorkspaceId, FrozenWindowAffinity)> = []
+    policy.windows.for_each({ window, affinity =>
+        match affinity {
+            .ExplicitRoute(target) | .DetachedTab(target) => routes.push((window, target, affinity))
+            // A recall to a workspace on screen is reconciled there directly.
+            .Inferred(target) if !policy.visible_workspaces.contains(target) => routes.push((window, target, affinity))
+            _ => ()
+        }
+    })
+    routes.sort_by_key({ route => route.0 })
+    for route in routes {
+        let (window, target, affinity) = route
+        // Routed from the managed display it opened on, like any adoption: its menu bar
+        // and Dock strips included, though outside the tiling area (#394, #498).
+        let .Some(frame) = frames.get_cloned(window) else { continue }
+        let .Some(source) = spaceman.find_view(visible, { resolved =>
+            me.scope.manages_selector(resolved.selector) && resolved.screen.contains_center(frame)
+        }) else { continue }
+        if source.workspace == target || me.workspaces.workspace_of(window).is_some() { continue }
+        let target_output = output_for(me.workspaces, target, outputs)
+        if !policy.visible_workspaces.contains(target) {
+            let outcome = me.park_window_across(window, source.output, target_output, outputs)
+            if !(outcome is .Applied) {
+                if !(outcome is .Gone) {
+                    spaceman.Log.line("route $window -> workspace $target: park failed; retrying")
+                    failed += 1
+                }
+                // Unowned until a later cycle routes it again.
+                policy.windows.insert(window, .Ignored)
+                continue
+            }
+        }
+        let anchor = me.insertion_anchor(target)
+        let canvas = me.layout_settings(target, target_output).canvas()
+        let mode = me.config.layout_for(target)
+        if me.recalled_tile(window, target) is .Some(tile) {
+            let bundles = me.slot_bundles(target)
+            me.workspaces.adopt_recalled_tile(window, target, mode, canvas, anchor, .Some(tile), bundles)
+        } else {
+            me.workspaces.adopt_tile(window, target, mode, canvas, anchor)
+        }
+        spaceman.Log.line("route $window -> workspace $target ($affinity)")
+        match affinity {
+            .ExplicitRoute(_) => me.note_placement(window, .Rule, target)
+            .Inferred(_) => me.note_placement(window, .Recall, target)
+            _ => ()
+        }
+        if policy.visible_workspaces.contains(target) && me.workspaces.deck(target).is_monocle() {
+            policy.fullscreen_hud = .Some(target)
+        }
+        me.clear_fullscreen_restore_if_inactive(target)
+        policy.windows.insert(window, .Owned(target))
+    }
+    for home in std.mem.take(mut policy.float_homes) {
+        if !me.place_float_home(home, policy.visible_workspaces, outputs) {
+            failed += 1
+            if home.rollback_on_fail && !policy.visible_workspaces.contains(home.workspace) {
+                // A float whose park to a hidden workspace failed is unowned again, so a
+                // later cycle parks it (keeping any remembered frame, #689) instead of
+                // stranding it visible on the wrong display with hidden-workspace residency.
+                let kind = if home.remembered.is_some() { "recall" } else { "route" }
+                spaceman.Log.line("$kind float ${home.window} -> workspace ${home.workspace}: park failed; retrying")
+                me.workspaces.forget_floating(home.window)
+                policy.windows.insert(home.window, .Ignored)
+            }
+        }
+    }
+    for size in std.mem.take(mut policy.float_sizes) { me.size_new_float(size) }
+    for candidate in move std.mem.take(mut policy.launch_candidates) {
+        let (bundle_id, claimant, target) = candidate
+        if me.workspaces.workspace_of_any(claimant) != .Some(target) {
+            policy.launch_candidates.push((bundle_id, claimant, target))
+            continue
+        }
+        let canvas = me.layout_settings(target, output_for(me.workspaces, target, outputs)).canvas()
+        let _ = me.claim_and_sync_ghost_stage(target, canvas)
+        me.satisfy_pending_launch(bundle_id)
+    }
+}
 
 /// Where a window routed to `workspace` joins its tiles: the tile a window opened there
 /// would split — in dwindle, the workspace's focused tile (a click on a shown workspace
@@ -25,7 +105,23 @@ pub fn WorkspaceRuntime.route_before_reconcile(
 pub fn WorkspaceRuntime.insertion_anchor(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId
-) -> Option<spaceman.SlotId> { me.insertion_anchor(workspace) }
+) -> Option<spaceman.SlotId> {
+    let engine = me.workspaces.engine(workspace)
+    match me.config.layout_for(workspace) {
+        .Dwindle => focused_slot(me.workspaces, workspace)
+        // My Spaceman: never beside a pinned column (MY-147).
+        .Scroll => .Some(engine.column_anchor(focused_slot(me.workspaces, workspace)?))
+        .Columns => engine.insertion_focus()
+    }
+}
+
+/// The tile a new window splits on `workspace`: the one focused last, else the one a switch
+/// there focuses.
+priv fn focused_slot(workspaces: spaceman.Workspaces, workspace: spaceman.WorkspaceId) -> Option<spaceman.SlotId> {
+    let engine = workspaces.engine(workspace)
+    if engine.insertion_focus() is .Some(slot) { return .Some(slot) }
+    engine.slot_for_window(workspaces.preferred_focus(workspace)?)
+}
 
 /// My Spaceman: lifts a new rule-floated or `float_new_windows` window to its app's
 /// `[[float_sizes]]` size, centered on its display, unless it already floats somewhere
@@ -33,7 +129,33 @@ pub fn WorkspaceRuntime.insertion_anchor(
 pub fn WorkspaceRuntime.size_new_float(
     mut me: WorkspaceRuntime,
     size: FloatSize
-) needs { spaceman.Log, WorkspaceBackend } { me.size_new_float(size) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    if me.float_frames.contains(size.window)
+        || me.workspaces.floating_workspace_of(size.window) != .Some(size.workspace) { return }
+    let usable = me.layout_settings(size.workspace, size.output).usable()
+    let frame = spaceman.geometry.lifted_float(usable, size.observed, size.lift)
+    me.float_frames.insert(size.window, frame)
+    if frame.approximately_equals(size.observed, 1) { return }
+    let outcome = WorkspaceBackend.set_float_frame(size.window, frame)
+    spaceman.Log.line("float size: ${size.window} to $frame (${spaceman.variant_name(outcome)})")
+}
+
+/// Where on the display `to` the float `home` comes back to, remembered at `frame`.
+priv fn remembered_float_frame(
+    home: FloatHome,
+    frame: spaceman.Rect,
+    displays: [spaceman.Rect],
+    to: spaceman.Rect
+) -> spaceman.Rect {
+    let placed = frame
+    if !spaceman.geometry.shows_on(frame, [to])
+        && WorkspaceRuntime.display_for_frame(frame, displays) is .Some(saved_from) {
+        placed = translate_frame_to_output(frame, saved_from, to)
+    }
+    if home.resizable { return spaceman.geometry.clamp_to(placed, to) }
+    let sized = spaceman.Rect { width: home.observed.width, height: home.observed.height, ..placed }
+    spaceman.geometry.onto_displays(sized, [], to)
+}
 
 /// Brings a float its observation sent to another workspace onto that workspace's display:
 /// to its remembered frame (clamped onto that display, size included) or the same place on
@@ -44,4 +166,33 @@ pub fn WorkspaceRuntime.place_float_home(
     home: FloatHome,
     visible: Set<spaceman.WorkspaceId>,
     outputs: spaceman.macos.DisplayOutputs
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.place_float_home(home, visible, outputs) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    let displays = outputs.frames()
+    let .Some(from) = WorkspaceRuntime.display_for_frame(home.observed, displays) else { return true }
+    let to = output_for(me.workspaces, home.workspace, outputs)
+    let remembered = home.remembered.map({ move frame => remembered_float_frame(home, frame, displays, to) })
+    if !visible.contains(home.workspace) {
+        let outcome = match remembered {
+            .Some(frame) => me.park_window_at(home.window, from, frame, outputs)
+            .None => me.park_window_across(home.window, from, to, outputs)
+        }
+        return outcome is .Applied | .Gone
+    }
+    match remembered {
+        .Some(frame) if home.resizable => {
+            me.float_frames.insert(home.window, frame)
+            if frame.approximately_equals(home.observed, 1) { return true }
+            let outcome = WorkspaceBackend.set_float_frame(home.window, frame)
+            spaceman.Log.line("float home: ${home.window} to $frame (${spaceman.variant_name(outcome)})")
+            outcome is .Applied | .Gone
+        }
+        .Some(frame) => {
+            if frame.position_approximately_equals(home.observed, 1) { return true }
+            let outcome = WorkspaceBackend.set_position(home.window, frame)
+            spaceman.Log.line("float home: ${home.window} to $frame (${spaceman.variant_name(outcome)})")
+            outcome is .Applied | .Gone
+        }
+        .None if from == to => true
+        .None => me.carry_floating_window(home.window, from, to)
+    }
+}

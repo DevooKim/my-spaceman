@@ -1,6 +1,6 @@
 namespace spaceman.app
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum FrozenWindowAffinity {
     Owned(spaceman.WorkspaceId)
     PendingReplacement(spaceman.WorkspaceId)
@@ -18,6 +18,25 @@ pub enum FrozenWindowAffinity {
     CurrentDisplay
     /// Never tiled, owned, or parked (ignore rule or parking exemption).
     Ignored
+}
+
+impl Show for FrozenWindowAffinity {
+    fn show(me: FrozenWindowAffinity, mut f: str) {
+        let (name, workspace): (str, Option<spaceman.WorkspaceId>) = match me {
+            .Owned(owner) => ("Owned", .Some(owner))
+            .PendingReplacement(owner) => ("PendingReplacement", .Some(owner))
+            .AmbiguousReplacement => ("AmbiguousReplacement", .None)
+            .Floating => ("Floating", .None)
+            .ExplicitRoute(target) => ("ExplicitRoute", .Some(target))
+            .DetachedTab(target) => ("DetachedTab", .Some(target))
+            .Inferred(target) => ("Inferred", .Some(target))
+            .FocusedEmptyDisplay(target) => ("FocusedEmptyDisplay", .Some(target))
+            .CurrentDisplay => ("CurrentDisplay", .None)
+            .Ignored => ("Ignored", .None)
+        }
+        f.push(name)
+        if workspace is .Some(id) { f.push("(WorkspaceId(${id.raw}))") }
+    }
 }
 
 /// My Spaceman: a new rule-floated or `float_new_windows` window adopted where it opened, to
@@ -78,12 +97,450 @@ pub fn WorkspaceRuntime.freeze_window_affinities(
     server_snapshot: Option<view Map<u32, spaceman.Rect>>,
     parked_before: Set<spaceman.PhysicalWindowId>,
     mut window_owners: Map<u32, Option<spaceman.AppInstanceId>>
-) -> Result<FrozenAffinityPolicy, str> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } { me.freeze_window_affinities(observation, visible, outputs, server_snapshot, parked_before, mut window_owners) }
+) -> Result<FrozenAffinityPolicy, str> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock } {
+    let no_frames: Map<u32, spaceman.Rect> = Map.new()
+    let server_frames = listed_or(server_snapshot, no_frames)
+    // Read once, and shared across absent-app floats, Complete snapshots, and hidden tiles.
+    let onscreen_frames: Option<Option<Map<u32, spaceman.Rect>>> = .None
+    me.sweep_floating_apps(observation, server_snapshot, mut onscreen_frames)
+    let has_floating = !me.workspaces.floating_entries().is_empty()
+    me.forget_exited_apps_on_hidden_workspaces(visible)
+    me.close_recalls()
+    // Before any new instance below is considered: a relaunch's new
+    // process can appear in the same observation that reports the old
+    // one terminated.
+    me.note_absent_departures(observation)
+    let empty_adoption = me.focused_empty_adoption_target(observation, visible)
+    let affinities: Map<spaceman.PhysicalWindowId, FrozenWindowAffinity> = Map.new()
+    let float_homes: Vec<FloatHome> = []
+    let float_sizes: Vec<FloatSize> = []
+    let fullscreen_hud: Option<spaceman.WorkspaceId> = .None
+    let holds = HandoffHolds.default()
+    let deferred_default_floats: Set<spaceman.PhysicalWindowId> = Set.new()
+    let launch_candidates: Vec<(str, spaceman.PhysicalWindowId, spaceman.WorkspaceId)> = []
+    me.sweep_settled_omissions(observation, server_snapshot)
+    if server_snapshot is .Some(frames) {
+        me.released_set_aside_tiles.retain({ window =>
+            frames.contains(window.window_id) && me.workspaces.residency(window).is_none()
+        })
+    }
+    let hidden_tabs = HiddenTabEvidence { visible, server_frames, parked_before }
+    for application in observation.applications {
+        let .Complete { app, focused, windows } = application else {
+            if application is .Terminated { app } { me.clear_pending_launch_claimant_for_app(app) }
+            continue
+        }
+        if has_floating {
+            me.sweep_complete_app_floats(
+                app,
+                focused,
+                windows,
+                server_snapshot,
+                server_frames,
+                mut onscreen_frames,
+                mut holds.recheck,
+                mut window_owners
+            )
+        }
+        me.prepare_recall(app, windows, visible)
+        let detached_tab = me.claim_detached_tab(app, windows)
+        if detached_tab.is_none() { detached_tab = me.claim_app_detached_tab(app, focused, windows, visible) }
+        let app_owns_window = me.workspaces.app_owns_windows(app.id)
+        let app_owns_tiled = me.workspaces.app_holds_route(app.id)
+        let app_launch_satisfied = false
+        let launch_claimant = me.sync_pending_launch_claimant(app.bundle_id, windows)
+        for window in windows {
+            if me.heal_reappeared_window(window, visible, server_frames) is .Some(joined) { fullscreen_hud = .Some(joined) }
+            if me.parked.contains_key(window.id)
+                && me.workspaces.residency(window.id) is .Some(.Scratchpad { shown_on: .None, .. }) {
+                // Still hidden in the scratchpad (re-parked or settling); only an
+                // honored reappearance clears its parked record and lets it adopt.
+                affinities.insert(window.id, FrozenWindowAffinity.Ignored)
+                continue
+            }
+            // A window that already holds a tile keeps it while it temporarily looks
+            // non-resizable (an attached window-modal sheet), and a tile rule tiles it
+            // whatever it looks like: user rule ⊕ built-in default ⊕ window traits.
+            let tiled = me.workspaces.workspace_of(window.id).is_some()
+            let launch = me.resolve_launch_disposition(
+                app.bundle_id,
+                window,
+                app_owns_window,
+                app_owns_tiled,
+                app_launch_satisfied,
+                mut launch_claimant
+            )
+            let rules = launch.rules
+            let patch = rules.over(spaceman.config.DispositionPatch.traits(window.resizable, tiled))
+            if patch.is_ignored() {
+                if me.workspaces.workspace_of_any(window.id) is .Some(owner) {
+                    spaceman.Log.line("release ${window.id} from workspace $owner: ignored")
+                    me.forget_window(owner, window.id)
+                }
+                affinities.insert(window.id, FrozenWindowAffinity.Ignored)
+                continue
+            }
+            // An agent restart restores every float without saying why it floated, so its
+            // first observation hands it to a matching float rule (removing the rule then
+            // tiles it again, #160) or keeps it floating by hand. A float set by hand this
+            // session stays manual whatever its rules say (#493). A window no workspace owns
+            // yet floats by hand when the setup tour or a recalled placement floated it.
+            me.workspaces.settle_restored_float(window.id, rules.floats())
+            let recalled = me.memory.recalled(window.id).cloned()
+            let recalled_float = rules.management.is_none() && recalled is .Some(placement) && placement.floating
+            // My Spaceman: `tile_only` workspaces float as `float_new_windows` does.
+            let floats_new = me.floats_new_windows(app.bundle_id, window, patch.home, visible)
+            let float_blocked = if floats_new { patch.floats() } else { rules.floats() }
+            let revived_pin = me.revive_manual_float(window.id)
+            let by_hand = me.workspaces.is_manual_float(window.id)
+                || revived_pin.is_some()
+                || (me.workspaces.residency(window.id).is_none()
+                    && !float_blocked
+                    && (me.arranged_float(window.id) || recalled_float))
+            let floating = patch.floats()
+                || by_hand
+                || (rules.management.is_none() && me.keeps_relisted_float(window.id, visible, mut holds.recheck))
+            let recalled_tile = recalled is .Some(placement) && !placement.floating
+            let was_released_tile = me.is_released_tile(window.id) || recalled_tile
+            let default_float = me.should_default_float(
+                floats_new,
+                window.id,
+                rules.management,
+                floating,
+                recalled.is_some()
+            )
+            let cause: spaceman.workspace.FloatCause = if by_hand || default_float { .Manual } else { .Automatic }
+            if floating {
+                if me.workspaces.workspace_of(window.id) is .Some(owner) {
+                    me.forget_window(owner, window.id)
+                    me.workspaces.float_former_tile(window.id, owner, cause)
+                }
+            } else if me.workspaces.floating_workspace_of(window.id) is .Some(home) {
+                if floats_new
+                    && rules.management.is_none()
+                    && !recalled_tile
+                    && me.arranged_target(window.id).is_none()
+                    && !me.workspaces.is_former_tile(window.id) {
+                    me.workspaces.float(window.id, home, .Manual)
+                    app_owns_tiled = true
+                    floating = true
+                    cause = .Manual
+                } else {
+                    me.workspaces.forget_floating(window.id)
+                }
+            }
+            // Routed or empty-display adopted only from a managed display holding its center:
+            // a window on an unmanaged display or centered between displays stays out (#730).
+            let on_managed_display = visible.any({ resolved =>
+                me.scope.manages_selector(resolved.selector) && resolved.screen.contains_center(window.frame)
+            })
+            let routed_launch_target: Option<spaceman.WorkspaceId> = .None
+            let affinity: FrozenWindowAffinity = if me.workspaces.workspace_of(window.id) is .Some(owner) {
+                .Owned(owner)
+            } else if detached_tab is .Some(detached) && detached.0 == window.id {
+                app_owns_window = true
+                if floating || default_float {
+                    app_owns_tiled = app_owns_tiled || cause is .Manual
+                    me.send_float(window, detached.1, cause, .None, false, mut float_homes)
+                } else {
+                    app_owns_tiled = true
+                    .DetachedTab(detached.1)
+                }
+            } else if !launch.force_route
+                && me.hold_float_tab_handoff(app.bundle_id, window, windows) is .Some(deadline) {
+                // Opened over its app's float that is still listed: a native tab
+                // mid-handoff, held until the outgoing tab hands its float over (#747).
+                holds.record(window.id, deadline)
+            } else if !floating
+                && me.claim_moved_tab_tile(app.bundle_id, window, windows, server_frames, mut onscreen_frames) is .Some(owner) {
+                // The tab its group shows in place of a tile just moved away (#759).
+                app_owns_window = true
+                app_owns_tiled = true
+                .Owned(owner)
+            } else if !floating
+                && me.claim_hidden_tab_tile(
+                    app.bundle_id,
+                    window,
+                    focused,
+                    windows,
+                    hidden_tabs,
+                    mut onscreen_frames
+                ) is .Some(owner) {
+                // The selected tab of a group whose tile is on a hidden workspace (#753).
+                app_owns_window = true
+                app_owns_tiled = true
+                .Owned(owner)
+            } else if !floating && me.reserved_replacement(window.id) is .Some(reserved) {
+                if default_float { let _ = deferred_default_floats.insert(window.id) }
+                reserved
+            } else if floating && me.workspaces.floating_workspace_of(window.id).is_some() {
+                .Floating
+            } else if floating && recalled is .Some(placement) {
+                app_owns_window = true
+                app_owns_tiled = app_owns_tiled || cause is .Manual
+                me.note_placement(window.id, if patch.home.is_some() { .Rule } else { .Recall }, placement.workspace)
+                let remembered: Option<spaceman.Rect> = if placement.floating { .Some(placement.frame) } else { .None }
+                me.send_float(window, placement.workspace, cause, remembered, true, mut float_homes)
+            } else if default_float && !on_managed_display {
+                .CurrentDisplay
+            } else if default_float
+                && !launch.force_route
+                && app_owns_tiled
+                && me.defer_default_float_for_tab(
+                    app,
+                    window,
+                    patch.home,
+                    focused,
+                    windows,
+                    visible,
+                    mut onscreen_frames,
+                    mut holds,
+                    mut deferred_default_floats
+                ) is .Some(deferred) {
+                deferred
+            } else if floating || default_float {
+                let routes_all = me.config.routes_every_window(app.bundle_id, window)
+                let route_taken = !launch.force_route && (if default_float { app_owns_tiled } else { app_owns_window })
+                let resolved_home = patch.home.map({ move raw =>
+                    me.resolve_route_workspace(raw, window.frame, visible, outputs)
+                })
+                if resolved_home is .Some(target)
+                    && on_managed_display
+                    && (!route_taken || routes_all)
+                    && me.scope.manages_selector(me.workspaces.assignment(target)) {
+                    routed_launch_target = launch.routed_target(target)
+                    app_owns_window = true
+                    app_owns_tiled = app_owns_tiled || cause is .Manual
+                    spaceman.Log.line("route floating ${window.id} -> workspace $target")
+                    me.note_placement(window.id, .Rule, target)
+                    me.send_float(window, target, cause, .None, true, mut float_homes)
+                } else if me.adopt_on_focused_empty(
+                    empty_adoption,
+                    on_managed_display,
+                    true,
+                    app.bundle_id,
+                    app.id,
+                    window,
+                    focused,
+                    windows,
+                    visible
+                ) is .Some(empty_ws) {
+                    app_owns_window = true
+                    app_owns_tiled = app_owns_tiled || cause is .Manual
+                    spaceman.Log.line("adopt floating ${window.id} -> focused empty workspace $empty_ws")
+                    me.note_placement(window.id, .Active, empty_ws)
+                    me.focus.set_empty_choice(.None)
+                    me.record_focused_workspace(empty_ws)
+                    let sent = me.send_float(window, empty_ws, cause, .None, true, mut float_homes)
+                    let reported = WorkspaceBackend.focused_window()
+                    if reported == .Some(window.id) || me.request_focus(window.id, [reported]) {
+                        me.focus.note_shown_focus(window.id, empty_ws)
+                    }
+                    sent
+                } else if spaceman.find_view(visible, { shown => shown.screen.contains_center(window.frame) }) is .Some(resolved) {
+                    app_owns_window = true
+                    app_owns_tiled = app_owns_tiled || cause is .Manual
+                    spaceman.Log.line("adopt floating ${window.id} -> workspace ${resolved.workspace}")
+                    me.workspaces.float(window.id, resolved.workspace, cause)
+                    me.note_placement(window.id, .Active, resolved.workspace)
+                    // Only a rule or `float_new_windows` floats it, never a dialog,
+                    // a fixed size or a built-in utility, and only its app's own entry
+                    // sizes it: the `[settings]` default lift is Option+Shift+Space's.
+                    if window.resizable
+                        && recalled.is_none()
+                        && (rules.floats() || default_float)
+                        && me.config.float_sizing().entry_lift(app.bundle_id, spaceman.borrowed(window.title)) is .Some(lift) {
+                        float_sizes.push(FloatSize {
+                            window: window.id,
+                            workspace: resolved.workspace,
+                            output: resolved.output,
+                            observed: window.frame,
+                            lift
+                        })
+                    }
+                    .Floating
+                } else {
+                    .CurrentDisplay
+                }
+            } else if me.arranged_target(window.id) is .Some(target) {
+                // The setup tour's plan placed this open window: a route for it alone.
+                app_owns_window = true
+                app_owns_tiled = true
+                .ExplicitRoute(target)
+            } else if patch.home.is_some() && !launch.force_route && me.fullscreen_home(window.id) is .Some(home) {
+                // A routed app's window back from native fullscreen goes to the workspace
+                // it left, as an unrouted one does, even once the route no longer applies
+                // because its app has other tiles (#952).
+                app_owns_window = true
+                app_owns_tiled = true
+                .Inferred(home)
+            } else if patch.home is .Some(raw_target) {
+                let target = if me.config.per_display_workspaces()
+                    && raw_target.pool() == .Some(0)
+                    && recalled is .Some(placement)
+                    && placement.workspace.canonical() == raw_target
+                    && me.can_follow_to(placement.workspace) {
+                    placement.workspace
+                } else { me.resolve_route_workspace(raw_target, window.frame, visible, outputs) }
+                if !me.scope.manages_selector(me.workspaces.assignment(target)) {
+                    return .Err("window rule routes to unmanaged workspace $target")
+                }
+                let routes_all = me.config.routes_every_window(app.bundle_id, window)
+                if !launch.force_route
+                    && app_owns_tiled
+                    && routes_all
+                    && me.replaces_native_tab(app.bundle_id, window, focused, windows, visible) {
+                    .CurrentDisplay
+                } else if !launch.force_route
+                    && app_owns_tiled
+                    && routes_all
+                    && me.hold_tab_handoff(window, focused, windows, visible) is .Some(deadline) {
+                    holds.record(window.id, deadline)
+                } else if !app_owns_tiled || routes_all || launch.force_route {
+                    routed_launch_target = launch.routed_target(target)
+                    app_owns_window = true
+                    app_owns_tiled = true
+                    .ExplicitRoute(target)
+                } else if me.hold_non_routed_tab_handoff(window, focused, windows, visible, mut onscreen_frames) is .Some(deadline) {
+                    holds.record(window.id, deadline)
+                } else if me.float_relisted_in_place(
+                    window,
+                    rules.management.is_some(),
+                    app_owns_tiled,
+                    visible,
+                    mut holds.recheck
+                ) is .Some(held) {
+                    held
+                } else if me.adopt_on_focused_empty(
+                    empty_adoption,
+                    on_managed_display,
+                    false,
+                    app.bundle_id,
+                    app.id,
+                    window,
+                    focused,
+                    windows,
+                    visible
+                ) is .Some(empty_ws) {
+                    app_owns_window = true
+                    app_owns_tiled = true
+                    .FocusedEmptyDisplay(empty_ws)
+                } else {
+                    .CurrentDisplay
+                }
+            } else if app_owns_tiled
+                && me.hold_non_routed_tab_handoff(window, focused, windows, visible, mut onscreen_frames) is .Some(deadline) {
+                // Mid native-tab handoff on a non-routed app (#763).
+                holds.record(window.id, deadline)
+            } else if me.float_relisted_in_place(
+                window,
+                rules.management.is_some(),
+                app_owns_tiled,
+                visible,
+                mut holds.recheck
+            ) is .Some(held) {
+                // Back after a settled omission: floats in place until steady (relist.rs).
+                held
+            } else {
+                app_owns_window = true
+                app_owns_tiled = true
+                if recalled is .Some(placement) {
+                    .Inferred(placement.workspace)
+                } else if me.fullscreen_home(window.id) is .Some(home) {
+                    // Back from native fullscreen: home to the workspace it
+                    // left, not whichever one is active now (#884).
+                    .Inferred(home)
+                } else if me.adopt_on_focused_empty(
+                    empty_adoption,
+                    on_managed_display,
+                    false,
+                    app.bundle_id,
+                    app.id,
+                    window,
+                    focused,
+                    windows,
+                    visible
+                ) is .Some(empty_ws) {
+                    .FocusedEmptyDisplay(empty_ws)
+                } else {
+                    .CurrentDisplay
+                }
+            }
+            let floated = me.workspaces.floating_workspace_of(window.id).is_some()
+            if was_released_tile && floated { me.workspaces.mark_former_tile(window.id) }
+            me.workspaces.set_rule_pinned(window.id, patch.pins())
+            if revived_pin == .Some(true) { let _ = me.workspaces.pin(window.id) }
+            let (claimed_affinity, expected_target): (bool, Option<spaceman.WorkspaceId>) = match affinity {
+                .ExplicitRoute(target) => (true, .Some(target))
+                .DetachedTab(target) => (false, .Some(target))
+                _ => ((rules.floats() || default_float) && floated, .None)
+            }
+            app_launch_satisfied = app_launch_satisfied
+                || me.note_pending_launch_window(
+                    app,
+                    window.id,
+                    launch.target,
+                    routed_launch_target,
+                    expected_target,
+                    claimed_affinity,
+                    mut launch_claimant,
+                    mut launch_candidates
+                )
+            affinities.insert(window.id, affinity)
+        }
+    }
+    me.tab_handoffs.retain({ window, _ => holds.windows.contains(window) })
+    .Ok(FrozenAffinityPolicy {
+        held_apps: spaceman.set_of([window.app for window in holds.windows.items_view()]),
+        handoff_recheck: holds.recheck,
+        deferred_default_floats,
+        launch_candidates,
+        windows: affinities,
+        float_homes,
+        float_sizes,
+        visible_workspaces: visible_workspaces(visible),
+        fullscreen_hud
+    })
+}
 
-/// Whether `window` is the incoming native tab of one of its app's tiles on the visible
-/// workspace it opened over, so reconciling that workspace binds it to the tile's slot.
-/// A rule that routes every new window leaves it there instead of sending it to the
-/// rule's workspace (#509).
+/// Floats `window` on `workspace` and leaves routing to bring it onto that workspace's display.
+priv fn WorkspaceRuntime.send_float(
+    mut me: WorkspaceRuntime,
+    window: spaceman.ObservedWindow,
+    workspace: spaceman.WorkspaceId,
+    cause: spaceman.workspace.FloatCause,
+    remembered: Option<spaceman.Rect>,
+    rollback_on_fail: bool,
+    mut float_homes: Vec<FloatHome>
+) -> FrozenWindowAffinity {
+    me.workspaces.float(window.id, workspace, cause)
+    float_homes.push(FloatHome {
+        window: window.id,
+        workspace,
+        observed: window.frame,
+        resizable: window.resizable,
+        remembered,
+        rollback_on_fail
+    })
+    .Floating
+}
+
+/// What a `window` that unresolved tiles hold as their replacement waits for, if any does.
+priv fn WorkspaceRuntime.reserved_replacement(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId
+) -> Option<FrozenWindowAffinity> {
+    let reserved = me.workspaces.replacement_workspaces(window)
+    match reserved.len() {
+        0 => .None
+        1 => .Some(.PendingReplacement(reserved[0]))
+        _ => .Some(.AmbiguousReplacement)
+    }
+}
+
+/// The focused empty workspace a new `window` opens on, unless another app was chosen for it
+/// or the window is the incoming native tab of one of its app's tiles on the visible
+/// workspace it opened over, so reconciling that workspace binds it to the tile's slot (#509).
 pub fn WorkspaceRuntime.adopt_on_focused_empty(
     mut me: WorkspaceRuntime,
     empty_adoption: Option<(spaceman.WorkspaceId, Option<spaceman.AppInstanceId>)>,
@@ -95,7 +552,12 @@ pub fn WorkspaceRuntime.adopt_on_focused_empty(
     focused: Option<spaceman.PhysicalWindowId>,
     windows: [spaceman.ObservedWindow],
     visible: [ResolvedWorkspace]
-) -> Option<spaceman.WorkspaceId> needs { WorkspaceBackend } { me.adopt_on_focused_empty(empty_adoption, on_managed_display, floating, bundle_id, app_id, window, focused, windows, visible) }
+) -> Option<spaceman.WorkspaceId> needs { WorkspaceBackend } {
+    let (empty_ws, only_app) = empty_adoption?
+    if !on_managed_display || (only_app is .Some(wanted) && wanted != app_id) { return .None }
+    if !floating && me.replaces_native_tab(bundle_id, window, focused, windows, visible) { return .None }
+    .Some(empty_ws)
+}
 
 /// Builds the observation scoped to `workspace` on `screen` without cloning
 /// held apps' windows or windows routed to other displays.
@@ -106,4 +568,43 @@ pub fn WorkspaceRuntime.scope_observation_for_display(
     workspace: spaceman.WorkspaceId,
     screen: spaceman.Rect,
     affinity_policy: FrozenAffinityPolicy
-) -> spaceman.NativeObservation { me.scope_observation_for_display(observation, cycle, workspace, screen, affinity_policy) }
+) -> spaceman.NativeObservation {
+    let applications: Vec<spaceman.AppObservation> = Vec.with_capacity(observation.applications.len())
+    for application in observation.applications {
+        let .Complete { app, focused, windows } = application else {
+            applications.push(application.clone())
+            continue
+        }
+        // An app with a native tab held mid-handoff keeps its tiles and focus history
+        // until the handoff settles (#706).
+        if affinity_policy.held_apps.contains(app.id) {
+            applications.push(.Unavailable { app: app.id, error: "native tab handoff settling" })
+            continue
+        }
+        let scoped: Vec<spaceman.ObservedWindow> = []
+        for window in windows {
+            if me.belongs_on_display(window, workspace, screen, affinity_policy) { scoped.push(window.clone()) }
+        }
+        let scoped_focus = focused.filter({ window => scoped.any({ kept => kept.id == window }) })
+        applications.push(.Complete { app: app.clone(), focused: scoped_focus, windows: scoped })
+    }
+    spaceman.NativeObservation { cycle, mouse_down: observation.mouse_down, applications }
+}
+
+/// Whether reconciling `workspace` on `screen` sees `window`.
+priv fn WorkspaceRuntime.belongs_on_display(
+    me: WorkspaceRuntime,
+    window: spaceman.ObservedWindow,
+    workspace: spaceman.WorkspaceId,
+    screen: spaceman.Rect,
+    affinity_policy: FrozenAffinityPolicy
+) -> bool {
+    match affinity_policy.windows.get_cloned(window.id) ?? .CurrentDisplay {
+        .Owned(owner) | .PendingReplacement(owner) => owner == workspace
+        .AmbiguousReplacement | .Floating | .Ignored => false
+        .FocusedEmptyDisplay(target) => target == workspace
+        .Inferred(target) if affinity_policy.visible_workspaces.contains(target) => target == workspace
+        .ExplicitRoute(_) | .DetachedTab(_) | .Inferred(_) | .CurrentDisplay =>
+            screen.contains_center(window.frame) && !(me.workspaces.workspace_of(window.id) is .Some(owner) && owner != workspace)
+    }
+}

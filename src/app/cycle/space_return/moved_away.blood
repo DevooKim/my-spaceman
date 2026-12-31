@@ -16,7 +16,16 @@ pub fn DepartedSpaceSnapshot.moved_away_split(
     me: DepartedSpaceSnapshot,
     observed_here: Set<spaceman.PhysicalWindowId>,
     onscreen_frames: Option<view Map<u32, spaceman.Rect>>
-) -> Option<Set<spaceman.PhysicalWindowId>> { me.moved_away_split(observed_here, onscreen_frames) }
+) -> Option<Set<spaceman.PhysicalWindowId>> {
+    let shown = onscreen_frames?
+    let present: Set<spaceman.PhysicalWindowId> = Set.new()
+    for window in me.windows.items_view() {
+        if observed_here.contains(window) {
+            let _ = present.insert(window)
+        } else if shown.contains(window.window_id) { return .None }
+    }
+    .Some(present)
+}
 
 /// Keep only `kept` of the saved tiles, dropping the others the way a
 /// closing tile leaves the layout. Leaves the snapshot unchanged and
@@ -25,7 +34,15 @@ pub fn DepartedSpaceSnapshot.retain_saved(
     mut me: DepartedSpaceSnapshot,
     kept: Set<spaceman.PhysicalWindowId>,
     settings: spaceman.Settings
-) -> bool { me.retain_saved(kept, settings) }
+) -> bool {
+    let .Some(engine) = me.engine.clone().retain_windows(kept, settings) else { return false }
+    me.windows.retain({ window => kept.contains(window) })
+    me.minimum_sizes.retain({ window, _ => kept.contains(window) })
+    me.constrained.retain({ window, _ => kept.contains(window) })
+    me.last_focused = me.last_focused.filter({ focused => engine.slots.any({ slot => slot.0 == focused }) })
+    me.engine = engine
+    true
+}
 
 /// On a settled return that brings back most, but not all, of the saved
 /// windows with nothing new beside them, drop the saved windows still open
@@ -36,7 +53,15 @@ pub fn DepartedSpaceSnapshot.trim_moved_away(
     observed_here: Set<spaceman.PhysicalWindowId>,
     onscreen_frames: Option<view Map<u32, spaceman.Rect>>,
     settings: spaceman.Settings
-) needs { spaceman.Log } { me.trim_moved_away(resolved, observed_here, onscreen_frames, settings) }
+) needs { spaceman.Log } {
+    if !observed_here.is_subset(me.windows) { return }
+    let .Some(present) = me.moved_away_split(observed_here, onscreen_frames) else { return }
+    let total = me.windows.len()
+    if present.len() == total || present.len() * 2 <= total { return }
+    if me.retain_saved(present, settings) {
+        spaceman.Log.line("space slide: workspace ${resolved.workspace} on ${resolved.display_id} restoring departed Space layout without ${total - present.len()} tile(s) moved to another desktop")
+    }
+}
 
 /// On a settled arrival, take out of `matching` each saved layout of which
 /// only a minority of windows showed up here while the rest stay off
@@ -49,4 +74,28 @@ pub fn WorkspaceRuntime.split_moved_here(
     observed_here: Set<spaceman.PhysicalWindowId>,
     onscreen_frames: Option<view Map<u32, spaceman.Rect>>,
     settings: spaceman.Settings
-) needs { spaceman.Log } { me.split_moved_here(resolved, mut matching, observed_here, onscreen_frames, settings) }
+) needs { spaceman.Log } {
+    for snapshot in move std.mem.take(mut matching) {
+        if !snapshot.drop_minority(observed_here, onscreen_frames, settings) {
+            matching.push(snapshot)
+            continue
+        }
+        spaceman.Log.line("space slide: workspace ${resolved.workspace} on ${resolved.display_id} kept departed Space layout without tile(s) moved to this desktop")
+        let target = (resolved.workspace, resolved.display_id.clone())
+        me.space_transition.departed_layouts.by_target.push_entry(target, snapshot)
+    }
+}
+
+/// Drops the saved windows that showed up here when they are a minority and the rest stay off
+/// screen. Returns whether it did.
+priv fn DepartedSpaceSnapshot.drop_minority(
+    mut me: DepartedSpaceSnapshot,
+    observed_here: Set<spaceman.PhysicalWindowId>,
+    onscreen_frames: Option<view Map<u32, spaceman.Rect>>,
+    settings: spaceman.Settings
+) -> bool {
+    let .Some(present) = me.moved_away_split(observed_here, onscreen_frames) else { return false }
+    if present.is_empty() || present.len() * 2 >= me.windows.len() { return false }
+    let rest = spaceman.set_of([window for window in me.windows.items_view() if !present.contains(window)])
+    me.retain_saved(rest, settings)
+}

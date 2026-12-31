@@ -14,10 +14,52 @@ namespace spaceman.app
 pub fn WorkspaceRuntime.confirm_gone(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.confirm_gone(window) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } { me.confirm_gone_with(window, .None) }
 
 pub fn WorkspaceRuntime.confirm_gone_with(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     server_frames: Option<view Map<u32, spaceman.Rect>>
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.confirm_gone_with(window, server_frames) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    let missing_from_server = match server_frames {
+        .Some(frames) if !frames.is_empty() => !frames.contains(window.window_id)
+        _ => WorkspaceBackend.window_server_frame(window).is_none()
+    }
+    if missing_from_server || !WorkspaceBackend.is_process_running(window.app) {
+        let _ = me.inaccessible_since.remove(window)
+        let _ = me.inaccessible_checked.remove(window)
+        return true
+    }
+    if me.parked.contains_key(window) {
+        if !me.inaccessible_since.contains(window) {
+            spaceman.Log.line("keeping recovery for $window: Accessibility cannot reach it but the window server lists it (another macOS desktop?); it restores once that desktop is shown")
+            me.inaccessible_since.insert(window, WorkspaceBackend.now())
+        }
+        return false
+    }
+    let now = WorkspaceBackend.now()
+    let since = match me.inaccessible_since.get_cloned(window) {
+        .Some(since) => since
+        .None => {
+            spaceman.Log.line("keeping $window: Accessibility cannot find it but the window server still lists it")
+            me.inaccessible_since.insert(window, now)
+            now
+        }
+    }
+    me.inaccessible_checked.retain({ checked, _ => me.inaccessible_since.contains(checked) })
+    let last_checked = me.inaccessible_checked.replace(window, now)
+    let unchecked_gap = last_checked is .Some(at) && now.saturating_sub(at) > INACCESSIBLE_GRACE
+    if unchecked_gap || WorkspaceBackend.displays_asleep() || WorkspaceBackend.screen_locked() {
+        // Asleep or locked, Accessibility misses windows that are still
+        // there; a background wake must not run out the grace (#739), nor
+        // a grace left over from a brief earlier wake (#961). It restarts
+        // once a display is awake and unlocked to recheck.
+        me.inaccessible_since.insert(window, now)
+        return false
+    }
+    if now.saturating_sub(since) < INACCESSIBLE_GRACE { return false }
+    spaceman.Log.line("forgetting $window: inaccessible for ${INACCESSIBLE_GRACE / spaceman.seconds(1)}s although the window server lists it")
+    let _ = me.inaccessible_since.remove(window)
+    let _ = me.inaccessible_checked.remove(window)
+    true
+}

@@ -6,14 +6,22 @@ pub fn WorkspaceRuntime.retire_confirmed_gone_window(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.retire_confirmed_gone_window(workspace, window) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } { me.retire_confirmed_gone_window_with(workspace, window, .None) }
 
 pub fn WorkspaceRuntime.retire_confirmed_gone_window_with(
     mut me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     window: spaceman.PhysicalWindowId,
     server_frames: Option<view Map<u32, spaceman.Rect>>
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.retire_confirmed_gone_window_with(workspace, window, server_frames) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    if !me.confirm_gone_with(window, server_frames) { return false }
+    spaceman.Log.line("forget $window (workspace $workspace): window closed")
+    let record = me.commit_unparked(window)
+    me.persist_removal_or_rollback(window, record)
+    if me.parked.contains_key(window) { return false }
+    me.forget_window(workspace, window)
+    true
+}
 
 pub fn WorkspaceRuntime.restore_visible(
     mut me: WorkspaceRuntime,
@@ -22,11 +30,120 @@ pub fn WorkspaceRuntime.restore_visible(
     mut already_rescued: Set<u32>,
     cancelled: std.sync.Atomic<bool>,
     mut failed: u64
-) needs { spaceman.Log, WorkspaceBackend } { me.restore_visible(visible, outputs, mut already_rescued, cancelled, mut failed) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    me.recently_restored_apps.for_each({ app, restored =>
+        rescue_apps.insert(app, WorkspaceRuntime.connected_display_for(restored.0, outputs))
+    })
+    let newly_restored_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    if !me.parked.is_empty() {
+        let windows: Vec<spaceman.PhysicalWindowId> = []
+        for resolved in visible { spaceman.extend(mut windows, me.workspaces.windows(resolved.workspace)) }
+        // A window pinned while it was parked (a pin rule reloaded) shows wherever it lives.
+        for window in me.parked.keys_view() { if me.workspaces.is_pinned(window) { windows.push(window) } }
+        let displays = outputs.frames()
+        let to_confirm: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+        let retired: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+        for window in windows {
+            if cancelled.load(std.sync.Ordering.Acquire) { break }
+            if !me.parked.contains_key(window) { continue }
+            let now = WorkspaceBackend.now()
+            let retry_throttled = me.parked.last_write(window) is .Some(attempted_at)
+                && now.saturating_sub(attempted_at) < RESTORE_RETRY_INTERVAL
+            if me.parked.summon_destination(window) is .Some(target) {
+                let summon_display = spaceman.geometry.display_for_frame(target, displays, 1) ?? outputs.main().frame
+                let outcome = me.finish_scratchpad_summon(window, target, retry_throttled)
+                let confirmed_or_attempted = !retry_throttled || !me.parked.contains_key(window)
+                if confirmed_or_attempted
+                    && !me.inaccessible_since.contains(window)
+                    && !WorkspaceBackend.confirms_set_aside(window)
+                    && outcome is .Applied | .Unavailable {
+                    let _ = rescue_apps.ensure(window.app, summon_display)
+                    let _ = newly_restored_apps.ensure(window.app, summon_display)
+                    me.note_restored_app(window.app, summon_display)
+                }
+                if !(outcome is .Applied | .Gone) { failed += 1 }
+                continue
+            }
+            let .Some(target) = me.incoming_recovery_target(window, outputs) else { continue }
+            let target_display = spaceman.geometry.display_for_frame(target, displays, 1) ?? outputs.main().frame
+            // Throttle retries of restores awaiting window-server confirmation
+            // so a slow app is not written to and logged about every cycle.
+            if retry_throttled { continue }
+            let record = me.parked.record(window).cloned()
+            let outcome = me.write_recovery_frame(window, target)
+            if outcome is .Applied { to_confirm.push((window, target)) }
+            if outcome is .Gone && !me.parked.contains_key(window) && move record is .Some(record) {
+                retired.push((window, record))
+            }
+            if !WorkspaceBackend.confirms_set_aside(window)
+                && (outcome is .Applied || (outcome is .Unavailable && !me.inaccessible_since.contains(window))) {
+                let _ = rescue_apps.ensure(window.app, target_display)
+                let _ = newly_restored_apps.ensure(window.app, target_display)
+                me.note_restored_app(window.app, target_display)
+            }
+            if !(outcome is .Applied | .Gone) { failed += 1 }
+        }
+        if !to_confirm.is_empty() {
+            let server_frames = WorkspaceBackend.window_server_frames()
+            for item in to_confirm {
+                let (window, target) = item
+                let actual = match server_frames {
+                    .Some(frames) => frames.get_cloned(window.window_id)
+                    .None => WorkspaceBackend.window_server_frame(window)
+                }
+                if me.confirm_restored_window(window, target, actual, true) is .Some(entry) { retired.push(entry) }
+            }
+        }
+        me.persist_removals_or_rollback(move retired)
+    }
+    if !cancelled.load(std.sync.Ordering.Acquire) && !rescue_apps.is_empty() {
+        if !newly_restored_apps.is_empty() {
+            me.prune_parked_app_dialogs(.Some(outputs))
+            me.clear_departure_guard_for_returning_apps(newly_restored_apps)
+        }
+        failed += me.rescue_offscreen_app_windows(rescue_apps, outputs, mut already_rescued)
+    }
+}
 
-pub fn WorkspaceRuntime.restore_all(
-    mut me: WorkspaceRuntime
-) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.restore_all() }
+pub fn WorkspaceRuntime.restore_all(mut me: WorkspaceRuntime) -> u64 needs { spaceman.Log, WorkspaceBackend } {
+    me.prune_recently_restored_apps()
+    let parked = me.parked.keys_view().to_vec()
+    let known_outputs = me.displays.known_outputs().cloned()
+    let restored_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    me.recently_restored_apps.for_each({ app, restored =>
+        restored_apps.insert(app, match known_outputs {
+            .Some(outputs) => WorkspaceRuntime.connected_display_for(restored.0, outputs)
+            .None => restored.0
+        })
+    })
+    let candidate_displays: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    if known_outputs is .Some(outputs) {
+        let displays = outputs.frames()
+        for window in parked {
+            if me.recovery_target(window) is .Some(target) {
+                let display = spaceman.geometry.display_for_frame(target, displays, 1) ?? outputs.main().frame
+                candidate_displays.insert(window, display)
+            }
+        }
+    }
+    let (failed, eligible) = me.restore_windows_reporting(parked, false)
+    for window in eligible {
+        if candidate_displays.get_cloned(window) is .Some(display) {
+            let _ = restored_apps.ensure(window.app, display)
+            me.note_restored_app(window.app, display)
+        }
+    }
+    if known_outputs is .Some(outputs) && !restored_apps.is_empty() {
+        let rescued: Set<u32> = Set.new()
+        let modal_failed = me.rescue_offscreen_app_windows_unconditional(restored_apps, outputs, mut rescued)
+        if modal_failed > 0 {
+            spaceman.Log.line("restore_all: $modal_failed off-screen app window(s) remain unrestored")
+        }
+        failed += modal_failed
+    }
+    failed
+}
 
 /// Restores parked windows not owned by any workspace or the Scratchpad.
 /// Windows on another macOS Space (tracked in `inaccessible_since`) are
@@ -35,17 +152,89 @@ pub fn WorkspaceRuntime.restore_all(
 pub fn WorkspaceRuntime.recover_unowned_parked(
     mut me: WorkspaceRuntime,
     mut already_rescued: Set<u32>
-) -> Result<u64, str> needs { spaceman.Log, WorkspaceBackend } { me.recover_unowned_parked(mut already_rescued) }
+) -> Result<u64, str> needs { spaceman.Log, WorkspaceBackend } {
+    let now = WorkspaceBackend.now()
+    let unowned = [window for window in me.parked.keys_view() if me.is_unowned(window)]
+    let space_changed_at = WorkspaceBackend.active_space_changed_at()
+    let space_gesture_at = WorkspaceBackend.space_gesture_at()
+    let due_unowned: Vec<spaceman.PhysicalWindowId> = []
+    for window in unowned {
+        if me.inaccessible_since.contains(window) && me.parked.last_write(window) is .Some(attempted_at) {
+            let space_moved = (space_changed_at is .Some(changed) && changed >= attempted_at)
+                || (space_gesture_at is .Some(touched) && touched >= attempted_at)
+            if !space_moved && now.saturating_sub(attempted_at) < RESTORE_RETRY_INTERVAL { continue }
+        }
+        due_unowned.push(window)
+    }
+    let rescue_failed: u64 = 0
+    if !due_unowned.is_empty() {
+        rescue_failed = me.restore_unowned(due_unowned, mut already_rescued)
+    }
+    let reachable_pending: u64 = 0
+    let inaccessible_pending: u64 = 0
+    for window in unowned {
+        if me.parked.contains_key(window) {
+            if me.inaccessible_since.contains(window) { inaccessible_pending += 1 } else { reachable_pending += 1 }
+        }
+    }
+    if reachable_pending > 0 { return .Err("Recovery pending for $reachable_pending unowned parked window(s)") }
+    .Ok(inaccessible_pending + rescue_failed)
+}
+
+/// Restores parked `windows` that nothing owns, then rescues the off-screen dialogs of the
+/// apps that came back. Returns how many of those could not be moved.
+priv fn WorkspaceRuntime.restore_unowned(
+    mut me: WorkspaceRuntime,
+    windows: [spaceman.PhysicalWindowId],
+    mut already_rescued: Set<u32>
+) -> u64 needs { spaceman.Log, WorkspaceBackend } {
+    let known_outputs = me.displays.known_outputs().cloned()
+    let candidate_displays: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    if known_outputs is .Some(outputs) {
+        let displays = outputs.frames()
+        for window in windows {
+            let target = me.recovery_target(window)
+            let display = target.and_then({ move frame => spaceman.geometry.display_for_frame(frame, displays, 1) })
+            candidate_displays.insert(window, display ?? outputs.main().frame)
+        }
+    }
+    let (_, eligible) = me.restore_windows_reporting(windows, true)
+    let .Some(outputs) = known_outputs else { return 0 }
+    let rescue_apps: Map<spaceman.AppInstanceId, spaceman.Rect> = Map.new()
+    for window in eligible {
+        if candidate_displays.get_cloned(window) is .Some(display) {
+            me.note_restored_app(window.app, display)
+            let _ = rescue_apps.ensure(window.app, display)
+        }
+    }
+    if rescue_apps.is_empty() { return 0 }
+    me.rescue_offscreen_app_windows(rescue_apps, outputs, mut already_rescued)
+}
+
+/// Whether no workspace and no scratchpad slot holds `window`.
+priv fn WorkspaceRuntime.is_unowned(me: WorkspaceRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    me.workspaces.workspace_of_any(window).is_none() && !me.workspaces.scratchpad().contains(window)
+}
 
 pub fn WorkspaceRuntime.observed_unowned_parked(
     me: WorkspaceRuntime,
     observation: spaceman.NativeObservation
-) -> Vec<spaceman.PhysicalWindowId> { me.observed_unowned_parked(observation) }
+) -> Vec<spaceman.PhysicalWindowId> {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    for app in observation.applications {
+        if app is .Complete { windows, .. } {
+            for window in windows {
+                if me.parked.contains_key(window.id) && me.is_unowned(window.id) { out.push(window.id) }
+            }
+        }
+    }
+    out
+}
 
 pub fn WorkspaceRuntime.has_observed_unowned_parked(
     me: WorkspaceRuntime,
     observation: spaceman.NativeObservation
-) -> bool { me.has_observed_unowned_parked(observation) }
+) -> bool { !me.observed_unowned_parked(observation).is_empty() }
 
 /// If `observation` contains any unowned parked window (for example a window
 /// previously marked cross-Space that became reachable before the retry
@@ -60,12 +249,26 @@ pub fn WorkspaceRuntime.recover_observed_unowned_parked(
     observation: spaceman.NativeObservation,
     mut already_rescued: Set<u32>,
     mut failed: u64
-) -> Result<bool, str> needs { spaceman.Log, WorkspaceBackend } { me.recover_observed_unowned_parked(observation, mut already_rescued, mut failed) }
+) -> Result<bool, str> needs { spaceman.Log, WorkspaceBackend } {
+    let observed_orphans = me.observed_unowned_parked(observation)
+    if observed_orphans.is_empty() { return .Ok(false) }
+    for window in observed_orphans { let _ = me.inaccessible_since.remove(window) }
+    failed += me.restore_unowned(observed_orphans, mut already_rescued)
+    let still_parked = me.count_parked(observed_orphans)
+    if still_parked > 0 { return .Err("Recovery pending for $still_parked observed unowned parked window(s)") }
+    .Ok(true)
+}
+
+priv fn WorkspaceRuntime.count_parked(me: WorkspaceRuntime, windows: [spaceman.PhysicalWindowId]) -> u64 {
+    let parked: u64 = 0
+    for window in windows { if me.parked.contains_key(window) { parked += 1 } }
+    parked
+}
 
 pub fn WorkspaceRuntime.restore_windows(
     mut me: WorkspaceRuntime,
-    move windows: Vec<spaceman.PhysicalWindowId>
-) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.restore_windows(move windows) }
+    windows: [spaceman.PhysicalWindowId]
+) -> u64 needs { spaceman.Log, WorkspaceBackend } { me.restore_windows_reporting(windows, false).0 }
 
 /// Restores `windows` in one persist batch and returns `(still_parked_count, eligible_for_modal_rescue)`
 /// where `eligible_for_modal_rescue` includes only windows that returned `Applied` or reachable
@@ -75,7 +278,24 @@ pub fn WorkspaceRuntime.restore_windows_reporting(
     mut me: WorkspaceRuntime,
     windows: [spaceman.PhysicalWindowId],
     skip_set_aside: bool
-) -> (u64, Vec<spaceman.PhysicalWindowId>) needs { spaceman.Log, WorkspaceBackend } { me.restore_windows_reporting(windows, skip_set_aside) }
+) -> (u64, Vec<spaceman.PhysicalWindowId>) needs { spaceman.Log, WorkspaceBackend } {
+    let restored: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    let eligible: Vec<spaceman.PhysicalWindowId> = []
+    for window in windows {
+        let .Some(record) = me.parked.record(window).cloned() else { continue }
+        let outcome = me.restore_window_uncommitted(window)
+        if (!skip_set_aside || !WorkspaceBackend.confirms_set_aside(window))
+            && (outcome is .Applied || (outcome is .Unavailable && !me.inaccessible_since.contains(window))) {
+            eligible.push(window)
+        }
+        if !me.parked.contains_key(window) { restored.push((window, record)) }
+    }
+    me.persist_removals_or_rollback(move restored)
+    // Persistence failure rolls recovery entries back into this map. The
+    // caller may only exit when both native restoration and durable state
+    // removal have completed.
+    (me.count_parked(windows), eligible)
+}
 
 /// Durably reinstate a snapshotted recovery record with its original
 /// display and a fresh parked phase when `window` is no longer parked;
@@ -84,7 +304,16 @@ pub fn WorkspaceRuntime.reinstate_parked(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     record: ParkRecord
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.reinstate_parked(window, record) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    if me.parked.contains_key(window) { return true }
+    me.parked.put(window, record.clone().resting())
+    if me.persist_parked() is .Err(error) {
+        let _ = me.parked.remove(window)
+        spaceman.Log.line("failed to persist parked window: $error")
+        return false
+    }
+    true
+}
 
 /// Durably record `frame` as the window's recovery frame, replacing any
 /// earlier one; memory rolls back when persistence fails.
@@ -92,38 +321,73 @@ pub fn WorkspaceRuntime.record_recovery(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     frame: spaceman.Rect
-) -> bool needs { spaceman.Log, WorkspaceBackend } { me.record_recovery(window, frame) }
+) -> bool needs { spaceman.Log, WorkspaceBackend } {
+    if me.parked.get(window) == .Some(frame) { return true }
+    let display = me.recovery_display(frame)
+    let previous = me.parked.insert(window, frame, display)
+    if me.persist_parked() is .Err(error) {
+        if move previous is .Some(record) { me.parked.put(window, record) } else { let _ = me.parked.remove(window) }
+        spaceman.Log.line("failed to persist parked window: $error")
+        return false
+    }
+    true
+}
 
 pub fn WorkspaceRuntime.restore_window(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.restore_window(window) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(target) = me.recovery_target(window) else { return .Applied }
+    me.restore_window_to(window, target)
+}
 
 /// Restores a parked window entering a live workspace using
-/// [`Self::incoming_recovery_target`] so floats follow their workspace onto
-/// a replacement or narrow display without mutating `self.parked` first.
+/// [`Self.incoming_recovery_target`] so floats follow their workspace onto
+/// a replacement or narrow display without mutating `me.parked` first.
 pub fn WorkspaceRuntime.restore_incoming_window(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     outputs: spaceman.macos.DisplayOutputs
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.restore_incoming_window(window, outputs) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(target) = me.incoming_recovery_target(window, outputs) else { return .Applied }
+    me.restore_window_to(window, target)
+}
 
 pub fn WorkspaceRuntime.restore_window_to(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.restore_window_to(window, target) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let record = me.parked.record(window).cloned()
+    let outcome = me.restore_window_to_uncommitted(window, target)
+    if !me.parked.contains_key(window) { me.persist_removal_or_rollback(window, record) }
+    outcome
+}
 
 pub fn WorkspaceRuntime.restore_window_uncommitted(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.restore_window_uncommitted(window) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let .Some(target) = me.recovery_target(window) else { return .Applied }
+    me.restore_window_to_uncommitted(window, target)
+}
 
 pub fn WorkspaceRuntime.restore_window_to_uncommitted(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.restore_window_to_uncommitted(window, target) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let outcome = me.write_recovery_frame(window, target)
+    if outcome is .Applied {
+        // Accessibility read-back is optimistic for apps that apply
+        // moves asynchronously. Keep the recovery frame until the
+        // window server confirms arrival; cycles retry until it does.
+        // A window the window server cannot see is not confirmed.
+        let actual = WorkspaceBackend.window_server_frame(window)
+        let _ = me.confirm_restored_window(window, target, actual, true)
+    }
+    outcome
+}
 
 /// Confirms that `window`'s window-server frame `actual` has arrived at its
 /// recovery `target` and retires its park record in memory.
@@ -133,7 +397,13 @@ pub fn WorkspaceRuntime.confirm_restored_window(
     target: spaceman.Rect,
     actual: Option<spaceman.Rect>,
     log_pending: bool
-) -> Option<(spaceman.PhysicalWindowId, ParkRecord)> needs { spaceman.Log } { me.confirm_restored_window(window, target, actual, log_pending) }
+) -> Option<(spaceman.PhysicalWindowId, ParkRecord)> needs { spaceman.Log } {
+    if actual is .Some(actual) && actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE) {
+        return .Some((window, me.commit_unparked(window)?))
+    }
+    if log_pending { spaceman.Log.line("restore pending: $window not yet at $target per the window server") }
+    .None
+}
 
 /// Retires the park records of `windows` whose window-server frame matches their
 /// recovery target, reading from `frames` when provided or falling back to per-window
@@ -144,7 +414,18 @@ pub fn WorkspaceRuntime.confirm_restored_from_frames(
     frames: Option<view Map<u32, spaceman.Rect>>,
     outputs: spaceman.macos.DisplayOutputs,
     log_pending: bool
-) -> Vec<(spaceman.PhysicalWindowId, ParkRecord)> needs { spaceman.Log, WorkspaceBackend } { me.confirm_restored_from_frames(windows, frames, outputs, log_pending) }
+) -> Vec<(spaceman.PhysicalWindowId, ParkRecord)> needs { spaceman.Log, WorkspaceBackend } {
+    let confirmed: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    for window in windows {
+        let .Some(target) = me.incoming_recovery_target(window, outputs) else { continue }
+        let actual = match frames {
+            .Some(frames) => frames.get_cloned(window.window_id)
+            .None => WorkspaceBackend.window_server_frame(window)
+        }
+        if me.confirm_restored_window(window, target, actual, log_pending) is .Some(entry) { confirmed.push(entry) }
+    }
+    confirmed
+}
 
 /// Apply a restore write to `target` (already resolved onto the connected
 /// displays) and update transient parking state. Confirmation and durable
@@ -154,18 +435,23 @@ pub fn WorkspaceRuntime.write_restore_position(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.write_restore_position(window, target) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    let outcome = WorkspaceBackend.set_position(window, target)
+    me.settle_restore_write(window, target, outcome).0
+}
 
-/// [`Self::write_restore_position`] for a recovery frame: the window also
+/// [`Self.write_restore_position`] for a recovery frame: the window also
 /// gets back the size it had when parked, should its app have changed it
 /// meanwhile (#554).
 pub fn WorkspaceRuntime.write_recovery_frame(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } { me.write_recovery_frame(window, target) }
+) -> spaceman.macos.ApplyOutcome needs { spaceman.Log, WorkspaceBackend } {
+    me.write_recovery_frame_noting_refuted(window, target).0
+}
 
-/// [`Self::write_recovery_frame`], also saying whether this write's
+/// [`Self.write_recovery_frame`], also saying whether this write's
 /// Accessibility "gone" was refuted by the window server (it still lists
 /// the window and its app runs), which turns the outcome `Unavailable`.
 /// A switch skips such a float instead of rolling back (#844); a tile still
@@ -175,14 +461,37 @@ pub fn WorkspaceRuntime.write_recovery_frame_noting_refuted(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect
-) -> (spaceman.macos.ApplyOutcome, bool) needs { spaceman.Log, WorkspaceBackend } { me.write_recovery_frame_noting_refuted(window, target) }
+) -> (spaceman.macos.ApplyOutcome, bool) needs { spaceman.Log, WorkspaceBackend } {
+    let outcome = WorkspaceBackend.set_restore_frame(window, target)
+    me.settle_restore_write(window, target, outcome)
+}
 
 pub fn WorkspaceRuntime.settle_restore_write(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     target: spaceman.Rect,
-    move outcome: spaceman.macos.ApplyOutcome
-) -> (spaceman.macos.ApplyOutcome, bool) needs { spaceman.Log, WorkspaceBackend } { me.settle_restore_write(window, target, move outcome) }
+    reported: spaceman.macos.ApplyOutcome
+) -> (spaceman.macos.ApplyOutcome, bool) needs { spaceman.Log, WorkspaceBackend } {
+    spaceman.Log.line("restore: $window to $target (${spaceman.variant_name(reported)})")
+    if !(reported is .Gone) { let _ = me.inaccessible_since.remove(window) }
+    // Accessibility reports a window it cannot resolve as gone; only the
+    // window server or the process exiting may retire its recovery frame.
+    let refuted = reported is .Gone && !me.confirm_gone(window)
+    let outcome: spaceman.macos.ApplyOutcome = if refuted { .Unavailable } else { reported }
+    match outcome {
+        .Applied => {
+            // Also throttles the next retry and heal consideration.
+            me.parked.restore_written(window, WorkspaceBackend.now())
+        }
+        .Gone => { let _ = me.commit_unparked(window) }
+        // Record the attempt so the cycles' retries of a window the window
+        // server still lists honour the retry throttle instead of writing
+        // to it every cycle (#844).
+        _ if refuted => me.parked.restore_written(window, WorkspaceBackend.now())
+        _ => ()
+    }
+    (outcome, refuted)
+}
 
 /// A layout placed these windows on screen. Any still recorded as parked (a
 /// config reload made their workspace visible) are no longer hidden; retire
@@ -190,23 +499,52 @@ pub fn WorkspaceRuntime.settle_restore_write(
 pub fn WorkspaceRuntime.retire_laid_out(
     mut me: WorkspaceRuntime,
     results: [spaceman.macos.ApplyResult]
-) needs { spaceman.Log, WorkspaceBackend } { me.retire_laid_out(results) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    let retired: Vec<(spaceman.PhysicalWindowId, ParkRecord)> = []
+    for result in results {
+        if result.outcome is .Applied | .Constrained && me.commit_unparked(result.window) is .Some(record) {
+            retired.push((result.window, record))
+        }
+    }
+    me.persist_removals_or_rollback(move retired)
+}
 
 /// The window is confirmed no longer parked; retire all parking state and
 /// return its record, which stays in memory until its removal persists.
 pub fn WorkspaceRuntime.commit_unparked(
     mut me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId
-) -> Option<ParkRecord> { me.commit_unparked(window) }
+) -> Option<ParkRecord> {
+    let _ = me.inaccessible_since.remove(window)
+    me.parked.remove(window)
+}
 
 /// Durably write the recovery frames, in the `parked-windows.json` format.
-pub fn WorkspaceRuntime.persist_parked(
-    mut me: WorkspaceRuntime
-) -> Result<(), str> needs { WorkspaceBackend } { me.persist_parked() }
+pub fn WorkspaceRuntime.persist_parked(mut me: WorkspaceRuntime) -> Result<(), str> needs { WorkspaceBackend } {
+    WorkspaceBackend.persist_parked(me.parked.recovery_frames())
+}
 
 /// Persist the removal of `restored`, or put their records back as plain
 /// recovery data when that fails.
 pub fn WorkspaceRuntime.persist_removals_or_rollback(
     mut me: WorkspaceRuntime,
     move restored: Vec<(spaceman.PhysicalWindowId, ParkRecord)>
-) needs { spaceman.Log, WorkspaceBackend } { me.persist_removals_or_rollback(move restored) }
+) needs { spaceman.Log, WorkspaceBackend } {
+    if restored.is_empty() { return }
+    if me.persist_parked() is .Err(error) {
+        for item in move restored {
+            let (window, record) = item
+            me.parked.put(window, record.resting())
+        }
+        spaceman.Log.line("failed to persist restored windows: $error")
+    }
+}
+
+/// [[WorkspaceRuntime.persist_removals_or_rollback]] for one window.
+pub fn WorkspaceRuntime.persist_removal_or_rollback(
+    mut me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    move record: Option<ParkRecord>
+) needs { spaceman.Log, WorkspaceBackend } {
+    if move record is .Some(record) { me.persist_removals_or_rollback([(window, record)]) }
+}
