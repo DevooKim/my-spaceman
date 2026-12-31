@@ -30,3 +30,51 @@ test "the main display comes first, in AppKit's space" {
         assert Native.screen(1_000, mut frame) == 0
     }
 }
+
+extern service BusyPump {
+    @c_symbol("spaceman_host_test_pump")
+    fn callback() -> std.ffi.CFn<fn(u64, u32) -> u32>
+}
+
+/// Counts its calls in the box `calls`; the first finds the agent busy.
+@c_fn("spaceman_host_test_pump")
+fn busy_pump(calls: u64, _fast: u32) -> u32 {
+    std.hot.with_box_mut<u32, u32>(calls) { mut calls =>
+        calls += 1
+        if calls == 1 { 0 } else { 1 }
+    }
+}
+
+/// One pass of the run loop in `mode`.
+fn track(mode: spaceman.macos.Ref<spaceman.macos.CFString>) needs { spaceman.macos.RunLoops } {
+    let _ = spaceman.macos.RunLoops.run_in_mode(mode, 0.0, true)
+}
+
+test "a wake that finds the agent busy goes again once it is free" {
+    provide { Native, BusyPump, spaceman.macos.Native, spaceman.app.WakeSource, spaceman.app.MainWake.Loop } {
+        Native.prepare()
+        while Native.wait(0) != 0 {}
+        let calls = std.hot.box_new<u32>(0)
+        // The loop AppKit runs while a menu is open.
+        let menu = spaceman.macos.cf_string("NSEventTrackingRunLoopMode")
+        // The outer pump is the windows' own: their next wait pumps at once.
+        Native.start(BusyPump.callback(), calls, 10.0, 0.0)
+        spaceman.app.MainWake.wake()
+        track(menu.borrow())
+        assert Native.wait(5_000) & DUE_WAKE != 0
+        // The outer pump is a nested one: the wake follows it in the same loop.
+        std.hot.with_box_mut<u32, ()>(calls) { mut calls => calls = 0 }
+        spaceman.app.MainWake.wake()
+        track(menu.borrow())
+        spaceman.app.MainWake.wake()
+        track(menu.borrow())
+        track(menu.borrow())
+        assert std.hot.with_box_mut<u32, u32>(calls, { mut calls => calls }) == 3
+        track(menu.borrow())
+        assert std.hot.with_box_mut<u32, u32>(calls, { mut calls => calls }) == 3
+        assert Native.wait(0) == DUE_TURN
+        Native.stop()
+        spaceman.macos.release(move menu)
+        std.hot.box_drop<u32>(calls)
+    }
+}

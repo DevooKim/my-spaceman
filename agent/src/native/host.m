@@ -7,8 +7,9 @@
 // Of `keys.m`: makes the application object.
 void spaceman_keys_prepare(void);
 
-// Runs one pump of the agent from inside a nested loop.
-typedef void (*SpacemanPump)(uint64_t pump, uint32_t fast);
+// Runs one pump of the agent from inside a nested loop. Answers 0 when it could not: that loop runs
+// inside another pump.
+typedef uint32_t (*SpacemanPump)(uint64_t pump, uint32_t fast);
 
 // Why the UI loop's wait ended.
 enum { DUE_TURN = 1, DUE_TICK = 2, DUE_WAKE = 4 };
@@ -55,7 +56,15 @@ static void pump(uint32_t what) {
     if ([mode isEqualToString:NSDefaultRunLoopMode] && !missed) {
         due(what);
     } else if (g_pump) {
-        @autoreleasepool { g_pump(g_pump_state, what == DUE_WAKE); }
+        bool ran;
+        @autoreleasepool { ran = g_pump(g_pump_state, what == DUE_WAKE); }
+        // A wake that found the agent busy goes again as soon as that pump has ended.
+        if (!ran) {
+            g_due |= what & DUE_WAKE;
+        } else if (g_due & DUE_WAKE) {
+            g_due &= ~DUE_WAKE;
+            spaceman_main_wake();
+        }
         g_due |= DUE_TURN;
     }
 }

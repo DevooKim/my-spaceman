@@ -65,15 +65,30 @@ test "leaving a pane or closing Settings ends a recording" {
         assert app.shortcuts.recorder.capture.listening().is_none()
         app.shortcuts.recorder.begin("float")
         app.close_settings()
+        assert app.shortcuts.recorder.capture.listening().is_none()
+        // A checkmark just saved goes with its pane.
+        app.shortcuts.recorder.capture = .Saved { action: "float" }
+        app.shortcuts.recorder.saved_at = .Some(1)
+        app.select_pane(.Rules)
     }
-    assert app.shortcuts.recorder.capture.listening().is_none()
+    assert app.shortcuts.recorder.capture == .Idle && app.shortcuts.recorder.saved_at.is_none()
     assert !app.open
 }
 
 test "a digit opens the pane at that place in the sidebar" {
     let labs = spaceman.config.LabsConfig.from_fn({ feature => feature == .Activity })
-    assert Pane.listed(labs).len() == Pane.ALL.len()
-    assert Pane.listed(spaceman.config.LabsConfig {}).len() == Pane.ALL.len() - 1
+    assert Pane.listed(labs) == Pane.ALL.to_vec()
+    // A Lab's pane stays out of the sidebar until its switch is on, and takes no digit.
+    assert Pane.listed(spaceman.config.LabsConfig {}) == [.General, .Layout, .Rules, .Workspaces, .Shortcuts, .Labs]
+    provide { World } {
+        let window = TestWindow.open(spaceman.agent.playground.blank(), 660.0)
+        assert !window.shows("Activity")
+        let shown: [(u32, Pane); 3] = [('6', .Labs), ('5', .Shortcuts), ('7', .Shortcuts)]
+        for (digit, pane) in shown {
+            window.input(.Key { key: .Char { ch: digit }, mods: ui.Mods { cmd: true } })
+            assert window.state.app.pane == pane
+        }
+    }
     let app = spaceman.agent.playground.blank()
     app.doc = with_activity_lab()
     let shell = ui.FakeShell {}
@@ -89,35 +104,101 @@ test "a digit opens the pane at that place in the sidebar" {
     }
 }
 
-/// Every name VoiceOver reads in window `scene`.
-priv fn names(scene: ui.Scene<Msg>) -> Vec<str> {
-    let out: Vec<str> = []
-    for id in scene.slab.v.decl.id {
-        if scene.a11y.node(id) is .Some(sem) {
-            let at = sem.label_at.to_u64()
-            out.push(std.text.from_utf8_lossy(scene.a11y.curr.name_bytes()[at..at + sem.label_len.to_u64()]))
-        }
-    }
-    out
+/// Settings on scene `at` with nothing of the Playground's round it; none for a scene that is not
+/// Settings' own: the tour, the overlays' stages and the gallery.
+priv fn settings_scene(at: u64) -> Option<Ui> {
+    let app = spaceman.agent.playground.blank()
+    spaceman.agent.playground.show(mut app, at)
+    app.scene = .None
+    app.fixture = false
+    if app.gallery || spaceman.agent.onboarding.is_open(app) { .None } else { .Some(app) }
 }
 
-test "no Settings scene shows an English sentence in Korean" {
+/// What a Korean window leaves in English besides app names, keys, sizes and paths.
+priv const LEFT_ENGLISH: [str; 4] = ["English", "config.toml", "Docs — Quarterly plan", "Work — Project board"]
+
+/// The fixtures' apps, displays and window titles.
+priv const FIXTURE_NAMES: [str; 33] = [
+    "1password", "Beta", "Browser", "Built-in Retina Display", "Calculator", "Calendar", "Claude", "Desktop", "Ghostty", "Helium", "Hex"
+    "ICal", "LG UltraFine 5K", "Mail", "Messages", "MobileSMS", "Music", "Notes", "Notes…", "Preview", "Reading list", "Safari", "Safari…"
+    "Slack", "Slack…", "Slackmacgap", "Start Page", "Stickies", "Studio Display", "Studio Display 1", "Studio Display 2", "System Settings"
+    "Systempreferences"
+]
+
+priv fn stays_english(name: str) -> bool {
+    let letters = spaceman.chars(name)
+    // Hangul: it was translated.
+    letters.any({ c => c >= 0xAC00 && c <= 0xD7A3 })
+        || !letters.any({ c => c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' })
+        || letters.len() == 1 || name.starts_with("⌥") || name.starts_with("⌃") || name is "Tab" | "Space" | "esc" | "A…Z"
+        || name.ends_with(" px") || name.ends_with(" fds") || name.starts_with("~/")
+        || LEFT_ENGLISH.any({ text => text == name }) || FIXTURE_NAMES.any({ text => text == name })
+        || spaceman.agent.playground.FIXTURE_TEXT.any({ text => text == name })
+}
+
+test "no Settings scene shows English in Korean" {
     let shell = ui.FakeShell {}
     let left: Vec<str> = []
     for i in 0..spaceman.agent.playground.scenes().len() {
-        let app = spaceman.agent.playground.blank()
-        spaceman.agent.playground.show(mut app, i)
-        app.scene = .None
-        app.fixture = false
-        // The tour, the overlays' stages and the gallery stay English.
-        if app.gallery || app.sheet == .Some(.ReleaseNotes) || spaceman.agent.onboarding.is_open(app) { continue }
+        let .Some(app) = settings_scene(i) else { continue }
+        // Release notes are drawn as they are written.
+        if app.sheet == .Some(.ReleaseNotes) { continue }
         app.language = .Ko
         let window = ui.Scene.open<Msg>(4096, 920.0, 6000.0)
         let _ = window.step_with(app, mut shell, ui.OutlineText {}, draw_settings)
-        for name in names(window) {
-            let words = name.split(" ").filter({ word => word.len() > 2 && std.bytes.of_str(word).all({ b => b >= 97 && b <= 122 }) })
-            if words.len() > 1 && !spaceman.agent.playground.FIXTURE_TEXT.any({ text => text == name }) { left.push(name.clone()) }
-        }
+        for (name, _) in named(window) { if !stays_english(name) { left.push(name.clone()) } }
     }
     assert left == []
+}
+
+test "every Settings scene fits the smallest window and the one it opens at, dark and light" {
+    let shell = ui.FakeShell {}
+    let outside: Vec<str> = []
+    for i in 0..spaceman.agent.playground.scenes().len() {
+        for (size, dark) in [(spaceman.agent.controls.WINDOW_MIN, true), (spaceman.agent.controls.WINDOW, false)] {
+            let .Some(app) = settings_scene(i) else { continue }
+            app.look.dark = dark
+            let window = ui.Scene.open<Msg>(4096, size.w, size.h)
+            let _ = window.step_with(app, mut shell, ui.OutlineText {}, draw_settings)
+            let edge = size.w - spaceman.agent.controls.PANEL_INSET - spaceman.agent.controls.CARD_EDGE
+            let drawn: u64 = 0
+            for (name, at) in named(window) {
+                if name.is_empty() { continue }
+                drawn += 1
+                // A pane scrolls, and so do the release notes; any other sheet shows whole.
+                let tall = app.sheet.is_some() && app.sheet != .Some(.ReleaseNotes) && (at.y < 0.0 || at.y + at.h > size.h)
+                if at.x < 0.0 || at.x + at.w > edge || tall { outside.push(name.clone()) }
+            }
+            assert drawn > 3
+        }
+    }
+    assert outside == []
+}
+
+/// Swaps Settings from `from` to `to` with `input` and checks that the new pane is in its place in
+/// that one frame: nothing fades, rolls or slides after it.
+fn swaps_at_once(from: Pane, to: Pane, input: (mut TestWindow) -> ()) needs { World } {
+    let app = spaceman.agent.playground.blank()
+    app.pane = from
+    let window = TestWindow.open(app, 660.0)
+    window.play(500)
+    input(mut window)
+    assert window.state.app.pane == to && !window.moves()
+    let first = window.named()
+    window.play(8)
+    assert !window.moves()
+    window.play(496)
+    assert window.named() == first
+}
+
+test "a sidebar click or a command digit swaps the pane with no dissolve or entrance" {
+    let hops: [(Pane, Pane); 6] = [
+        (.General, .Shortcuts), (.Shortcuts, .Workspaces), (.Workspaces, .Shortcuts), (.Workspaces, .Labs), (.Labs, .General), (.General, .Layout)
+    ]
+    provide { World } {
+        for (from, to) in hops { swaps_at_once(from, to, { mut window => window.press(to.title()) }) }
+        swaps_at_once(.Workspaces, .Shortcuts, { mut window =>
+            window.input(.Key { key: .Char { ch: '5' }, mods: ui.Mods { cmd: true } })
+        })
+    }
 }
