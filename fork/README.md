@@ -46,3 +46,5 @@ scripts/check --no-web
 Then bump the fork's patch version and note the new upstream version in `fork/CHANGELOG.md`. If
 upstream changes `app/AppIcon.icon`, rebuild `fork/upstream-AppIcon.icns` from a release bundle and
 regenerate the fork icon: `swift fork/icon.swift fork/upstream-AppIcon.icns fork/AppIcon.icns`.
+
+Upstream also has a version written in Blood. [BLOOD.md](BLOOD.md) says when and how the fork should follow.
