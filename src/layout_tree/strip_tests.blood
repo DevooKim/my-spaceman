@@ -1,0 +1,173 @@
+namespace spaceman.layout_tree
+
+const CANVAS: spaceman.Rect = rect(0, 0, 1200, 800)
+
+fn strip(columns: u64) -> LayoutTree { LayoutTree.flat(.Horizontal, [id(raw) for raw in 1..columns + 1]) }
+
+const HALF: u32 = spaceman.column_width.STRIP_UNIT / 2
+
+/// A view of `widths` scrolled from `offset` to keep `focus` whole in view, at a display whose
+/// edges are both free.
+fn view(widths: [u32], offset: u32, focus: Option<u64>) -> Viewport { centered(widths, offset, focus, .Least) }
+
+fn centered(widths: [u32], offset: u32, focus: Option<u64>, centering: Centering) -> Viewport {
+    Viewport.new(
+        widths.to_vec(),
+        offset.to_i32(),
+        focus,
+        centering,
+        Partial { free_left: true, free_right: true },
+        .None
+    )
+}
+
+/// Where the view of five half-wide columns stands, in columns, from `column` on to `focus`.
+fn scrolled_to(column: u32, focus: u64) -> i32 { view([HALF; 5], column * HALF, .Some(focus)).offset / HALF.to_i32() }
+
+/// Each column's left edge and width.
+fn xs(tree: LayoutTree, canvas: spaceman.Rect, widths: [u32], offset: u32) -> Vec<(i32, i32)> {
+    [(cell.1.x, cell.1.width) for cell in tree.strip_cells(canvas, view(widths, offset, .None))]
+}
+
+fn in_view(
+    tree: LayoutTree,
+    widths: [u32],
+    focus: u64,
+    free_left: bool,
+    free_right: bool
+) -> Vec<spaceman.SlotId> {
+    tree.slots_in_view(
+        CANVAS,
+        Viewport.new(widths.to_vec(), 0, .Some(focus), .Least, Partial { free_left, free_right }, .None)
+    )
+}
+
+test "the viewport scrolls only as far as the focused column" {
+    let halves = [HALF; 5]
+    assert scrolled_to(0, 1) == 0
+    assert scrolled_to(0, 2) == 1
+    assert scrolled_to(1, 2) == 1
+    assert scrolled_to(1, 4) == 3
+    assert scrolled_to(3, 0) == 0
+    // A closed column cannot leave the display half empty.
+    assert view(halves, 9 * HALF, .None).offset == 3 * HALF.to_i32()
+    // A strip narrower than the display starts at its left edge.
+    assert view([HALF / 2, HALF / 2], 900, .Some(1)).offset == 0
+    // Without a focus, the column at the left edge comes whole into view.
+    assert view(halves, 2 * HALF + 100, .None).offset == 2 * HALF.to_i32()
+}
+
+test "columns in view keep their place and the rest wait behind the focused tile" {
+    let tree = strip(4)
+    let focus = Option.Some(id(3))
+    let viewport = view([HALF; 4], 0, .Some(2))
+    assert viewport.offset == HALF.to_i32()
+    let cells = tree.scrolled_cells(CANVAS, viewport, focus)
+    let left = spaceman.Rect { width: 600, ..CANVAS }
+    let right = spaceman.Rect { x: 600, ..left }
+    assert cells == [
+        (id(1), right),
+        (id(2), left),
+        (id(3), right),
+        (id(4), right)
+    ]
+    assert tree.slots_in_view(CANVAS, viewport) == ids([2, 3])
+}
+
+test "the strip itself runs past both edges and its columns meet exactly" {
+    let tree = strip(4)
+    assert xs(tree, CANVAS, [HALF; 4], HALF) == [(-600, 600), (0, 600), (600, 600), (1200, 600)]
+    // Thirds of a width that does not divide by three: no gap, no overlap.
+    let odd = spaceman.Rect { width: 1279, ..CANVAS }
+    let cells = xs(tree, odd, [1200; 4], 1200)
+    for i in 1..cells.len() { assert cells[i - 1].0 + cells[i - 1].1 == cells[i].0 }
+    assert cells[1].0 == 0
+    assert cells[3].0 + cells[3].1 == 1279
+}
+
+test "a column reaching the display shows past a free edge however little is in view" {
+    let tree = strip(3)
+    // 2/3, 1/2, 1/2 of 1200 points: the second runs 200 points past the right edge, the
+    // third starts past it.
+    let mixed = [2400u32, HALF, HALF]
+    assert in_view(tree, mixed, 0, true, true) == ids([1, 2])
+    assert in_view(tree, mixed, 0, true, false) == ids([1])
+    // 11/12 then 1/2: the second shows 100 of its 600 points, its center far past the edge.
+    let sliver = [3300u32, HALF, HALF]
+    assert in_view(tree, sliver, 0, true, true) == ids([1, 2])
+    assert in_view(tree, sliver, 0, true, false) == ids([1])
+    // Scrolled to the second, the first runs past the left edge.
+    assert in_view(tree, mixed, 1, true, true) == ids([1, 2])
+    assert in_view(tree, mixed, 1, false, true) == ids([2])
+}
+
+test "a stacked column scrolls as one" {
+    let tree = strip(3)
+    assert tree.move_relative(id(3), id(2), .Down)
+    tree.insert_column(id(4), .Some(id(3)))
+    tree.insert_column(id(5), .None)
+    // Columns: 1, [2 over 3], 4, 5.
+    assert tree.strip_column_slots().len() == 4
+    let focus = Option.Some(id(3))
+    let viewport = view([HALF; 4], 2 * HALF, .Some(1))
+    assert viewport.offset == HALF.to_i32()
+    let cells = tree.scrolled_cells(CANVAS, viewport, focus)
+    let lower = spaceman.Rect { y: 400, width: 600, height: 400, ..CANVAS }
+    assert cells[0] == (id(1), lower)
+    assert cells[2] == (id(3), lower)
+    assert cells[4] == (id(5), lower)
+}
+
+test "moving past a column end stacks then expels" {
+    let tree = strip(3)
+    // 3 is alone: down joins the column to its left, at the bottom.
+    assert tree.restack(id(3), .Down)
+    let cells = tree.placements(CANVAS)
+    assert cells[1].0 == id(2)
+    assert cells[2].0 == id(3)
+    assert cells[2].1 == rect(600, 400, 600, 400)
+    // The first column has nothing to its left: up joins the one to its right, on top.
+    assert tree.restack(id(1), .Up)
+    assert tree.slots() == ids([1, 2, 3])
+    assert tree.placements(CANVAS)[0].1.height == 266
+    // Leaving the stack opens a column to its right.
+    assert tree.restack(id(2), .Down)
+    assert tree.slots() == ids([1, 3, 2])
+    assert tree.placements(CANVAS)[2].1 == spaceman.Rect { x: 600, width: 600, ..CANVAS }
+    // A lone column has nowhere to go.
+    let lone = strip(1)
+    assert !lone.restack(id(1), .Down)
+    assert !tree.restack(id(2), .Left)
+}
+
+test "a new column opens beside the anchor whatever the root was" {
+    let tree = LayoutTree.flat(.Vertical, ids([1, 2]))
+    tree.insert_column(id(3), .Some(id(1)))
+    assert tree.root_axis() == .Horizontal
+    assert tree.slots() == ids([1, 2, 3])
+    tree.insert_column(id(4), .Some(id(2)))
+    assert tree.slots() == ids([1, 2, 4, 3])
+}
+
+/// Five columns of mixed widths, 1/3, 1/2, 2/3, 1/3 and 1/2 of the display, starting at 0,
+/// 1200, 3000, 5400 and 6600 units on a strip 8400 units long.
+const MIXED: [u32; 5] = [1200, 1800, 2400, 1200, 1800]
+
+test "always centers the focused column even past the strip ends" {
+    assert centered(MIXED, 0, .Some(2), .Always).offset == 2400
+    // The first column's middle is left of the display's: empty space shows before it.
+    assert centered(MIXED, 0, .Some(0), .Always).offset == -1200
+    // The last one's is past the strip's last scroll position, 4800.
+    assert centered(MIXED, 0, .Some(4), .Always).offset == 5700
+}
+
+test "on overflow centers only a column that was not whole in view" {
+    // The second column, 1200..3000, is whole in the view 0..3600: it stays.
+    assert centered(MIXED, 0, .Some(1), .OnOverflow).offset == 0
+    // The third, 3000..5400, runs past the right edge: centered.
+    assert centered(MIXED, 0, .Some(2), .OnOverflow).offset == 2400
+    // The last is past the view 2400..6000: centered, but only as far as the strip's end.
+    assert centered(MIXED, 2400, .Some(4), .OnOverflow).offset == 4800
+    // The third is whole in 2400..6000: it stays.
+    assert centered(MIXED, 2400, .Some(2), .OnOverflow).offset == 2400
+}

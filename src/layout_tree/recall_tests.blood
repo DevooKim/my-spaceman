@@ -1,0 +1,166 @@
+namespace spaceman.layout_tree
+
+fn split(axis: spaceman.Axis, auto_axis: bool, move children: Vec<Child>) -> Node { .Split { axis, auto_axis, children } }
+
+fn five_app_ultrawide_tree() -> (LayoutTree, Map<spaceman.SlotId, str>, spaceman.Rect) {
+    let bundles: Map<spaceman.SlotId, str> = spaceman.map_of([
+        (id(1), "com.example.Aside"),
+        (id(2), "com.example.Slack"),
+        (id(3), "com.example.Zed"),
+        (id(4), "com.example.Rex"),
+        (id(5), "com.example.Zen")
+    ])
+    let stack = split(.Vertical, false, [Child.leaf(id(1), 576), Child.leaf(id(2), 864)])
+    let root = split(
+        .Horizontal,
+        false,
+        [Child { weight: 1024, node: stack }, Child.leaf(id(3), 1536), Child.leaf(id(4), 1280), Child.leaf(id(5), 1280)]
+    )
+    (LayoutTree { root }, bundles, rect(0, 0, 5120, 1440))
+}
+
+/// Every tile of `tree` is within a point of where `original` has it.
+fn assert_frames_match(tree: LayoutTree, original: LayoutTree, output: spaceman.Rect) {
+    let restored = spaceman.map_of(tree.placements(output))
+    for tile in original.placements(output) { assert spaceman.at(restored, tile.0).approximately_equals(tile.1, 1) }
+}
+
+/// The `bundles` of the slots in `present`.
+fn live_bundles(present: [spaceman.Slot], bundles: Map<spaceman.SlotId, str>) -> Map<spaceman.SlotId, str> {
+    spaceman.map_of([(slot.id, spaceman.at_view(bundles, slot.id).to_owned()) for slot in present])
+}
+
+test "each departing tile in a five app nested layout returns to its exact frame" {
+    let (original, bundles, output) = five_app_ultrawide_tree()
+    for departed in ids([1, 2, 3, 4, 5]) {
+        let remembered = spaceman.unwrap(original.remember_tile(departed, bundles))
+        let tree = original.clone()
+        let remaining = [slot.clone() for slot in slots([1, 2, 3, 4, 5]) if slot.id != departed]
+        assert tree.sync_near(.Horizontal, remaining, .Some(remaining[0].id), .Dwindle, output)
+        assert tree.insert_remembered(departed, remembered, live_bundles(remaining, bundles))
+        assert tree.validate(slots([1, 2, 3, 4, 5])).is_ok()
+        assert_frames_match(tree, original, output)
+    }
+}
+
+test "rebuilding a five app nested layout from empty converges under scrambled orders" {
+    let (original, bundles, output) = five_app_ultrawide_tree()
+    let orders: Vec<[u64; 5]> = [
+        [1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1],
+        [5, 2, 4, 1, 3],
+        [1, 2, 5, 3, 4],
+        [5, 1, 2, 4, 3],
+        [3, 5, 1, 4, 2]
+    ]
+    for order in orders {
+        let tree = LayoutTree.default()
+        let present: Vec<spaceman.Slot> = []
+        for raw in order {
+            present.push(bound_slot(raw))
+            let remembered = spaceman.unwrap(original.remember_tile(id(raw), bundles))
+            assert tree.sync_shown_with_recalled(
+                .Horizontal,
+                present,
+                .Some(present[0].id),
+                .Dwindle,
+                output,
+                .None,
+                spaceman.map_of([(id(raw), remembered)]),
+                live_bundles(present, bundles)
+            )
+            assert tree.validate(present).is_ok()
+        }
+        assert_frames_match(tree, original, output)
+    }
+}
+
+test "nested binary dwindle tree preserves inner split and weights on relaunch" {
+    let output = rect(0, 0, 2560, 1440)
+    let bundles: Map<spaceman.SlotId, str> = spaceman.map_of([
+        (id(1), "com.example.Left"),
+        (id(2), "com.example.Mid"),
+        (id(3), "com.example.Right")
+    ])
+    // Split(H, [Left(50%), Split(H, [Mid(60% of right = 30%), Right(40% of right = 20%)])])
+    let inner = split(.Horizontal, true, [Child.leaf(id(2), 768), Child.leaf(id(3), 512)])
+    let original = LayoutTree {
+        root: split(.Horizontal, true, [Child.leaf(id(1), 1280), Child { weight: 1280, node: inner }])
+    }
+    let mid_tile = spaceman.unwrap(original.remember_tile(id(2), bundles))
+    let tree = original.clone()
+    let remaining = slots([1, 3])
+    let _ = tree.sync_near(.Horizontal, remaining, .Some(id(1)), .Dwindle, output)
+    assert tree.insert_remembered(id(2), mid_tile, live_bundles(remaining, bundles))
+    assert tree.validate(slots([1, 2, 3])).is_ok()
+    assert_frames_match(tree, original, output)
+}
+
+test "missing neighbors fall back so caller splits the focused tile" {
+    let (original, bundles, _) = five_app_ultrawide_tree()
+    let rex_tile = spaceman.unwrap(original.remember_tile(id(4), bundles))
+    let unrelated = LayoutTree.flat(.Horizontal, ids([10, 11]))
+    assert unrelated.move_relative(id(11), id(10), .Right)
+    let unrelated_bundles: Map<spaceman.SlotId, str> = spaceman.map_of([
+        (id(10), "com.example.Browser"),
+        (id(11), "com.example.Mail")
+    ])
+    assert !unrelated.insert_remembered(id(4), rex_tile, unrelated_bundles)
+}
+
+test "a same app pair returning together keeps its order" {
+    // Two Brave windows side by side; the right one went into native
+    // fullscreen, then both left and came back in one change (#947).
+    let output = rect(0, 0, 2560, 1440)
+    let bundles: Map<spaceman.SlotId, str> = spaceman.map_of([(id(1), "com.brave.Browser"), (id(2), "com.brave.Browser")])
+    let original = LayoutTree { root: split(.Horizontal, true, [Child.leaf(id(1), 1), Child.leaf(id(2), 1)]) }
+    let right_tile = spaceman.unwrap(original.remember_tile(id(2), bundles))
+    // Only the fullscreen window has a remembered place, and it is listed first.
+    let returning = slots([2, 1])
+    let recalled = spaceman.map_of([(id(2), right_tile)])
+    let tree = LayoutTree.default()
+    assert tree.sync_shown_with_recalled(.Horizontal, returning, .None, .Dwindle, output, .None, recalled, bundles)
+    assert tree.validate(returning).is_ok()
+    assert_frames_match(tree, original, output)
+}
+
+/// Recalls C into `[A | (B over C)]`, closes A, and returns B and C's frames without and with
+/// the recall.
+fn recall_then_close_left(inner_auto: bool) -> (Vec<(spaceman.SlotId, spaceman.Rect)>, Vec<(spaceman.SlotId, spaceman.Rect)>) {
+    let output = rect(0, 0, 2560, 1410)
+    let mode = spaceman.config.LayoutMode.Dwindle
+    let bundles: Map<spaceman.SlotId, str> = spaceman.map_of([
+        (id(1), "com.example.A"),
+        (id(2), "com.example.B"),
+        (id(3), "com.example.C")
+    ])
+    let inner = split(.Vertical, inner_auto, [Child.leaf(id(2), 1), Child.leaf(id(3), 1)])
+    let original = LayoutTree { root: split(.Horizontal, true, [Child.leaf(id(1), 1), Child { weight: 1, node: inner }]) }
+    let remembered = spaceman.unwrap(original.remember_tile(id(3), bundles))
+    let control = original.clone()
+    let _ = control.sync_near(.Horizontal, slots([2, 3]), .Some(id(2)), mode, output)
+    let recalled = original.clone()
+    let _ = recalled.sync_near(.Horizontal, slots([1, 2]), .Some(id(2)), mode, output)
+    assert recalled.sync_shown_with_recalled(
+        .Horizontal,
+        slots([1, 2, 3]),
+        .Some(id(2)),
+        mode,
+        output,
+        .None,
+        spaceman.map_of([(id(3), remembered)]),
+        bundles
+    )
+    assert recalled.placements(output) == original.placements(output)
+    let _ = recalled.sync_near(.Horizontal, slots([2, 3]), .Some(id(2)), mode, output)
+    (control.placements(output), recalled.placements(output))
+}
+
+test "recalled splits keep their automatic or manual origin" {
+    let (control, recalled) = recall_then_close_left(true)
+    assert recalled == control
+    assert recalled[1].1.y == 0
+    let (control, recalled) = recall_then_close_left(false)
+    assert recalled == control
+    assert recalled[1].1.x == 0
+}
