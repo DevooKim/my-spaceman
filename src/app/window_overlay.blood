@@ -71,7 +71,7 @@ pub struct UiWindowOverlayWorkspace {
 }
 
 /// It holds windows.
-pub fn UiWindowOverlayWorkspace.occupied(me: UiWindowOverlayWorkspace) -> bool { me.occupied() }
+pub fn UiWindowOverlayWorkspace.occupied(me: UiWindowOverlayWorkspace) -> bool { me.windows > 0 }
 
 @derive(Eq, Show)
 pub struct UiWindowOverlayWindow {
@@ -91,11 +91,14 @@ pub struct UiWindowOverlayWindow {
     pub swaps: Vec<spaceman.Direction>
 }
 
-/// Each display's number by its ID: 1 the main display, 2 the secondary, then every further
-/// display left to right, as Settings › Workspaces counts them.
-pub fn display_numbers(
-    outputs: spaceman.macos.DisplayOutputs
-) -> Map<str, u64> { spaceman.app.display_numbers(outputs) }
+/// The displays' IDs in the order Settings › Workspaces numbers them, from 1: the main display,
+/// the secondary, then every further display left to right.
+pub fn numbered_displays(outputs: spaceman.macos.DisplayOutputs) -> Vec<str> {
+    let ids = [outputs.main().id.clone()]
+    if outputs.secondary() is .Some(display) { ids.push(display.id.clone()) }
+    for display in outputs.ordered() { if !ids.contains(display.id) { ids.push(display.id.clone()) } }
+    ids
+}
 
 /// What one snapshot of the window server says, shared by every display's overlay.
 pub struct Evidence {
@@ -110,30 +113,81 @@ pub struct Evidence {
 /// less every window that the stacked windows in front of it hide whole. A window `stacking`
 /// leaves out goes to the back, keeping its place among the others it leaves out, and hides
 /// nothing: only the window server's order proves one window is behind another.
-pub fn stack(
-    move windows: Vec<UiWindowOverlayWindow>,
-    stacking: [u32]
-) -> Vec<UiWindowOverlayWindow> { spaceman.app.stack(move windows, stacking) }
+pub fn stack(move windows: Vec<UiWindowOverlayWindow>, stacking: [u32]) -> Vec<UiWindowOverlayWindow> {
+    sort_back_to_front(mut windows, stacking, { window => window.window.window_id })
+    let hidden: Vec<bool> = Vec.with_capacity(windows.len())
+    for index in 0..windows.len() {
+        let fronts = [front.frame for front in windows[index + 1..]
+            if spaceman.contains(stacking, front.window.window_id)]
+        hidden.push(spaceman.geometry.covered(windows[index].frame, fronts))
+    }
+    let shown: Vec<UiWindowOverlayWindow> = Vec.with_capacity(windows.len())
+    let index: u64 = 0
+    for window in move windows {
+        if !hidden[index] { shown.push(window) }
+        index += 1
+    }
+    shown
+}
 
 pub fn WorkspaceRuntime.window_overlay_command(
     mut me: WorkspaceRuntime,
     command: WindowOverlayCommand,
     move outputs: spaceman.macos.DisplayOutputs,
     cancelled: std.sync.Atomic<bool>
-) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } { me.window_overlay_command(command, move outputs, cancelled) }
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, WorkspaceBackend, std.sys.Clock, std.sys.Process } {
+    let status = match command {
+        .Snapshot => me.status(0, outputs)
+        .MoveTo { window, workspace } => me.move_window(window, workspace, outputs.clone(), cancelled)?
+        .ToggleFloat(window) => me.toggle_float_window(window, outputs.clone(), cancelled)?
+        .TogglePin(window) => me.toggle_pin_window(window, outputs.clone(), cancelled)?
+        .ToggleFullscreen(window) => {
+            let workspace = me.visible_tile_workspace(window, outputs).map_err(WorkerError.from_str)?
+            me.toggle_fullscreen_with(window, workspace, outputs.clone(), cancelled)?
+        }
+        .Swap(window, side) => {
+            let workspace = me.visible_tile_workspace(window, outputs).map_err(WorkerError.from_str)?
+            me.reorder_window(window, workspace, side, outputs.clone(), cancelled, .Passive)?
+        }
+    }
+    status.window_overlay = .Some(me.window_overlay(outputs))
+    .Ok(status)
+}
 
 pub fn WorkspaceRuntime.visible_tile_workspace(
     me: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     outputs: spaceman.macos.DisplayOutputs
-) -> Result<spaceman.WorkspaceId, str> { me.visible_tile_workspace(window, outputs) }
+) -> Result<spaceman.WorkspaceId, str> {
+    me.workspaces.workspace_of(window)
+        .filter({ workspace => me.is_visible(workspace, outputs) })
+        .ok_or("Window is not a tile on an active workspace")
+}
 
 /// What the overlay shows: each managed display's visible windows and the workspaces they
 /// can go to.
 pub fn WorkspaceRuntime.window_overlay(
     mut me: WorkspaceRuntime,
     outputs: spaceman.macos.DisplayOutputs
-) -> UiWindowOverlay needs { WorkspaceBackend } { me.window_overlay(outputs) }
+) -> UiWindowOverlay needs { WorkspaceBackend } {
+    let visible = me.visible_workspaces(outputs)
+    let tiles = me.navigation_tiles_for(visible)
+    // The full CG list retains bounds for hidden apps and ordered-out panels whose
+    // AXWindow still exists. Only fresh on-screen evidence can produce a card.
+    let frames = WorkspaceBackend.onscreen_window_frames() ?? Map.new()
+    // Read after the frames: a window missing here has left the screen since.
+    let stacking: Vec<u32> = if frames.is_empty() { [] } else { WorkspaceBackend.onscreen_window_order() ?? [] }
+    let focused = WorkspaceBackend.focused_window()
+    let evidence = Evidence { frames, stacking, focused }
+    let displays: Vec<UiWindowOverlayDisplay> = []
+    for resolved in visible {
+        if displays.len() == HUD_MAX_DISPLAYS { break }
+        if me.scope.manages_selector(resolved.selector) {
+            displays.push(me.window_overlay_display(resolved, visible, tiles, evidence, outputs))
+        }
+    }
+    UiWindowOverlay { displays }
+}
 
 pub fn WorkspaceRuntime.window_overlay_display(
     me: WorkspaceRuntime,
@@ -142,4 +196,113 @@ pub fn WorkspaceRuntime.window_overlay_display(
     tiles: [spaceman.NavigationTile],
     evidence: Evidence,
     outputs: spaceman.macos.DisplayOutputs
-) -> UiWindowOverlayDisplay { me.window_overlay_display(resolved, visible, tiles, evidence, outputs) }
+) -> UiWindowOverlayDisplay {
+    let workspace = resolved.workspace
+    let fullscreen = me.workspaces.deck(workspace).is_monocle()
+    let local: Vec<spaceman.NavigationTile> = [tile for tile in tiles if tile.workspace == workspace]
+    // Fullscreen Layout stacks every tile in one place: only the visible one in front shows.
+    let preferred = me.workspaces.preferred_focus(workspace).filter({ front =>
+        frame_on(resolved, front, evidence.frames).is_some() && local.any({ tile => tile.window == front })
+    })
+    let front = if preferred.is_some() { preferred } else {
+        spaceman.find_view(local, { tile => frame_on(resolved, tile.window, evidence.frames).is_some() })
+            .map({ move tile => tile.window })
+    }
+    let windows: Vec<UiWindowOverlayWindow> = []
+    for tile in local {
+        if fullscreen && front != .Some(tile.window) { continue }
+        let .Some(frame) = frame_on(resolved, tile.window, evidence.frames) else { continue }
+        let card = me.overlay_card(tile.window, frame, workspace, false, evidence.focused)
+        if !fullscreen {
+            card.swaps = [side for side in SWAP_SIDES
+                if spaceman.navigation.target(local, tile.window, side).is_some()]
+        }
+        windows.push(card)
+    }
+    // Floats it owns and pins from anywhere, with on-screen evidence on this display.
+    // A pinned window straddling two displays gets one card, on the display holding its center.
+    let floats: Vec<UiWindowOverlayWindow> = []
+    for item in me.workspaces.floating_entries() {
+        let (window, owner) = item
+        let pinned = me.workspaces.is_pinned(window)
+        if owner != workspace && !pinned { continue }
+        let .Some(frame) = frame_on(resolved, window, evidence.frames) else { continue }
+        if pinned && owned_by_other_display(frame, resolved, outputs) { continue }
+        floats.push(me.overlay_card(window, frame, owner, true, evidence.focused))
+    }
+    floats.sort_by({ a, b => a.window.cmp(b.window) })
+    windows.append_move(move floats)
+    windows = stack(move windows, evidence.stacking)
+    while windows.len() > MAX_WINDOWS { let _ = spaceman.remove_at(mut windows, 0) }
+    let numbered = numbered_displays(outputs)
+    let workspaces: Vec<UiWindowOverlayWorkspace> = []
+    for listed in me.all_ordered_workspaces(outputs) {
+        let selector = me.workspaces.assignment(listed)
+        if !me.workspaces.is_enabled(listed) || !me.scope.manages_selector(selector) { continue }
+        let held = me.workspaces.windows(listed)
+        let apps: Vec<str> = []
+        for window in held {
+            if me.bundle_id(window.app) is .Some(bundle)
+                && apps.len() < MAX_WORKSPACE_APPS
+                && !apps.contains(bundle) { apps.push(bundle.to_owned()) }
+        }
+        let display = outputs.resolve(selector)
+        workspaces.push(UiWindowOverlayWorkspace {
+            workspace: listed,
+            windows: held.len(),
+            apps,
+            on_this_display: display.id == resolved.display_id,
+            display: (numbered.find_index({ id => id == display.id }) ?? 0) + 1,
+            visible: shows(visible, listed)
+        })
+    }
+    UiWindowOverlayDisplay {
+        id: resolved.display_id.clone(),
+        screen: resolved.screen,
+        workspace,
+        fullscreen,
+        workspaces,
+        windows
+    }
+}
+
+/// Where `window` is, when the display `resolved` is on shows some of it.
+priv fn frame_on(
+    resolved: ResolvedWorkspace,
+    window: spaceman.PhysicalWindowId,
+    frames: Map<u32, spaceman.Rect>
+) -> Option<spaceman.Rect> {
+    frames.get_cloned(window.window_id).filter({ frame => spaceman.geometry.shows_on(frame, [resolved.screen]) })
+}
+
+priv fn WorkspaceRuntime.overlay_card(
+    me: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    frame: spaceman.Rect,
+    owner: spaceman.WorkspaceId,
+    floating: bool,
+    focused: Option<spaceman.PhysicalWindowId>
+) -> UiWindowOverlayWindow {
+    UiWindowOverlayWindow {
+        window,
+        bundle_id: me.bundle_id(window.app).cloned(),
+        frame,
+        workspace: owner,
+        floating,
+        pinned: me.workspaces.is_pinned(window),
+        focused: focused == .Some(window),
+        swaps: []
+    }
+}
+
+priv fn owned_by_other_display(
+    frame: spaceman.Rect,
+    resolved: ResolvedWorkspace,
+    outputs: spaceman.macos.DisplayOutputs
+) -> bool {
+    if resolved.screen.contains_center(frame) { return false }
+    for display in outputs.displays() {
+        if display.id != resolved.display_id && display.frame.contains_center(frame) { return true }
+    }
+    false
+}

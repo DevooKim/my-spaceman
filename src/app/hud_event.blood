@@ -8,7 +8,76 @@ pub fn WorkspaceRuntime.workspace_menu(
     me: WorkspaceRuntime,
     visible: [ResolvedWorkspace],
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.status_item.DisplayWorkspaces> { me.workspace_menu(visible, outputs) }
+) -> Vec<spaceman.status_item.DisplayWorkspaces> {
+    let per_display = me.config.per_display_workspaces()
+    let live = me.focus.live_shown_focus().filter({ shown =>
+        me.focus.empty_choice().is_none()
+            && me.focus.guarded_window() != .Some(shown.0)
+            && !me.parked.contains_key(shown.0)
+    })
+    let holder: Option<spaceman.WorkspaceId> = if live is .Some((window, workspace)) {
+        .Some(if me.stays_on_screen(window) { workspace } else { me.workspaces.workspace_of_any(window) ?? workspace })
+    } else { me.focus.history().current }
+    let focused = holder.map({ move workspace => me.visible_workspace_for_display(workspace, visible, outputs) })
+    let sections: Vec<MenuSection> = []
+    for display in move outputs.ordered() {
+        let current = shown_on(visible, display.id)
+        let workspaces = [spaceman.status_item.MenuWorkspace {
+            workspace, current: current == .Some(workspace), apps: me.apps_on(workspace)
+        } for workspace in me.menu_workspaces(display.id, current, outputs)]
+        if !workspaces.is_empty() { sections.push(MenuSection { display, current, workspaces }) }
+    }
+    let shortcut_section: Option<u64> = if per_display {
+        .Some(me.shortcut_section(sections, focused, outputs))
+    } else { .None }
+    let menu: Vec<spaceman.status_item.DisplayWorkspaces> = Vec.with_capacity(sections.len())
+    for section in move sections {
+        menu.push(spaceman.status_item.DisplayWorkspaces {
+            display: outputs.label(section.display),
+            bind_number_shortcuts: !per_display || shortcut_section == .Some(menu.len()),
+            workspaces: section.workspaces
+        })
+    }
+    menu
+}
+
+/// One display's part of the status menu.
+priv struct MenuSection {
+    display: spaceman.macos.DisplayOutput
+    current: Option<spaceman.WorkspaceId>
+    workspaces: Vec<spaceman.status_item.MenuWorkspace>
+}
+
+/// The section number shortcuts act on: the one showing the `focused` workspace, else the one
+/// of its display, else the main display's.
+priv fn WorkspaceRuntime.shortcut_section(
+    me: WorkspaceRuntime,
+    sections: Vec<MenuSection>,
+    focused: Option<spaceman.WorkspaceId>,
+    outputs: spaceman.macos.DisplayOutputs
+) -> u64 {
+    if focused is .Some(workspace) {
+        if sections.find_index({ section => section.current == focused }) is .Some(index) { return index }
+        let display = outputs.resolve(me.workspaces.assignment(workspace))
+        if sections.find_index({ section => section.display.id == display.id }) is .Some(index) { return index }
+    }
+    sections.find_index({ section => section.display.id == outputs.main().id }) ?? 0
+}
+
+/// The process of each app with a window on `workspace`, once each.
+priv fn WorkspaceRuntime.apps_on(me: WorkspaceRuntime, workspace: spaceman.WorkspaceId) -> Vec<i32> {
+    let apps: Vec<i32> = []
+    for window in me.workspaces.windows(workspace) {
+        if !apps.contains(window.app.pid) { apps.push(window.app.pid) }
+    }
+    apps
+}
+
+/// The workspace shown on the display with this ID.
+pub fn shown_on(visible: [ResolvedWorkspace], display_id: str) -> Option<spaceman.WorkspaceId> {
+    for shown in visible { if shown.display_id == display_id { return .Some(shown.workspace) } }
+    .None
+}
 
 /// The menu-bar glyphs: each managed display's visible workspace, left to right, with
 /// portrait glyphs drawn tall and each display named for VoiceOver. A compact menu bar
@@ -17,7 +86,32 @@ pub fn WorkspaceRuntime.status_layouts(
     me: WorkspaceRuntime,
     visible: [ResolvedWorkspace],
     outputs: spaceman.macos.DisplayOutputs
-) -> Vec<spaceman.status_item.WorkspaceLayout> { me.status_layouts(visible, outputs) }
+) -> Vec<spaceman.status_item.WorkspaceLayout> {
+    let ordered = outputs.ordered()
+    let shown = [at for at in 0..visible.len() if me.scope.manages_selector(visible[at].selector)]
+    shown.sort_by_key({ at =>
+        ordered.find_index({ display => display.id == visible[at].display_id }) ?? std.u64.MAX
+    })
+    if me.config.menu_bar_icon() == .Compact && !shown.is_empty() {
+        // One glyph: the focused workspace's display, or the first one before any focus.
+        let focused = me.focus.history().current
+        let keep = shown.find_index({ at => focused == .Some(visible[at].workspace) }) ?? 0
+        shown = [shown[keep]]
+    }
+    let layouts: Vec<spaceman.status_item.WorkspaceLayout> = []
+    for at in shown {
+        let resolved = visible[at]
+        let display = spaceman.find_view(ordered, { display => display.id == resolved.display_id })
+        let portrait = display is .Some(display) && shows_portrait(display)
+        layouts.push(spaceman.status_item.WorkspaceLayout {
+            workspace: "${resolved.workspace}",
+            mode: me.workspace_preview(resolved.workspace, hud_preview_rect(portrait)),
+            portrait,
+            display: if display is .Some(display) { .Some(outputs.label(display)) } else { .None }
+        })
+    }
+    layouts
+}
 
 /// The HUD for an action on `workspace`. `from` is the workspace a switch left on that
 /// workspace's display, so the HUD can start there.
@@ -27,15 +121,75 @@ pub fn WorkspaceRuntime.hud_for(
     kind: UiHudKind,
     from: Option<spaceman.WorkspaceId>,
     outputs: spaceman.macos.DisplayOutputs
-) -> UiHudEvent { me.hud_for(workspace, kind, from, outputs) }
+) -> UiHudEvent {
+    let visible = me.visible_workspaces(outputs)
+    let displays: Vec<UiHudDisplay> = []
+    for display in outputs.displays() {
+        if displays.len() == HUD_MAX_DISPLAYS { break }
+        let current = shown_on(visible, display.id)
+        let left = from.filter({ from =>
+            from != workspace
+                && current == .Some(workspace)
+                && outputs.resolve(me.workspaces.assignment(from)).id == display.id
+        })
+        let portrait = shows_portrait(display)
+        displays.push(UiHudDisplay {
+            id: display.id.clone(),
+            visible: current,
+            from: left,
+            workspaces: [me.hud_workspace(listed, hud_preview_rect(portrait))
+                for listed in me.listed_workspaces(display.id, current, outputs)],
+            order: me.ordered_workspaces_for_display(display.id, outputs),
+            portrait
+        })
+    }
+    UiHudEvent { workspace, kind, displays }
+}
 
 /// `workspace` for the HUD, its tiles in `preview` space.
 pub fn WorkspaceRuntime.hud_workspace(
     me: WorkspaceRuntime,
     workspace: spaceman.WorkspaceId,
     preview: spaceman.Rect
-) -> UiHudWorkspace { me.hud_workspace(workspace, preview) }
+) -> UiHudWorkspace {
+    let fullscreen = me.workspaces.deck(workspace).is_monocle()
+    let engine = me.workspaces.engine(workspace)
+    let preferred_slot: Option<spaceman.SlotId> = if fullscreen && me.workspaces.preferred_focus(workspace) is .Some(window) {
+        engine.slot_for_window(window)
+    } else { .None }
+    let placements = engine.preview_placements(preview)
+    let tiles = [me.hud_tile(placements[at]) for at in 0..std.num.min(placements.len(), HUD_MAX_TILES)]
+    // If a Fullscreen Layout workspace has more than HUD_MAX_TILES windows and the
+    // front window sits past the cap, keep it in the last visible slot so front_tile
+    // never misreports tiles[0] as front.
+    if preferred_slot is .Some(slot) {
+        for at in HUD_MAX_TILES..placements.len() {
+            if placements[at].slot == slot { tiles[HUD_MAX_TILES - 1] = me.hud_tile(placements[at]) }
+        }
+    }
+    let front_tile: Option<u64> = if fullscreen && !tiles.is_empty() {
+        .Some(if preferred_slot is .Some(slot) && tiles.any({ tile => tile.key == slot.raw }) { slot.raw } else { tiles[0].key })
+    } else { .None }
+    let owned = [entry.0 for entry in me.workspaces.floating_entries() if entry.1 == workspace]
+    owned.sort_by_key({ window => (window.app.pid, window.window_id) })
+    let floating: Vec<str> = []
+    for window in owned {
+        if floating.len() == HUD_MAX_FLOATING { break }
+        if me.bundle_id(window.app) is .Some(bundle) && !floating.contains(bundle) {
+            floating.push(bundle.to_owned())
+        }
+    }
+    UiHudWorkspace { workspace, fullscreen, front_tile, tiles, floating }
+}
+
+priv fn WorkspaceRuntime.hud_tile(me: WorkspaceRuntime, placement: spaceman.Placement) -> UiHudTile {
+    UiHudTile {
+        key: placement.slot.raw,
+        rect: placement.frame,
+        bundle: if placement.window is .Some(window) { me.bundle_id(window.app).cloned() } else { .None }
+    }
+}
 
 /// Whether the menu bar and HUD draw `display` tall: when its frame stands taller than it
 /// is wide. The one test both use, so a nearly square display gets the same shape in each.
-pub fn shows_portrait(display: spaceman.macos.DisplayOutput) -> bool { spaceman.app.shows_portrait(display) }
+pub fn shows_portrait(display: spaceman.macos.DisplayOutput) -> bool { display.frame.height > display.frame.width }
