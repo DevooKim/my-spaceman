@@ -1,0 +1,246 @@
+/// The icon and its menu as AppKit objects.
+namespace spaceman.status_item
+
+// What the items' tags stand for. From `CHOICE_WORKSPACES` on, the rest is a workspace's index.
+priv const CHOICE_SHORTCUTS: i64 = 1
+priv const CHOICE_SETUP: i64 = 2
+priv const CHOICE_AUTOMATIC: i64 = 3
+priv const CHOICE_HUD: i64 = 4
+priv const CHOICE_LAUNCH_AT_LOGIN: i64 = 5
+priv const CHOICE_SETTINGS: i64 = 6
+priv const CHOICE_CHECK_FOR_UPDATES: i64 = 7
+priv const CHOICE_INSTALL_UPDATE: i64 = 8
+priv const CHOICE_QUIT: i64 = 9
+priv const CHOICE_WORKSPACES: i64 = 100
+
+/// What choosing the item with this tag asks of the app, in order.
+pub fn chosen_actions(tag: i64) -> Vec<spaceman.app.Action> {
+    match tag {
+        CHOICE_SHORTCUTS => [open_shortcuts()]
+        CHOICE_SETUP => [.OpenSetup]
+        CHOICE_AUTOMATIC => [.Ui(.ToggleAutomatic)]
+        CHOICE_HUD => [.ToggleHud]
+        CHOICE_LAUNCH_AT_LOGIN => [.Ui(.ToggleLaunchAtLogin)]
+        CHOICE_SETTINGS => [.Ui(.OpenSettings)]
+        // Checks and opens Settings, whose sidebar shows the check's progress.
+        CHOICE_CHECK_FOR_UPDATES => [.Ui(.CheckForUpdates), .Ui(.OpenSettings)]
+        CHOICE_INSTALL_UPDATE => [.Ui(.InstallUpdate)]
+        CHOICE_QUIT => [.Ui(.Quit)]
+        _ => [.Worker(.SelectWorkspace(spaceman.WorkspaceId.from_index((tag - CHOICE_WORKSPACES).to_u64())))]
+    }
+}
+
+/// `context` is the [[spaceman.app.callback_context]] of the sink `install` got.
+@c_fn("spaceman_menu_chosen")
+pub fn menu_chosen(context: u64, tag: i64) needs { spaceman.macos.RunLoops } {
+    for action in move chosen_actions(tag) { spaceman.app.send_from_callback(context, move action) }
+}
+
+/// The icon in the menu bar. Its objects live until the process ends: the icon holds the menu, and
+/// the menu its items.
+priv struct MenuBar {
+    icon: spaceman.macos.Ref<NSStatusItem>
+    menu: spaceman.macos.Ref<NSMenu>
+    status: spaceman.macos.Ref<NSMenuItem>
+    /// Secure Input is pausing shortcuts: who holds it, and a way to a modifier it can't pause.
+    secure_input: spaceman.macos.Ref<NSMenuItem>
+    change_modifier: spaceman.macos.Ref<NSMenuItem>
+    setup: spaceman.macos.Ref<NSMenuItem>
+    setup_separator: spaceman.macos.Ref<NSMenuItem>
+    automatic: spaceman.macos.Ref<NSMenuItem>
+    hud: spaceman.macos.Ref<NSMenuItem>
+    launch_at_login: spaceman.macos.Ref<NSMenuItem>
+    update: spaceman.macos.Ref<NSMenuItem>
+    status_title: str
+    button_state: ButtonState
+    rendered: Option<ButtonVisual>
+    workspace_menu: Vec<DisplayWorkspaces>
+    workspace_items: Vec<spaceman.macos.Ref<NSMenuItem>>
+}
+
+/// The menu bar of this Mac. Main thread only.
+pub layer StatusItem.MenuBar(): StatusItem needs { spaceman.macos.Sys } {
+    let shown: std.sync.Shared<std.sync.Mutex<Option<MenuBar>>> = std.sync.Shared.new_mutex<Option<MenuBar>>(.None)
+
+    fn install(move sender: std.sync.Sink<spaceman.app.Action>) -> Result<(), str> {
+        let bar = MenuBar.install(move sender)?
+        std.sync.Shared.with_mutex(shown) { mut shown => shown = .Some(bar) }
+        .Ok(())
+    }
+    fn set_update(ready: Option<view str>) { edit(shown) { mut bar => bar.set_update(ready) } }
+    fn set_visible(visible: bool) { edit(shown) { mut bar => MenuKit.icon_set_visible(bar.icon, visible) } }
+    fn set_status(status: str) { edit(shown) { mut bar => bar.set_status(status) } }
+    fn clear_status() {
+        edit(shown) { mut bar =>
+            MenuKit.set_hidden(bar.status, true)
+            bar.status_title.clear()
+        }
+    }
+    fn set_accessibility(trusted: bool) {
+        edit(shown) { mut bar =>
+            MenuKit.set_hidden(bar.setup, trusted)
+            MenuKit.set_hidden(bar.setup_separator, trusted)
+        }
+    }
+    fn set_hud(enabled: bool) { edit(shown) { mut bar => MenuKit.set_checked(bar.hud, enabled) } }
+    fn set_automatic(enabled: bool) {
+        edit(shown) { mut bar =>
+            // Switching is ignored while paused, and the list goes stale.
+            if !enabled { bar.list([]) }
+            MenuKit.set_title(bar.automatic, automatic_title(enabled))
+            bar.button_state.set_automatic(enabled)
+            bar.draw_button()
+        }
+    }
+    fn set_launch_at_login(status: spaceman.login_item.Status) {
+        edit(shown) { mut bar =>
+            MenuKit.set_title(bar.launch_at_login, launch_at_login_title(status))
+            MenuKit.set_checked(bar.launch_at_login, status == .Enabled)
+        }
+    }
+    fn set_workspace_numbers(workspaces: [u8]) {
+        edit(shown) { mut bar =>
+            bar.button_state.set_numbers(workspaces)
+            bar.draw_button()
+        }
+    }
+    fn set_workspace_layouts(layouts: [WorkspaceLayout]) {
+        edit(shown) { mut bar =>
+            bar.button_state.set_layouts(layouts)
+            bar.draw_button()
+        }
+    }
+    fn set_workspace_menu(displays: [DisplayWorkspaces]) { edit(shown) { mut bar => bar.list(displays) } }
+    fn set_secure_input(line: Option<view str>) { edit(shown) { mut bar => bar.set_secure_input(line) } }
+}
+
+/// Changes the icon, once there is one.
+priv fn edit(shown: std.sync.Shared<std.sync.Mutex<Option<MenuBar>>>, change: (mut MenuBar) -> ()) {
+    std.sync.Shared.with_mutex(shown) { mut shown =>
+        if shown.take() is .Some(bar) {
+            change(mut bar)
+            shown = .Some(bar)
+        }
+    }
+}
+
+/// Adds `item` to the end of `menu`, which keeps it from here on.
+priv fn add(
+    menu: spaceman.macos.Ref<NSMenu>,
+    move item: spaceman.macos.Owned<NSMenuItem>
+) -> spaceman.macos.Ref<NSMenuItem> needs { spaceman.macos.Sys } {
+    let added = item.borrow()
+    MenuKit.menu_add(menu, added)
+    spaceman.macos.release(move item)
+    added
+}
+
+/// [[add]] for an item that shows only when there is a reason.
+priv fn add_hidden(
+    menu: spaceman.macos.Ref<NSMenu>,
+    move item: spaceman.macos.Owned<NSMenuItem>
+) -> spaceman.macos.Ref<NSMenuItem> needs { spaceman.macos.Sys } {
+    let added = add(menu, move item)
+    MenuKit.set_hidden(added, true)
+    added
+}
+
+priv fn MenuBar.install(
+    move sender: std.sync.Sink<spaceman.app.Action>
+) -> Result<MenuBar, str> needs { spaceman.macos.Sys } {
+    if !spaceman.macos.AppKit.is_main_thread() {
+        std.sync.Sink.release(move sender)
+        return .Err("status item requires the main thread")
+    }
+    let context = spaceman.app.callback_context(move sender)
+    let owned_menu = MenuKit.menu_new("Spaceman", MenuKit.chosen(), context)
+    defer spaceman.macos.release(move owned_menu)
+    let menu = owned_menu.borrow()
+    let status = add_hidden(menu, MenuKit.label())
+    let secure_input = add_hidden(menu, MenuKit.label())
+    let change_modifier = add_hidden(menu, MenuKit.action(CHANGE_MODIFIER, "", CHOICE_SHORTCUTS))
+    let _ = add(menu, MenuKit.separator())
+    let setup = add_hidden(menu, MenuKit.action("Setup Tour…", "", CHOICE_SETUP))
+    let setup_separator = add_hidden(menu, MenuKit.separator())
+    let automatic = add(menu, MenuKit.action(automatic_title(true), "", CHOICE_AUTOMATIC))
+    let _ = add(menu, MenuKit.separator())
+    let hud = add(menu, MenuKit.action("Workspace HUD", "", CHOICE_HUD))
+    MenuKit.set_checked(hud, true)
+    let launch_at_login = add(menu, MenuKit.action(launch_at_login_title(.Disabled), "", CHOICE_LAUNCH_AT_LOGIN))
+    let _ = add(menu, MenuKit.separator())
+    let _ = add(menu, MenuKit.action("Settings...", ",", CHOICE_SETTINGS))
+    let update = add(menu, MenuKit.action(CHECK_FOR_UPDATES, "", CHOICE_CHECK_FOR_UPDATES))
+    let _ = add(menu, MenuKit.separator())
+    let _ = add(menu, MenuKit.action("Quit Spaceman", "q", CHOICE_QUIT))
+    let .Some(owned_icon) = MenuKit.icon_new(menu) else { return .Err("status item button is unavailable") }
+    defer spaceman.macos.release(move owned_icon)
+    .Ok(MenuBar {
+        icon: spaceman.macos.retain_ref(owned_icon.borrow())
+        menu
+        status
+        secure_input
+        change_modifier
+        setup
+        setup_separator
+        automatic
+        hud
+        launch_at_login
+        update
+        status_title: ""
+        button_state: ButtonState.new()
+        rendered: .None
+        workspace_menu: []
+        workspace_items: []
+    })
+}
+
+priv fn MenuBar.set_update(me: MenuBar, ready: Option<view str>) needs { MenuKit } {
+    MenuKit.set_title(me.update, update_title(ready))
+    MenuKit.set_tag(me.update, if ready.is_some() { CHOICE_INSTALL_UPDATE } else { CHOICE_CHECK_FOR_UPDATES })
+}
+
+priv fn MenuBar.set_status(mut me: MenuBar, status: str) needs { MenuKit } {
+    if me.status_title == status { return }
+    MenuKit.set_hidden(me.status, false)
+    MenuKit.set_title(me.status, status)
+    me.status_title = status.clone()
+}
+
+priv fn MenuBar.set_secure_input(me: MenuBar, line: Option<view str>) needs { MenuKit } {
+    if line is .Some(line) { MenuKit.set_title(me.secure_input, line) }
+    MenuKit.set_hidden(me.secure_input, line.is_none())
+    MenuKit.set_hidden(me.change_modifier, line.is_none())
+    MenuKit.icon_set_tooltip(me.icon, line ?? "")
+}
+
+/// Shows what `button_state` says now, when that changed.
+priv fn MenuBar.draw_button(mut me: MenuBar) needs { spaceman.macos.Sys } {
+    let visual = me.button_state.visual()
+    if me.rendered is .Some(rendered) && rendered == visual { return }
+    match visual.content {
+        .Numbers(workspaces) => MenuKit.icon_show(me.icon, visual.alpha, .None, format_workspace_numbers(workspaces))
+        .Paused => me.show_image(visual.alpha, paused_glyph_image())
+        .Layouts(layouts) => me.show_image(visual.alpha, workspace_layout_image(layouts))
+    }
+    me.rendered = .Some(visual)
+}
+
+priv fn MenuBar.show_image(me: MenuBar, alpha: f64, move image: spaceman.macos.Owned<NSImage>) needs { spaceman.macos.Sys } {
+    defer spaceman.macos.release(move image)
+    MenuKit.icon_show(me.icon, alpha, .Some(image.borrow()), "")
+}
+
+/// Lists `displays`' workspaces above the tiling toggle, when they changed.
+priv fn MenuBar.list(mut me: MenuBar, displays: [DisplayWorkspaces]) needs { spaceman.macos.Sys } {
+    if me.workspace_menu[..] == displays { return }
+    for item in me.workspace_items { MenuKit.menu_remove(me.menu, item) }
+    me.workspace_items.clear()
+    let at = MenuKit.menu_index(me.menu, me.automatic)
+    for item in move workspaces_items(displays) {
+        MenuKit.menu_insert(me.menu, item, at)
+        me.workspace_items.push(item)
+        spaceman.macos.release_ref(item)
+        at += 1
+    }
+    me.workspace_menu = displays.to_vec()
+}

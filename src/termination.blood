@@ -27,6 +27,54 @@ pub layer Termination.Null: Termination {
     fn cancel_pending() {}
 }
 
+pub shareable extern service QuitRequests {
+    /// `decide(context)` answers every `applicationShouldTerminate:` from now on with a
+    /// [[TerminateReply]]'s number. Answers what went wrong, if anything.
+    fn hook(
+        decide: std.ffi.CFn<fn(u64) -> u32>,
+        context: u64
+    ) -> Option<spaceman.macos.Owned<spaceman.macos.CFString>> = "sp_termination_hook"
+    /// `replyToApplicationShouldTerminate:`; `true` ends the process.
+    fn reply(should_terminate: bool) = "sp_termination_reply"
+    @c_symbol("spaceman_should_terminate")
+    fn should_terminate() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+/// What the hook decides with, in a `std.hot` box.
+priv struct Hook {
+    gate: Gate
+    /// The [[spaceman.app.callback_context]] of the app loop's sink.
+    actions: u64
+}
+
+@c_fn("spaceman_should_terminate")
+pub fn should_terminate(context: u64) -> u32 needs { spaceman.macos.RunLoops } {
+    let reply = std.hot.try_with_box_mut<Hook, Option<TerminateReply>>(context) { mut hook =>
+        std.hot.try_with_box<std.sync.Sink<spaceman.app.Action>, TerminateReply>(hook.actions) { actions => hook.gate.decide(actions) }
+    }
+    // AppKit now waits in a loop of its own, which only the wake reaches at once.
+    spaceman.macos.RunLoops.wake_main()
+    match reply { .Some(.Some(.TerminateLater)) => 2, .Some(.Some(.TerminateCancel)) => 0, _ => 1 }
+}
+
+/// The application's delegate. Main thread only.
+pub layer Termination.Mac(): Termination needs { spaceman.macos.Sys } {
+    /// The [[Hook]]'s box, 0 before `install`. It lives until the process ends.
+    let hook: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn install(move actions: std.sync.Sink<spaceman.app.Action>) -> Result<(), str> {
+        let context = hook_delegate(move actions)?
+        hook.store(context, .Relaxed)
+        .Ok(())
+    }
+    fn allow_next() { allow(hook.load(.Relaxed)) }
+    fn finish() {
+        allow(hook.load(.Relaxed))
+        QuitRequests.reply(true)
+    }
+    fn cancel_pending() { if cancel(hook.load(.Relaxed)) { QuitRequests.reply(false) } }
+}
+
 /// `NSApplicationTerminateReply`, in AppKit's order.
 @derive(Copy, Eq, Show)
 pub enum TerminateReply {
@@ -50,4 +98,29 @@ pub enum Gate {
 pub fn Gate.decide(mut me: Gate, actions: std.sync.Sink<spaceman.app.Action>) -> TerminateReply {
     if me == .Idle { me = if actions.try_send(.Terminate).is_ok() { .Pending } else { .Allowed } }
     if me == .Pending { .TerminateLater } else { .TerminateNow }
+}
+
+priv fn hook_delegate(
+    move actions: std.sync.Sink<spaceman.app.Action>
+) -> Result<u64, str> needs { spaceman.macos.Sys } {
+    if !spaceman.macos.AppKit.is_main_thread() {
+        std.sync.Sink.release(move actions)
+        return .Err("termination gate requires the main thread")
+    }
+    let context = std.hot.box_new<Hook>(Hook { gate: .Idle, actions: spaceman.app.callback_context(move actions) })
+    match spaceman.macos.owned_text(move QuitRequests.hook(QuitRequests.should_terminate(), context)) {
+        .Some(error) => .Err(error)
+        .None => .Ok(context)
+    }
+}
+
+priv fn allow(hook: u64) { let _ = std.hot.try_with_box_mut<Hook, ()>(hook) { mut hook => hook.gate = .Allowed } }
+
+/// Makes a pending gate idle again. Answers whether it was pending.
+priv fn cancel(hook: u64) -> bool {
+    std.hot.try_with_box_mut<Hook, bool>(hook) { mut hook =>
+        let pending = hook.gate == .Pending
+        if pending { hook.gate = .Idle }
+        pending
+    } ?? false
 }

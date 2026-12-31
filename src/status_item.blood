@@ -1,4 +1,4 @@
-/// The menu bar icon: what its button and menu say. The items themselves live in AppKit.
+/// The menu bar icon: what its button and menu say. `status_item/menu_bar.blood` puts it there.
 namespace spaceman.status_item
 
 @derive(Eq, Show)
@@ -16,52 +16,44 @@ pub struct WorkspaceLayout {
 pub service StatusItem {
     /// Puts them there; choosing an item sends its action to `sender`. Until then every other
     /// call does nothing.
-    // macOS: `NSStatusItem`, `NSMenu` and the `Target` object behind the items.
     fn install(move sender: std.sync.Sink<spaceman.app.Action>) -> Result<(), str>
 
     /// The update item checks, or installs a ready update.
-    // macOS: the update item takes `update_title`, and its action installs or checks.
     fn set_update(ready: Option<view str>)
 
     /// Shows or hides the whole menu bar icon: hidden for `settings.menu_bar_icon = "off"`.
     /// Settings stays reachable by opening Spaceman again.
-    // macOS: `NSStatusItem.setVisible`, when it changes.
     fn set_visible(visible: bool)
 
-    // macOS: the status line shows `status`, when it changes.
+    /// The status line shows `status`.
     fn set_status(status: str)
 
-    // macOS: the status line hides.
+    /// The status line hides.
     fn clear_status()
 
-    // macOS: the Setup Tour item and its separator hide once `trusted`.
+    /// Without Accessibility the menu offers the Setup Tour.
     fn set_accessibility(trusted: bool)
 
-    // macOS: the Workspace HUD item's check.
+    /// The check of the Workspace HUD item.
     fn set_hud(enabled: bool)
 
     /// Pauses or resumes the icon and its menu.
-    // macOS: the toggle takes `automatic_title`, the button `ButtonState.visual`; pausing first
-    // empties the workspace list, which goes stale while switching is ignored.
     fn set_automatic(enabled: bool)
 
-    // macOS: the item takes `launch_at_login_title`, and a check when enabled.
+    /// The check of the Launch at Login item, and whether it waits for approval.
     fn set_launch_at_login(status: spaceman.login_item.Status)
 
-    // macOS: `ButtonState.set_numbers`, then the button takes `ButtonState.visual`.
+    /// The button shows the visible workspaces' numbers.
     fn set_workspace_numbers(workspaces: [u8])
 
-    // macOS: `ButtonState.set_layouts`, then the button takes `ButtonState.visual`.
+    /// The button shows a glyph per display.
     fn set_workspace_layouts(layouts: [WorkspaceLayout])
 
     /// Lists `displays`' workspaces above the tiling toggle.
-    // macOS: replaces the items [`workspaces_items`] made last, when `displays` changed.
     fn set_workspace_menu(displays: [DisplayWorkspaces])
 
     /// Shows `line` (`Shortcuts paused by 1Password (Secure Input)`) with the way to change the
     /// modifier, or hides both for `None`.
-    // macOS: a disabled item with `line` and the `CHANGE_MODIFIER` item, both hidden without it;
-    // `line` is also the button's tooltip.
     fn set_secure_input(line: Option<view str>)
 }
 
@@ -178,7 +170,7 @@ pub fn ButtonState.visual(me: ButtonState) -> ButtonVisual {
 }
 
 /// A rectangle in points, y up as AppKit draws.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show) @repr(C)
 pub struct Box { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 
 @derive(Copy, Eq, Show)
@@ -205,7 +197,7 @@ pub fn paused_glyph_geometry() -> PausedGlyphGeometry {
     }
 }
 
-// Drawing offsets shared by the image size and `draw_workspace_layouts`.
+// Drawing offsets shared by the image size and [`workspace_layout_shapes`].
 pub const LAYOUT_START_X: f64 = 0.5
 
 /// From a glyph's right edge to its label.
@@ -257,13 +249,67 @@ pub fn workspace_layout_image_width(cells: [(f64, f64)]) -> f64 {
     width
 }
 
+/// One box of an image: outlined with a `line` this wide, or filled when that is 0; round-cornered,
+/// or square when `radius` is 0.
+@derive(Copy, Eq, Show) @repr(C)
+pub struct GlyphShape { pub frame: Box, pub radius: f64, pub line: f64 }
+
+/// The display's outline around a glyph.
+priv fn outline(frame: Box) -> GlyphShape { GlyphShape { frame, radius: 2.5, line: 1.25 } }
+
+/// What the image for `layouts` draws, and where each label starts: per layout its display, filled
+/// for Fullscreen, else its tiles inside; then its workspace.
+pub fn workspace_layout_shapes(layouts: [WorkspaceLayout], label_widths: [f64]) -> (Vec<GlyphShape>, Vec<f64>) {
+    let shapes: Vec<GlyphShape> = []
+    let label_xs: Vec<f64> = Vec.with_capacity(layouts.len())
+    let x = LAYOUT_START_X
+    for (at, layout) in layouts.enumerate() {
+        let frame = glyph_frame(x, layout.portrait)
+        match layout.mode {
+            .Fullscreen => shapes.push(GlyphShape { line: 0.0, ..outline(frame) })
+            .Split(tiles) => {
+                shapes.push(outline(frame))
+                for tile in tiles {
+                    shapes.push(GlyphShape { frame: glyph_tile(tile, frame, layout.portrait), radius: 0.0, line: 0.75 })
+                }
+            }
+        }
+        label_xs.push(x + frame.width + LABEL_GAP)
+        x += frame.width + LABEL_GAP + LAYOUT_GAP + label_widths[at]
+    }
+    (shapes, label_xs)
+}
+
+/// The labels' distance from the image's bottom.
+priv const LABEL_Y: f64 = 0.5
+
 /// The button's image for `layouts`, a template with [`accessibility_description`].
-// macOS: per layout, a rounded box (radius 2.5, line 1.25) at `glyph_frame`, filled for
-// fullscreen, else with each tile's `glyph_tile` outlined (line 0.75); its workspace in the
-// default font `LABEL_GAP` after it, 0.5 up; then `LAYOUT_GAP`.
-pub fn workspace_layout_image(layouts: [WorkspaceLayout]) -> spaceman.Foreign { spaceman.todo() }
+pub fn workspace_layout_image(
+    layouts: [WorkspaceLayout]
+) -> spaceman.macos.Owned<NSImage> needs { spaceman.macos.Sys } {
+    let label_widths = [MenuKit.text_width(layout.workspace).ceil() for layout in layouts]
+    let cells = [(glyph_size(layouts[at].portrait).0, label_widths[at]) for at in 0..layouts.len()]
+    let (shapes, label_xs) = workspace_layout_shapes(layouts, label_widths)
+    let pool = spaceman.macos.open_pool()
+    defer spaceman.macos.close_pool(move pool)
+    let labels = spaceman.macos.cf_array([spaceman.macos.autorelease(spaceman.macos.cf_string(layout.workspace)) for layout in layouts])
+    defer spaceman.macos.release(move labels)
+    let description = accessibility_description(layouts) ?? ""
+    let width = workspace_layout_image_width(cells)
+    MenuKit.template_image(width, IMAGE_HEIGHT, shapes, labels.borrow(), label_xs, LABEL_Y, description)
+}
 
 /// The button's image while paused, a template that reads as [`PAUSED_ACCESSIBILITY_DESCRIPTION`].
-// macOS: `paused_glyph_geometry`: the frame outlined as above, both bars filled with corner
-// radius `PAUSE_BAR_RADIUS`.
-pub fn paused_glyph_image() -> spaceman.Foreign { spaceman.todo() }
+pub fn paused_glyph_image() -> spaceman.macos.Owned<NSImage> needs { spaceman.macos.Sys } {
+    let glyph = paused_glyph_geometry()
+    let shapes = [
+        outline(glyph.frame),
+        GlyphShape { frame: glyph.left_bar, radius: PAUSE_BAR_RADIUS, line: 0.0 },
+        GlyphShape { frame: glyph.right_bar, radius: PAUSE_BAR_RADIUS, line: 0.0 }
+    ]
+    let labels = spaceman.macos.cf_array<spaceman.macos.CFString>([])
+    defer spaceman.macos.release(move labels)
+    MenuKit.template_image(
+        glyph.image_width, IMAGE_HEIGHT, shapes, labels.borrow(), [], LABEL_Y, PAUSED_ACCESSIBILITY_DESCRIPTION
+    )
+}
