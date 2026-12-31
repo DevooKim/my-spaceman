@@ -1,0 +1,208 @@
+/// #534: a numbered switch that focuses one window of an app must not follow
+/// the app's other, parked window when macOS hands focus to it instead.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+/// Windows of app `pid`.
+fn parked_sibling_takes_focus_win(pid: i32, id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id: id }
+}
+
+fn parked_sibling_takes_focus_at(x: i32) -> spaceman.Rect {
+    spaceman.Rect { x: x + 20, y: 20, width: 400, height: 300 }
+}
+
+fn parked_sibling_takes_focus_app(pid: i32, windows: [(u32, spaceman.Rect)]) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication {
+            id: parked_sibling_takes_focus_win(pid, 0).app,
+            bundle_id: "com.example.App$pid"
+        },
+        focused: .Some(parked_sibling_takes_focus_win(pid, windows[0].0)),
+        windows: [spaceman.ObservedWindow { id: parked_sibling_takes_focus_win(pid, item.0), frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+fn parked_sibling_takes_focus_act(
+    mut rt: TestRuntime,
+    displays: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(action, displays.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    assert spaceman.unwrap_ok(result).failed == 0
+}
+
+fn parked_sibling_takes_focus_shown(rt: TestRuntime, displays: spaceman.macos.DisplayOutputs) -> Vec<u8> {
+    let shown = [spaceman.unwrap(entry.workspace.number()) for entry in rt.visible_workspaces(displays)]
+    shown.sort()
+    shown
+}
+
+fn parked_sibling_takes_focus_report(mut rt: TestRuntime, window: spaceman.PhysicalWindowId) {
+    rt.backend.focused = .Some(window)
+    rt.backend.frontmost = .Some(window.app)
+}
+
+fn b1() -> spaceman.PhysicalWindowId { parked_sibling_takes_focus_win(5, 31) }
+
+fn b2() -> spaceman.PhysicalWindowId { parked_sibling_takes_focus_win(5, 81) }
+
+fn parked_sibling_takes_focus_focus_calls(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> u64 {
+    rt.backend.calls.count({ call => (call is .Focus(focused) && focused == window) })
+}
+
+/// Workspaces 2, 4 and 7 shown, B1 parked on 3 and B2 on 8, then Option-3:
+/// the switch's request to focus B1 is still in flight.
+fn switched_to_three(
+    displays: spaceman.macos.DisplayOutputs
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = 'columns'\n[[workspaces]]\nworkspace = 2\nmonitor = 'main-id'\n[[workspaces]]\nworkspace = 3\nmonitor = 'main-id'\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 8\nmonitor = 'third-id'\n"
+    ))
+    let (two, four, seven) = (
+        parked_sibling_takes_focus_win(2, 20),
+        parked_sibling_takes_focus_win(4, 40),
+        parked_sibling_takes_focus_win(7, 70)
+    )
+    let (b1, b2) = (b1(), b2())
+    let rt = runtime_with_config(FakeBackend.default(), config)
+    let items: Vec<(spaceman.PhysicalWindowId, u8, i32)> = [
+        (two, 2, 0),
+        (four, 4, 1000),
+        (seven, 7, 2000),
+        (b1, 3, 0),
+        (b2, 8, 2000)
+    ]
+    for item in items {
+        rt.backend.frames.insert(item.0, parked_sibling_takes_focus_at(item.2))
+        bind(mut rt, ws(item.1), item.0)
+    }
+    rt.backend.observation = .Some(spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            parked_sibling_takes_focus_app(2, [(20, parked_sibling_takes_focus_at(0))]),
+            parked_sibling_takes_focus_app(4, [(40, parked_sibling_takes_focus_at(1000))]),
+            parked_sibling_takes_focus_app(7, [(70, parked_sibling_takes_focus_at(2000))]),
+            parked_sibling_takes_focus_app(
+                5,
+                [(81, parked_sibling_takes_focus_at(2000)), (31, parked_sibling_takes_focus_at(0))]
+            )
+        ]
+    })
+    let items: Vec<(str, u8)> = [("main-id", 2), ("secondary-id", 4), ("third-id", 7)]
+    for item in items {
+        rt.rt.workspaces.show_on(item.0, ws(item.1))
+    }
+    parked_sibling_takes_focus_report(mut rt, seven)
+    parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+    assert parked_sibling_takes_focus_shown(rt, displays) == [2, 4, 7]
+    parked_sibling_takes_focus_act(mut rt, displays, .SwitchWorkspace(ws(3)))
+    assert rt.backend.focused == .Some(b1)
+    rt.backend.calls.clear()
+    rt
+}
+
+test "parked sibling takes focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = three_outputs()
+        let rt = switched_to_three(displays)
+        let (b1, b2) = (b1(), b2())
+        // The app activates with its last key window, parked on workspace 8.
+        parked_sibling_takes_focus_report(mut rt, b2)
+        rt.backend.advance(spaceman.millis(125))
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 7]
+        assert rt.backend.focused == .Some(b1)
+        // The app insists: B1 is asked for once, and the display still stays.
+        parked_sibling_takes_focus_report(mut rt, b2)
+        rt.backend.advance(spaceman.millis(25))
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 7]
+        assert parked_sibling_takes_focus_focus_calls(rt, b1) == 1
+        // Once that settles, choosing the parked window still reveals its workspace.
+        parked_sibling_takes_focus_report(mut rt, b1)
+        rt.backend.advance(FOCUS_SETTLE)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        parked_sibling_takes_focus_report(mut rt, b2)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 8]
+        assert rt.backend.focused == .Some(b2)
+    }
+}
+
+/// A window of the same app that no workspace owns yet (a new window, a
+/// palette) keeps focus while the switch's request is in flight.
+test "unowned sibling keeps focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = three_outputs()
+        let rt = switched_to_three(displays)
+        let fresh = parked_sibling_takes_focus_win(5, 99)
+        assert rt.rt.workspaces.workspace_of_any(fresh) == .None
+        parked_sibling_takes_focus_report(mut rt, fresh)
+        rt.backend.advance(spaceman.millis(50))
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert rt.backend.focused == .Some(fresh)
+        assert parked_sibling_takes_focus_focus_calls(rt, b1()) == 0
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 7]
+    }
+}
+
+/// #737: the app activates late, handing focus to its parked window after the
+/// switch's request settled on B1. With no input since, B1 is focused again
+/// once and the display stays; an app that insists is followed after that.
+/// Reported by @coygeek.
+test "late parked sibling takes focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = three_outputs()
+        let rt = switched_to_three(displays)
+        let (b1, b2) = (b1(), b2())
+        // No key press or click for a minute.
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 60.0,
+            mouse_down: 60.0,
+            modifiers_changed: 60.0,
+            command_held: false
+        })
+        rt.backend.advance(FOCUS_SETTLE)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        rt.backend.advance(spaceman.millis(300))
+        parked_sibling_takes_focus_report(mut rt, b2)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 7]
+        assert rt.backend.focused == .Some(b1)
+        assert parked_sibling_takes_focus_focus_calls(rt, b1) == 1
+        parked_sibling_takes_focus_report(mut rt, b2)
+        rt.backend.advance(FOCUS_SETTLE)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 8]
+        assert rt.backend.focused == .Some(b2)
+    }
+}
+
+/// A key press after the switch (⌘` to the parked window) is the user's
+/// choice: the late report is followed.
+test "late sibling after input is followed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = three_outputs()
+        let rt = switched_to_three(displays)
+        let b2 = b2()
+        rt.backend.advance(FOCUS_SETTLE)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        rt.backend.advance(spaceman.millis(300))
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 0.1,
+            mouse_down: 60.0,
+            modifiers_changed: 0.2,
+            command_held: true
+        })
+        parked_sibling_takes_focus_report(mut rt, b2)
+        parked_sibling_takes_focus_act(mut rt, displays, .Retile)
+        assert parked_sibling_takes_focus_shown(rt, displays) == [3, 4, 8]
+        assert rt.backend.focused == .Some(b2)
+        assert parked_sibling_takes_focus_focus_calls(rt, b1()) == 0
+    }
+}

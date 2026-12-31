@@ -1,0 +1,69 @@
+/// #665: a shown workspace reassigned to another display by a config reload
+/// brings its float along, not only its tiles, when it next shows.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn reassign_visible_float_command(
+    mut runtime: TestRuntime,
+    move action: WorkerAction,
+    displays: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = runtime.execute(
+        .Action(action, displays.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    assert spaceman.unwrap_ok(result).failed == 0
+}
+
+fn reassign_visible_float_config(six: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = '$six'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'"
+    ))
+}
+
+test "shown float follows a reassigned workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let all = three_outputs()
+        let side = all.displays()[1].frame
+        let target = all.displays()[2].frame
+        let six = spaceman.WorkspaceId.SIX
+        let seven = spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        let floating = window(60)
+        let tile = window(61)
+        let first = frame(side.x + 100)
+        let second = frame(side.x + 500)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(floating, first), (tile, second)]),
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                floating,
+                [(floating, first), (tile, second)]
+            )),
+            focused: .Some(floating),
+            frontmost: .Some(floating.app)
+        }
+        let runtime = runtime_with_config(backend, reassign_visible_float_config("secondary-id"))
+        reassign_visible_float_command(mut runtime, .Retile, all)
+        reassign_visible_float_command(mut runtime, .ToggleFloat, all)
+        runtime.backend.frames.insert(floating, first)
+        assert runtime.rt.workspaces.floating_workspace_of(floating) == .Some(six)
+        assert runtime.is_visible(six, all)
+        assert runtime.is_visible(seven, all)
+        assert !runtime.rt.parked.contains_key(floating)
+        runtime.replace_config(reassign_visible_float_config("third-id"))
+        // Workspace 7 keeps the new display; 6 is hidden, and its float parks
+        // with a recovery frame on the display 6 now belongs to.
+        assert !runtime.is_visible(six, all)
+        let recovery = runtime.rt.parked.get(floating)
+        assert recovery is .Some(recovery) && target.contains_center(recovery)
+        reassign_visible_float_command(mut runtime, .SwitchWorkspace(six), all)
+        let float_frame = spaceman.at(runtime.backend.frames, floating)
+        let tile_frame = spaceman.at(runtime.backend.frames, tile)
+        assert runtime.is_visible(six, all)
+        assert runtime.rt.workspaces.floating_workspace_of(floating) == .Some(six)
+        assert !runtime.rt.parked.contains_key(floating)
+        assert target.contains_center(tile_frame)
+        assert target.contains_center(float_frame)
+        assert (float_frame.width, float_frame.height) == (first.width, first.height)
+    }
+}

@@ -1,0 +1,416 @@
+/// #845: the desktop just left keeps its custom split when a mid-swipe cycle
+/// saw its tiles beside the returning windows before the swipe's hold started.
+/// Reported by @coygeek.
+///
+/// #848: a second such cycle, while the previous slide still counts as just
+/// settled, must not discard the layout the first one saved.
+///
+/// #850: an unrelated app's unavailable observation during the first mixed
+/// cycle must not skip that save.
+///
+/// #851: the early cycle can instead see the departing tiles already off
+/// screen, their apps not yet reported, before macOS reports the Space change.
+namespace spaceman.app
+
+test "departing split seen mid swipe beside returning windows survives revisit" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #845: a mid-swipe cycle before the hold tiles the returning windows
+        // beside the departing desktop's two tiles. The departing desktop's custom
+        // split must still come back on its next visit.
+        check_departing_split(3, 1)
+    }
+}
+
+test "departing split survives two mixed cycles right after previous slide" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #848: both mixed cycles run while the previous slide still counts as
+        // just settled; the second still sees the departing tiles on screen.
+        check_departing_split(1, 2)
+    }
+}
+
+test "departing split survives mixed cycles on either side of settle window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #848 controls: one mixed cycle right after the previous slide, and two
+        // once that slide no longer counts as just settled.
+        check_departing_split(1, 1)
+        check_departing_split(3, 2)
+    }
+}
+
+test "departing split survives unrelated unavailable app in first mixed cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #850: the first mixed cycle also reports an app with no tile on either
+        // desktop as unavailable, alone and followed by a complete mixed cycle.
+        check_departing_split_with(3, 1, true, true)
+        check_departing_split_with(3, 2, true, true)
+    }
+}
+
+test "departing split survives early cycle after its tiles left screen" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #851: the early cycle sees only the arriving windows; the departing
+        // tiles are already ordered out and their apps are not observed.
+        check_departing_split_with(3, 1, false, false)
+    }
+}
+
+fn check_departing_split(
+    seconds_before_swipe: u64,
+    mixed_cycles: u64
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    check_departing_split_with(seconds_before_swipe, mixed_cycles, false, true)
+}
+
+fn check_departing_split_with(
+    seconds_before_swipe: u64,
+    mixed_cycles: u64,
+    first_unavailable: bool,
+    departing_seen: bool
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let rig = setup_826()
+    let displays = space_return_layout_builtin_display()
+    let cancelled = std.sync.Atomic.new(false)
+    let c2 = space_return_layout_app_win(4, 302)
+    rig.rt.backend.frames.insert(c2, FULL_RIGHT)
+    let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+    to_second(mut rig, c2)
+    let resized = run_action(mut rig.rt, .ResizeTo(.Horizontal, 1400))
+    assert resized.failed == 0
+    for item in 0..seconds_before_swipe {
+        rig.rt.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    }
+    assert rig.rt.space_slide_just_settled() == seconds_before_swipe < 2
+    let split = (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2))
+    assert (split.0.width, split.1.width) == (1400, 656)
+    for cycle in 0..mixed_cycles {
+        if cycle > 0 { rig.rt.backend.advance(spaceman.millis(100)) }
+        let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+        for win in items {
+            let _ = rig.rt.backend.ordered_out.remove(win.window_id)
+        }
+        if !departing_seen {
+            let _ = rig.rt.backend.ordered_out.insert(rig.c1.window_id)
+            let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+        }
+        mid_swipe_cycle(mut rig, c2, split, first_unavailable && cycle == 0, departing_seen)
+    }
+    let frames = rig.rt.backend.frames
+    let returning: Vec<spaceman.AppObservation> = [
+        space_return_layout_app_obs(
+            "com.example.AppA",
+            rig.a1.app,
+            .Some(rig.a1),
+            [(rig.a1, spaceman.at(frames, rig.a1)), (rig.a2, spaceman.at(frames, rig.a2))]
+        ),
+        space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, spaceman.at(frames, rig.b1))])
+    ]
+    let _ = transition_to_desktop(mut rig.rt, [rig.c1, c2], .Some(rig.a1), returning, [rig.a1, rig.a2, rig.b1], true)
+    assert spaceman.at(rig.rt.backend.frames, rig.a1) == UPPER_LEFT
+    assert spaceman.at(rig.rt.backend.frames, rig.a2) == LOWER_LEFT
+    assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+    settle(mut rig, displays, cancelled)
+    to_second(mut rig, c2)
+    assert (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2)) == split
+}
+
+priv fn to_second(mut rig: Rig826, c2: spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let (c1, c1_f, c2_f) = (
+        rig.c1,
+        spaceman.at(rig.rt.backend.frames, rig.c1),
+        spaceman.at(rig.rt.backend.frames, c2)
+    )
+    let _ = transition_to_desktop(
+        mut rig.rt,
+        [rig.a1, rig.a2, rig.b1],
+        .Some(c1),
+        [
+            space_return_layout_app_obs("com.example.AppC", c1.app, .Some(c1), [(c1, c1_f)]),
+            space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, c2_f)])
+        ],
+        [c1, c2],
+        true
+    )
+}
+
+priv fn settle(mut rig: Rig826, displays: spaceman.macos.DisplayOutputs, cancelled: std.sync.Atomic<bool>) needs { spaceman.Log, std.sys.Clock } {
+    for item in 0..3 {
+        rig.rt.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    }
+}
+
+fn mid_swipe_cycle(
+    mut rig: Rig826,
+    c2: spaceman.PhysicalWindowId,
+    split: (spaceman.Rect, spaceman.Rect),
+    unrelated_unavailable: bool,
+    departing_seen: bool
+) needs { spaceman.Log, std.sys.Clock } {
+    let displays = space_return_layout_builtin_display()
+    let cancelled = std.sync.Atomic.new(false)
+    let frames = rig.rt.backend.frames
+    let applications: Vec<spaceman.AppObservation> = [
+        space_return_layout_app_obs(
+            "com.example.AppA",
+            rig.a1.app,
+            .None,
+            [(rig.a1, spaceman.at(frames, rig.a1)), (rig.a2, spaceman.at(frames, rig.a2))]
+        ),
+        space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, spaceman.at(frames, rig.b1))])
+    ]
+    if departing_seen {
+        spaceman.extend(mut applications, [
+            space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, split.0)]),
+            space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, split.1)])
+        ])
+    }
+    if unrelated_unavailable {
+        applications.push(spaceman.AppObservation.Unavailable {
+            app: space_return_layout_app_win(5, 501).app,
+            error: "AXWindows timed out"
+        })
+    }
+    rig.rt.backend.observation = .Some(space_return_layout_observe(applications))
+    let mid_swipe = spaceman.unwrap_ok(rig.rt.cycle(displays, cancelled))
+    assert mid_swipe.space_hold_until.is_none()
+}
+
+test "departing split survives early retirement and transient server frames miss" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. Multi-tile departing Space retired from `bound` during an early pre-report cycle
+        //    (AppC and AppD report Complete { windows: [] } while ordered out).
+        let rig = setup_826()
+        let c2 = space_return_layout_app_win(4, 302)
+        rig.rt.backend.frames.insert(c2, FULL_RIGHT)
+        let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+        let (c1_f, c2_f) = (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2))
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.a1, rig.a2, rig.b1],
+            .Some(rig.c1),
+            [
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, c1_f)]),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, c2_f)])
+            ],
+            [rig.c1, c2],
+            true
+        )
+        assert run_action(mut rig.rt, .ResizeTo(.Horizontal, 1400)).failed == 0
+        for item in 0..3 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        let split = (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2))
+        assert (split.0.width, split.1.width) == (1400, 656)
+        // Early pre-report cycle: Desktop 1 arrives while Desktop 2's apps report 0 windows,
+        // immediately retiring c1 and c2 from `bound` before macOS reports the Space change!
+        let _ = rig.rt.backend.ordered_out.insert(rig.c1.window_id)
+        let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+        let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+        for win in items {
+            let _ = rig.rt.backend.ordered_out.remove(win.window_id)
+        }
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(rig.rt.backend.frames, rig.a1),
+            spaceman.at(rig.rt.backend.frames, rig.a2),
+            spaceman.at(rig.rt.backend.frames, rig.b1)
+        )
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppA", rig.a1.app, .None, [(rig.a1, a1_f), (rig.a2, a2_f)]),
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)]),
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, []),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [])
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        let bound_after_early = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows()
+        assert !bound_after_early.contains(rig.c1) && !bound_after_early.contains(c2)
+        rig.rt.backend.advance(spaceman.millis(80))
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.c1, c2],
+            .Some(rig.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                ),
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)])
+            ],
+            [rig.a1, rig.a2, rig.b1],
+            false
+        )
+        for item in 0..3 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.a1, rig.a2, rig.b1],
+            .Some(rig.c1),
+            [
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, split.0)]),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, split.1)])
+            ],
+            [rig.c1, c2],
+            true
+        )
+        assert (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2)) == split
+        // 2. Transient WindowServer miss (server_frames == None) on the settled cycle must not
+        //    wipe `provisional` before the next cycle commits it.
+        for item in 0..3 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+        for win in items {
+            let _ = rig.rt.backend.ordered_out.remove(win.window_id)
+        }
+        mid_swipe_cycle(mut rig, c2, split, false, true)
+        rig.rt.backend.space_changed_at = .Some(rig.rt.backend.now())
+        let _ = rig.rt.backend.ordered_out.insert(rig.c1.window_id)
+        let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+        rig.rt.backend.focused = .Some(rig.a1)
+        rig.rt.backend.frontmost = .Some(rig.a1.app)
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(rig.rt.backend.frames, rig.a1),
+            spaceman.at(rig.rt.backend.frames, rig.a2),
+            spaceman.at(rig.rt.backend.frames, rig.b1)
+        )
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                ),
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)])
+            ]
+        ))
+        rig.rt.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(20))
+        rig.rt.backend.server_snapshot_unavailable = true
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        // WindowServer answers again 100 ms later while the slide still counts as just settled.
+        rig.rt.backend.server_snapshot_unavailable = false
+        rig.rt.backend.advance(spaceman.millis(100))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        for item in 0..3 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.a1, rig.a2, rig.b1],
+            .Some(rig.c1),
+            [
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, split.0)]),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, split.1)])
+            ],
+            [rig.c1, c2],
+            true
+        )
+        assert (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2)) == split
+    }
+}
+
+test "aborted swipe provisional save expires after provisional fresh" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rig = setup_826()
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let c2 = space_return_layout_app_win(4, 302)
+        rig.rt.backend.frames.insert(c2, FULL_RIGHT)
+        let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+        let (c1_f, c2_f) = (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2))
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.a1, rig.a2, rig.b1],
+            .Some(rig.c1),
+            [
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, c1_f)]),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, c2_f)])
+            ],
+            [rig.c1, c2],
+            true
+        )
+        assert run_action(mut rig.rt, .ResizeTo(.Horizontal, 1400)).failed == 0
+        for item in 0..3 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        let old_split = (spaceman.at(rig.rt.backend.frames, rig.c1), spaceman.at(rig.rt.backend.frames, c2))
+        assert (old_split.0.width, old_split.1.width) == (1400, 656)
+        // Mid-swipe peek saves `old_split` provisionally, then the user reverses the swipe back to Desktop 2.
+        let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+        for win in items {
+            let _ = rig.rt.backend.ordered_out.remove(win.window_id)
+        }
+        mid_swipe_cycle(mut rig, c2, old_split, false, true)
+        let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+        for win in items {
+            let _ = rig.rt.backend.ordered_out.insert(win.window_id)
+        }
+        rig.rt.backend.space_gesture_at = .Some(rig.rt.backend.now())
+        rig.rt.backend.advance(SPACE_GESTURE_SETTLE + spaceman.millis(20))
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, old_split.0)]),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [(c2, old_split.1)]),
+                space_return_layout_app_obs("com.example.AppA", rig.a1.app, .None, []),
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [])
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        // Advance past PROVISIONAL_FRESH (5 s > 4 s), then c2 closes on Desktop 2 before leaving:
+        // the expired provisional save from the aborted swipe must NOT resurrect c2's old 2-tile split!
+        rig.rt.backend.advance(spaceman.seconds(5))
+        let _ = rig.rt.backend.ordered_out.insert(c2.window_id)
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, BUILTIN)]),
+                space_return_layout_app_obs("com.example.AppD", c2.app, .None, [])
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(rig.rt.backend.frames, rig.a1),
+            spaceman.at(rig.rt.backend.frames, rig.a2),
+            spaceman.at(rig.rt.backend.frames, rig.b1)
+        )
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.c1],
+            .Some(rig.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                ),
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)])
+            ],
+            [rig.a1, rig.a2, rig.b1],
+            false
+        )
+        // Even with c2 still listed ordered-out in WindowServer, returning to Desktop 2 with only c1
+        // lays c1 out full-screen instead of restoring the stale aborted-swipe provisional snapshot.
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.a1, rig.a2, rig.b1],
+            .Some(rig.c1),
+            [space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, BUILTIN)])],
+            [rig.c1],
+            false
+        )
+        assert spaceman.at(rig.rt.backend.frames, rig.c1) == BUILTIN
+    }
+}

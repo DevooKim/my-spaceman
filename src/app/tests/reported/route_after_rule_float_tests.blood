@@ -1,0 +1,68 @@
+/// #664: a bundle route without `windows = "all"` sent an app's second window to the rule's
+/// workspace once a float rule added while its first, routed window was open floated that
+/// window, because a rule-made float did not count as the app's first window. A window that
+/// floats from the start (a splash) still does not use up the route. Reported by @coygeek.
+namespace spaceman.app
+
+pub const ROUTE_TO_SIX: str = "[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\n"
+
+pub const FLOAT_PRIMARY: str = "[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Primary'\naction = 'float'\n"
+
+fn titled(
+    focused: spaceman.PhysicalWindowId,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect, view str)]
+) -> spaceman.NativeObservation {
+    let frames = [(item.0, item.1) for item in windows]
+    let observation = observation_for_windows("com.example.Test", focused, frames)
+    edit_first_app(mut observation, { mut _, mut seen =>
+        for index in 0..seen.len() { seen[index].title = .Some(windows[index].2.to_owned()) }
+    })
+    observation
+}
+
+/// Where a second window opened on workspace 1 lands after the app's first window, titled
+/// `Primary`, met a float rule: added while it was tiled on the routed workspace 6 when
+/// `late`, present from its launch otherwise.
+fn second_window_after_rule_float(late: bool) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, std.sys.Clock } {
+    let (first, second) = (window(10), window(11))
+    let initial = if late { "version = 1\n$ROUTE_TO_SIX" } else { "version = 1\n$FLOAT_PRIMARY$ROUTE_TO_SIX" }
+    let backend = FakeBackend {
+        observation: .Some(titled(first, [(first, frame(50), "Primary")])),
+        focused: .Some(first)
+    }
+    backend.frames.insert(first, frame(50))
+    let runtime = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(initial)))
+    let cancel = std.sync.Atomic.new(false)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancel))
+    if late {
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.SIX)
+        let routed = spaceman.at(runtime.backend.frames, first)
+        runtime.backend.observation = .Some(titled(first, [(first, routed, "Primary")]))
+        runtime.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n$FLOAT_PRIMARY$ROUTE_TO_SIX"))
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancel))
+    }
+    assert runtime.rt.workspaces.floating_workspace_of(first).is_some()
+    let floated = spaceman.at(runtime.backend.frames, first)
+    runtime.backend.frames.insert(second, frame(100))
+    runtime.backend.focused = .Some(second)
+    runtime.backend.observation = .Some(titled(
+        second,
+        [(first, floated, "Primary"), (second, frame(100), "Secondary")]
+    ))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancel))
+    runtime.rt.workspaces.workspace_of(second)
+}
+
+test "a second window stays put after a late rule floats the routed first window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert second_window_after_rule_float(true) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "a first window that floats from launch leaves the route to the second" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert second_window_after_rule_float(false) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}

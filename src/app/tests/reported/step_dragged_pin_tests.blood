@@ -1,0 +1,138 @@
+/// #561: `switch next` from a pin dragged to another display steps the display the
+/// pin is on (#606: even with its center in that display's menu bar strip), never the one
+/// showing its home workspace; `move-workspace` keeps moving the pin's home. Reported by
+/// @coygeek. #652: the same holds for an ordinary float dragged away while Dragged Floats
+/// Follow Their Display is off, so it keeps its workspace.
+namespace spaceman.app
+
+/// Main landscape, a left portrait (`secondary-id`) and a right portrait (`third-id`).
+fn portraits() -> spaceman.macos.DisplayOutputs {
+    outputs_at([
+        support_rect(0, 30, 2560, 1410),
+        support_rect(-1440, -583, 1440, 2530),
+        support_rect(2560, -539, 1440, 2530)
+    ])
+}
+
+fn step_dragged_pin_visible(rt: TestRuntime, displays: spaceman.macos.DisplayOutputs) -> Vec<u8> {
+    let shown: Vec<u8> = []
+    for resolved in rt.visible_workspaces(displays) {
+        if resolved.workspace.number() is .Some(number) { shown.push(number) }
+    }
+    shown.sort()
+    shown
+}
+
+pub const STEP_DRAGGED_PIN_CONFIG: str = "version = 1\n[settings]\nlayout = 'columns'\nworkspace_order = [6, 4, 5, 8, 7, 9]\n[[workspaces]]\nworkspace = 4\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 5\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 7\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 8\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+
+pub const DRAGGED_PIN: u32 = 40
+
+/// Tiles on 1, 5, 8 and 9, and a pin from 4 dragged to `pin_frame`; 1, 4 and 7 show.
+fn dragged_pin(
+    pin_frame: spaceman.Rect
+) -> (TestRuntime, spaceman.macos.DisplayOutputs) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    dragged_float(pin_frame, true)
+}
+
+/// Tiles on 1, 5, 8 and 9, and a float (pinned or not) from 4 dragged to `frame`.
+fn dragged_float(
+    pin_frame: spaceman.Rect,
+    pinned: bool
+) -> (TestRuntime, spaceman.macos.DisplayOutputs) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let displays = portraits()
+    let rt = runtime_with_config(FakeBackend.default(), spaceman.unwrap_ok(spaceman.config.Config.parse(STEP_DRAGGED_PIN_CONFIG)))
+    let placed: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    let items: Vec<(u32, u8)> = [(10, 1), (50, 5), (80, 8), (90, 9), (DRAGGED_PIN, 4)]
+    for item in items {
+        let window = lone_window(item.0)
+        let display = match item.1 {
+            n if n >= 4 && n <= 6 => 1
+            n if n >= 7 && n <= 9 => 2
+            _ => 0
+        }
+        let output = displays.displays()[display].frame
+        let frame = support_rect(output.x + 200, output.y + 800, 500, 340)
+        rt.backend.frames.insert(window, frame)
+        if item.0 == DRAGGED_PIN {
+            rt.rt.workspaces.float(window, ws(4), .Manual)
+            assert !pinned || rt.rt.workspaces.pin(window)
+        } else {
+            bind(mut rt, ws(item.1), window)
+        }
+        placed.push((window, frame))
+    }
+    observe_placed(mut rt, placed)
+    report_lone_focus(mut rt, 10)
+    run_placed(mut rt, displays, .Retile)
+    let items: Vec<u8> = [7, 4]
+    for workspace in items {
+        run_placed(mut rt, displays, .SwitchWorkspace(ws(workspace)))
+    }
+    assert step_dragged_pin_visible(rt, displays) == [1, 4, 7]
+    // The pin, dragged and still key.
+    rt.backend.frames.insert(lone_window(DRAGGED_PIN), pin_frame)
+    rt.backend.server_frames.insert(lone_window(DRAGGED_PIN), pin_frame)
+    if placed.find_index({ pair => pair.0 == lone_window(DRAGGED_PIN) }) is .Some(at) {
+        placed[at].1 = pin_frame
+    }
+    observe_placed(mut rt, placed)
+    report_lone_focus(mut rt, DRAGGED_PIN)
+    (rt, displays)
+}
+
+test "switch next from a pin dragged right steps the right display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, displays) = dragged_pin(support_rect(2820, 100, 600, 400))
+        run_placed(mut rt, displays, .StepWorkspace(.Next))
+        assert step_dragged_pin_visible(rt, displays) == [1, 4, 9]
+        assert rt.rt.workspaces.workspace_of_any(lone_window(DRAGGED_PIN)) == .Some(ws(4))
+    }
+}
+
+test "switch next from a pin on its home display steps that display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, displays) = dragged_pin(support_rect(-1150, 100, 600, 400))
+        run_placed(mut rt, displays, .StepWorkspace(.Next))
+        assert step_dragged_pin_visible(rt, displays) == [1, 5, 7]
+    }
+}
+
+test "move workspace from a dragged pin still moves its home" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, displays) = dragged_pin(support_rect(2820, 100, 600, 400))
+        let main = displays.selector_for(displays.displays()[0])
+        run_placed(mut rt, displays, .MoveWorkspaceToDisplay(.Selector(main)))
+        assert rt.backend.persisted_monitors.get_view(0).map({ move moved => moved.0 }) == .Some(ws(4))
+    }
+}
+
+/// #606: a pin dragged so its center sits in the right portrait's menu bar strip, above its
+/// usable top, is still on the right display. Reported by @coygeek.
+test "switch next from a pin centered in a menu strip steps that display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Centers 11 points above and 29 points below the right portrait's usable top (y=-539).
+        let items: Vec<i32> = [-660, -620]
+        for y in items {
+            let (rt, displays) = dragged_pin(support_rect(2930, y, 420, 220))
+            run_placed(mut rt, displays, .StepWorkspace(.Next))
+            assert step_dragged_pin_visible(rt, displays) == [1, 4, 9]
+            assert rt.rt.workspaces.workspace_of_any(lone_window(DRAGGED_PIN)) == .Some(ws(4))
+        }
+    }
+}
+
+/// #652: an ordinary float dragged right keeps workspace 4; `switch next` steps the right
+/// display it is on, and `move-workspace` still moves 4.
+test "switch next from an unpinned float dragged right steps the right display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, displays) = dragged_float(support_rect(2815, 103, 500, 340), false)
+        assert !rt.rt.workspaces.is_pinned(lone_window(DRAGGED_PIN))
+        run_placed(mut rt, displays, .StepWorkspace(.Next))
+        assert step_dragged_pin_visible(rt, displays) == [1, 4, 9]
+        assert rt.rt.workspaces.workspace_of_any(lone_window(DRAGGED_PIN)) == .Some(ws(4))
+        let (rt, displays) = dragged_float(support_rect(2815, 103, 500, 340), false)
+        let main = displays.selector_for(displays.displays()[0])
+        run_placed(mut rt, displays, .MoveWorkspaceToDisplay(.Selector(main)))
+        assert rt.backend.persisted_monitors.get_view(0).map({ move moved => moved.0 }) == .Some(ws(4))
+    }
+}

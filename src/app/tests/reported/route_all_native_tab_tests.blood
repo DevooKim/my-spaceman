@@ -1,0 +1,345 @@
+/// #509: a `windows = "all"` route rule sent an app's incoming
+/// native tab to the rule's workspace, so the tile it replaced vanished from the workspace the
+/// user had moved it to. Reported by @coygeek.
+namespace spaceman.app
+
+pub const ROUTE_ALL_NATIVE_TAB_RULE: str = "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\nwindows = 'all'"
+
+/// A runtime whose workspace 1 tiles `tab` after one settled cycle, as if moved there by hand.
+fn tiled_on_one(
+    tab: spaceman.PhysicalWindowId
+) -> (TestRuntime, spaceman.Rect) needs { spaceman.Log, std.sys.Clock } {
+    let backend = FakeBackend { observation: .Some(observation(tab, frame(50))), focused: .Some(tab) }
+    backend.frames.insert(tab, frame(50))
+    let runtime = runtime_with_config(
+        backend,
+        spaceman.unwrap_ok(spaceman.config.Config.parse(ROUTE_ALL_NATIVE_TAB_RULE))
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, tab)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    let accepted = spaceman.at(runtime.backend.frames, tab)
+    runtime.backend.observation = .Some(observation(tab, accepted))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.ONE)
+    (runtime, accepted)
+}
+
+test "an incoming native tab keeps its slot under a route all rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (previous, replacement) = (window(10), window(11))
+        let (runtime, accepted) = tiled_on_one(previous)
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous)
+        let _ = runtime.backend.frames.remove(previous)
+        runtime.backend.frames.insert(replacement, accepted)
+        runtime.backend.focused = .Some(replacement)
+        runtime.backend.observation = .Some(observation(replacement, accepted))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(replacement) == slot
+        assert !runtime.rt.parked.contains_key(replacement)
+        assert spaceman.at(runtime.backend.frames, replacement) == accepted
+    }
+}
+
+test "a new window beside the tile still follows the route all rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (tiled, opened) = (window(10), window(11))
+        let (runtime, accepted) = tiled_on_one(tiled)
+        runtime.backend.frames.insert(opened, frame(100))
+        runtime.backend.focused = .Some(opened)
+        runtime.backend.observation = .Some(observation_for_windows(
+            "com.example.Test",
+            opened,
+            [(tiled, accepted), (opened, frame(100))]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(opened) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+/// #598: an ignored window from the same app, left open on the tile's display, is no new
+/// window to that workspace, so the incoming tab still takes its tile's slot. Reported by
+/// @coygeek.
+test "an incoming native tab keeps its slot beside an ignored window of its app" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let RULES: view str = "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Ignored'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\nwindows = 'all'"
+        let (previous, replacement, ignored) = (window(10), window(11), window(12))
+        let backend = FakeBackend { observation: .Some(observation(previous, frame(50))), focused: .Some(previous) }
+        backend.frames.insert(previous, frame(50))
+        let runtime = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(RULES)))
+        bind(mut runtime, spaceman.WorkspaceId.ONE, previous)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let accepted = spaceman.at(runtime.backend.frames, previous)
+        runtime.backend.observation = .Some(observation(previous, accepted))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous)
+        let _ = runtime.backend.frames.remove(previous)
+        runtime.backend.frames.insert(replacement, accepted)
+        runtime.backend.frames.insert(ignored, frame(100))
+        runtime.backend.focused = .Some(replacement)
+        let tabbed = observation_for_windows(
+            "com.example.Test",
+            replacement,
+            [(replacement, accepted), (ignored, frame(100))]
+        )
+        edit_first_app(mut tabbed, { mut _, mut windows => windows[1].title = .Some("Ignored") })
+        runtime.backend.observation = .Some(tabbed)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(replacement) == slot
+        assert !runtime.rt.parked.contains_key(replacement)
+        assert spaceman.at(runtime.backend.frames, replacement) == accepted
+        assert runtime.rt.workspaces.workspace_of_any(ignored) == .None
+        assert spaceman.at(runtime.backend.frames, ignored) == frame(100)
+    }
+}
+
+/// #706: a native tab switch can land in a snapshot that doesn't yet prove the replacement:
+/// the outgoing tab still listed at the tile's frame, or focus not yet on the incoming tab.
+/// Routing that snapshot sent the tab to the rule's workspace and retired its tile. The tab
+/// is held instead, and takes its tile's slot once the evidence settles. Reported by
+/// @coygeek.
+test "a native tab caught mid handoff keeps its slot under a route all rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<bool> = [true, false]
+        for outgoing_still_listed in items {
+            let (previous, replacement) = (window(10), window(11))
+            let (runtime, accepted) = tiled_on_one(previous)
+            let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous)
+            // Mid-handoff: both tabs listed with focus still on the outgoing one, or the
+            // outgoing one gone before focus reaches the incoming one.
+            runtime.backend.frames.insert(replacement, accepted)
+            let handoff = if outgoing_still_listed {
+                observation_for_windows("com.example.Test", previous, [(previous, accepted), (replacement, accepted)])
+            } else {
+                let _ = runtime.backend.frames.remove(previous)
+                runtime.backend.focused = .None
+                observation(replacement, accepted)
+            }
+            if !outgoing_still_listed {
+                edit_first_app(mut handoff, { mut focused, mut _ => focused = .None })
+            }
+            runtime.backend.observation = .Some(handoff)
+            let status = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+            assert runtime.rt.workspaces.workspace_of_any(replacement) == .None
+            assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous) == slot
+            assert status.close_recheck.is_some()
+            // Settled: the outgoing tab gone and focus on the incoming one.
+            runtime.backend.advance(spaceman.millis(100))
+            let _ = runtime.backend.frames.remove(previous)
+            runtime.backend.focused = .Some(replacement)
+            runtime.backend.observation = .Some(observation(replacement, accepted))
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+            assert runtime.rt.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.ONE)
+            assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(replacement) == slot
+            assert !runtime.rt.parked.contains_key(replacement)
+        }
+    }
+}
+
+/// #706: a window left at a tile's frame with its tile's window still there is only held
+/// for a bounded settle; past it, the rule routes it as the new window it is.
+test "a new window at a tiles frame follows the route all rule after the settle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (tiled, opened) = (window(10), window(11))
+        let (runtime, accepted) = tiled_on_one(tiled)
+        runtime.backend.frames.insert(opened, accepted)
+        runtime.backend.focused = .Some(opened)
+        runtime.backend.observation = .Some(observation_for_windows(
+            "com.example.Test",
+            opened,
+            [(tiled, accepted), (opened, accepted)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of_any(opened) == .None
+        runtime.backend.advance(TAB_HANDOFF_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(opened) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+/// #718: a native tab switch can pass through a snapshot with no focused window, the outgoing
+/// tab still listed at its tile. That snapshot erased which tab was focused, so the incoming
+/// tab could no longer prove it replaced the outgoing one, and after the settle the rule
+/// routed it to its workspace. Reported by @coygeek.
+test "a native tab after a focusless snapshot keeps its slot under a route all rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (previous, replacement) = (window(10), window(11))
+        let (runtime, accepted) = tiled_on_one(previous)
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous)
+        // Mid-switch: the outgoing tab still listed, but the app reports no focused window.
+        runtime.backend.focused = .None
+        let focusless = observation(previous, accepted)
+        edit_first_app(mut focusless, { mut focused, mut _ => focused = .None })
+        runtime.backend.observation = .Some(focusless)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        // Settled: the incoming tab focused at the tile's frame, the outgoing one gone.
+        runtime.backend.advance(spaceman.millis(100))
+        let _ = runtime.backend.frames.remove(previous)
+        runtime.backend.frames.insert(replacement, accepted)
+        runtime.backend.focused = .Some(replacement)
+        runtime.backend.observation = .Some(observation(replacement, accepted))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        runtime.backend.advance(TAB_HANDOFF_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(replacement) == slot
+        assert !runtime.rt.parked.contains_key(replacement)
+    }
+}
+
+/// #756: the app's own "Move Tab to New Window" moves the keyed tab's window out of its group
+/// and shows the group's next tab in place, while the moved window stays listed and keyed.
+/// Past the handoff settle the rule routed the group's tab as new and left the moved tab on
+/// the tile. The group keeps the tile now, and the moved tab takes the route. Reported by
+/// @coygeek.
+test "an app detached tab takes the route all rule and its group keeps the tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (detached, group) = (window(10), window(11))
+        let (runtime, accepted) = tiled_on_one(detached)
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(detached)
+        runtime.backend.frames.insert(group, accepted)
+        runtime.backend.focused = .Some(detached)
+        runtime.backend.observation = .Some(observation_for_windows(
+            "com.example.Test",
+            detached,
+            [(detached, accepted), (group, accepted)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of_any(group) == .None
+        runtime.backend.advance(TAB_HANDOFF_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(group) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(group) == slot
+        assert !runtime.rt.parked.contains_key(group)
+        assert runtime.rt.workspaces.workspace_of(detached) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+/// #718: after moving a tile to workspace 1 away from its `windows = "all"` route
+/// (workspace 6) and resizing it, selecting another native tab before any cycle
+/// populates `previous_focused` on workspace 1 must keep the moved tile instead of
+/// bouncing back to workspace 6.
+test "a moved tile native tab keeps its workspace even without previous focused" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (previous, replacement, standalone) = (window(10), window(11), window(12))
+        let backend = FakeBackend { observation: .Some(observation(previous, frame(50))), focused: .Some(previous) }
+        backend.frames.insert(previous, frame(50))
+        let runtime = runtime_with_config(
+            backend,
+            spaceman.unwrap_ok(spaceman.config.Config.parse(ROUTE_ALL_NATIVE_TAB_RULE))
+        )
+        // Bind directly onto workspace 1 (simulating a cross-workspace move where
+        // workspace 1's continuity.previous_focused has never been observed yet)
+        // and lay it out so its placement target is recorded.
+        bind(mut runtime, spaceman.WorkspaceId.ONE, previous)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous)
+        let accepted = spaceman.at(runtime.backend.frames, previous)
+        assert runtime.rt.workspaces.engine(
+            spaceman.WorkspaceId.ONE
+        ).model().continuity.get_cloned(previous.app) == .None
+        // Tab switch to `replacement` at the exact tile frame.
+        let _ = runtime.backend.frames.remove(previous)
+        runtime.backend.frames.insert(replacement, accepted)
+        runtime.backend.focused = .Some(replacement)
+        runtime.backend.observation = .Some(observation(replacement, accepted))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(replacement) == slot
+        assert !runtime.rt.parked.contains_key(replacement)
+        // A genuinely new standalone window from the same app still routes to workspace 6.
+        runtime.backend.frames.insert(standalone, frame(120))
+        runtime.backend.focused = .Some(standalone)
+        runtime.backend.observation = .Some(observation_for_windows(
+            "com.example.Test",
+            standalone,
+            [(replacement, accepted), (standalone, frame(120))]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(standalone) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+/// #718: even when `AXFocusedWindow` stays `None` past `TAB_HANDOFF_SETTLE` while the
+/// outgoing tab is gone and the incoming tab sits at its exact frame, the incoming tab
+/// takes the moved tile instead of bouncing to the `windows = "all"` route.
+test "a frame matched tab with lagging focus does not bounce to route all after settle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (previous, replacement) = (window(10), window(11))
+        let (runtime, accepted) = tiled_on_one(previous)
+        let slot = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(previous)
+        let _ = runtime.backend.frames.remove(previous)
+        runtime.backend.frames.insert(replacement, accepted)
+        runtime.backend.focused = .None
+        let focusless = observation(replacement, accepted)
+        edit_first_app(mut focusless, { mut focused, mut _ => focused = .None })
+        runtime.backend.observation = .Some(focusless)
+        // Cycle 1 holds mid-handoff.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of_any(replacement) == .None
+        // Past settle with focus still lagging and outgoing tab gone: takes the slot on ws 1.
+        runtime.backend.advance(TAB_HANDOFF_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(replacement) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(replacement) == slot
+    }
+}
+
+test "stale tab handoff on ignored sibling is dropped while other tab is held" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[rules]]\nbundle_id = \"com.example.Test\"\ntitle = \"IgnoreMe\"\naction = \"ignore\"\n[[rules]]\nbundle_id = \"com.example.Test\"\naction = \"route\"\nworkspace = 6\nwindows = \"all\"\n"
+        ))
+        let (previous, replacement, ignored) = (window(10), window(11), window(12))
+        let backend = FakeBackend { observation: .Some(observation(previous, frame(50))), focused: .Some(previous) }
+        backend.frames.insert(previous, frame(50))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, previous)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let accepted = spaceman.at(runtime.backend.frames, previous)
+        runtime.backend.observation = .Some(observation(previous, accepted))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        runtime.backend.frames.insert(replacement, accepted)
+        runtime.backend.frames.insert(ignored, frame(200))
+        runtime.rt.tab_handoffs.insert(ignored, runtime.backend.now() - spaceman.seconds(60))
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: previous.app, bundle_id: "com.example.Test" },
+                    focused: .Some(previous),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: previous,
+                            frame: accepted,
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        },
+                        spaceman.ObservedWindow {
+                            id: replacement,
+                            frame: accepted,
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        },
+                        spaceman.ObservedWindow {
+                            id: ignored,
+                            frame: frame(200),
+                            resizable: true,
+                            title: .Some("IgnoreMe"),
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.tab_handoffs.contains(replacement)
+        assert !runtime.rt.tab_handoffs.contains(ignored)
+    }
+}

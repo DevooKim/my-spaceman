@@ -1,0 +1,254 @@
+/// #862 / #864: a Control+arrow return brings the exact same windows on screen
+/// moments before macOS reports the Space change, more than the arrival window
+/// after the previous slide. While the departing desktop's app is still
+/// frontmost (or shares its app with the arriving window), no #745 activation
+/// hold runs; the cycle that sees the returning windows keeps the saved layout
+/// for the pass after the report so the tiles never stay swapped.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+test "keyboard return seen before report keeps tile order" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<bool> = [true, false]
+        for b_first in items {
+            let rig = setup_826()
+            let displays = space_return_layout_builtin_display()
+            let cancelled = std.sync.Atomic.new(false)
+            let layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+            let initial_slots = [(slot.id, spaceman.unwrap(slot.bound_window())) for slot in rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).model().workspace.slots]
+            let _ = swipe_to_c1(mut rig, false)
+            assert spaceman.at(rig.rt.backend.frames, rig.c1) == BUILTIN
+            for item in 0..3 {
+                rig.rt.backend.advance(spaceman.seconds(1))
+                let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+            }
+            assert !rig.rt.space_slide_just_settled()
+            // The returning desktop is already on screen; macOS has neither
+            // reported the Space change nor switched the frontmost app yet
+            // (making an off-screen desktop's app frontmost before the report is a
+            // #745 cross-Space activation, covered below).
+            let _ = rig.rt.backend.ordered_out.insert(rig.c1.window_id)
+            let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+            for win in items {
+                let _ = rig.rt.backend.ordered_out.remove(win.window_id)
+            }
+            let frames = rig.rt.backend.frames
+            let app_a = space_return_layout_app_obs(
+                "com.example.AppA",
+                rig.a1.app,
+                .None,
+                [(rig.a1, spaceman.at(frames, rig.a1)), (rig.a2, spaceman.at(frames, rig.a2))]
+            )
+            let app_b = space_return_layout_app_obs(
+                "com.example.AppB",
+                rig.b1.app,
+                .None,
+                [(rig.b1, spaceman.at(frames, rig.b1))]
+            )
+            let apps: Vec<spaceman.AppObservation> = if b_first {
+                [app_b, app_a, space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, [])]
+            } else { [app_a, app_b, space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, [])] }
+            rig.rt.backend.observation = .Some(space_return_layout_observe(apps))
+            let early = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+            assert early.space_hold_until.is_none()
+            let temporary_left = if b_first { rig.b1 } else { rig.a1 }
+            assert spaceman.at(rig.rt.backend.frames, temporary_left) == FULL_LEFT
+            rig.rt.backend.advance(spaceman.millis(84))
+            let _ = swipe_back_all(mut rig, false)
+            for item in 0..3 {
+                rig.rt.backend.advance(spaceman.seconds(1))
+                let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+            }
+            assert spaceman.at(rig.rt.backend.frames, rig.a1) == UPPER_LEFT
+            assert spaceman.at(rig.rt.backend.frames, rig.a2) == LOWER_LEFT
+            assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+            assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+            let restored_slots = [(slot.id, spaceman.unwrap(slot.bound_window())) for slot in rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).model().workspace.slots]
+            assert restored_slots == initial_slots
+        }
+    }
+}
+
+test "same app pre report focus and cross space activation keep saved layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. Same app on both desktops (e.g. Ghostty): focusing the arriving
+        // window before macOS reports the Space change skips #745's hold (an
+        // ordered-out tile + on-screen sibling of the same app is treated as a
+        // possible native-tab switch), and #862/#863 still retains and restores
+        // the saved layout once the report settles.
+        let same_app = setup_with_app("com.mitchellh.ghostty", 1)
+        let layout = same_app.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let c1_frame = spaceman.at(same_app.rt.backend.frames, same_app.c1)
+        let _ = transition_to_desktop(
+            mut same_app.rt,
+            [same_app.a1, same_app.a2, same_app.b1],
+            .Some(same_app.c1),
+            [
+                space_return_layout_app_obs(
+                    "com.mitchellh.ghostty",
+                    same_app.c1.app,
+                    .Some(same_app.c1),
+                    [(same_app.c1, c1_frame)]
+                )
+            ],
+            [same_app.c1],
+            false
+        )
+        for item in 0..3 {
+            same_app.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(same_app.rt.cycle(displays.clone(), cancelled))
+        }
+        assert !same_app.rt.space_slide_just_settled()
+        let _ = same_app.rt.backend.ordered_out.insert(same_app.c1.window_id)
+        let items: Vec<spaceman.PhysicalWindowId> = [same_app.a1, same_app.a2, same_app.b1]
+        for win in items {
+            let _ = same_app.rt.backend.ordered_out.remove(win.window_id)
+        }
+        same_app.rt.backend.focused = .Some(same_app.a1)
+        same_app.rt.backend.frontmost = .Some(same_app.a1.app)
+        let frames = same_app.rt.backend.frames
+        same_app.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppB",
+                    same_app.b1.app,
+                    .None,
+                    [(same_app.b1, spaceman.at(frames, same_app.b1))]
+                ),
+                space_return_layout_app_obs(
+                    "com.mitchellh.ghostty",
+                    same_app.a1.app,
+                    .Some(same_app.a1),
+                    [(same_app.a1, spaceman.at(frames, same_app.a1)), (same_app.a2, spaceman.at(frames, same_app.a2))]
+                )
+            ]
+        ))
+        let early = spaceman.unwrap_ok(same_app.rt.cycle(displays.clone(), cancelled))
+        assert early.space_hold_until.is_none()
+        same_app.rt.backend.advance(spaceman.millis(84))
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(same_app.rt.backend.frames, same_app.a1),
+            spaceman.at(same_app.rt.backend.frames, same_app.a2),
+            spaceman.at(same_app.rt.backend.frames, same_app.b1)
+        )
+        let _ = transition_to_desktop(
+            mut same_app.rt,
+            [same_app.c1],
+            .Some(same_app.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.mitchellh.ghostty",
+                    same_app.a1.app,
+                    .Some(same_app.a1),
+                    [(same_app.a1, a1_f), (same_app.a2, a2_f)]
+                ),
+                space_return_layout_app_obs("com.example.AppB", same_app.b1.app, .None, [(same_app.b1, b1_f)])
+            ],
+            [same_app.a1, same_app.a2, same_app.b1],
+            false
+        )
+        assert spaceman.at(same_app.rt.backend.frames, same_app.a1) == UPPER_LEFT
+        assert spaceman.at(same_app.rt.backend.frames, same_app.a2) == LOWER_LEFT
+        assert spaceman.at(same_app.rt.backend.frames, same_app.b1) == FULL_RIGHT
+        assert same_app.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+        // 2. Different app activated across Spaces (#745): making AppA frontmost
+        // before `space_changed_at` arms the 700 ms activation hold so nothing
+        // jumps pre-report, and the saved layout still restores once settled.
+        let activated = setup_826()
+        let layout = activated.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = swipe_to_c1(mut activated, false)
+        for item in 0..3 {
+            activated.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(activated.rt.cycle(displays.clone(), cancelled))
+        }
+        let _ = activated.rt.backend.ordered_out.insert(activated.c1.window_id)
+        let items: Vec<spaceman.PhysicalWindowId> = [activated.a1, activated.a2, activated.b1]
+        for win in items {
+            let _ = activated.rt.backend.ordered_out.remove(win.window_id)
+        }
+        activated.rt.backend.focused = .Some(activated.a1)
+        activated.rt.backend.frontmost = .Some(activated.a1.app)
+        activated.rt.backend.calls.clear()
+        let held = spaceman.unwrap_ok(activated.rt.cycle(displays, cancelled))
+        assert held.space_hold_until.is_some()
+        assert space_return_layout_applied_writes(activated.rt, activated.b1).is_empty()
+        activated.rt.backend.advance(spaceman.millis(84))
+        let _ = swipe_back_all(mut activated, false)
+        assert spaceman.at(activated.rt.backend.frames, activated.a1) == UPPER_LEFT
+        assert spaceman.at(activated.rt.backend.frames, activated.a2) == LOWER_LEFT
+        assert spaceman.at(activated.rt.backend.frames, activated.b1) == FULL_RIGHT
+        assert activated.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+    }
+}
+
+test "pre report saved layout expires when no space change is reported" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let rig = setup_826()
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = swipe_to_c1(mut rig, false)
+        for item in 0..3 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        assert !rig.rt.space_slide_just_settled()
+        let _ = rig.rt.backend.ordered_out.insert(rig.c1.window_id)
+        let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+        for win in items {
+            let _ = rig.rt.backend.ordered_out.remove(win.window_id)
+        }
+        let frames = rig.rt.backend.frames
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppB",
+                    rig.b1.app,
+                    .None,
+                    [(rig.b1, spaceman.at(frames, rig.b1))]
+                ),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .None,
+                    [(rig.a1, spaceman.at(frames, rig.a1)), (rig.a2, spaceman.at(frames, rig.a2))]
+                ),
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, [])
+            ]
+        ))
+        let early = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        assert early.space_hold_until.is_none()
+        assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_LEFT
+        assert rig.rt.has_active_space_return(spaceman.WorkspaceId.ONE, .Some("builtin"))
+        // Advance past PRE_REPORT_HOLD (4 s) without any Space-change report.
+        for item in 0..4 {
+            rig.rt.backend.advance(spaceman.seconds(1))
+            let (a1_f, a2_f, b1_f) = (
+                spaceman.at(rig.rt.backend.frames, rig.a1),
+                spaceman.at(rig.rt.backend.frames, rig.a2),
+                spaceman.at(rig.rt.backend.frames, rig.b1)
+            )
+            rig.rt.backend.observation = .Some(space_return_layout_observe(
+                [
+                    space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)]),
+                    space_return_layout_app_obs(
+                        "com.example.AppA",
+                        rig.a1.app,
+                        .None,
+                        [(rig.a1, a1_f), (rig.a2, a2_f)]
+                    ),
+                    space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, [])
+                ]
+            ))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        }
+        assert !rig.rt.has_active_space_return(spaceman.WorkspaceId.ONE, .Some("builtin"))
+        // A later Space-change report keeps the post-expiry layout rather than
+        // reviving a stale snapshot.
+        rig.rt.backend.space_changed_at = .Some(rig.rt.backend.now())
+        rig.rt.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(20))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays, cancelled))
+        assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_LEFT
+    }
+}

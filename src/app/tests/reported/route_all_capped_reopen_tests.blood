@@ -1,0 +1,218 @@
+/// #615: closing a standalone window whose size is capped below its tile frame
+/// and opening a fresh standalone window of the same app at that exact capped
+/// frame must follow the app's `windows = "all"` route instead of inheriting
+/// the closed window's tile, while real native tabs (pre-existing in
+/// WindowServer's `.optionAll` list, or a multi-tab `⌘T` window) still keep
+/// the tile.
+namespace spaceman.app
+
+pub const ROUTE_ALL_CAPPED_REOPEN_RULE: str = "version = 1\n[settings]\nlayout = 'columns'\n[[rules]]\nbundle_id = 'com.example.AppA'\naction = 'route'\nworkspace = 5\nwindows = 'all'\n[[workspaces]]\nworkspace = 5\nmonitor = 'Left'\n[[workspaces]]\nworkspace = 8\nmonitor = 'Right'\n"
+
+fn three_portrait_landscape_displays() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "main",
+                name: "Main",
+                frame: spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 },
+                is_main: true
+            },
+            spaceman.macos.DisplayOutput {
+                id: "left",
+                name: "Left",
+                frame: spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 },
+                is_main: false
+            },
+            spaceman.macos.DisplayOutput {
+                id: "right",
+                name: "Right",
+                frame: spaceman.Rect { x: 2560, y: -539, width: 1440, height: 2530 },
+                is_main: false
+            }
+        ]
+    ))
+}
+
+fn route_all_capped_reopen_app_win(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn route_all_capped_reopen_app_obs(
+    bundle: str,
+    app: spaceman.AppInstanceId,
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: app, bundle_id: bundle.clone() },
+        focused,
+        windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+    }
+}
+
+fn route_all_capped_reopen_observe(move applications: Vec<spaceman.AppObservation>) -> spaceman.NativeObservation {
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+/// Builds the #615 fixture: workspace 5 on Left portrait, workspace 8 on Right
+/// portrait holding B1 in the left column `(2560, -539, 720, 2530)` and capped
+/// A1 in the right column at actual frame `(3280, -539, 600, 450)`.
+fn capped_tile_on_eight(
+    inactive_tab: Option<spaceman.PhysicalWindowId>
+) -> (TestRuntime, spaceman.macos.DisplayOutputs, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId, spaceman.Rect) needs { spaceman.Log, std.sys.Clock } {
+    let displays = three_portrait_landscape_displays()
+    let ws5 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(5))
+    let ws8 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+    let a1 = route_all_capped_reopen_app_win(1, 10)
+    let b1 = route_all_capped_reopen_app_win(2, 20)
+    let left_spawn = spaceman.Rect { x: -1200, y: -400, width: 600, height: 450 }
+    let b_initial = spaceman.Rect { x: 2600, y: -400, width: 720, height: 2530 }
+    let capped_right = spaceman.Rect { x: 3280, y: -539, width: 600, height: 450 }
+    let backend = FakeBackend {
+        tracks_all_window_ids: true,
+        frames: spaceman.map_of([(a1, left_spawn), (b1, b_initial)]),
+        focused: .Some(a1),
+        frontmost: .Some(a1.app),
+        observation: .Some(route_all_capped_reopen_observe(
+            [
+                route_all_capped_reopen_app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, left_spawn)]),
+                route_all_capped_reopen_app_obs("com.example.AppB", b1.app, .None, [(b1, b_initial)])
+            ]
+        ))
+    }
+    if inactive_tab is .Some(tab) {
+        backend.server_frames.insert(tab, capped_right)
+        let _ = backend.ordered_out.insert(tab.window_id)
+    }
+    let cancelled = std.sync.Atomic.new(false)
+    let rt = runtime_with_config(
+        backend,
+        spaceman.unwrap_ok(spaceman.config.Config.parse(ROUTE_ALL_CAPPED_REOPEN_RULE))
+    )
+    rt.rt.workspaces.show_on("left", ws5)
+    rt.rt.workspaces.show_on("right", ws8)
+    let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+    assert rt.rt.workspaces.workspace_of(a1) == .Some(ws5)
+    assert rt.rt.workspaces.workspace_of(b1) == .Some(ws8)
+    // Focus A1 and `spaceman ctl move 8`; AppA caps A1's size to 600 x 450.
+    rt.backend.focused = .Some(a1)
+    rt.backend.frontmost = .Some(a1.app)
+    let _ = spaceman.unwrap_ok(rt.move_focused(ws8, displays.clone(), cancelled))
+    rt.backend.frames.insert(a1, capped_right)
+    let b1_half = spaceman.at(rt.backend.frames, b1)
+    assert b1_half == spaceman.Rect { x: 2560, y: -539, width: 720, height: 2530 }
+    rt.backend.observation = .Some(route_all_capped_reopen_observe(
+        [
+            route_all_capped_reopen_app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, capped_right)]),
+            route_all_capped_reopen_app_obs("com.example.AppB", b1.app, .None, [(b1, b1_half)])
+        ]
+    ))
+    let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+    assert rt.rt.workspaces.workspace_of(a1) == .Some(ws8)
+    (rt, displays, a1, b1, capped_right)
+}
+
+/// #615: closing standalone A1 and opening fresh standalone A2 at A1's exact
+/// capped frame `(3280, -539, 600, 450)` routes A2 to workspace 5 immediately
+/// and expands B1 to fill workspace 8, whether A1's closed surface is already
+/// gone from WindowServer or still briefly ordered out.
+test "reopened standalone window at capped tile frame follows route all rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let ws5 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(5))
+        let ws8 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+        let full_right = spaceman.Rect { x: 2560, y: -539, width: 1440, height: 2530 }
+        let items: Vec<bool> = [false, true]
+        for old_surface_lingers in items {
+            let (rt, displays, a1, b1, capped_right) = capped_tile_on_eight(.None)
+            let a2 = route_all_capped_reopen_app_win(1, 11)
+            let b1_half = spaceman.at(rt.backend.frames, b1)
+            let _ = rt.backend.frames.remove(a1)
+            if old_surface_lingers {
+                rt.backend.server_frames.insert(a1, capped_right)
+                let _ = rt.backend.ordered_out.insert(a1.window_id)
+            }
+            rt.backend.frames.insert(a2, capped_right)
+            rt.backend.focused = .Some(a2)
+            rt.backend.frontmost = .Some(a2.app)
+            rt.backend.observation = .Some(route_all_capped_reopen_observe(
+                [
+                    route_all_capped_reopen_app_obs("com.example.AppA", a2.app, .Some(a2), [(a2, capped_right)]),
+                    route_all_capped_reopen_app_obs("com.example.AppB", b1.app, .None, [(b1, b1_half)])
+                ]
+            ))
+            let status = spaceman.unwrap_ok(rt.cycle(displays, std.sync.Atomic.new(false)))
+            assert status.close_recheck.is_none()
+            assert rt.rt.workspaces.workspace_of(a1) == .None
+            assert rt.rt.workspaces.workspace_of(a2) == .Some(ws5)
+            assert rt.rt.workspaces.workspace_of(b1) == .Some(ws8)
+            assert spaceman.at(rt.backend.frames, b1) == full_right
+        }
+    }
+}
+
+/// #615 / #509 / #718 controls with full `.optionAll` tracking enabled:
+/// 1. Selecting an inactive native tab A2 (or closing selected A1 with A2 as
+///    the last surviving tab and no remaining tab bar) keeps A1's workspace 8
+///    slot because A2 already existed in WindowServer's `.optionAll` list.
+/// 2. Pressing `⌘T` (a brand-new tab ID in a multi-tab window) also keeps A1's
+///    workspace 8 slot.
+test "real native tabs at capped tile frame still keep their slot under route all" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let ws8 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. Pre-existing inactive tab A2: both tab switch (A1 ordered out) and
+        // selected-tab close (A1 destroyed, A2 sole survivor with 1 tab left).
+        let items: Vec<bool> = [false, true]
+        for selected_tab_closed in items {
+            let a2 = route_all_capped_reopen_app_win(1, 11)
+            let (rt, displays, a1, b1, capped_right) = capped_tile_on_eight(.Some(a2))
+            let slot = rt.rt.workspaces.engine(ws8).slot_for_window(a1)
+            let b1_half = spaceman.at(rt.backend.frames, b1)
+            let _ = rt.backend.frames.remove(a1)
+            if !selected_tab_closed {
+                rt.backend.server_frames.insert(a1, capped_right)
+                let _ = rt.backend.ordered_out.insert(a1.window_id)
+            }
+            let _ = rt.backend.ordered_out.remove(a2.window_id)
+            rt.backend.frames.insert(a2, capped_right)
+            rt.backend.focused = .Some(a2)
+            rt.backend.observation = .Some(route_all_capped_reopen_observe(
+                [
+                    route_all_capped_reopen_app_obs("com.example.AppA", a2.app, .Some(a2), [(a2, capped_right)]),
+                    route_all_capped_reopen_app_obs("com.example.AppB", b1.app, .None, [(b1, b1_half)])
+                ]
+            ))
+            let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+            assert rt.rt.workspaces.workspace_of(a2) == .Some(ws8)
+            assert rt.rt.workspaces.engine(ws8).slot_for_window(a2) == slot
+            assert spaceman.at(rt.backend.frames, b1).width == 720
+        }
+        // 2. `⌘T` (New Tab) on single-tab A1: A2 is a brand-new window ID, and the
+        // key window now holds multiple native tabs.
+        let (rt, displays, a1, b1, capped_right) = capped_tile_on_eight(.None)
+        let slot = rt.rt.workspaces.engine(ws8).slot_for_window(a1)
+        let b1_half = spaceman.at(rt.backend.frames, b1)
+        let a2_new_tab = route_all_capped_reopen_app_win(1, 12)
+        let _ = rt.backend.frames.remove(a1)
+        rt.backend.server_frames.insert(a1, capped_right)
+        let _ = rt.backend.ordered_out.insert(a1.window_id)
+        rt.backend.frames.insert(a2_new_tab, capped_right)
+        let _ = rt.backend.multi_tab_windows.insert(a2_new_tab)
+        rt.backend.focused = .Some(a2_new_tab)
+        rt.backend.observation = .Some(route_all_capped_reopen_observe(
+            [
+                route_all_capped_reopen_app_obs(
+                    "com.example.AppA",
+                    a2_new_tab.app,
+                    .Some(a2_new_tab),
+                    [(a2_new_tab, capped_right)]
+                ),
+                route_all_capped_reopen_app_obs("com.example.AppB", b1.app, .None, [(b1, b1_half)])
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert rt.rt.workspaces.workspace_of(a2_new_tab) == .Some(ws8)
+        assert rt.rt.workspaces.engine(ws8).slot_for_window(a2_new_tab) == slot
+        assert spaceman.at(rt.backend.frames, b1).width == 720
+    }
+}

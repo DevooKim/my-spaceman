@@ -1,0 +1,121 @@
+/// #887: moving one tile to another desktop in Mission Control and leaving
+/// before the source desktop retiles keeps the remaining tiles' order when
+/// returning, as if the moved tile had closed. #932: the same holds when the
+/// tile went to a desktop other than the one switched to.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+test "tile moved to arriving desktop keeps remaining order on return" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<bool> = [true, false]
+        for trackpad in items {
+            check_moved_out_round_trip(trackpad)
+        }
+    }
+}
+
+fn check_moved_out_round_trip(trackpad: bool) needs { spaceman.Log, std.sys.Clock } {
+    let rig = setup_826()
+    let displays = space_return_layout_builtin_display()
+    let cancelled = std.sync.Atomic.new(false)
+    // `a2` (lower left) was dropped onto the other desktop in Mission
+    // Control; Desktop 1 never retiled before the slide away, so the arriving
+    // desktop shows `a2` still bound beside the departing tiles' layout.
+    let a2_frame = spaceman.at(rig.rt.backend.frames, rig.a2)
+    let _ = transition_to_desktop(
+        mut rig.rt,
+        [rig.a1, rig.b1],
+        .Some(rig.a2),
+        [
+            space_return_layout_app_obs("com.example.AppA", rig.a1.app, .Some(rig.a2), [(rig.a2, a2_frame)]),
+            space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [])
+        ],
+        [rig.a2],
+        trackpad
+    )
+    assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [rig.a2]
+    for item in 0..3 {
+        rig.rt.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    }
+    let (a1_f, b1_f) = (spaceman.at(rig.rt.backend.frames, rig.a1), spaceman.at(rig.rt.backend.frames, rig.b1))
+    let _ = transition_to_desktop(
+        mut rig.rt,
+        [rig.a2],
+        .Some(rig.b1),
+        [
+            space_return_layout_app_obs("com.example.AppA", rig.a1.app, .None, [(rig.a1, a1_f)]),
+            space_return_layout_app_obs("com.example.AppB", rig.b1.app, .Some(rig.b1), [(rig.b1, b1_f)])
+        ],
+        [rig.a1, rig.b1],
+        trackpad
+    )
+    for item in 0..3 {
+        rig.rt.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    }
+    assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [rig.a1, rig.b1]
+    assert spaceman.at(rig.rt.backend.frames, rig.a1) == FULL_LEFT
+    assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+}
+
+/// #932: the moved tile went to a desktop other than the one switched to, so
+/// it left off screen with the rest; returning, directly or after visiting
+/// its new desktop, still keeps the remaining tiles' order.
+test "tile moved to another desktop keeps remaining order on return" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<(bool, bool)> = [(true, false), (false, false), (true, true), (false, true)]
+        for item in items {
+            check_moved_away_round_trip(item.0, item.1)
+        }
+    }
+}
+
+fn check_moved_away_round_trip(trackpad: bool, visit_moved: bool) needs { spaceman.Log, std.sys.Clock } {
+    let rig = setup_826()
+    let displays = space_return_layout_builtin_display()
+    let cancelled = std.sync.Atomic.new(false)
+    // `a2` (lower left) is dropped in Mission Control onto a third desktop
+    // and leaves off screen together with `a1` and `b1`.
+    let _ = swipe_to_c1(mut rig, trackpad)
+    settle_2(mut rig, displays, cancelled)
+    let leaving: Vec<spaceman.PhysicalWindowId> = [rig.c1]
+    if visit_moved {
+        let a2_f = spaceman.at(rig.rt.backend.frames, rig.a2)
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.c1],
+            .Some(rig.a2),
+            [space_return_layout_app_obs("com.example.AppA", rig.a1.app, .Some(rig.a2), [(rig.a2, a2_f)])],
+            [rig.a2],
+            trackpad
+        )
+        settle_2(mut rig, displays, cancelled)
+        leaving = [rig.a2]
+    }
+    // The return lists the right-hand window's app first, as in the report.
+    let (a1_f, b1_f) = (spaceman.at(rig.rt.backend.frames, rig.a1), spaceman.at(rig.rt.backend.frames, rig.b1))
+    let _ = transition_to_desktop(
+        mut rig.rt,
+        leaving,
+        .Some(rig.b1),
+        [
+            space_return_layout_app_obs("com.example.AppB", rig.b1.app, .Some(rig.b1), [(rig.b1, b1_f)]),
+            space_return_layout_app_obs("com.example.AppA", rig.a1.app, .None, [(rig.a1, a1_f)])
+        ],
+        [rig.b1, rig.a1],
+        trackpad
+    )
+    settle_2(mut rig, displays, cancelled)
+    let context = "trackpad: $trackpad, visit_moved: $visit_moved"
+    assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [rig.a1, rig.b1]
+    assert spaceman.at(rig.rt.backend.frames, rig.a1) == FULL_LEFT
+    assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+}
+
+priv fn settle_2(mut rig: Rig826, displays: spaceman.macos.DisplayOutputs, cancelled: std.sync.Atomic<bool>) needs { spaceman.Log, std.sys.Clock } {
+    for item in 0..3 {
+        rig.rt.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    }
+}

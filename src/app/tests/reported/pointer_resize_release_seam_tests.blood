@@ -1,0 +1,65 @@
+/// #506: A pointer resize released against a sibling's minimum can leave the
+/// window a point or two short of its tile, a seam gap no later retile closed.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+/// Release A's right edge at `sampled` width; the app then settles at `settled`.
+fn release(
+    sampled: i32,
+    settled: i32
+) -> (spaceman.Rect, spaceman.Rect) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let a = window(10)
+    let b = window(20)
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (a, spaceman.Rect { width: 500, height: 800 }),
+        (b, spaceman.Rect { x: 500, width: 500, height: 800 })
+    ]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(frames.clone()),
+        focused: .Some(a),
+        observation: .Some(observation_for_windows("com.example.Tiles", a, frames)),
+        minimum_widths: spaceman.map_of([(b, 500)])
+    }
+    let rt = runtime(backend)
+    bind(mut rt, spaceman.WorkspaceId.ONE, a)
+    bind(mut rt, spaceman.WorkspaceId.ONE, b)
+    // Learn B's minimum the way a constrained write reveals it, then settle at the seam.
+    main_action(mut rt, .Resize(.Grow))
+    assert spaceman.at(rt.rt.minimum_sizes, b).0 == 500
+    main_action(mut rt, .Balance)
+    let start = spaceman.at(rt.backend.frames, a)
+    assert (start.x, start.width) == (0, 500)
+    assert spaceman.at(rt.backend.frames, b).x == 500
+    rt.backend.mouse_down = true
+    let preview = spaceman.Rect { width: 550, ..start }
+    rt.backend.frames.insert(a, preview)
+    dispatch_ok(
+        mut rt,
+        .Gesture(.Resize(a, preview), true, only_main_output())
+    )
+    rt.backend.mouse_down = false
+    let sample = spaceman.Rect { width: sampled, ..start }
+    dispatch_ok(
+        mut rt,
+        .Gesture(.Resize(a, sample), false, only_main_output())
+    )
+    // The app settles a point or two away from the last sampled frame.
+    rt.backend.frames.insert(a, spaceman.Rect { width: settled, ..start })
+    for item in 0..3 {
+        main_action(mut rt, .Retile)
+    }
+    (spaceman.at(rt.backend.frames, a), spaceman.at(rt.backend.frames, b))
+}
+
+test "pointer resize release closes a sub tolerance seam gap" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let items: Vec<(i32, i32)> = [(500, 498), (501, 498), (501, 499)]
+        for item in items {
+            let (a, b) = release(item.0, item.1)
+            spaceman.print_line("sampled=${item.0}, settled=${item.1}: a=$a, b=$b")
+            assert b.x == 500
+            assert b.width == 500
+            assert a.x + a.width == b.x
+        }
+    }
+}

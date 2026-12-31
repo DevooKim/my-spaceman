@@ -1,0 +1,74 @@
+/// #418: the pointer follows the frame a constrained window accepted, not its tile.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+test "native pointer follow uses the focused windows accepted frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let left = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 }
+        let main = spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 }
+        let right = spaceman.Rect { x: 2560, y: -539, width: 1440, height: 2530 }
+        let outputs = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput { id: "main-id", name: "main-id", frame: main, is_main: true },
+                spaceman.macos.DisplayOutput { id: "left-id", name: "left-id", frame: left, is_main: false },
+                spaceman.macos.DisplayOutput { id: "right-id", name: "right-id", frame: right, is_main: false }
+            ]
+        ))
+        let right_ws = spaceman.unwrap_ok(spaceman.WorkspaceId.new(9))
+        let failures: Vec<(str, i32, str, i32)> = []
+        let items: Vec<str> = ["columns", "dwindle"]
+        for layout in items {
+            let items: Vec<i32> = [0, 20]
+            for gap in items {
+                let items: Vec<(str, i32, (i32, i32))> = [
+                    ("display", 0, (1280, 500)),
+                    ("display", 1800, (1280, 500)),
+                    ("window", 0, (100, 500)),
+                    ("window", 1800, (100, 500))
+                ]
+                for item in items {
+                    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                        "version = 1\n[settings]\nlayout = '$layout'\nmouse_follows_focus = '${item.0}'\n                     [settings.gaps]\nouter = $gap\n                     [[workspaces]]\nworkspace = 9\nmonitor = 'right-id'\n"
+                    ))
+                    let origin = window(10)
+                    let target = window(20)
+                    let far = window(30)
+                    let backend = FakeBackend {
+                        frames: spaceman.map_of([(origin, main), (target, left), (far, right)]),
+                        focused: .Some(origin),
+                        minimum_widths: spaceman.map_of([(target, item.1)]),
+                        pointer: .Some(item.2)
+                    }
+                    let rt = runtime_with_config(backend, config)
+                    bind(mut rt, spaceman.WorkspaceId.ONE, origin)
+                    bind(mut rt, spaceman.WorkspaceId.SIX, target)
+                    bind(mut rt, right_ws, far)
+                    let cancelled = std.sync.Atomic.new(false)
+                    let items: Vec<(spaceman.WorkspaceId, spaceman.Rect)> = [
+                        (spaceman.WorkspaceId.ONE, main),
+                        (spaceman.WorkspaceId.SIX, left),
+                        (right_ws, right)
+                    ]
+                    for item in items {
+                        let _ = rt.layout_workspace(item.0, item.1, cancelled)
+                    }
+                    assert rt.visible_workspaces(outputs).len() == 3
+                    let actual = spaceman.at(rt.backend.frames, target)
+                    let .Some(.Status { result, .. }) = rt.execute(
+                        .Action(.Focus(.Left), outputs.clone()),
+                        cancelled
+                    ) else { assert false }
+                    assert spaceman.unwrap_ok(result).failed == 0
+                    assert rt.backend.focused == .Some(target)
+                    let expected = if item.0 == "window" && actual.contains(item.2.0, item.2.1) { item.2 } else {
+                        (actual.x + actual.width / 2, actual.y + actual.height / 2)
+                    }
+                    let observed = spaceman.unwrap(rt.backend.pointer)
+                    spaceman.print_line("$layout gap=$gap ${item.0} minimum=${item.1}: frame=$actual got=$observed expected=$expected")
+                    if observed != expected { failures.push((layout.clone(), gap, item.0.clone(), item.1)) }
+                }
+            }
+        }
+        assert failures.is_empty()
+    }
+}

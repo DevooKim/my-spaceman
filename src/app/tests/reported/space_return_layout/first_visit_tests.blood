@@ -1,0 +1,52 @@
+/// #857: leaving a desktop for one Spaceman has no saved layout for keeps the
+/// departing custom split when an early cycle sees the arriving window beside
+/// the departing tiles before macOS reports the Space change.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+test "departing split survives first visit with arrival seen early" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        check_first_visit_round_trip(false)
+        check_first_visit_round_trip(true)
+    }
+}
+
+fn check_first_visit_round_trip(arrival_seen_early: bool) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let rig = setup_826()
+    let displays = space_return_layout_builtin_display()
+    let cancelled = std.sync.Atomic.new(false)
+    let resized = run_action(mut rig.rt, .ResizeTo(.Vertical, 430))
+    assert resized.failed == 0
+    let layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+    let tiles: fn(Rig826) -> [spaceman.Rect; 3] = { rig: Rig826 =>
+        let frames = rig.rt.backend.frames
+        [spaceman.at(frames, rig.a1), spaceman.at(frames, rig.a2), spaceman.at(frames, rig.b1)]
+    }
+    let before = tiles(rig)
+    assert (before[0].height, before[1].height) == (430, 860)
+    if arrival_seen_early {
+        // The arriving desktop's window is already on screen beside the
+        // departing tiles, and no Space change has been reported yet.
+        let _ = rig.rt.backend.ordered_out.remove(rig.c1.window_id)
+        let c1_frame = spaceman.at(rig.rt.backend.frames, rig.c1)
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, before[0]), (rig.a2, before[1])]
+                ),
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, before[2])]),
+                space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, [(rig.c1, c1_frame)])
+            ]
+        ))
+        let early = spaceman.unwrap_ok(rig.rt.cycle(displays, cancelled))
+        assert early.space_hold_until.is_none()
+    }
+    let _ = swipe_to_c1(mut rig, false)
+    rig.rt.backend.advance(spaceman.seconds(3))
+    let _ = swipe_back_all(mut rig, false)
+    assert tiles(rig) == before
+    assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+}

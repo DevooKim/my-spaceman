@@ -1,0 +1,679 @@
+/// #860: a cycle that starts inside the arrival window after a desktop swipe
+/// but whose Accessibility snapshot takes longer than that window still saves
+/// the departing layout and restores it on return, so tiles never swap sides.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+pub const SLOW_SNAPSHOT: u64 = spaceman.millis(2500)
+
+test "slow observation on departure or return keeps tile order" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<bool> = [true, false]
+        for slow_departure in items {
+            let items: Vec<bool> = [true, false]
+            for trackpad in items {
+                check_slow_round_trip(slow_departure, trackpad)
+            }
+        }
+    }
+}
+
+fn check_slow_round_trip(slow_departure: bool, trackpad: bool) needs { spaceman.Log, std.sys.Clock } {
+    let rig = setup_826()
+    let displays = space_return_layout_builtin_display()
+    let cancelled = std.sync.Atomic.new(false)
+    let layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+    let case = "slow departure: $slow_departure, trackpad: $trackpad"
+    if slow_departure { rig.rt.backend.snapshot_delay = SLOW_SNAPSHOT }
+    let _ = swipe_to_c1(mut rig, trackpad)
+    rig.rt.backend.snapshot_delay = 0u64
+    assert rig.rt.rt.workspaces.workspace_of(rig.c1) == .Some(spaceman.WorkspaceId.ONE)
+    assert spaceman.at(rig.rt.backend.frames, rig.c1) == BUILTIN
+    rig.rt.backend.advance(spaceman.seconds(3))
+    let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    if !slow_departure { rig.rt.backend.snapshot_delay = SLOW_SNAPSHOT }
+    let _ = swipe_back_all(mut rig, trackpad)
+    rig.rt.backend.snapshot_delay = 0u64
+    for item in 0..3 {
+        rig.rt.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+    }
+    assert spaceman.at(rig.rt.backend.frames, rig.a1) == UPPER_LEFT
+    assert spaceman.at(rig.rt.backend.frames, rig.a2) == LOWER_LEFT
+    assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+    assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+}
+
+test "deferred space return with unavailable app restores after arrival window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let rig = setup_826()
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = swipe_to_c1(mut rig, false)
+        assert spaceman.at(rig.rt.backend.frames, rig.c1) == BUILTIN
+        rig.rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        assert !rig.rt.space_slide_just_settled()
+        // Return to Desktop 1 inside SLIDE_ARRIVAL_WINDOW while AppB is still Unavailable.
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(rig.rt.backend.frames, rig.a1),
+            spaceman.at(rig.rt.backend.frames, rig.a2),
+            spaceman.at(rig.rt.backend.frames, rig.b1)
+        )
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.c1],
+            .Some(rig.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                ),
+                spaceman.AppObservation.Unavailable { app: rig.b1.app, error: "slow app" }
+            ],
+            [rig.a1, rig.a2, rig.b1],
+            false
+        )
+        assert rig.rt.space_slide_just_settled()
+        // AppB recovers >2 s later, after SLIDE_ARRIVAL_WINDOW has elapsed, listed first so
+        // ordinary tiling would have placed b1 on the left instead of restoring the layout.
+        rig.rt.backend.advance(spaceman.seconds(3))
+        assert !rig.rt.space_slide_just_settled()
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)]),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays, cancelled))
+        assert spaceman.at(rig.rt.backend.frames, rig.a1) == UPPER_LEFT
+        assert spaceman.at(rig.rt.backend.frames, rig.a2) == LOWER_LEFT
+        assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+        assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+        assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.c1)
+    }
+}
+
+test "deferred space return recovers in 1990ms window before omission settle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let rig = setup_826()
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = swipe_to_c1(mut rig, false)
+        assert spaceman.at(rig.rt.backend.frames, rig.c1) == BUILTIN
+        rig.rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        assert !rig.rt.space_slide_just_settled()
+        // Return cycle runs at settled + 20ms (inside 2000ms SLIDE_ARRIVAL_WINDOW).
+        // AppB is Unavailable, so c1 stays bound and begins OMISSION_SETTLE at settled + 20ms.
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(rig.rt.backend.frames, rig.a1),
+            spaceman.at(rig.rt.backend.frames, rig.a2),
+            spaceman.at(rig.rt.backend.frames, rig.b1)
+        )
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.c1],
+            .Some(rig.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                ),
+                spaceman.AppObservation.Unavailable { app: rig.b1.app, error: "slow app" }
+            ],
+            [rig.a1, rig.a2, rig.b1],
+            false
+        )
+        assert rig.rt.space_slide_just_settled()
+        assert rig.rt.rt.omitted_windows.contains(rig.c1)
+        // Advance 1990ms: settled + 2010ms >= SLIDE_ARRIVAL_WINDOW (2000ms),
+        // while c1's omission age is 1990ms < OMISSION_SETTLE (2000ms).
+        rig.rt.backend.advance(spaceman.millis(1990))
+        assert !rig.rt.space_slide_just_settled()
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)]),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays, cancelled))
+        assert rig.rt.rt.workspaces.workspace_of(rig.c1) == .None
+        assert spaceman.at(rig.rt.backend.frames, rig.a1) == UPPER_LEFT
+        assert spaceman.at(rig.rt.backend.frames, rig.a2) == LOWER_LEFT
+        assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+        assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+        assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.c1)
+    }
+}
+
+test "deferred space return single app unavailable latches and restores" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let a1 = space_return_layout_app_win(1, 101)
+        let a2 = space_return_layout_app_win(1, 102)
+        let c1 = space_return_layout_app_win(3, 301)
+        let spawn = spaceman.Rect { x: 200, y: 120, width: 800, height: 600 }
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, spawn), (a2, spawn), (c1, BUILTIN)]),
+            ordered_out: spaceman.set_of([c1.window_id]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(space_return_layout_observe(
+                [space_return_layout_app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, spawn), (a2, spawn)])]
+            ))
+        }
+        let rt = runtime(backend)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let resized = run_action(mut rt, .ResizeTo(.Horizontal, 1400))
+        assert resized.failed == 0
+        let a1_saved = spaceman.at(rt.backend.frames, a1)
+        let a2_saved = spaceman.at(rt.backend.frames, a2)
+        let saved_layout = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        // Swipe to Desktop 2 (c1), then let SLIDE_ARRIVAL_WINDOW expire.
+        let _ = transition_to_desktop(
+            mut rt,
+            [a1, a2],
+            .Some(c1),
+            [space_return_layout_app_obs("com.example.AppC", c1.app, .Some(c1), [(c1, BUILTIN)])],
+            [c1],
+            false
+        )
+        rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert !rt.space_slide_just_settled()
+        // Return to Desktop 1: its ONLY app (AppA) is Unavailable, so observed_here is empty,
+        // while a1 and a2 are already on screen centered on the display.
+        let _ = transition_to_desktop(
+            mut rt,
+            [c1],
+            .Some(a1),
+            [spaceman.AppObservation.Unavailable { app: a1.app, error: "slow sole app" }],
+            [a1, a2],
+            false
+        )
+        assert rt.space_slide_just_settled()
+        // AppA recovers after SLIDE_ARRIVAL_WINDOW (2500ms) with windows reversed.
+        rt.backend.advance(spaceman.millis(2500))
+        assert !rt.space_slide_just_settled()
+        rt.backend.observation = .Some(space_return_layout_observe(
+            [space_return_layout_app_obs("com.example.AppA", a1.app, .Some(a1), [(a2, a2_saved), (a1, a1_saved)])]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert rt.rt.workspaces.workspace_of(c1) == .None
+        assert spaceman.at(rt.backend.frames, a1) == a1_saved
+        assert spaceman.at(rt.backend.frames, a2) == a2_saved
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == saved_layout
+        assert rt.rt.space_transition.departed_layouts.contains_window(c1)
+    }
+}
+
+test "deferred space return expires after hold and drops on explicit layout edit" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Part A: expired return_seen_at (> PRE_REPORT_HOLD = 4s) does not restore.
+        let expired = setup_826()
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let saved_layout = expired.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = swipe_to_c1(mut expired, false)
+        expired.rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(expired.rt.cycle(displays.clone(), cancelled))
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(expired.rt.backend.frames, expired.a1),
+            spaceman.at(expired.rt.backend.frames, expired.a2),
+            spaceman.at(expired.rt.backend.frames, expired.b1)
+        )
+        let _ = transition_to_desktop(
+            mut expired.rt,
+            [expired.c1],
+            .Some(expired.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    expired.a1.app,
+                    .Some(expired.a1),
+                    [(expired.a1, a1_f), (expired.a2, a2_f)]
+                ),
+                spaceman.AppObservation.Unavailable { app: expired.b1.app, error: "hung app" }
+            ],
+            [expired.a1, expired.a2, expired.b1],
+            false
+        )
+        expired.rt.backend.advance(spaceman.seconds(5))
+        expired.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppB", expired.b1.app, .None, [(expired.b1, b1_f)]),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    expired.a1.app,
+                    .Some(expired.a1),
+                    [(expired.a1, a1_f), (expired.a2, a2_f)]
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(expired.rt.cycle(displays.clone(), cancelled))
+        assert expired.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() != saved_layout
+        assert !expired.rt.rt.space_transition.departed_layouts.contains_window(expired.a1)
+        // Part B: explicit layout edit while AppB is Unavailable invalidates the snapshot.
+        let edited = setup_826()
+        let _ = swipe_to_c1(mut edited, false)
+        edited.rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(edited.rt.cycle(displays.clone(), cancelled))
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(edited.rt.backend.frames, edited.a1),
+            spaceman.at(edited.rt.backend.frames, edited.a2),
+            spaceman.at(edited.rt.backend.frames, edited.b1)
+        )
+        let _ = transition_to_desktop(
+            mut edited.rt,
+            [edited.c1],
+            .Some(edited.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    edited.a1.app,
+                    .Some(edited.a1),
+                    [(edited.a1, a1_f), (edited.a2, a2_f)]
+                ),
+                spaceman.AppObservation.Unavailable { app: edited.b1.app, error: "slow app" }
+            ],
+            [edited.a1, edited.a2, edited.b1],
+            false
+        )
+        assert run_action(mut edited.rt, .ToggleFullscreenLayout).failed == 0
+        assert edited.rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        edited.rt.backend.advance(spaceman.seconds(3))
+        edited.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppB", edited.b1.app, .None, [(edited.b1, b1_f)]),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    edited.a1.app,
+                    .Some(edited.a1),
+                    [(edited.a1, a1_f), (edited.a2, a2_f)]
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(edited.rt.cycle(displays.clone(), cancelled))
+        assert edited.rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        // Part C: engine structural edit (ToggleLayout, changing revision without deck) also invalidates.
+        let toggled = setup_826()
+        let saved_toggled_layout = toggled.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = swipe_to_c1(mut toggled, false)
+        toggled.rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(toggled.rt.cycle(displays.clone(), cancelled))
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(toggled.rt.backend.frames, toggled.a1),
+            spaceman.at(toggled.rt.backend.frames, toggled.a2),
+            spaceman.at(toggled.rt.backend.frames, toggled.b1)
+        )
+        let _ = transition_to_desktop(
+            mut toggled.rt,
+            [toggled.c1],
+            .Some(toggled.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    toggled.a1.app,
+                    .Some(toggled.a1),
+                    [(toggled.a1, a1_f), (toggled.a2, a2_f)]
+                ),
+                spaceman.AppObservation.Unavailable { app: toggled.b1.app, error: "slow app" }
+            ],
+            [toggled.a1, toggled.a2, toggled.b1],
+            false
+        )
+        assert run_action(mut toggled.rt, .ToggleLayout).failed == 0
+        // Even within SLIDE_ARRIVAL_WINDOW, once the user explicitly mutated the layout,
+        // the pending snapshot is discarded rather than restoring the old layout.
+        toggled.rt.backend.advance(spaceman.seconds(3))
+        toggled.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppB", toggled.b1.app, .None, [(toggled.b1, b1_f)]),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    toggled.a1.app,
+                    .Some(toggled.a1),
+                    [(toggled.a1, a1_f), (toggled.a2, a2_f)]
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(toggled.rt.cycle(displays, cancelled))
+        assert toggled.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() != saved_toggled_layout
+        assert !toggled.rt.rt.space_transition.departed_layouts.contains_window(toggled.a1)
+    }
+}
+
+test "all unavailable return with complete new sibling retains pre settled extras" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let a1 = space_return_layout_app_win(1, 101)
+        let a2 = space_return_layout_app_win(1, 102)
+        let c1 = space_return_layout_app_win(3, 301)
+        let d1 = space_return_layout_app_win(4, 401)
+        let spawn = spaceman.Rect { x: 200, y: 120, width: 800, height: 600 }
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, spawn), (a2, spawn), (c1, BUILTIN), (d1, spawn)]),
+            ordered_out: spaceman.set_of([c1.window_id, d1.window_id]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(space_return_layout_observe(
+                [space_return_layout_app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, spawn), (a2, spawn)])]
+            ))
+        }
+        let rt = runtime(backend)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let resized = run_action(mut rt, .ResizeTo(.Horizontal, 1400))
+        assert resized.failed == 0
+        let a1_saved = spaceman.at(rt.backend.frames, a1)
+        let a2_saved = spaceman.at(rt.backend.frames, a2)
+        let _ = transition_to_desktop(
+            mut rt,
+            [a1, a2],
+            .Some(c1),
+            [space_return_layout_app_obs("com.example.AppC", c1.app, .Some(c1), [(c1, BUILTIN)])],
+            [c1],
+            false
+        )
+        rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // Return to Desktop 1: sole saved app (AppA) is Unavailable while a newly arrived
+        // sibling (AppD, d1) is Complete on screen. d1 becomes bound while a1/a2 are not yet bound.
+        let _ = transition_to_desktop(
+            mut rt,
+            [c1],
+            .Some(d1),
+            [
+                spaceman.AppObservation.Unavailable { app: a1.app, error: "slow sole app" },
+                space_return_layout_app_obs("com.example.AppD", d1.app, .Some(d1), [(d1, spawn)])
+            ],
+            [a1, a2, d1],
+            false
+        )
+        assert rt.rt.workspaces.workspace_of(d1) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+        assert rt.rt.workspaces.workspace_of(a2) == .None
+        // AppA recovers after SLIDE_ARRIVAL_WINDOW (2500ms) with windows reversed alongside d1.
+        rt.backend.advance(spaceman.millis(2500))
+        assert !rt.space_slide_just_settled()
+        rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppA", a1.app, .Some(a1), [(a2, a2_saved), (a1, a1_saved)]),
+                space_return_layout_app_obs("com.example.AppD", d1.app, .None, [(d1, spawn)])
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert rt.rt.workspaces.workspace_of(c1) == .None
+        assert rt.rt.workspaces.workspace_of(d1) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(rt.backend.frames, a1).x < spaceman.at(rt.backend.frames, a2).x
+        assert spaceman.at(rt.backend.frames, a1).width > spaceman.at(rt.backend.frames, a2).width
+        assert rt.rt.space_transition.departed_layouts.contains_window(c1)
+    }
+}
+
+test "deferred space return keeps provisional across 75ms intermediate cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let rig = setup_826()
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = swipe_to_c1(mut rig, false)
+        rig.rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        let (a1_f, a2_f, b1_f) = (
+            spaceman.at(rig.rt.backend.frames, rig.a1),
+            spaceman.at(rig.rt.backend.frames, rig.a2),
+            spaceman.at(rig.rt.backend.frames, rig.b1)
+        )
+        let _ = transition_to_desktop(
+            mut rig.rt,
+            [rig.c1],
+            .Some(rig.a1),
+            [
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                ),
+                spaceman.AppObservation.Unavailable { app: rig.b1.app, error: "slow app" }
+            ],
+            [rig.a1, rig.a2, rig.b1],
+            false
+        )
+        assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.c1)
+        // Intermediate 75 ms close_recheck cycle while AppB is still Unavailable:
+        // even when capture_departing_space pops provisional and c1 stays bound in
+        // commit_departing_space, the fresh provisional snapshot must be re-inserted.
+        rig.rt.backend.advance(spaceman.millis(75))
+        let saved_known = rig.rt.rt.known_apps[spaceman.WorkspaceId.ONE.index()].remove(rig.c1.app)
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        if saved_known is .Some(bundle) {
+            rig.rt.rt.known_apps[spaceman.WorkspaceId.ONE.index()].insert(rig.c1.app, bundle)
+        }
+        assert rig.rt.rt.workspaces.workspace_of(rig.c1) == .Some(spaceman.WorkspaceId.ONE)
+        assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.c1)
+        // Another normal 75 ms cycle with known_apps intact while AppB is still Unavailable.
+        rig.rt.backend.advance(spaceman.millis(75))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+        assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.c1)
+        // AppB recovers past SLIDE_ARRIVAL_WINDOW; Desktop 1 restores and c1 commits.
+        rig.rt.backend.advance(spaceman.millis(2400))
+        rig.rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)]),
+                space_return_layout_app_obs(
+                    "com.example.AppA",
+                    rig.a1.app,
+                    .Some(rig.a1),
+                    [(rig.a1, a1_f), (rig.a2, a2_f)]
+                )
+            ]
+        ))
+        let _ = spaceman.unwrap_ok(rig.rt.cycle(displays, cancelled))
+        assert rig.rt.rt.workspaces.workspace_of(rig.c1) == .None
+        assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == layout
+        assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.c1)
+    }
+}
+
+test "swiping away mid return clears transient state and preserves saved layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for pre_report in items {
+            let rig = setup_826()
+            let displays = space_return_layout_builtin_display()
+            let cancelled = std.sync.Atomic.new(false)
+            let saved_layout = rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+            let _ = swipe_to_c1(mut rig, false)
+            rig.rt.backend.advance(spaceman.seconds(3))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+            let (a1_f, a2_f, b1_f) = (
+                spaceman.at(rig.rt.backend.frames, rig.a1),
+                spaceman.at(rig.rt.backend.frames, rig.a2),
+                spaceman.at(rig.rt.backend.frames, rig.b1)
+            )
+            // Start returning to Desktop 1 with AppB Unavailable (latches return_seen_at).
+            let _ = transition_to_desktop(
+                mut rig.rt,
+                [rig.c1],
+                .Some(rig.a1),
+                [
+                    space_return_layout_app_obs(
+                        "com.example.AppA",
+                        rig.a1.app,
+                        .Some(rig.a1),
+                        [(rig.a1, a1_f), (rig.a2, a2_f)]
+                    ),
+                    spaceman.AppObservation.Unavailable { app: rig.b1.app, error: "slow app" }
+                ],
+                [rig.a1, rig.a2, rig.b1],
+                false
+            )
+            // Let AppC report [] past OMISSION_SETTLE (still within 4s PRE_REPORT_HOLD)
+            // so c1 retires and the engine holds only Desktop 1's partial {a1, a2}.
+            rig.rt.backend.advance(spaceman.millis(2100))
+            rig.rt.backend.observation = .Some(space_return_layout_observe(
+                [
+                    space_return_layout_app_obs(
+                        "com.example.AppA",
+                        rig.a1.app,
+                        .Some(rig.a1),
+                        [(rig.a1, a1_f), (rig.a2, a2_f)]
+                    ),
+                    space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, []),
+                    spaceman.AppObservation.Unavailable { app: rig.b1.app, error: "slow app" }
+                ]
+            ))
+            let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+            assert rig.rt.rt.workspaces.workspace_of(rig.c1) == .None
+            assert rig.rt.has_active_space_return(spaceman.WorkspaceId.ONE, .Some("builtin"))
+            if pre_report {
+                // Pre-report swipe back to Desktop 2 before macOS reports the Space change:
+                // save_provisional_departure must see Desktop 1's active deferred snapshot
+                // before its off-screen transient state is cleared.
+                let items: Vec<spaceman.PhysicalWindowId> = [rig.a1, rig.a2, rig.b1]
+                for win in items {
+                    let _ = rig.rt.backend.ordered_out.insert(win.window_id)
+                }
+                let _ = rig.rt.backend.ordered_out.remove(rig.c1.window_id)
+                rig.rt.backend.observation = .Some(space_return_layout_observe(
+                    [space_return_layout_app_obs("com.example.AppC", rig.c1.app, .None, [(rig.c1, BUILTIN)])]
+                ))
+                let _ = spaceman.unwrap_ok(rig.rt.cycle(displays.clone(), cancelled))
+            }
+            // Swipe back away to Desktop 2 before AppB recovers: neither settled nor
+            // provisional departure may overwrite Desktop 1's full {a1, a2, b1} snapshot,
+            // and transient return state must clear so Desktop 2 edits and a >4s stay
+            // keep Desktop 1 intact.
+            let _ = transition_to_desktop(
+                mut rig.rt,
+                [rig.a1, rig.a2, rig.b1],
+                .Some(rig.c1),
+                [space_return_layout_app_obs("com.example.AppC", rig.c1.app, .Some(rig.c1), [(rig.c1, BUILTIN)])],
+                [rig.c1],
+                false
+            )
+            assert !rig.rt.has_active_space_return(spaceman.WorkspaceId.ONE, .Some("builtin"))
+            assert run_action(mut rig.rt, .ToggleFullscreenLayout).failed == 0
+            assert rig.rt.rt.space_transition.departed_layouts.contains_window(rig.b1)
+            // Stay on Desktop 2 longer than PRE_REPORT_HOLD (5s), then return to Desktop 1.
+            rig.rt.backend.advance(spaceman.seconds(5))
+            let _ = transition_to_desktop(
+                mut rig.rt,
+                [rig.c1],
+                .Some(rig.a1),
+                [
+                    space_return_layout_app_obs("com.example.AppB", rig.b1.app, .None, [(rig.b1, b1_f)]),
+                    space_return_layout_app_obs(
+                        "com.example.AppA",
+                        rig.a1.app,
+                        .Some(rig.a1),
+                        [(rig.a2, a2_f), (rig.a1, a1_f)]
+                    )
+                ],
+                [rig.a1, rig.a2, rig.b1],
+                false
+            )
+            assert spaceman.at(rig.rt.backend.frames, rig.a1) == UPPER_LEFT
+            assert spaceman.at(rig.rt.backend.frames, rig.a2) == LOWER_LEFT
+            assert spaceman.at(rig.rt.backend.frames, rig.b1) == FULL_RIGHT
+            assert rig.rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == saved_layout
+            assert !rig.rt.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        }
+    }
+}
+
+test "pre report all unavailable return with complete sibling keeps extras across 75ms" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = space_return_layout_builtin_display()
+        let cancelled = std.sync.Atomic.new(false)
+        let a1 = space_return_layout_app_win(1, 101)
+        let a2 = space_return_layout_app_win(1, 102)
+        let c1 = space_return_layout_app_win(3, 301)
+        let d1 = space_return_layout_app_win(4, 401)
+        let spawn = spaceman.Rect { x: 200, y: 120, width: 800, height: 600 }
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a1, spawn), (a2, spawn), (c1, BUILTIN), (d1, spawn)]),
+            ordered_out: spaceman.set_of([c1.window_id, d1.window_id]),
+            focused: .Some(a1),
+            frontmost: .Some(a1.app),
+            observation: .Some(space_return_layout_observe(
+                [space_return_layout_app_obs("com.example.AppA", a1.app, .Some(a1), [(a1, spawn), (a2, spawn)])]
+            ))
+        }
+        let rt = runtime(backend)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert run_action(mut rt, .ResizeTo(.Horizontal, 1400)).failed == 0
+        let a1_saved = spaceman.at(rt.backend.frames, a1)
+        let a2_saved = spaceman.at(rt.backend.frames, a2)
+        let _ = transition_to_desktop(
+            mut rt,
+            [a1, a2],
+            .Some(c1),
+            [space_return_layout_app_obs("com.example.AppC", c1.app, .Some(c1), [(c1, BUILTIN)])],
+            [c1],
+            false
+        )
+        rt.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert !rt.space_slide_just_settled()
+        // Pre-report cycle (!slide_settled, frontmost still on AppC before macOS reports
+        // the Space change): saved sole app AppA is on screen but Unavailable, while new
+        // sibling AppD (d1) is Complete.
+        let _ = rt.backend.ordered_out.insert(c1.window_id)
+        let _ = rt.backend.ordered_out.remove(a1.window_id)
+        let _ = rt.backend.ordered_out.remove(a2.window_id)
+        let _ = rt.backend.ordered_out.remove(d1.window_id)
+        rt.backend.observation = .Some(space_return_layout_observe(
+            [
+                spaceman.AppObservation.Unavailable { app: a1.app, error: "slow sole app" },
+                space_return_layout_app_obs("com.example.AppD", d1.app, .None, [(d1, spawn)]),
+                space_return_layout_app_obs("com.example.AppC", c1.app, .None, [])
+            ]
+        ))
+        let early = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert early.space_hold_until.is_none()
+        assert rt.rt.workspaces.workspace_of(d1) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.workspace_of(a1) == .None
+        // 75 ms mid-swipe cycle still before macOS reports the Space change:
+        // awaiting_report_since must keep d1 in pre_settled_extras.
+        rt.backend.advance(spaceman.millis(75))
+        assert !rt.space_slide_just_settled()
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // Space report arrives and AppA recovers Complete with windows reversed alongside d1.
+        rt.backend.advance(spaceman.millis(75))
+        let _ = transition_to_desktop(
+            mut rt,
+            [c1],
+            .Some(a1),
+            [
+                space_return_layout_app_obs("com.example.AppA", a1.app, .Some(a1), [(a2, a2_saved), (a1, a1_saved)]),
+                space_return_layout_app_obs("com.example.AppD", d1.app, .None, [(d1, spawn)])
+            ],
+            [a1, a2, d1],
+            false
+        )
+        assert rt.rt.workspaces.workspace_of(d1) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(rt.backend.frames, a1).x < spaceman.at(rt.backend.frames, a2).x
+        assert spaceman.at(rt.backend.frames, a1).width > spaceman.at(rt.backend.frames, a2).width
+    }
+}

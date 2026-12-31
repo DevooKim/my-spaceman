@@ -1,0 +1,84 @@
+/// #492: The first absolute resize missed a feasible width when a sibling first revealed its
+/// minimum during the resize; the identical repeat reached it.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+test "an absolute resize lands when a sibling first reveals its minimum" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = minimum_rig(
+            "columns",
+            7,
+            9,
+            3,
+            { id => if id == 3 { 460 } else { 0 } }
+        )
+        let before = [f.width for f in rig_frames(runtime, 3)]
+        // The last window has never had to refuse its width, so its minimum is still unknown.
+        assert before[2] >= 460
+        assert runtime.rt.minimum_sizes.is_empty()
+        let status = portrait_command(mut runtime, .ResizeTo(.Horizontal, 700))
+        assert status.failed == 0
+        let after = [f.width for f in rig_frames(runtime, 3)]
+        assert after == [700, 266, 460]
+    }
+}
+
+/// #607: A relative grow that first revealed a sibling's minimum moved the untargeted seam; the
+/// same grow with the minimum already known kept it. Reported by @coygeek.
+test "a relative grow keeps the other seam when a sibling first reveals its minimum" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let known = grow_middle(true)
+        let first = grow_middle(false)
+        assert [f.width for f in known] == [480, 500, 460]
+        assert first == known
+        assert first[1].x == 3040
+        assert first[2].x + first[2].width == PORTRAITS_RIGHT.x + PORTRAITS_RIGHT.width
+    }
+}
+
+fn grow_middle(learn_first: bool) -> Vec<spaceman.Rect> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let runtime = minimum_rig("columns", 0, 9, 3, { id => if id == 3 { 460 } else { 0 } })
+    assert [f.width for f in rig_frames(runtime, 3)] == [480, 480, 480]
+    if learn_first {
+        runtime.backend.focused = .Some(window(3))
+        let _ = portrait_command(mut runtime, .ResizeTo(.Horizontal, 370))
+        let _ = portrait_command(mut runtime, .Balance)
+        assert [f.width for f in rig_frames(runtime, 3)] == [480, 480, 480]
+        assert !runtime.rt.minimum_sizes.is_empty()
+    } else {
+        assert runtime.rt.minimum_sizes.is_empty()
+    }
+    runtime.backend.focused = .Some(window(2))
+    assert portrait_command(mut runtime, .Resize(.Grow)).failed == 0
+    rig_frames(runtime, 3)
+}
+
+test "exact spacing stays zero through minimum refit passes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let initial = spaceman.Rect {
+            x: PORTRAITS_RIGHT.x + 100,
+            y: PORTRAITS_RIGHT.y + 100,
+            width: 800,
+            height: 400
+        }
+        let windows = [(window(i), initial) for i in 1u32..=3]
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows("com.example.Test", window(1), windows)),
+            focused: .Some(window(1)),
+            frames: spaceman.map_of(windows.clone()),
+            minimum_widths: spaceman.map_of([(window(3), 460)])
+        }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\n[settings.gaps]\ninner = 7\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n"
+        ))
+        let rt = TestRuntime.with_backend_and_config(.Both, backend, Map.new(), config)
+        assert portrait_command(mut rt, .Retile).failed == 0
+        rt.backend.tolerances.clear()
+        let status = portrait_command(mut rt, .ResizeTo(.Horizontal, 700))
+        assert status.failed == 0
+        // Both the initial apply and every minimum-refit pass keep frame_tolerance == 0.
+        assert rt.backend.tolerances.len() >= 2
+        assert rt.backend.tolerances.all({ item => item == 0 })
+        assert !rt.rt.exact_spacing_workspaces.contains(ws(9))
+    }
+}

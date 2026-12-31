@@ -1,0 +1,74 @@
+/// #701: a config reload that reveals a hidden workspace on another display
+/// lays its parked tile out there, even when the restore that preceded the
+/// layout is still unconfirmed; a later restore retry must not write the old
+/// display's recovery frame back over the tile.
+/// Reported by @coygeek.
+namespace spaceman.app
+
+fn reload_reveals_parked_tile_retile(
+    mut runtime: TestRuntime,
+    displays: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = runtime.execute(
+        .Action(.Retile, displays.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+/// Workspaces 6-10 on main; workspace 4 on `four` when given (main by default).
+fn reload_reveals_parked_tile_config(four: Option<view str>) -> spaceman.config.Config {
+    let source = "version = 1\n"
+    for n in 6..=10 {
+        source.push("[[workspaces]]\nworkspace = $n\nmonitor = 'main'\n")
+    }
+    if four is .Some(selector) { source.push("[[workspaces]]\nworkspace = 4\nmonitor = '$selector'\n") }
+    spaceman.unwrap_ok(spaceman.config.Config.parse(source))
+}
+
+test "reload revealed tile stays on its new display after a pending restore" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = outputs()
+        let secondary = displays.displays()[1].frame
+        let anchor = window(10)
+        let tile = window(20)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(anchor, frame(0)), (tile, frame(500))]),
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                anchor,
+                [(anchor, frame(0)), (tile, frame(500))]
+            )),
+            focused: .Some(anchor),
+            frontmost: .Some(anchor.app)
+        }
+        let runtime = runtime_with_config(backend, reload_reveals_parked_tile_config(.None))
+        bind(mut runtime, spaceman.WorkspaceId.ONE, anchor)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(4)), tile)
+        reload_reveals_parked_tile_retile(mut runtime, displays)
+        let recovery = spaceman.unwrap(runtime.rt.parked.get(tile))
+        assert displays.displays()[0].frame.contains_center(recovery)
+        // The app moves the window only later: its restore is not yet confirmed.
+        let parked_at = spaceman.at(runtime.backend.frames, tile)
+        runtime.backend.server_frames.insert(tile, parked_at)
+        runtime.backend.frozen_server_frames = true
+        // Let the preceding park write age out of the restore retry throttle.
+        runtime.backend.advance(RESTORE_RETRY_INTERVAL * 2)
+        runtime.replace_config(reload_reveals_parked_tile_config(.Some("secondary")))
+        reload_reveals_parked_tile_retile(mut runtime, displays)
+        assert secondary.contains_center(spaceman.at(runtime.backend.frames, tile))
+        // The window arrives; a later cycle past the restore retry interval.
+        runtime.backend.frozen_server_frames = false
+        let now_at = spaceman.at(runtime.backend.frames, tile)
+        runtime.backend.server_frames.insert(tile, now_at)
+        runtime.backend.calls.clear()
+        runtime.backend.advance(RESTORE_RETRY_INTERVAL * 2)
+        reload_reveals_parked_tile_retile(mut runtime, displays)
+        reload_reveals_parked_tile_retile(mut runtime, displays)
+        assert runtime.backend.calls.all({ item => !(item is .SetPosition(window, _) && window == tile) })
+        let final_frame = spaceman.at(runtime.backend.frames, tile)
+        assert secondary.contains_center(final_frame)
+        assert !runtime.rt.parked.contains_key(tile)
+        assert !runtime.backend.persisted.contains(tile)
+    }
+}

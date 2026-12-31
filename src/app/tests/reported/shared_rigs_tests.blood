@@ -1,0 +1,217 @@
+/// Rigs that several reports share: portrait side displays, tiles with minimum widths,
+/// a dragged tile pair on one display, and one app per window.
+namespace spaceman.app
+
+pub const PORTRAITS_CENTER: spaceman.Rect = spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 }
+
+pub const PORTRAITS_LEFT: spaceman.Rect = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 }
+
+pub const PORTRAITS_RIGHT: spaceman.Rect = spaceman.Rect { x: 2560, y: -539, width: 1440, height: 2530 }
+
+/// A landscape display named `center` between portraits named `left` and `right`.
+fn named_portraits() -> spaceman.macos.DisplayOutputs {
+    let displays: Vec<(str, spaceman.Rect)> = [
+        ("center", PORTRAITS_CENTER),
+        ("left", PORTRAITS_LEFT),
+        ("right", PORTRAITS_RIGHT)
+    ]
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [spaceman.macos.DisplayOutput { id: item.0.clone(), name: item.0.clone(), frame: item.1, is_main: item.0 == "center" } for item in displays]
+    ))
+}
+
+fn portrait_command(
+    mut rt: TestRuntime,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(move action, named_portraits()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    spaceman.unwrap_ok(move result)
+}
+
+/// `count` windows tiled on workspace `side` (6 is the left portrait, 9 the right one), window
+/// `id` refusing to be narrower than `minimum(id)`, and the placements the first retile failed.
+fn minimum_rig_with_failures(
+    layout: str,
+    gap: i32,
+    side: u8,
+    count: u32,
+    minimum: u32 -> i32
+) -> (TestRuntime, u64) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let output = match side {
+        6 => PORTRAITS_LEFT
+        9 => PORTRAITS_RIGHT
+        _ => PORTRAITS_CENTER
+    }
+    let initial = spaceman.Rect { x: output.x + 100, y: output.y + 100, width: 800, height: 400 }
+    let windows = [(window(id), initial) for id in 1..=count]
+    let backend = FakeBackend {
+        observation: .Some(observation_for_windows("com.example.Test", window(1), windows)),
+        focused: .Some(window(1)),
+        frames: spaceman.map_of(windows.clone()),
+        minimum_widths: spaceman.map_of([(window(id), minimum(id)) for id in 1..=count if minimum(id) > 0])
+    }
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = '$layout'\n[settings.gaps]\ninner = $gap\n[[workspaces]]\nworkspace = 6\nmonitor = 'left'\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n"
+    ))
+    let runtime = runtime_with_config(move backend, move config)
+    let failed = portrait_command(mut runtime, .Retile).failed
+    for id in 1..=count {
+        assert runtime.rt.workspaces.workspace_of(window(id)) == .Some(ws(side))
+    }
+    (runtime, failed)
+}
+
+fn minimum_rig(
+    layout: str,
+    gap: i32,
+    side: u8,
+    count: u32,
+    minimum: u32 -> i32
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let (runtime, failed) = minimum_rig_with_failures(layout, gap, side, count, minimum)
+    assert failed == 0
+    runtime
+}
+
+/// The frames of windows 1 to `count`.
+fn rig_frames(runtime: TestRuntime, count: u32) -> Vec<spaceman.Rect> {
+    [spaceman.at(runtime.backend.frames, window(id)) for id in 1..=count]
+}
+
+fn only_main_output() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+}
+
+fn dispatch_ok(
+    mut rt: TestRuntime,
+    move command: WorkerCommand
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(move command, std.sync.Atomic.new(false)) else { assert false }
+    let _ = spaceman.unwrap_ok(move result)
+}
+
+fn main_action(mut rt: TestRuntime, move action: WorkerAction) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    dispatch_ok(mut rt, .Action(move action, only_main_output()))
+}
+
+/// Lets `edit` change the focused window and the windows that `observation`'s first application lists.
+fn edit_first_app(
+    mut observation: spaceman.NativeObservation,
+    edit: (mut Option<spaceman.PhysicalWindowId>, mut Vec<spaceman.ObservedWindow>) -> ()
+) {
+    let edited: Vec<spaceman.AppObservation> = []
+    for entry in move std.mem.take(mut observation.applications) {
+        let kept: spaceman.AppObservation = match move entry {
+            .Complete { app, focused, windows } => {
+                if edited.is_empty() { edit(mut focused, mut windows) }
+                .Complete { app, focused, windows }
+            }
+            other => other
+        }
+        edited.push(move kept)
+    }
+    observation.applications = move edited
+}
+
+/// Windows 10 and 20 side by side on the main display, neither narrower than `minimum`.
+fn tile_pair(minimum: i32) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let (a, b) = (window(10), window(20))
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (a, spaceman.Rect { width: 500, height: 800 }),
+        (b, spaceman.Rect { x: 500, width: 500, height: 800 })
+    ]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(frames.clone()),
+        focused: .Some(a),
+        observation: .Some(observation_for_windows("com.example.Tiles", a, frames)),
+        minimum_widths: if minimum > 0 { spaceman.map_of([(a, minimum), (b, minimum)]) } else { Map.new() }
+    }
+    let rt = runtime(move backend)
+    bind(mut rt, spaceman.WorkspaceId.ONE, a)
+    bind(mut rt, spaceman.WorkspaceId.ONE, b)
+    for _ in 0..2 {
+        let _ = rt.layout_workspace(
+            spaceman.WorkspaceId.ONE,
+            only_main_output().main().frame,
+            std.sync.Atomic.new(false)
+        )
+    }
+    main_action(mut rt, .Retile)
+    rt
+}
+
+/// Window `id` of an app of its own.
+fn lone_window(id: u32) -> spaceman.PhysicalWindowId {
+    let window = window(id)
+    window.app.pid = id.to_i32()
+    window
+}
+
+/// `three_outputs` with these usable frames, each under a 30-point menu bar.
+fn outputs_at(frames: [spaceman.Rect]) -> spaceman.macos.DisplayOutputs {
+    let displays = three_outputs().displays().to_vec()
+    for index in 0..displays.len() { displays[index].frame = frames[index] }
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.with_bounds(
+        displays,
+        [support_rect(frame.x, frame.y - 30, frame.width, frame.height + 30) for frame in frames]
+    ))
+}
+
+fn run_placed(
+    mut rt: TestRuntime,
+    displays: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(move action, displays.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    assert spaceman.unwrap_ok(move result).failed == 0
+}
+
+fn report_lone_focus(mut rt: TestRuntime, id: u32) {
+    rt.backend.focused = .Some(lone_window(id))
+    rt.backend.frontmost = .Some(lone_window(id).app)
+}
+
+fn observe_placed(mut rt: TestRuntime, placed: [(spaceman.PhysicalWindowId, spaceman.Rect)]) {
+    let applications: Vec<spaceman.AppObservation> = []
+    for item in placed {
+        let seen = observation_for("com.example.Test${item.0.window_id}", item.0, item.1)
+        spaceman.extend(mut applications, std.mem.take(mut seen.applications))
+    }
+    rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+}
+
+/// One window per entry, `(id, workspace)`, tiled in Columns with `settings`; `focus` has focus.
+fn placed_columns(
+    displays: spaceman.macos.DisplayOutputs,
+    settings: str,
+    windows: [(u32, u8)],
+    focus: u32
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = 'columns'\n$settings\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n"
+    ))
+    let rt = runtime_with_config(FakeBackend.default(), move config)
+    let placed: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for item in windows {
+        let window = lone_window(item.0)
+        let output = match item.1 {
+            6 => displays.displays()[1].frame
+            9 => displays.displays()[2].frame
+            _ => displays.main().frame
+        }
+        let frame = support_rect(output.x + 20, output.y + 20, 400, 300)
+        rt.backend.frames.insert(window, frame)
+        bind(mut rt, ws(item.1), window)
+        placed.push((window, frame))
+    }
+    observe_placed(mut rt, placed)
+    report_lone_focus(mut rt, focus)
+    run_placed(mut rt, displays, .Retile)
+    rt
+}

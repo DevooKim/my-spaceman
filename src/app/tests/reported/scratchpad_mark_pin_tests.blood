@@ -1,0 +1,74 @@
+/// #659: Scratchpad Mark hides a focused pinned float like any other float — it leaves its
+/// pin, parks with a durable recovery frame, and a toggle summons it at its own size — while
+/// other pins still stay on screen through workspace switches. Reported by @coygeek.
+namespace spaceman.app
+
+fn scratchpad_mark_pin_execute(
+    mut rt: TestRuntime,
+    move action: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, outputs()), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    assert spaceman.unwrap_ok(result).failed == 0
+}
+
+fn scratchpad_mark_pin_on_screen(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    outputs().frames().any({ item => item.contains_center(spaceman.at(rt.backend.frames, window)) })
+}
+
+test "marking a focused pin hides it and a toggle summons it at its size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let marked = window(10)
+        let tile = window(20)
+        let other = window(30)
+        let elsewhere = window(40)
+        let windows: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+            (marked, frame(50)),
+            (tile, frame(500)),
+            (other, frame(900)),
+            (elsewhere, frame(200))
+        ]
+        let backend = FakeBackend {
+            frames: spaceman.map_of(windows.clone()),
+            focused: .Some(marked),
+            frontmost: .Some(marked.app),
+            observation: .Some(observation_for_windows("com.example.Test", marked, windows))
+        }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        let rt = runtime_with_config(backend, config)
+        let items: Vec<spaceman.PhysicalWindowId> = [marked, tile, other]
+        for window in items {
+            bind(mut rt, spaceman.WorkspaceId.ONE, window)
+        }
+        bind(mut rt, spaceman.WorkspaceId.TWO, elsewhere)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        scratchpad_mark_pin_execute(mut rt, .TogglePin)
+        rt.backend.focused = .Some(other)
+        scratchpad_mark_pin_execute(mut rt, .TogglePin)
+        assert rt.rt.workspaces.is_pinned_by_hand(marked)
+        assert rt.rt.workspaces.is_pinned_by_hand(other)
+        rt.backend.focused = .Some(marked)
+        let pinned = spaceman.at(rt.backend.frames, marked)
+        scratchpad_mark_pin_execute(mut rt, .Scratchpad(.Mark))
+        let pad = rt.rt.workspaces.scratchpad()
+        assert spaceman.unwrap(pad.entry(marked)).shown_on == .None
+        assert rt.rt.parked.get(marked) == .Some(pinned)
+        assert rt.backend.persisted.get_cloned(marked) == .Some(pinned)
+        assert !scratchpad_mark_pin_on_screen(rt, marked)
+        assert !rt.rt.workspaces.is_pinned(marked)
+        assert rt.rt.workspaces.workspace_of_any(marked) == .None
+        assert rt.backend.focused == .Some(tile)
+        scratchpad_mark_pin_execute(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert scratchpad_mark_pin_on_screen(rt, other)
+        assert !scratchpad_mark_pin_on_screen(rt, marked)
+        scratchpad_mark_pin_execute(mut rt, .Scratchpad(.Toggle))
+        let size = Option.Some((pinned.width, pinned.height))
+        assert spaceman.at(rt.backend.frames, marked) == spaceman.scratchpad.summon_frame(
+            outputs().main().frame,
+            size
+        )
+        assert rt.backend.focused == .Some(marked)
+        assert !rt.rt.parked.contains_key(marked)
+    }
+}

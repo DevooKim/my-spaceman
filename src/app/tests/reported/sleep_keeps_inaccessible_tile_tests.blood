@@ -1,0 +1,205 @@
+/// #739: a background wake with the displays asleep ran out the Accessibility
+/// grace of a window the window server still listed, and Spaceman forgot a
+/// live tile. Reported by @lorenzprattes.
+namespace spaceman.app
+
+test "time with every display asleep never retires a listed window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let live = window(10)
+        let closed = window(11)
+        let backend = FakeBackend { observation: .Some(observation(live, frame(50))), frame_outcome: .Some(.Gone) }
+        backend.server_frames.insert(live, frame(50))
+        let runtime = runtime(backend)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, workspace, live)
+        let (outputs, cancelled) = (outputs(), std.sync.Atomic.new(false))
+        // Accessibility loses the window just before the lid closes.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        bind(mut runtime, workspace, closed)
+        // A background wake well past the grace, every display still asleep.
+        runtime.backend.displays_asleep = true
+        runtime.backend.advance(INACCESSIBLE_GRACE * 20)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        // A window the window server no longer lists still goes, asleep or not.
+        assert runtime.rt.workspaces.workspace_of(closed) == .None
+        // The display wakes: the grace starts over rather than expiring at once.
+        runtime.backend.displays_asleep = false
+        runtime.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        // Accessibility reaches the same window again: its slot survived.
+        runtime.backend.frame_outcome = .None
+        runtime.backend.frames.insert(live, frame(50))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        assert runtime.rt.inaccessible_since.is_empty()
+    }
+}
+
+test "an awake grace still retires a persistently inaccessible window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let stuck = window(10)
+        let backend = FakeBackend { observation: .Some(observation(stuck, frame(50))), frame_outcome: .Some(.Gone) }
+        backend.server_frames.insert(stuck, frame(50))
+        let runtime = runtime(backend)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, workspace, stuck)
+        let (outputs, cancelled) = (outputs(), std.sync.Atomic.new(false))
+        runtime.backend.displays_asleep = true
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.backend.displays_asleep = false
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.backend.advance(INACCESSIBLE_GRACE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs, cancelled))
+        assert runtime.rt.workspaces.workspace_of(stuck) == .None
+    }
+}
+
+/// #961: a grace started during a brief lock-screen wake ran out on the first
+/// check after the next wake, 14 minutes later, with no check in between.
+/// Reported by @matthumble.
+test "a grace left from an earlier wake restarts after unchecked sleep" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let live = window(10)
+        let backend = FakeBackend { observation: .Some(observation(live, frame(50))), frame_outcome: .Some(.Gone) }
+        backend.server_frames.insert(live, frame(50))
+        let runtime = runtime(backend)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(4))
+        bind(mut runtime, workspace, live)
+        let (outputs, cancelled) = (outputs(), std.sync.Atomic.new(false))
+        // A brief wake starts the grace; the displays then sleep with no checks.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.backend.advance(spaceman.seconds(14 * 60))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        runtime.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        // A full grace of awake checks still retires it.
+        for item in 0..3 {
+            runtime.backend.advance(spaceman.seconds(10))
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        }
+        assert runtime.rt.workspaces.workspace_of(live) == .None
+    }
+}
+
+test "time on the lock screen never retires a listed window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let live = window(10)
+        let backend = FakeBackend {
+            observation: .Some(observation(live, frame(50))),
+            frame_outcome: .Some(.Gone),
+            screen_locked: true
+        }
+        backend.server_frames.insert(live, frame(50))
+        let runtime = runtime(backend)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(4))
+        bind(mut runtime, workspace, live)
+        let (outputs, cancelled) = (outputs(), std.sync.Atomic.new(false))
+        for item in 0..12 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+            runtime.backend.advance(spaceman.seconds(10))
+        }
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        // Unlocked, Accessibility reaches it again and the slot survived.
+        runtime.backend.screen_locked = false
+        runtime.backend.frame_outcome = .None
+        runtime.backend.frames.insert(live, frame(50))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs, cancelled))
+        assert runtime.rt.workspaces.workspace_of(live) == .Some(workspace)
+        assert runtime.rt.inaccessible_since.is_empty()
+    }
+}
+
+test "locked or asleep cycles defer repark until unlocked and throttle failed reparks" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let active = window(10)
+        let parked = window(20)
+        let hidden_ws = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let outputs = outputs()
+        let main = outputs.main().frame
+        let drifted = spaceman.Rect {
+            x: main.x - main.width + 6,
+            y: main.y + main.height - 32,
+            width: main.width,
+            height: main.height
+        }
+        let backend = FakeBackend { observation: .Some(observation(active, main)), screen_locked: true }
+        backend.frames.insert(active, main)
+        backend.frames.insert(parked, drifted)
+        let runtime = runtime_with_parked(backend, [(parked, main)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, active)
+        bind(mut runtime, hidden_ws, parked)
+        runtime.note_outputs(outputs)
+        let cancelled = std.sync.Atomic.new(false)
+        // Locked screen: macOS nudged the parked window onto the edge, but AX cannot move it.
+        for item in 0..5 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+            runtime.backend.advance(spaceman.seconds(5))
+        }
+        assert runtime.backend.parked_writes.is_empty()
+        assert runtime.rt.parked.reparks(parked) == 0
+        // Sleeping displays: still defer re-park without touching AX.
+        runtime.backend.screen_locked = false
+        runtime.backend.displays_asleep = true
+        for item in 0..3 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+            runtime.backend.advance(spaceman.seconds(5))
+        }
+        assert runtime.backend.parked_writes.is_empty()
+        // Unlocked + awake, but the app transiently refuses parking: throttle retries to the
+        // settle grace without incrementing `reparks`.
+        runtime.backend.displays_asleep = false
+        let _ = runtime.backend.refuses_parking.insert(parked)
+        for item in 0..5 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+            runtime.backend.advance(spaceman.millis(100))
+        }
+        assert runtime.backend.parked_writes.len() == 1
+        assert runtime.rt.parked.reparks(parked) == 0
+        // Once past settle grace and the app accepts parking, the next cycle re-parks it.
+        let _ = runtime.backend.refuses_parking.remove(parked)
+        runtime.backend.advance(spaceman.seconds(3))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.backend.parked_writes.len() == 2
+        assert !spaceman.geometry.shows_on(
+            spaceman.at(runtime.backend.frames, parked),
+            [item for item in outputs.frames()]
+        )
+    }
+}
+
+test "display change while locked defers repark until unlocked" {
+    provide { spaceman.Log.Null } {
+        let parked = window(20)
+        let hidden_ws = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let initial = outputs()
+        let changed = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput {
+                    id: "main",
+                    name: "Main",
+                    frame: spaceman.Rect { x: 0, y: 0, width: 1440, height: 900 },
+                    is_main: true
+                }
+            ]
+        ))
+        let backend = FakeBackend { screen_locked: true }
+        backend.frames.insert(parked, changed.main().frame)
+        let runtime = runtime_with_parked(backend, [(parked, initial.main().frame)])
+        bind(mut runtime, hidden_ws, parked)
+        runtime.note_outputs(initial)
+        // Display topology changes while locked: mark awaiting_display without calling AX.
+        runtime.follow_displays(changed)
+        assert runtime.rt.parked.awaits_display(parked)
+        assert runtime.backend.parked_writes.is_empty()
+        // Unlock: follow_displays re-parks the window and clears awaiting_display.
+        runtime.backend.screen_locked = false
+        runtime.follow_displays(changed)
+        assert !runtime.rt.parked.awaits_display(parked)
+        assert runtime.backend.parked_writes.len() == 1
+    }
+}

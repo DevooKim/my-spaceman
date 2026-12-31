@@ -1,0 +1,76 @@
+/// #543: a hidden workspace reassigned to another display by a config reload
+/// reveals its parked float on that display, not the one it left.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn reassign_hidden_float_command(
+    mut runtime: TestRuntime,
+    move action: WorkerAction,
+    displays: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = runtime.execute(
+        .Action(action, displays.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    assert spaceman.unwrap_ok(result).failed == 0
+}
+
+fn reassign_hidden_float_config(six: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = '$six'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'\n[[workspaces]]\nworkspace = 5\nmonitor = 'secondary-id'"
+    ))
+}
+
+test "parked float follows a reassigned hidden workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let all = three_outputs()
+        let side = all.displays()[1].frame
+        let six = spaceman.WorkspaceId.SIX
+        let five = spaceman.unwrap_ok(spaceman.WorkspaceId.new(5))
+        let floating = window(60)
+        let tile = window(61)
+        let first = frame(side.x + 100)
+        let second = frame(side.x + 500)
+        let items: Vec<(str, u64)> = [("third-id", 2), ("main", 0)]
+        for item in items {
+            let target = all.displays()[item.1].frame
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(floating, first), (tile, second)]),
+                observation: .Some(observation_for_windows(
+                    "com.example.Test",
+                    floating,
+                    [(floating, first), (tile, second)]
+                )),
+                focused: .Some(floating),
+                frontmost: .Some(floating.app)
+            }
+            // Workspace 5 joins the side display only after 6 owns its windows.
+            let initial = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = 'secondary-id'\n[[workspaces]]\nworkspace = 9\nmonitor = 'third-id'"
+            ))
+            let runtime = runtime_with_config(backend, initial)
+            reassign_hidden_float_command(mut runtime, .Retile, all)
+            reassign_hidden_float_command(mut runtime, .ToggleFloat, all)
+            runtime.backend.frames.insert(floating, first)
+            assert runtime.rt.workspaces.floating_workspace_of(floating) == .Some(six)
+            assert runtime.rt.workspaces.workspace_of(tile) == .Some(six)
+            runtime.replace_config(reassign_hidden_float_config("secondary-id"))
+            reassign_hidden_float_command(mut runtime, .SwitchWorkspace(five), all)
+            assert !runtime.is_visible(six, all)
+            assert runtime.rt.parked.contains_key(floating)
+            runtime.replace_config(reassign_hidden_float_config(item.0))
+            // Reassignment alone leaves the float parked.
+            assert runtime.rt.parked.contains_key(floating)
+            reassign_hidden_float_command(mut runtime, .SwitchWorkspace(six), all)
+            let float_frame = spaceman.at(runtime.backend.frames, floating)
+            let tile_frame = spaceman.at(runtime.backend.frames, tile)
+            assert runtime.is_visible(six, all)
+            assert runtime.is_visible(five, all)
+            assert runtime.rt.workspaces.floating_workspace_of(floating) == .Some(six)
+            assert !runtime.rt.parked.contains_key(floating)
+            assert target.contains_center(tile_frame)
+            assert target.contains_center(float_frame)
+            assert (float_frame.width, float_frame.height) == (first.width, first.height)
+        }
+    }
+}

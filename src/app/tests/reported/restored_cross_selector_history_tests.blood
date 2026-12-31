@@ -1,0 +1,61 @@
+/// #401: a restart keeps a display's previous workspace saved under another selector.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn restored_cross_selector_history_action(
+    mut rt: TestRuntime,
+    outputs: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(action, outputs.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    result
+}
+
+test "restored history returns to the displaced workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let outputs = three_outputs()
+        let items: Vec<bool> = [false, true]
+        for preferred in items {
+            let selector = if preferred { "secondary-id" } else { "secondary" }
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[workspaces]]\nworkspace = 6\nmonitor = '$selector'"
+            ))
+            let rt = runtime_with_config(FakeBackend.default(), config)
+            let items: Vec<(spaceman.WorkspaceId, spaceman.PhysicalWindowId, i32)> = [
+                (ws(1), window(10), 50),
+                (ws(6), window(60), 1050)
+            ]
+            for item in items {
+                rt.backend.frames.insert(item.1, frame(item.2))
+                bind(mut rt, item.0, item.1)
+            }
+            run_placed(mut rt, outputs, .SwitchWorkspace(ws(6)))
+            run_placed(mut rt, outputs, .SwitchWorkspace(ws(1)))
+            run_placed(mut rt, outputs, .MoveWorkspaceToDisplay(.Next))
+            let visible = [(entry.display_id, entry.workspace) for entry in move rt.visible_workspaces(outputs)]
+            visible.sort()
+            let encoded = spaceman.encode(spaceman.unwrap(rt.backend.workspace_state.clone()))
+            let state: spaceman.workspace.WorkspaceState = spaceman.unwrap_ok(spaceman.decode(encoded))
+            spaceman.unwrap_ok(state.validate())
+            let parked = rt.backend.persisted.clone()
+            let restored = TestRuntime.with_backend_config_state(
+                .Both,
+                rt.backend,
+                parked,
+                rt.rt.config,
+                .Some(state)
+            )
+            let resumed = [(entry.display_id, entry.workspace) for entry in move restored.visible_workspaces(outputs)]
+            resumed.sort()
+            assert resumed == visible
+            assert restored.backend.focused == .Some(window(10))
+            let result = restored_cross_selector_history_action(mut restored, outputs, .WorkspaceBackAndForth)
+            spaceman.print_line("explicit display=$preferred: ok=${result.is_ok()}")
+            assert result.is_ok()
+            assert restored.is_visible(ws(6), outputs)
+        }
+    }
+}

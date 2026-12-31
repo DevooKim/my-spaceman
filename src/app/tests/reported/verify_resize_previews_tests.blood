@@ -1,0 +1,114 @@
+/// #387: A pointer resize changes the workspace's split as soon as its first preview runs.
+/// Reproduction contributed by @coygeek.
+namespace spaceman.app
+
+fn resize_pause(preview: bool, release: bool) -> (i32, bool) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let rt = tile_pair(0)
+    let a = window(10)
+    let b = window(20)
+    let start = spaceman.at(rt.backend.frames, a)
+    let state = rt.rt.persisted_workspace_state.clone()
+    let tracker = GestureTracker.default()
+    tracker.begin_at([(a, start)], .Some((499, 350)))
+    rt.backend.mouse_down = true
+    let current = spaceman.Rect { width: 620, ..start }
+    rt.backend.frames.insert(a, current)
+    if preview {
+        let gesture = spaceman.unwrap(tracker.preview({ _ => Option.Some(current) }, .Some((619, 350))))
+        dispatch_ok(mut rt, .Gesture(gesture, true, only_main_output()))
+        assert spaceman.at(rt.backend.frames, b).x == 620
+    }
+    let was_saved_at_preview = rt.rt.persisted_workspace_state != state
+    assert !was_saved_at_preview
+    if release {
+        rt.backend.mouse_down = false
+        let gesture = spaceman.unwrap(tracker.finish({ _ => Option.Some(current) }, .Some((619, 350))))
+        dispatch_ok(mut rt, .Gesture(gesture, false, only_main_output()))
+    } else {
+        tracker.clear()
+    }
+    let .Some(.Restored { failed: 0, .. }) = rt.execute(
+        .RestoreAll(.Some(only_main_output())),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    rt.backend.mouse_down = false
+    main_action(mut rt, .Retile)
+    (spaceman.at(rt.backend.frames, b).x, rt.rt.persisted_workspace_state != state)
+}
+
+test "verify resize previews pause discards unreleased resize" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let no_preview = resize_pause(false, false)
+        let release = resize_pause(true, true)
+        let paused = resize_pause(true, false)
+        spaceman.print_line("no preview and no release: $no_preview; released: $release; paused while held: $paused")
+        assert no_preview == (500, false)
+        assert release == (620, true)
+        assert paused == (500, false)
+    }
+}
+
+fn resize_three(
+    final_width: i32,
+    preview_width: Option<i32>
+) -> (Vec<i32>, Vec<i32>) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let a = window(10)
+    let b = window(20)
+    let c = window(30)
+    let frames: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+        (a, spaceman.Rect { width: 333, height: 800 }),
+        (b, spaceman.Rect { x: 333, width: 334, height: 800 }),
+        (c, spaceman.Rect { x: 667, width: 333, height: 800 })
+    ]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(frames.clone()),
+        focused: .Some(a),
+        observation: .Some(observation_for_windows("com.example.Tiles", a, frames)),
+        minimum_widths: spaceman.map_of([(b, 300)])
+    }
+    let rt = runtime(backend)
+    for item in frames {
+        bind(mut rt, spaceman.WorkspaceId.ONE, item.0)
+    }
+    main_action(mut rt, .Resize(.Grow))
+    assert spaceman.at(rt.rt.minimum_sizes, b).0 == 300
+    main_action(mut rt, .Balance)
+    assert spaceman.at(rt.backend.frames, a).width == 334
+    let start = spaceman.at(rt.backend.frames, a)
+    let tracker = GestureTracker.default()
+    tracker.begin_at([(a, start)], .Some((333, 350)))
+    if preview_width is .Some(width) {
+        let preview = spaceman.Rect { width, ..spaceman.at(rt.backend.frames, a) }
+        rt.backend.mouse_down = true
+        rt.backend.frames.insert(a, preview)
+        let gesture = spaceman.unwrap(tracker.preview({ _ => Option.Some(preview) }, .Some((width - 1, 350))))
+        dispatch_ok(mut rt, .Gesture(gesture, true, only_main_output()))
+    }
+    let current = spaceman.Rect { width: final_width, ..spaceman.at(rt.backend.frames, a) }
+    rt.backend.mouse_down = false
+    rt.backend.frames.insert(a, current)
+    let gesture = spaceman.unwrap(tracker.finish({ _ => Option.Some(current) }, .Some((final_width - 1, 350))))
+    dispatch_ok(mut rt, .Gesture(gesture, false, only_main_output()))
+    main_action(mut rt, .Retile)
+    let final_frames = [spaceman.at(rt.backend.frames, id).width for id in [a, b, c]].clone()
+    let canvas = spaceman.Rect { width: 1400, ..only_main_output().main().frame }
+    let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, canvas, std.sync.Atomic.new(false))
+    let wider_frames = {
+        let out: Vec<i32> = []
+        let items: Vec<spaceman.PhysicalWindowId> = [a, b, c]
+        for id in items {
+            out.push(spaceman.at(rt.backend.frames, id).width)
+        }
+        out
+    }
+    (final_frames, wider_frames)
+}
+
+test "verify resize previews release uses starting layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let direct = resize_three(343, .None)
+        let path = resize_three(343, .Some(490))
+        spaceman.print_line("direct: $direct; after preview: $path")
+        assert direct == path
+    }
+}
