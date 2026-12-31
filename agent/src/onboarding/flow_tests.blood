@@ -1,0 +1,230 @@
+namespace spaceman.agent.onboarding
+
+fn status(accessibility: bool, launch_at_login: bool, tiling: bool) -> SetupState {
+    SetupState { accessibility, launch_at_login, tiling }
+}
+
+test "resumed arrange falls back to setup when accessibility is missing at open" {
+    let flow = Flow.resumed_arrange(status(false, false, false))
+    assert flow.step == .Setup
+    assert !flow.view().can_go_back
+    assert flow.on(.Continue) == .None
+    assert flow.step == .Setup
+    // Granting Accessibility advances back onto Arrange, and Back stops at Setup (never Welcome).
+    assert flow.on(.Status(status(true, false, false))) == .AdvanceSoon
+    assert flow.on(.Continue) == .None
+    assert flow.step == .Arrange
+    assert flow.view().can_go_back
+    assert flow.on(.Back) == .None
+    assert flow.step == .Setup
+    assert !flow.view().can_go_back
+}
+
+test "losing accessibility mid arrange steps back to setup and blocks arrange" {
+    // Status poll notices revoked Accessibility while resumed Arrange is showing.
+    let flow = Flow.resumed_arrange(status(true, false, false))
+    assert flow.step == .Arrange
+    assert !flow.view().can_go_back
+    assert flow.on(.Status(status(false, false, false))) == .None
+    assert flow.step == .Setup
+    assert flow.view().direction == -1
+    assert !flow.view().can_go_back
+    assert flow.on(.Continue) == .None
+    // Guard on Continue also steps back if Arrange is ever entered without Accessibility.
+    let unguarded = Flow.resumed_arrange(status(true, false, false))
+    unguarded.status.accessibility = false
+    assert unguarded.on(.Continue) == .None
+    assert unguarded.step == .Setup
+    assert !unguarded.view().can_go_back
+}
+
+test "manual tour undo reverts freshly checked launch at login" {
+    let manual = Flow.new(.Welcome, status(true, false, true), true)
+    let _ = manual.on(.Continue)
+    let _ = manual.on(.Continue)
+    assert manual.step == .Arrange
+    assert !manual.view().launch_at_login
+    // Checking Launch at login on manual Arrange then undoing on Try it reverts cleanly.
+    assert manual.on(.ToggleLaunchAtLogin) == .None
+    assert manual.view().launch_at_login
+    assert manual.on(.Continue) == Effect.Arrange { launch_at_login: true }
+    assert manual.on(.Undo) == Effect.Undo { revert_launch_at_login: true }
+    assert manual.step == .Arrange
+}
+
+test "undo clears tiling synchronously and ignores stale true snapshot before skip" {
+    let flow = Flow.new(.Arrange, SetupState { accessibility: true, tiling: false, launch_at_login: false }, false)
+    assert flow.on(.Continue) == Effect.Arrange { launch_at_login: true }
+    assert flow.step == .TryIt
+    let _ = flow.on(.Status(SetupState { accessibility: true, tiling: true, launch_at_login: true }))
+    assert flow.view().tiling
+    assert flow.on(.Undo) == Effect.Undo { revert_launch_at_login: true }
+    assert flow.step == .Arrange
+    assert !flow.view().tiling
+    // Stale in-flight snapshot carrying `tiling: true` must not re-set `view.tiling`.
+    let _ = flow.on(.Status(SetupState { accessibility: true, tiling: true, launch_at_login: false }))
+    assert !flow.view().tiling
+    assert flow.on(.Skip) == Effect.Finish { apply_launch_at_login: .Some(true), start_tiling: true }
+}
+
+test "manual tour skip then undo reverts launch at login" {
+    let flow = Flow.new(.Arrange, SetupState { accessibility: true, tiling: true, launch_at_login: false }, true)
+    let _ = flow.on(.ToggleLaunchAtLogin)
+    assert flow.on(.Skip) == .SetLaunchAtLogin(true)
+    assert flow.step == .TryIt
+    assert flow.on(.Undo) == Effect.Undo { revert_launch_at_login: true }
+    assert flow.step == .Arrange
+}
+
+fn state(accessibility: bool, tiling: bool) -> SetupState {
+    SetupState { accessibility, launch_at_login: false, tiling }
+}
+
+/// A first-run flow walked to the step, with Accessibility granted on the way.
+fn flow_at(step: Step) -> Flow {
+    let flow = Flow.new(.Welcome, state(true, false), false)
+    while flow.step != step {
+        let _ = flow.on(.Continue)
+    }
+    flow
+}
+
+test "fresh untrusted launch opens welcome and blocks continue until granted" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("fresh")
+        assert launch_step_at(dir, false) == .Some(.Welcome)
+        let flow = Flow.new(.Welcome, state(false, false), false)
+        assert flow.view().step == .Welcome
+        assert flow.view().count == 4
+        assert !flow.view().can_go_back
+        assert flow.on(.Continue) == .None
+        assert flow.view().step == .Setup
+        assert flow.view().direction == 1
+        assert flow.view().index == 1
+        assert !flow.view().ready && !flow.view().asked
+        // Continue stays blocked while Accessibility is missing.
+        assert flow.on(.Continue) == .None
+        assert flow.view().step == .Setup
+        // Asking opens the Accessibility guide and enters Waiting.
+        assert flow.on(.GrantAccessibility) == .OpenAccessibility
+        assert !flow.view().ready && flow.view().asked
+        // Granting triggers AdvanceSoon so the green check settles before advancing.
+        assert flow.on(.Status(state(true, false))) == .AdvanceSoon
+        assert flow.view().ready && flow.view().asked
+        // Then the plan for the open windows, whose primary button is what starts tiling.
+        assert flow.on(.Continue) == .None
+        assert flow.view().step == .Arrange
+        assert flow.view().index == 2
+        assert flow.view().launch_at_login
+        assert flow.on(.Continue) == Effect.Arrange { launch_at_login: true }
+        assert flow.view().step == .TryIt
+        assert flow.view().index == 3
+        assert flow.view().launch_at_login
+        assert flow.on(.Continue) == Effect.Finish { apply_launch_at_login: .None, start_tiling: false }
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "existing trusted install records completion without opening window" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("trusted-upgrade")
+        assert launch_step_at(dir, true) == .None
+        assert completion_recorded_at(dir)
+        // Subsequent launches even without Accessibility do not restart Welcome.
+        assert launch_step_at(dir, false) == .None
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "saved setup step resumes at the arrangement after accessibility grant relaunch" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("resume")
+        spaceman.unwrap_ok(Marker.Step(.Setup).write_at(dir))
+        assert saved_step_at(dir) == .Some(.Setup)
+        assert launch_step_at(dir, true) == .Some(.Setup)
+        let flow = Flow.new(.Setup, state(true, false), false)
+        assert flow.step == .Arrange
+        spaceman.unwrap_ok(Marker.Completion.write_at(dir))
+        assert completion_recorded_at(dir)
+        assert saved_step_at(dir) == .None
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "an in progress tour saved on a removed step resumes at the arrangement" {
+    provide { std.sys.Host } {
+        // "rules" went in 0.3.2 and "done" in 0.3.5. Both were past the Accessibility grant with
+        // tiling still held, which is where Arrange is.
+        let items: Vec<str> = ["rules", "done"]
+        for saved in items {
+            let dir = temp_dir("step-migration")
+            spaceman.unwrap_ok(spaceman.files.write(std.path.join(dir, "onboarding-step"), saved))
+            assert saved_step_at(dir) == .Some(.Arrange)
+            assert launch_step_at(dir, true) == .Some(.Arrange)
+            let _ = spaceman.files.remove_tree(dir)
+        }
+        // Every step the tour writes reads back as a step.
+        for step in Step.TOUR {
+            let dir = temp_dir("step-roundtrip")
+            spaceman.unwrap_ok(Marker.Step(step).write_at(dir))
+            assert saved_step_at(dir).is_some() == (step != .Welcome)
+            let _ = spaceman.files.remove_tree(dir)
+        }
+    }
+}
+
+test "first run tour can be dismissed and only a manual one is complete" {
+    let first_run = Flow.new(.Welcome, state(false, false), false)
+    assert !first_run.view().manual
+    assert first_run.on(.Dismiss) == Effect.Finish { apply_launch_at_login: .None, start_tiling: false }
+    let manual = Flow.new(.Welcome, state(true, true), true)
+    assert manual.view().manual
+}
+
+test "manual tour walks all steps and allows dismiss" {
+    let flow = Flow.new(.Welcome, state(true, true), true)
+    assert !flow.view().launch_at_login
+    assert flow.on(.Continue) == .None
+    assert flow.step == .Setup
+    assert flow.view().ready
+    assert flow.on(.Continue) == .None
+    assert flow.step == .Arrange
+    assert flow.on(.Back) == .None
+    assert flow.step == .Setup
+    assert flow.view().direction == -1
+    assert flow.on(.Dismiss) == Effect.Finish { apply_launch_at_login: .None, start_tiling: false }
+}
+
+test "skip leaves the windows alone and undo goes back to the plan" {
+    // Before tiling has started on first run, Skip ends the tour and starts tiling in place (#898).
+    let first_run = flow_at(.Arrange)
+    assert first_run.on(.Skip) == Effect.Finish { apply_launch_at_login: .Some(true), start_tiling: true }
+    // If Accessibility was lost while on Arrange, Skip steps back to Setup like Continue.
+    let revoked = Flow.new(.Arrange, state(false, false), false)
+    assert revoked.on(.Skip) == .None
+    assert revoked.step == .Setup
+    // Re-run from Settings while manually paused leaves tiling paused.
+    let manual_paused = Flow.new(.Arrange, state(true, false), true)
+    assert manual_paused.on(.Skip) == Effect.Finish { apply_launch_at_login: .Some(false), start_tiling: false }
+    // Re-run from Settings with tiling on, there are still shortcuts to try.
+    let manual = Flow.new(.Welcome, state(true, true), true)
+    let _ = manual.on(.Continue)
+    let _ = manual.on(.Continue)
+    assert manual.on(.Skip) == .None
+    assert manual.step == .TryIt
+    // Skip and Undo mean nothing on the other steps.
+    let setup = flow_at(.Setup)
+    assert setup.on(.Skip) == .None
+    let arrange = flow_at(.Arrange)
+    assert arrange.on(.Undo) == .None
+    let flow = flow_at(.TryIt)
+    assert flow.on(.Undo) == Effect.Undo { revert_launch_at_login: true }
+    assert flow.step == .Arrange
+    assert flow.view().direction == -1
+}
+
+fn temp_dir(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let directory = std.path.join(std.sys.temp_dir(), "spaceman-onboarding-test-$name-${std.sys.Process.pid()}")
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(directory))
+    directory
+}

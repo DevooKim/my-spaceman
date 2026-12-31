@@ -1,0 +1,133 @@
+namespace spaceman.agent.onboarding
+
+const SAFARI: str = "com.apple.Safari"
+const TERMINAL: str = "com.apple.Terminal"
+const STICKIES: str = "com.apple.Stickies"
+const CALCULATOR: str = "com.apple.calculator"
+
+fn tiles_on(board: Board, workspace: spaceman.WorkspaceId) -> Vec<str> {
+    for planned in board.plan.workspaces { if planned.workspace == workspace { return planned.tiles.clone() } }
+    []
+}
+
+/// Tile `index` of `from` as the board draws it.
+fn tile_of(board: Board, geometry: Geometry, from: spaceman.WorkspaceId, index: u64) -> Tile {
+    let at = spaceman.unwrap(geometry.cards.find_index({ card => card.workspace == from }))
+    let tiles = board.plan.workspaces[at].tiles
+    let frame = geometry.tiles(geometry.cards[at], tiles.len())[index]
+    Tile { workspace: from, index, bundle_id: tiles[index].clone(), frame }
+}
+
+fn drag_by(
+    mut board: Board,
+    tile: Tile,
+    geometry: Geometry,
+    start: (f32, f32),
+    delta: (f32, f32),
+    cancelled: bool
+) {
+    board.drag_step(spaceman.agent.map.DragEvent { phase: .Down, start, delta: (0.0, 0.0) }, tile, geometry)
+    board.drag_step(spaceman.agent.map.DragEvent { phase: .Move, start, delta }, tile, geometry)
+    assert board.drag.is_some()
+    board.drag_step(spaceman.agent.map.DragEvent { phase: .Up, start, delta, cancelled }, tile, geometry)
+    assert board.drag.is_none()
+}
+
+/// Drags tile `index` of `from` to a board point, as the pointer would.
+fn drag_to(mut board: Board, from: spaceman.WorkspaceId, index: u64, to: (f32, f32)) {
+    let geometry = Geometry.new(board.plan)
+    let tile = tile_of(board, geometry, from, index)
+    let start = (tile.frame[2] / 2.0, tile.frame[3] / 2.0)
+    let delta = (to.0 - tile.frame[0] - start.0, to.1 - tile.frame[1] - start.1)
+    drag_by(mut board, tile, geometry, start, delta, false)
+}
+
+test "unmoved drag release defers click to on press without double moving" {
+    let board = Board.fixture_laptop()
+    let geometry = Geometry.new(board.plan)
+    let tile = tile_of(board, geometry, spaceman.WorkspaceId.ONE, 0)
+    let before = board.plan.workspaces[0].tiles.len()
+    drag_by(mut board, tile, geometry, (8.0, 8.0), (DRAG_SLOP, 0.0), false)
+    assert board.plan.workspaces[0].tiles.len() == before
+    assert board.click(tile.workspace, tile.index)
+    assert board.plan.workspaces[0].tiles.len() == before - 1
+}
+
+fn card_centre(board: Board, workspace: spaceman.WorkspaceId) -> (f32, f32) {
+    let geometry = Geometry.new(board.plan)
+    let card = spaceman.unwrap(geometry.cards.find({ card => card.workspace == workspace }))
+    (card.x + card.w / 2.0, card.y + 40.0)
+}
+
+fn ends_with_terminal(tiles: [str]) -> bool { tiles.len() > 0 && tiles[tiles.len() - 1] == TERMINAL }
+
+test "the board moves a tile by click or drag and floats by drop" {
+    let board = Board.fixture_laptop()
+    // Four browser windows are two and two, never four on one workspace.
+    assert tiles_on(board, spaceman.WorkspaceId.ONE) == [SAFARI, SAFARI]
+    assert tiles_on(board, spaceman.WorkspaceId.TWO) == [TERMINAL]
+    assert board.plan.floating == [CALCULATOR, STICKIES]
+    assert !board.nothing_to_arrange()
+    // A click sends a tile to the next workspace.
+    assert board.click(spaceman.WorkspaceId.ONE, 1)
+    assert tiles_on(board, spaceman.WorkspaceId.ONE) == [SAFARI]
+    assert tiles_on(board, spaceman.WorkspaceId.TWO) == [TERMINAL, SAFARI]
+    // A drag drops it on the card under the pointer.
+    let three = card_centre(board, spaceman.WorkspaceId.THREE)
+    let before = tiles_on(board, spaceman.WorkspaceId.THREE).len()
+    drag_to(mut board, spaceman.WorkspaceId.TWO, 0, three)
+    assert tiles_on(board, spaceman.WorkspaceId.TWO) == [SAFARI]
+    assert tiles_on(board, spaceman.WorkspaceId.THREE).len() == before + 1
+    assert ends_with_terminal(tiles_on(board, spaceman.WorkspaceId.THREE))
+    assert board.drag.is_none()
+    // Dropped between cards, nothing moves.
+    let geometry = Geometry.new(board.plan)
+    assert geometry.target_at(-20.0, 30.0) == .None
+    drag_to(mut board, spaceman.WorkspaceId.TWO, 0, (-20.0, 30.0))
+    assert tiles_on(board, spaceman.WorkspaceId.TWO) == [SAFARI]
+    // Dropped on the Floating line, the app floats; pressing its name tiles it again.
+    let strip: (f32, f32) = (320.0, geometry.strip_y + 10.0)
+    assert geometry.target_at(strip.0, strip.1) == .Some(.Float)
+    drag_to(mut board, spaceman.WorkspaceId.THREE, before, strip)
+    assert board.plan.floating.contains(TERMINAL)
+    assert !tiles_on(board, spaceman.WorkspaceId.THREE).contains(TERMINAL)
+    board.set_floating(TERMINAL, false)
+    assert !board.plan.floating.contains(TERMINAL)
+    assert ends_with_terminal(tiles_on(board, spaceman.WorkspaceId.TWO))
+    // A cancelled drag puts nothing anywhere.
+    let geometry = Geometry.new(board.plan)
+    let tile = tile_of(board, geometry, spaceman.WorkspaceId.ONE, 0)
+    drag_by(mut board, tile, geometry, (4.0, 4.0), (300.0, 0.0), true)
+    assert tiles_on(board, spaceman.WorkspaceId.ONE) == [SAFARI]
+}
+
+test "the board lays out one display two displays and one window" {
+    // One display: its cards share a line and fit the step.
+    let laptop = Board.fixture_laptop()
+    let geometry = Geometry.new(laptop.plan)
+    assert geometry.cards.len() == 5
+    assert geometry.cards.all({ item => item.caption.is_none() })
+    assert geometry.cards.all({ item => item.y == geometry.cards[0].y })
+    let last = geometry.cards[geometry.cards.len() - 1]
+    assert geometry.cards[0].x >= 0.0 && last.x + last.w <= WIDTH
+    // Tiles stay inside their card and never overlap.
+    let frames = geometry.tiles(geometry.cards[0], 3)
+    for index in 0..frames.len() {
+        let (x, y, w, h) = (frames[index][0], frames[index][1], frames[index][2], frames[index][3])
+        let card = geometry.cards[0]
+        assert x >= card.x && x + w <= card.x + card.w
+        assert y > card.y && w > 0.0 && h > 0.0
+    }
+    assert frames[0][0] + frames[0][2] <= frames[1][0]
+    assert frames[1][1] + frames[1][3] <= frames[2][1]
+    // Two displays: each names itself above its first card.
+    let dual = Board.fixture_dual()
+    let geometry = Geometry.new(dual.plan)
+    let captions = [card.workspace for card in geometry.cards if card.caption.is_some()]
+    assert captions == [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX]
+    assert tiles_on(dual, spaceman.WorkspaceId.ONE) == [SAFARI, SAFARI]
+    assert tiles_on(dual, spaceman.WorkspaceId.SIX).len() == 2
+    // One window: the starter line shows, and only once the windows were read.
+    assert Board.fixture_single().nothing_to_arrange()
+    assert !Board.default().nothing_to_arrange()
+}

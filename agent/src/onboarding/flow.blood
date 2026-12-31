@@ -1,0 +1,338 @@
+/// Pure state machine and owner-only persistence for Spaceman's four-step setup tour.
+namespace spaceman.agent.onboarding
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Welcome
+    /// Accessibility, and nothing else.
+    Setup
+    /// The suggested arrangement of the open windows; its primary button starts tiling.
+    Arrange
+    /// A few real shortcuts on the real workspaces.
+    TryIt
+}
+
+pub const Step.TOUR: [Step; 4] = [.Welcome, .Setup, .Arrange, .TryIt]
+
+pub fn Step.position(me: Step) -> u64 { Step.TOUR.find_index({ item => item == me }) ?? 0 }
+
+pub fn Step.key(me: Step) -> str {
+    match me {
+        .Welcome => "welcome"
+        .Setup => "setup"
+        .Arrange => "arrange"
+        .TryIt => "try"
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct SetupState {
+    pub accessibility: bool = false
+    pub launch_at_login: bool = false
+    /// Automatic tiling is on.
+    pub tiling: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Input {
+    Continue
+    Back
+    GrantAccessibility
+    ToggleLaunchAtLogin
+    /// Arrange's Skip: leave the windows where they are.
+    Skip
+    /// Try it's Undo & restore: pause, and put every window back.
+    Undo
+    Status(SetupState)
+    Dismiss
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    None
+    OpenAccessibility
+    SetLaunchAtLogin(bool)
+    /// Accessibility just turned on: hold for a beat so the checkmark settles, then advance.
+    AdvanceSoon
+    /// Apply the plan and start tiling, setting Launch at login to the chosen state.
+    Arrange { launch_at_login: bool }
+    /// Pause tiling and restore every window, reverting Launch at login if Arrange turned it on.
+    Undo { revert_launch_at_login: bool }
+    /// Finish the tour (`apply_launch_at_login` is `Some` when Skip committed the Arrange choice;
+    /// `start_tiling` is `true` when first-run/resumed Skip starts tiling without arranging).
+    Finish { apply_launch_at_login: Option<bool>, start_tiling: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlowView {
+    pub step: Step
+    /// `1` when moving forward, `-1` when going back, `0` on initial paint.
+    pub direction: i8
+    /// Position among the dotted steps.
+    pub index: u64
+    pub count: u64
+    /// Accessibility is granted.
+    pub ready: bool
+    /// The user pressed Allow here, so its control waits for macOS, or shows its check arriving.
+    pub asked: bool
+    pub launch_at_login: bool
+    pub tiling: bool
+    pub can_go_back: bool
+    pub manual: bool
+}
+
+@derive(Copy, Show)
+pub struct Flow {
+    pub step: Step
+    /// The first step Back reaches.
+    pub min_step: Step = Step.Welcome
+    pub direction: i8 = 0
+    pub status: SetupState
+    /// Desired Launch at login on Arrange before `SMAppService` is touched; defaults to `true`
+    /// on first-run (`!manual`) and to `status.launch_at_login` when re-running from Settings.
+    pub want_launch_at_login: bool
+    /// Whether `Arrange & start` turned Launch at login on from `false`, so `Undo & restore`
+    /// reverts it cleanly when backing out to Arrange.
+    pub arranged_enabled_login: bool = false
+    /// Suppresses stale in-flight `tiling: true` snapshots between `Undo & restore` and the
+    /// worker's pause update so an immediate `Skip` never bounces back to `Try it` paused.
+    pub awaiting_pause: bool = false
+    pub asked_accessibility: bool = false
+    pub advance_due: bool = false
+    /// Opened from Settings or the menu, not by a first launch.
+    pub manual: bool = false
+}
+
+pub fn Flow.new(start: Step, status: SetupState, manual: bool) -> Flow {
+    let step = if !manual && start == .Setup && status.accessibility {
+        // Resuming after macOS Quit & Reopen once Accessibility is granted lands on the
+        // arrangement, which is what starts tiling.
+        Step.Arrange
+    } else if start.position() > Step.Setup.position() && !status.accessibility { Step.Setup } else { start }
+    Flow {
+        step,
+        status,
+        want_launch_at_login: if manual { status.launch_at_login } else { true },
+        manual
+    }
+}
+
+/// Opens directly on the Arrange preview when resuming from a post-skip pause (or Setup if
+/// Accessibility permission was removed in the meantime), without a Back step to Welcome.
+pub fn Flow.resumed_arrange(status: SetupState) -> Flow {
+    let step = if status.accessibility { Step.Arrange } else { Step.Setup }
+    Flow {
+        step,
+        min_step: step,
+        status,
+        want_launch_at_login: true
+    }
+}
+
+pub fn Flow.clear_awaiting_pause(mut me: Flow) { me.awaiting_pause = false }
+
+pub fn Flow.view(me: Flow) -> FlowView {
+    FlowView {
+        step: me.step,
+        direction: me.direction,
+        index: me.step.position(),
+        count: Step.TOUR.len(),
+        ready: me.status.accessibility,
+        asked: me.asked_accessibility,
+        launch_at_login: if me.step == .TryIt { me.status.launch_at_login } else { me.want_launch_at_login },
+        tiling: me.status.tiling,
+        // Try it goes back with Undo & restore, which also puts the windows back.
+        can_go_back: me.step is .Setup | .Arrange && me.step.position() > me.min_step.position(),
+        manual: me.manual
+    }
+}
+
+pub fn Flow.go(mut me: Flow, step: Step) {
+    me.direction = if step.position() > me.step.position() { 1 } else { -1 }
+    me.advance_due = false
+    me.step = step
+}
+
+pub fn Flow.step_back_to_setup(mut me: Flow) {
+    if me.min_step.position() > Step.Setup.position() { me.min_step = .Setup }
+    me.go(.Setup)
+}
+
+/// Takes one input, and says what it asks of the app.
+pub fn Flow.on(mut me: Flow, input: Input) -> Effect {
+    match input {
+        .Continue => match me.step {
+            .Welcome => {
+                me.go(.Setup)
+                .None
+            }
+            .Setup if !me.status.accessibility => .None
+            .Setup => {
+                me.go(.Arrange)
+                .None
+            }
+            .Arrange if !me.status.accessibility => {
+                me.step_back_to_setup()
+                .None
+            }
+            .Arrange => {
+                let launch_at_login = me.want_launch_at_login
+                me.arranged_enabled_login = !me.status.launch_at_login && launch_at_login
+                me.status.launch_at_login = launch_at_login
+                me.awaiting_pause = false
+                me.go(.TryIt)
+                Effect.Arrange { launch_at_login }
+            }
+            .TryIt => Effect.Finish { apply_launch_at_login: .None, start_tiling: false }
+        }
+        .Back => {
+            if me.view().can_go_back { me.go(Step.TOUR[me.step.position() - 1]) }
+            .None
+        }
+        .GrantAccessibility => {
+            if me.step == .Setup && !me.status.accessibility {
+                me.asked_accessibility = true
+                .OpenAccessibility
+            } else {
+                .None
+            }
+        }
+        // The permission step asks for one thing; Arrange stages Launch at login for
+        // Arrange & start or Skip, and Try it toggles it live in one click.
+        .ToggleLaunchAtLogin if me.step == .Arrange => {
+            me.want_launch_at_login = !me.want_launch_at_login
+            .None
+        }
+        .ToggleLaunchAtLogin if me.step == .TryIt => {
+            let next = !me.status.launch_at_login
+            me.want_launch_at_login = next
+            me.status.launch_at_login = next
+            me.arranged_enabled_login = false
+            .SetLaunchAtLogin(next)
+        }
+        .ToggleLaunchAtLogin => .None
+        .Skip if me.step != .Arrange => .None
+        .Skip if !me.status.accessibility => {
+            me.step_back_to_setup()
+            .None
+        }
+        // With tiling already on there is still something to try; on first-run or resumed
+        // Arrange, Skip starts tiling right where open windows already are instead of leaving
+        // shortcuts dead behind a silent pause (#898). A manual tour run while paused leaves
+        // tiling paused.
+        .Skip if me.status.tiling => {
+            let launch_at_login = me.want_launch_at_login
+            let changed = launch_at_login != me.status.launch_at_login
+            me.arranged_enabled_login = !me.status.launch_at_login && launch_at_login
+            me.status.launch_at_login = launch_at_login
+            me.go(.TryIt)
+            if changed { .SetLaunchAtLogin(launch_at_login) } else { .None }
+        }
+        .Skip => Effect.Finish { apply_launch_at_login: .Some(me.want_launch_at_login), start_tiling: !me.manual }
+        .Undo if me.step == .TryIt => {
+            let revert_launch_at_login = std.mem.take(mut me.arranged_enabled_login)
+            if revert_launch_at_login { me.status.launch_at_login = false }
+            me.status.tiling = false
+            me.awaiting_pause = true
+            me.go(.Arrange)
+            Effect.Undo { revert_launch_at_login }
+        }
+        .Undo => .None
+        .Status(reported) => {
+            let next = reported
+            if me.awaiting_pause { if next.tiling { next.tiling = false } else { me.awaiting_pause = false } }
+            let was_ready = me.status.accessibility
+            me.status = next
+            if me.step == .TryIt || (me.manual && me.step != .Arrange) {
+                me.want_launch_at_login = next.launch_at_login
+            }
+            if me.step == .Arrange && !next.accessibility {
+                me.step_back_to_setup()
+            } else if me.step == .Setup && !was_ready && next.accessibility { me.advance_due = true }
+            // Only the permission step moves on by itself. Try it never does.
+            if std.mem.take(mut me.advance_due) && me.step == .Setup { .AdvanceSoon } else { .None }
+        }
+        .Dismiss => Effect.Finish { apply_launch_at_login: .None, start_tiling: false }
+    }
+}
+
+/// Where the tour keeps its markers.
+priv fn support_directory() -> Option<str> needs { std.sys.Env } {
+    let marker = spaceman.config.application_support_path("onboarding-complete")?
+    let directory = std.path.parent(marker) catch { _ => return .None }
+    .Some(directory)
+}
+
+pub fn launch_step(accessibility_trusted: bool) -> Option<Step> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    launch_step_at(support_directory()?, accessibility_trusted)
+}
+
+/// Decides whether a launch opens into the setup tour, and at which step.
+/// Existing trusted installs with no in-progress tour record completion silently
+/// so unattended `spaceman-updater` restarts stay windowless.
+pub fn launch_step_at(
+    directory: str,
+    accessibility_trusted: bool
+) -> Option<Step> needs { std.sys.Fs, std.sys.Process } {
+    if completion_recorded_at(directory) || spaceman.config.paused_after_skip_at(directory) { return .None }
+    let saved = saved_step_at(directory)
+    if !accessibility_trusted || saved.is_some() { return .Some(saved ?? .Welcome) }
+    // A marker that can't be written only means this is decided again on the next launch.
+    let _ = Marker.Completion.write_at(directory)
+    .None
+}
+
+pub fn completion_recorded_at(directory: str) -> bool needs { std.sys.Fs } {
+    spaceman.files.is_file(std.path.join(directory, "onboarding-complete"))
+}
+
+pub fn saved_step_at(directory: str) -> Option<Step> needs { std.sys.Fs } {
+    match spaceman.files.read_text(std.path.join(directory, "onboarding-step")).ok()?.trim() {
+        "setup" => .Some(.Setup)
+        // `rules` (removed in 0.3.2) and `done` (0.3.4's last step) were both past the
+        // Accessibility grant with tiling still held: they resume at the arrangement.
+        "rules" | "done" | "arrange" | "try" => .Some(.Arrange)
+        _ => .None
+    }
+}
+
+/// What the tour keeps on disk between launches.
+@derive(Copy, Eq, Show)
+pub enum Marker {
+    /// A first-run tour got to this step.
+    Step(Step)
+    /// The tour is over, for good.
+    Completion
+    /// Whether the setup ended without starting tiling, so launches stay paused.
+    PausedAfterSkip(bool)
+}
+
+/// Writes the marker in the app's support folder.
+pub fn Marker.write(me: Marker) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(directory) = support_directory() else { return .Err("no home folder") }
+    me.write_at(directory)
+}
+
+pub fn Marker.write_at(me: Marker, directory: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    match me {
+        .Step(step) => write_marker(std.path.join(directory, "onboarding-step"), step.key())
+        .Completion => {
+            write_marker(std.path.join(directory, "onboarding-complete"), "1\n")?
+            // Gone already on most launches.
+            let _ = spaceman.files.remove(std.path.join(directory, "onboarding-step"))
+            .Ok(())
+        }
+        .PausedAfterSkip(true) => spaceman.config.record_paused_after_skip_at(directory)
+        .PausedAfterSkip(false) => {
+            spaceman.config.clear_paused_after_skip_at(directory)
+            .Ok(())
+        }
+    }
+}
+
+priv fn write_marker(path: str, text: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    match spaceman.state_file.write_atomic_owner_only(path, std.bytes.of_str(text)) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(spaceman.files.reason(error))
+    }
+}

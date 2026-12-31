@@ -1,0 +1,207 @@
+namespace spaceman.agent.onboarding
+
+/// A time on the window's clock, in milliseconds.
+fn at(ms: u64) -> u64 { spaceman.millis(ms) }
+
+/// A US layout, where F is key 3.
+fn us(chord: spaceman.shortcuts.Chord) -> Option<(u32, u32)> {
+    if chord.key == .Character('f') { .Some((3, spaceman.hotkeys.carbon_modifiers(chord.modifiers))) } else { .None }
+}
+
+fn chord(source: str) -> spaceman.shortcuts.Chord { spaceman.unwrap_ok(spaceman.shortcuts.parse_chord(source)) }
+
+fn ids(chord: spaceman.shortcuts.Chord, play: Play) -> Vec<str> { [cap.id.clone() for cap in play.caps(.There, chord)] }
+
+fn down(play: Play, mv: Move, chord: spaceman.shortcuts.Chord) -> Vec<bool> { [cap.is_down for cap in play.caps(mv, chord)] }
+
+fn asking(index: u64) -> Card { .Lesson { index, learned: false } }
+
+test "the default chords are heard by key code" {
+    let chords = move_chords(spaceman.agent.rules.Doc.parse("version = 1\n"))
+    assert chords == [.Some(chord("alt+2")), .Some(chord("alt+1")), .Some(chord("alt+shift+space")), .None]
+    // Fullscreen has no default chord, so the tour skips its three lessons.
+    let demo = Demo {}
+    for mv in [Move.There, .Back, .Float, .Float] {
+        let _ = demo.press(mv)
+    }
+    assert demo.skip_unbound(chords)
+    assert demo.complete()
+    let presses = move_presses(chords, { chord => us(chord) })
+    assert hearable(presses[0]) && hearable(presses[1]) && hearable(presses[2])
+    let option = spaceman.hotkeys.OPTION_KEY
+    let shift = spaceman.hotkeys.SHIFT_KEY
+    assert heard(presses, 19, option) == .Some(.There)
+    assert heard(presses, 18, option) == .Some(.Back)
+    assert heard(presses, 49, option | shift) == .Some(.Float)
+    assert heard(presses, 3, option | shift) == .None
+    // Option-Shift-2 moves a window; Option-Space, Option-F and Option-3 are not moves.
+    assert heard(presses, 19, option | shift) == .None
+    assert heard(presses, 49, option) == .None
+    assert heard(presses, 3, option) == .None
+    assert heard(presses, 20, option) == .None
+    // A character's key is the layout's; one with no key for it leaves that move to the window's
+    // own keys.
+    let bound: [Option<spaceman.shortcuts.Chord>; 4] = [.None, .None, .None, .Some(chord("alt+shift+f"))]
+    assert heard(move_presses(bound, { chord => us(chord) }), 3, option | shift) == .Some(.Fullscreen)
+    assert move_presses(bound, { _ => .None })[3] == .None
+}
+
+test "a custom base modifier moves every chord and the window hears what the tap cannot" {
+    let doc = spaceman.agent.rules.Doc.parse("version = 1\n")
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true })
+    let chords = move_chords(doc)
+    assert chords == [.Some(chord("ctrl+2")), .Some(chord("ctrl+1")), .Some(chord("ctrl+shift+space")), .None]
+    assert asked(chords, chord("ctrl+2")) == .Some(.There)
+    assert asked(chords, chord("ctrl+1")) == .Some(.Back)
+    assert asked(chords, chord("ctrl+shift+space")) == .Some(.Float)
+    assert asked(chords, chord("alt+2")) == .None
+    // Without Option the key tap hears none of them.
+    let presses = move_presses(chords, { chord => us(chord) })
+    assert presses[0] == .Some((19, spaceman.hotkeys.CONTROL_KEY))
+    for mv in Move.ALL { assert !hearable(presses[mv.index()]) }
+    // The stage's own keyboard does, by the chord a physical press spells.
+    assert spaceman.agent.panes.shortcuts.press(0x13, spaceman.shortcuts.Modifiers { control: true }, { _ => .None })
+        == .Chord(chord("ctrl+2"))
+    // Control-Option keeps Option, so the tap hears it again.
+    doc.set_shortcut_modifier(spaceman.shortcuts.Modifiers { control: true, option: true })
+    let both = move_presses(move_chords(doc), { chord => us(chord) })
+    assert heard(both, 19, spaceman.hotkeys.CONTROL_KEY | spaceman.hotkeys.OPTION_KEY) == .Some(.There)
+    assert heard(both, 19, spaceman.hotkeys.OPTION_KEY) == .None
+}
+
+test "a press sinks its keys for a beat and a held modifier for as long as it is held" {
+    let play = Play {}
+    let there = chord("alt+2")
+    let float = chord("alt+shift+space")
+    // Each key is the same key from one chord to the next, by which key it is.
+    assert ids(there, play) == ["option", "action"]
+    assert ids(float, play) == ["option", "shift", "action"]
+    assert ids(chord("ctrl+alt+cmd+f"), play) == ["control", "option", "command", "action"]
+    assert down(play, .There, there) == [false, false]
+    // Holding Option sinks every Option key, and nothing else.
+    assert play.hold(spaceman.shortcuts.Modifiers.OPTION)
+    assert !play.hold(spaceman.shortcuts.Modifiers.OPTION)
+    assert down(play, .There, there) == [true, false]
+    assert down(play, .Float, float) == [true, false, false]
+    // The press sinks the whole chord, on that move only, and makes the move.
+    let _ = play.press(.There, at(10000))
+    assert play.demo.workspace == 1
+    assert down(play, .There, there) == [true, true]
+    assert down(play, .Float, float) == [true, false, false]
+    assert play.due() == .Some(at(10000) + KEY_BEAT)
+    // The beats run on the clock they are given, so a scripted run plays them exactly.
+    assert !play.settle(at(10000) + KEY_BEAT - at(10))
+    assert play.settle(at(10000) + KEY_BEAT)
+    assert !play.settle(at(10000) + KEY_BEAT)
+    assert down(play, .There, there) == [true, false]
+    assert play.hold(spaceman.shortcuts.Modifiers {})
+    assert down(play, .There, there) == [false, false]
+}
+
+test "a learned lesson keeps its tick for a beat then the next is asked for" {
+    let play = Play {}
+    assert play.card() == asking(0)
+    // A press that is not the lesson changes nothing on the card.
+    let _ = play.press(.Float, at(1000))
+    let _ = play.press(.Float, at(1100))
+    assert play.card() == asking(0)
+    let _ = play.press(.There, at(2000))
+    assert play.card() == Card.Lesson { index: 0, learned: true }
+    let _ = play.settle(at(2000) + KEY_BEAT)
+    assert play.card() == Card.Lesson { index: 0, learned: true }
+    assert play.due() == .Some(at(2000) + TICK_BEAT)
+    assert play.settle(at(2000) + TICK_BEAT)
+    assert play.card() == asking(1)
+    assert play.due() == .None
+    // A quick second press moves the tick on to its own lesson.
+    let _ = play.press(.Back, at(5000))
+    let _ = play.press(.Float, at(5100))
+    assert play.card() == Card.Lesson { index: 2, learned: true }
+    let _ = play.settle(at(5000) + TICK_BEAT)
+    let _ = play.press(.Float, at(9000))
+    let items: Vec<Move> = [.Fullscreen, .Back, .Fullscreen]
+    for mv in items {
+        let _ = play.press(mv, at(12000))
+    }
+    assert play.card() == Card.Lesson { index: 6, learned: true }
+    play.rest()
+    assert play.card() == Card.Ready
+    // Free play never brings a lesson back.
+    let _ = play.press(.Fullscreen, at(20000))
+    let _ = play.settle(at(30000))
+    assert play.card() == Card.Ready
+}
+
+test "cycle lesson completes on workspace 2 when workspace 2 is in fullscreen" {
+    let play = Play {}
+    // Replay: ⌥2, ⌥1, float, unfloat, ⌥2, Fill the screen — workspace 2 is now in Fullscreen.
+    assert play.press(.There, at(0)) == LEARNED
+    assert play.press(.Back, at(1000)) == LEARNED
+    assert play.press(.Float, at(2000)) == LEARNED
+    assert play.press(.Float, at(3000)) == LEARNED
+    assert play.press(.There, at(4000)) == MOVED
+    assert play.press(.Fullscreen, at(5000)) == LEARNED
+    assert play.demo.learned == 5
+    assert play.demo.workspace == 1
+    assert play.demo.desks[1].mode == .Fullscreen
+    // Lesson 6 asks for workspace 2's chord (Move::There) instead of hardcoding workspace 1.
+    play.rest()
+    assert next_move(play.demo) == .Some(.There)
+    assert play.lesson(5).mv == .There
+    // Even if the user wanders over to workspace 1 (tiled), lesson 6 still points to workspace 2.
+    assert play.press(.Back, at(6000)) == MOVED
+    assert next_move(play.demo) == .Some(.There)
+    assert play.press(.There, at(7000)) == MOVED
+    assert play.demo.learned == 5
+    // Pressing workspace 2's chord again cycles workspace 2's Fullscreen stack and completes.
+    assert play.press(.There, at(8000)) == LEARNED
+    assert play.demo.desks[1].focus == 1
+    assert play.lesson(5).mv == .There
+    assert play.press(.Fullscreen, at(9000)) == LEARNED
+    assert play.demo.complete()
+}
+
+test "unbound chords skip uncompletable lessons instead of dead ending" {
+    // Unbinding Float skips lessons 2 and 3 automatically.
+    let no_float: [Option<spaceman.shortcuts.Chord>; 4] = [
+        .Some(chord("alt+2")),
+        .Some(chord("alt+1")),
+        .None,
+        .Some(chord("alt+shift+f"))
+    ]
+    let demo = Demo {}
+    assert !demo.skip_unbound(no_float)
+    assert demo.press(.There) == LEARNED
+    assert demo.press(.Back) == LEARNED
+    assert demo.learned == 2
+    assert demo.skip_unbound(no_float)
+    assert demo.learned == 4
+    assert demo.press(.Fullscreen) == LEARNED
+    assert demo.press(.Back) == LEARNED
+    assert demo.press(.Fullscreen) == LEARNED
+    assert demo.complete()
+    // Unbinding Fullscreen skips lessons 4, 5 (Cycle requires Fullscreen), and 6.
+    let no_fullscreen: [Option<spaceman.shortcuts.Chord>; 4] = [
+        .Some(chord("alt+2")),
+        .Some(chord("alt+1")),
+        .Some(chord("alt+shift+space")),
+        .None
+    ]
+    let demo = Demo {}
+    let items: Vec<Move> = [.There, .Back, .Float, .Float]
+    for mv in items {
+        assert demo.press(mv) == LEARNED
+    }
+    assert demo.skip_unbound(no_fullscreen)
+    assert demo.complete()
+    // Unbinding workspace 2 skips Switch to 2 and Switch back to 1 (can't leave ws 1).
+    let no_ws2: [Option<spaceman.shortcuts.Chord>; 4] = [
+        .None,
+        .Some(chord("alt+1")),
+        .Some(chord("alt+shift+space")),
+        .Some(chord("alt+shift+f"))
+    ]
+    let demo = Demo {}
+    assert demo.skip_unbound(no_ws2)
+    assert demo.learned == 2
+}

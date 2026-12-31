@@ -1,0 +1,62 @@
+namespace spaceman.agent.onboarding
+
+/// A Mac with every switch as macOS ships it, where turning one off fails.
+pub layer StuckSwitches: SystemSwitches {
+    fn stored(key: str) -> Option<bool> { .None }
+    fn turn_off(key: str) {}
+    fn has_edge_tiling() -> bool { true }
+}
+
+/// The same Mac once edge tiling was turned off.
+layer QuietSwitches: SystemSwitches {
+    fn stored(key: str) -> Option<bool> { .Some(false) }
+    fn turn_off(key: str) {}
+    fn has_edge_tiling() -> bool { true }
+}
+
+layer BusyApps: spaceman.agent.apps.AppKit {
+    fn installed(bundle_id: str) -> Option<spaceman.agent.apps.App> { .None }
+    fn category(bundle_id: str) -> Option<str> { .None }
+    fn running() -> Vec<spaceman.agent.apps.RunningApp> {
+        [spaceman.agent.apps.RunningApp { pid: 7, bundle_id: .Some("bobko.aerospace") }]
+    }
+    fn terminate(pid: i32) -> bool { true }
+}
+
+test "a conflict shows only when its switch is on" {
+    provide { StuckSwitches, spaceman.agent.apps.AppKit.Empty } {
+        // Stage Manager is off until someone turns it on; macOS 15's edge tiling is on until
+        // someone turns it off.
+        assert current_conflicts() == [.EdgeTiling]
+    }
+    provide { QuietSwitches, BusyApps } { assert current_conflicts() == [.WindowManager("AeroSpace")] }
+    assert Conflict.StageManager.label() == "Stage Manager is on"
+    assert Conflict.EdgeTiling.label() == "macOS edge tiling is on"
+    assert Conflict.EdgeTiling.action() == "Turn off"
+    let other = Conflict.WindowManager("AeroSpace")
+    assert other.label() == "AeroSpace is running"
+    assert other.action() == "Quit"
+    assert other.key() == "wm-aerospace"
+}
+
+test "conflict resolution re reads actual state and edge tiling checks all switches" {
+    // Edge tiling is active if any of the three macOS 15+ switches is unset (default on) or true.
+    assert edge_tiling_on([.None, .None, .None])
+    assert edge_tiling_on([.Some(false), .None, .Some(false)])
+    assert edge_tiling_on([.Some(false), .Some(false), .Some(true)])
+    assert !edge_tiling_on([.Some(false), .Some(false), .Some(false)])
+    let tour = Tour.new(Flow.new(.Setup, SetupState {}, false))
+    tour.conflicts = [.StageManager, .EdgeTiling, .WindowManager("AeroSpace")]
+    // A refused quit or ignored defaults write must NOT optimistically delete the row: the rows
+    // are what is really on, and they are read again soon.
+    provide { StuckSwitches, BusyApps } { tour.resolve(2, 5) }
+    assert tour.conflicts == [.EdgeTiling, .WindowManager("AeroSpace")]
+    assert tour.recheck_conflicts_at == .Some(5)
+    // Once re-reading shows it cleared, the row disappears.
+    tour.recheck_conflicts_at = .None
+    provide { QuietSwitches, BusyApps } { tour.resolve(0, 9) }
+    assert tour.conflicts == [.WindowManager("AeroSpace")]
+    assert tour.recheck_conflicts_at == .None
+    provide { QuietSwitches, BusyApps } { tour.resolve(5, 9) }
+    assert tour.conflicts.len() == 1
+}

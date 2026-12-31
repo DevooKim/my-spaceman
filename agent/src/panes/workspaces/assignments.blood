@@ -1,0 +1,177 @@
+/// Which display each workspace is on and which apps it launches, as Settings › Workspaces shows
+/// and changes them.
+namespace spaceman.agent.panes.workspaces
+
+/// How often the pane reads the connected displays while it is on screen, so plugging a display in
+/// shows its segment without reopening Settings.
+pub const DISPLAY_REFRESH: u64 = spaceman.seconds(1)
+
+/// The label of the extra segment a workspace gets when its saved display is unplugged.
+pub const UNPLUGGED: str = "Not connected"
+
+/// Built-in default display for `workspace` from `spaceman.Workspaces.default_assignment`.
+pub fn default_monitor(workspace: spaceman.WorkspaceId) -> str {
+    if spaceman.Workspaces.default_assignment(workspace) is .Secondary { SECONDARY } else { MAIN }
+}
+
+/// Which display `workspace` currently targets: explicit override from `config.toml`, or its
+/// built-in default (1–5 and named workspaces on Main, 6–10 on Secondary).
+pub fn effective_monitor(doc: spaceman.agent.rules.Doc, workspace: spaceman.WorkspaceId) -> str {
+    doc.monitor(workspace) ?? default_monitor(workspace)
+}
+
+/// One card: a display and the workspaces assigned to it.
+pub struct Section {
+    pub key: str
+    pub title: str
+    pub caption: str
+    pub workspaces: Vec<spaceman.WorkspaceId>
+}
+
+/// The pane's cards in display order, then the displays a saved selector names but that are not
+/// plugged in, which keep their assignment instead of losing it.
+pub fn sections(
+    doc: spaceman.agent.rules.Doc,
+    choices: [Choice],
+    workspaces: [spaceman.WorkspaceId]
+) -> Vec<Section> {
+    let buckets: Vec<Vec<spaceman.WorkspaceId>> = [[] for _ in 0..choices.len()]
+    let unplugged: Vec<spaceman.WorkspaceId> = []
+    for workspace in workspaces {
+        match index_of(choices, effective_monitor(doc, workspace)) {
+            .Some(index) => buckets[index].push(workspace)
+            .None => unplugged.push(workspace)
+        }
+    }
+    let sections: Vec<Section> = []
+    for index in 0..choices.len() {
+        let assigned = std.mem.take(mut buckets[index])
+        if assigned.is_empty() && !choices[index].connected { continue }
+        sections.push(Section {
+            key: "display-$index",
+            title: choices[index].title.clone(),
+            caption: choices[index].caption.clone(),
+            workspaces: assigned
+        })
+    }
+    if !unplugged.is_empty() {
+        sections.push(Section {
+            key: "unplugged-display",
+            title: "Disconnected displays",
+            caption: "Saved in config.toml",
+            workspaces: unplugged
+        })
+    }
+    sections
+}
+
+/// The `config.toml` override picking `chosen` writes; `None` clears it, so picking a
+/// workspace's built-in default leaves no redundant entry behind.
+pub fn override_for(workspace: spaceman.WorkspaceId, chosen: str) -> Option<str> {
+    if chosen != default_monitor(workspace) { .Some(chosen.clone()) } else { .None }
+}
+
+/// The row's muted caption: the display the row differs from, named as its card and picker do,
+/// or the fallback note for an unplugged one. An unplugged preferred display always falls back to
+/// Main in `DisplayInventory.resolve`, even for workspaces 6–10 whose built-in default is
+/// Secondary.
+///
+/// `effective` is the row's saved `monitor` text, which may be a UUID or a name, so both it and
+/// the built-in default resolve to displays first: a workspace saved by the Secondary display's
+/// UUID picks that display, and needs no note about a default it already is.
+pub fn row_description(choices: [Choice], workspace: spaceman.WorkspaceId, effective: str) -> Option<str> {
+    let .Some(current) = index_of(choices, effective) else {
+        return .Some("Not connected · uses Main until it returns")
+    }
+    let default = default_monitor(workspace)
+    let built_in = index_of(choices, default)
+    if built_in == .Some(current) { return .None }
+    let name = if built_in is .Some(index) { choices[index].note } else if default == SECONDARY { "Secondary" } else {
+        "Main"
+    }
+    .Some("Default: $name")
+}
+
+pub fn full_row_description(
+    choices: [Choice],
+    workspace: spaceman.WorkspaceId,
+    effective: str,
+    compact_launch_name: Option<view str>
+) -> Option<str> {
+    let display_note = row_description(choices, workspace, effective)
+    match (compact_launch_name, display_note) {
+        (.Some(app), .Some(note)) => .Some("Launches $app · $note")
+        (.Some(app), .None) => .Some("Launches $app")
+        (.None, note) => note
+    }
+}
+
+/// The picker's segments and the selected one: every display's label, then `Not connected` when
+/// `effective` names a display that is not plugged in.
+pub fn picker(choices: [Choice], effective: str) -> (Vec<str>, u64) {
+    let labels: Vec<str> = [choice.label.clone() for choice in choices]
+    let found = index_of(choices, effective)
+    if found.is_none() { labels.push(UNPLUGGED.clone()) }
+    (labels, found ?? choices.len())
+}
+
+/// A row's title. Workspace 10 also names the keys that switch to it, because its key is `0`,
+/// not its number. They are read from `[shortcuts]`, so they follow the base modifier and a
+/// rebinding, and the title says nothing when no shortcut switches to it. Issue 350.
+pub fn row_title(shortcuts: spaceman.shortcuts.Shortcuts, workspace: spaceman.WorkspaceId) -> str {
+    if workspace.number() == .Some(10)
+        && spaceman.agent.panes.shortcuts.switch_keys(shortcuts, workspace) is .Some(keys) { return "Workspace $workspace ($keys)" }
+    "Workspace $workspace"
+}
+
+/// An app a workspace can launch.
+@derive(Eq, Show)
+pub struct LaunchApp { pub bundle_id: str, pub name: str }
+
+/// Apps offered in `workspace`'s Launch menu: its current launch apps (if any), apps routed
+/// here by `[[rules]]`, and running apps, deduplicated.
+pub fn launch_candidates(
+    doc: spaceman.agent.rules.Doc,
+    apps: spaceman.agent.apps.Catalog,
+    running: [spaceman.agent.apps.Running],
+    workspace: spaceman.WorkspaceId
+) -> Vec<LaunchApp> {
+    let out: Vec<LaunchApp> = []
+    for bundle_id in doc.launches(workspace) { offer(mut out, bundle_id, app_name(apps, bundle_id)) }
+    for rule in doc.rules() {
+        if rule.place == .Workspace(workspace) && rule.bundle_id is .Some(bundle_id) {
+            offer(mut out, bundle_id, app_name(apps, bundle_id))
+        }
+    }
+    for app in running { offer(mut out, app.bundle_id, app.name.clone()) }
+    out
+}
+
+priv fn offer(mut out: Vec<LaunchApp>, bundle_id: str, move name: str) {
+    if spaceman.config.validate_bundle_id(bundle_id).is_err()
+        || out.any({ app => std.text.eq_ignore_ascii_case(app.bundle_id, bundle_id) }) { return }
+    out.push(LaunchApp { bundle_id: bundle_id.clone(), name })
+}
+
+priv fn app_name(apps: spaceman.agent.apps.Catalog, bundle_id: str) -> str {
+    if apps.cached(bundle_id) is .Some(app) { app.name.clone() } else { spaceman.agent.apps.fallback_name(bundle_id) }
+}
+
+/// A Launch chip's text and the full names behind it; `None` when nothing launches.
+pub fn launch_summary(apps: spaceman.agent.apps.Catalog, current: [str]) -> Option<(str, str)> {
+    if current.len() == 0 { return .None }
+    let first = app_name(apps, current[0])
+    if current.len() == 1 { return .Some((first.clone(), first)) }
+    let names = std.text.join([app_name(apps, bundle_id) for bundle_id in current], ", ")
+    .Some(("$first +${current.len() - 1}", names))
+}
+
+/// `current` with `bundle_id` added at its end, or dropped when it is there already, so selecting
+/// or unchecking an app never silently drops the other configured ones. `None` when the workspace
+/// can't launch that.
+pub fn toggled_launches(workspace: spaceman.WorkspaceId, current: [str], bundle_id: str) -> Option<Vec<str>> {
+    let next = [launch.clone() for launch in current if !std.text.eq_ignore_ascii_case(launch, bundle_id)]
+    if next.len() == current.len() { next.push(bundle_id.clone()) }
+    if !next.is_empty() && spaceman.config.WorkspaceLaunch.try_new(workspace, next.clone()).is_err() { return .None }
+    .Some(next)
+}

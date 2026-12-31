@@ -1,0 +1,90 @@
+/// What would fight Spaceman for the same windows, read only when it is really on: Stage
+/// Manager, macOS's own edge tiling, and other window managers that are running.
+///
+/// The two macOS features live in the `com.apple.WindowManager` preferences. Turn off writes
+/// the same key System Settings writes, so it is undone there.
+namespace spaceman.agent.onboarding
+
+@derive(Eq, Show)
+pub enum Conflict {
+    StageManager
+    EdgeTiling
+    /// Another window manager that is running, by name.
+    WindowManager(str)
+}
+
+pub fn Conflict.label(me: Conflict) -> str {
+    match me {
+        .StageManager => "Stage Manager is on"
+        .EdgeTiling => "macOS edge tiling is on"
+        .WindowManager(name) => "$name is running"
+    }
+}
+
+/// What its button does.
+pub fn Conflict.action(me: Conflict) -> str {
+    match me {
+        .StageManager | .EdgeTiling => "Turn off"
+        .WindowManager(_) => "Quit"
+    }
+}
+
+pub fn Conflict.key(me: Conflict) -> str {
+    match me {
+        .StageManager => "stage-manager"
+        .EdgeTiling => "edge-tiling"
+        .WindowManager(name) => "wm-${std.text.lower(name)}"
+    }
+}
+
+/// Each switch of macOS's own window managing, in `com.apple.WindowManager`.
+// macOS: the live layer reads and writes NSUserDefaults of that suite, and the system's version.
+pub service SystemSwitches {
+    /// The switch's stored value, `None` when it was never touched.
+    fn stored(key: str) -> Option<bool>
+    fn turn_off(key: str)
+    /// macOS 15 added edge tiling, on until someone turns it off.
+    fn has_edge_tiling() -> bool
+}
+
+pub const STAGE_MANAGER: str = "GloballyEnabled"
+
+/// macOS 15+ edge-tiling switches, each on until turned off.
+pub const EDGE_TILING_KEYS: [str; 3] = [
+    "EnableTilingByEdgeDrag",
+    "EnableTopTilingByEdgeDrag",
+    "EnableTilingOptionAccelerator"
+]
+
+/// Whether macOS 15+ edge tiling is active: any of its edge/top/⌥-drag switches is on.
+pub fn edge_tiling_on(stored: [Option<bool>; 3]) -> bool {
+    (stored[0] ?? true) || (stored[1] ?? true) || (stored[2] ?? true)
+}
+
+/// Everything in the way right now. Empty on a Mac with none of it on.
+pub fn current_conflicts() -> Vec<Conflict> needs { SystemSwitches, spaceman.agent.apps.AppKit } {
+    let found: Vec<Conflict> = []
+    // Stage Manager is off until someone turns it on.
+    if SystemSwitches.stored(STAGE_MANAGER) ?? false { found.push(.StageManager) }
+    if SystemSwitches.has_edge_tiling() && edge_tiling_on([
+        SystemSwitches.stored(EDGE_TILING_KEYS[0]),
+        SystemSwitches.stored(EDGE_TILING_KEYS[1]),
+        SystemSwitches.stored(EDGE_TILING_KEYS[2])
+    ]) { found.push(.EdgeTiling) }
+    for name in spaceman.agent.apps.conflicting_window_managers(spaceman.agent.apps.AppKit.running()) {
+        found.push(.WindowManager(name.clone()))
+    }
+    found
+}
+
+/// Turns a macOS switch off, or asks another window manager to quit. Callers re-read
+/// [[current_conflicts]] to learn whether it worked.
+pub fn Conflict.resolve(me: Conflict) needs { SystemSwitches, spaceman.agent.apps.AppKit } {
+    match me {
+        .StageManager => SystemSwitches.turn_off(STAGE_MANAGER)
+        .EdgeTiling => for key in EDGE_TILING_KEYS { SystemSwitches.turn_off(key) }
+        .WindowManager(name) => {
+            let _ = spaceman.agent.apps.quit_window_manager(name)
+        }
+    }
+}

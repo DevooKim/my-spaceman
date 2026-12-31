@@ -1,0 +1,188 @@
+namespace spaceman.agent.onboarding
+
+const MOVED: Pressed = Pressed { moved: true, learned: false }
+const LEARNED: Pressed = Pressed { moved: true, learned: true }
+const NOTHING: Pressed = Pressed { moved: false, learned: false }
+
+fn next_move(demo: Demo) -> Option<Move> { if demo.next() is .Some(lesson) { .Some(lesson.mv) } else { .None } }
+
+fn next_title(demo: Demo) -> Option<str> { if demo.next() is .Some(lesson) { .Some(lesson.title.clone()) } else { .None } }
+
+test "the seven lessons are asked for one at a time in order" {
+    let demo = Demo {}
+    let titles: Vec<str> = [lesson.title.clone() for lesson in LESSONS]
+    assert titles == [
+        "Switch to workspace 2",
+        "Switch back to workspace 1",
+        "Float this window",
+        "Tile it again",
+        "Fill the screen",
+        "Cycle to the window behind",
+        "Back to tiles"
+    ]
+    let presses: [Move; 7] = [
+        Move.There,
+        Move.Back,
+        Move.Float,
+        Move.Float,
+        Move.Fullscreen,
+        Move.Back,
+        Move.Fullscreen
+    ]
+    for index in 0..presses.len() {
+        assert demo.learned == index
+        assert next_move(demo) == .Some(presses[index])
+        assert !demo.complete()
+        assert demo.press(presses[index]) == LEARNED
+    }
+    assert demo.complete()
+    assert demo.next() == .None
+    // Each layout was undone by its second press: the desktop ends as it began, but for the
+    // window that came forward, which keeps focus.
+    assert (demo.workspace, demo.desks[0].mode, demo.desks[1].mode) == (0, .Tiled, .Tiled)
+    assert demo.desks[0].focus == 1
+}
+
+test "switching counts only when the workspace changes and its number again moves focus" {
+    let demo = Demo {}
+    // Workspace 1's number on workspace 1 focuses its next window, and teaches nothing yet.
+    assert demo.press(.Back) == MOVED
+    assert (demo.workspace, demo.desks[0].focus) == (0, 1)
+    assert demo.press(.Back) == MOVED
+    assert demo.desks[0].focus == 0
+    assert demo.learned == 0
+    assert demo.press(.There) == LEARNED
+    assert demo.workspace == 1
+    assert demo.press(.There) == MOVED
+    assert (demo.desks[1].focus, demo.learned) == (1, 1)
+    assert demo.press(.Back) == LEARNED
+    assert (demo.workspace, demo.learned) == (0, 2)
+    // Each workspace keeps its own focus.
+    assert (demo.desks[0].focus, demo.desks[1].focus) == (0, 1)
+}
+
+test "tiles keep their places as focus moves and a floating window keeps focus" {
+    let demo = Demo {}
+    let tiled = frames(demo.desks[0])
+    let _ = demo.press(.Back)
+    assert frames(demo.desks[0]) == tiled
+    // The focused window is the one that lifts, wherever it tiles.
+    let _ = demo.press(.Float)
+    let pair1 = frames(demo.desks[0])
+    let (safari, terminal) = (pair1[0], pair1[1])
+    assert (safari.pose, terminal.pose) == (.Tiled, .Lifted)
+    assert demo.press(.Back) == NOTHING
+    assert demo.desks[0].focus == 1
+}
+
+test "another shortcut moves the desktop without learning the lesson asked for" {
+    let demo = Demo {}
+    // Float is not the first lesson: the window lifts, and Switch to 2 is still asked for.
+    assert demo.press(.Float) == MOVED
+    assert demo.desks[0].mode == .Floated
+    assert next_move(demo) == .Some(.There)
+    assert demo.press(.Fullscreen) == MOVED
+    assert demo.desks[0].mode == .Fullscreen
+    assert demo.learned == 0
+}
+
+test "floating lifts the focused window and the second press tiles it again" {
+    let demo = Demo {}
+    let _ = demo.press(.There)
+    let _ = demo.press(.Back)
+    assert demo.press(.Float) == LEARNED
+    assert demo.desks[0].mode == .Floated
+    assert demo.desks[1].mode == .Tiled
+    assert next_title(demo) == .Some("Tile it again")
+    let pair1 = frames(demo.desks[0])
+    let (lifted, other) = (pair1[0], pair1[1])
+    assert lifted.pose == .Lifted
+    // Off the grid: inset from every edge.
+    assert lifted.x > 0.0 && lifted.y > 0.0
+    assert lifted.x + lifted.w < 1.0 && lifted.y + lifted.h < 1.0
+    assert (other.x, other.y, other.w, other.h) == (0.0, 0.0, 1.0, 1.0)
+    assert other.pose == .Tiled
+    // On the stage the tile that stays is more than twice as wide as it was beside the other,
+    // and starts at the screen's left edge.
+    let pair2 = frames(Desk {})
+    let (left, right) = (pair2[0], pair2[1])
+    let (left_x, _, _, _) = rect(left, .Tiled)
+    let (_, _, tiled_w, _) = rect(right, .Tiled)
+    let (wide_x, _, wide_w, _) = rect(other, .Floated)
+    assert wide_w > 2.0 * tiled_w
+    assert wide_x == left_x
+    // Floating the other workspace's window is not tiling this one again.
+    let _ = demo.press(.There)
+    assert demo.press(.Float) == MOVED
+    assert demo.learned == 3
+    // Tiling it is.
+    assert demo.press(.Float) == LEARNED
+    assert (demo.desks[1].mode, demo.learned) == (.Tiled, 4)
+}
+
+test "fullscreen layout keeps the other window behind and the second press brings the tiles back" {
+    let demo = Demo {}
+    let items: Vec<Move> = [.There, .Back, .Float, .Float]
+    for mv in items {
+        let _ = demo.press(mv)
+    }
+    assert demo.press(.Fullscreen) == LEARNED
+    assert demo.desks[0].mode == .Fullscreen
+    let pair1 = frames(demo.desks[0])
+    let (front, behind) = (pair1[0], pair1[1])
+    assert (front.w, front.h, front.pose) == (1.0, 1.0, .Tiled)
+    assert behind.pose == .Behind
+    // The window behind shows as a narrower tab above the one in front.
+    let (front_x, front_y, front_w, _) = rect(front, .Fullscreen)
+    let (tab_x, tab_y, tab_w, tab_h) = rect(behind, .Fullscreen)
+    assert tab_y < front_y && tab_y + tab_h > front_y
+    assert tab_x > front_x && tab_x + tab_w < front_x + front_w
+    // Float takes over from Fullscreen Layout, which is not going back to the tiles.
+    assert demo.press(.Float) == MOVED
+    assert demo.desks[0].mode == .Floated
+    assert demo.press(.Fullscreen) == MOVED
+    assert (demo.desks[0].mode, demo.learned) == (.Fullscreen, 5)
+    // Workspace 1's number again brings Terminal forward from behind, and Safari tucks behind.
+    assert next_title(demo) == .Some("Cycle to the window behind")
+    assert demo.press(.Back) == LEARNED
+    let pair2 = frames(demo.desks[0])
+    let (safari, terminal) = (pair2[0], pair2[1])
+    assert (safari.pose, terminal.pose) == (.Behind, .Tiled)
+    assert (terminal.w, terminal.h) == (1.0, 1.0)
+    assert demo.press(.Fullscreen) == LEARNED
+    assert demo.desks[0].mode == .Tiled
+    assert demo.complete()
+}
+
+test "the cycle is learned only in fullscreen layout" {
+    let demo = Demo {}
+    let items: Vec<Move> = [.There, .Back, .Float, .Float]
+    for mv in items {
+        let _ = demo.press(mv)
+    }
+    let _ = demo.press(.Fullscreen)
+    // Leaving Fullscreen Layout first moves the desktop but is not the cycle.
+    assert demo.press(.Fullscreen) == MOVED
+    assert demo.press(.Back) == MOVED
+    assert demo.learned == 5
+    // Back in Fullscreen Layout, the next press is.
+    let _ = demo.press(.Fullscreen)
+    assert demo.press(.Back) == LEARNED
+    assert demo.desks[0].focus == 0
+}
+
+test "free play goes on after the last lesson" {
+    let demo = Demo {}
+    for lesson in LESSONS {
+        let _ = demo.press(lesson.mv)
+    }
+    assert demo.complete()
+    // Every key still moves the desktop, and each workspace keeps its own layout.
+    assert demo.press(.Float) == MOVED
+    assert demo.press(.There) == MOVED
+    assert demo.press(.Fullscreen) == MOVED
+    assert (demo.desks[0].mode, demo.desks[1].mode) == (.Floated, .Fullscreen)
+    assert demo.press(.Back) == MOVED
+    assert demo.learned == LESSONS.len()
+    assert demo.complete()
+}

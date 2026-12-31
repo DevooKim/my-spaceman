@@ -1,0 +1,333 @@
+/// The Arrange step: the plan for the open windows as miniature workspaces. Each card is a
+/// workspace with the apps' real icons in the frames Dwindle would give them; a click sends a
+/// tile to the next workspace, a drag to any other, and the Floating line lists what stays out
+/// of the tiles. Everything sits at computed positions, so a drag knows where the pointer is.
+namespace spaceman.agent.onboarding
+
+/// The step's width: five cards across at most.
+pub const WIDTH: f32 = 640.0
+
+pub const CARD_GAP: f32 = 12.0
+
+pub const CARD_MAX_W: f32 = 184.0
+
+pub const PER_ROW: u64 = 5
+
+/// A card's "1 · ⌥1" line, and the space under it.
+pub const HEAD_H: f32 = 20.0
+
+pub const HEAD_GAP: f32 = 6.0
+
+pub const ROW_GAP: f32 = 20.0
+
+/// With two displays, the line naming each above its first card.
+pub const CAPTION_H: f32 = 20.0
+
+/// A display's width over its height, as the plan's Dwindle frames assume.
+pub const ASPECT: f32 = 1.6
+
+/// Between a miniature's edge and its tiles, and between tiles.
+pub const INSET: f32 = 5.0
+
+pub const TILE_GAP: f32 = 4.0
+
+pub const ICON_MAX: f32 = 32.0
+
+pub const ICON_MIN: f32 = 12.0
+
+pub const STRIP_GAP: f32 = 16.0
+
+pub const STRIP_H: f32 = 32.0
+
+/// Pointer travel before a press becomes a drag.
+pub const DRAG_SLOP: f32 = 4.0
+
+/// Where a dragged tile would land.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Workspace(spaceman.WorkspaceId)
+    Float
+}
+
+/// A tile being dragged: which one, where it started and how far the pointer has gone.
+@derive(Eq, Show)
+pub struct TileDrag {
+    pub from: spaceman.WorkspaceId
+    pub index: u64
+    pub bundle_id: str
+    /// The tile's top-left on the board, and its size.
+    pub origin: (f32, f32)
+    pub size: (f32, f32)
+    /// Where in the tile the press landed.
+    pub grab: (f32, f32)
+    pub delta: (f32, f32)
+    pub moved: bool
+    pub target: Option<Target>
+}
+
+/// The plan on screen, the inventory it was made from, and a drag under way.
+@derive(Show)
+pub struct Board {
+    /// `None` until the worker has read the open windows.
+    pub inventory: Option<spaceman.onboarding_plan.Inventory>
+    pub plan: spaceman.onboarding_plan.Plan
+    pub drag: Option<TileDrag>
+}
+
+impl Default for Board {
+    fn default() -> Board {
+        Board { inventory: .None, plan: spaceman.onboarding_plan.plan(laptop([])), drag: .None }
+    }
+}
+
+/// Workspaces `first` to `last` by number.
+priv fn numbered(first: u8, last: u8) -> Vec<spaceman.WorkspaceId> {
+    [workspace for workspace in spaceman.WorkspaceId.numbered() if workspace.number() is .Some(n) && n >= first && n <= last]
+}
+
+/// One laptop display with workspaces 1-5.
+priv fn laptop(move apps: Vec<spaceman.onboarding_plan.OpenApp>) -> spaceman.onboarding_plan.Inventory {
+    spaceman.onboarding_plan.Inventory {
+        apps,
+        main: spaceman.onboarding_plan.Lane { width: 1512, workspaces: numbered(1, 5) },
+        secondary: .None
+    }
+}
+
+priv fn open_app(bundle_id: str, windows: u64, width: i32, height: i32) -> spaceman.onboarding_plan.OpenApp {
+    spaceman.onboarding_plan.OpenApp {
+        bundle_id: bundle_id.clone(),
+        category: .None,
+        windows: Vec.filled(windows, spaceman.onboarding_plan.OpenWindow { resizable: true, width, height })
+    }
+}
+
+pub fn Board.with(move inventory: spaceman.onboarding_plan.Inventory) -> Board {
+    let board = Board.default()
+    board.set_inventory(inventory)
+    board
+}
+
+/// A laptop mid-afternoon: four browser windows, a terminal, mail and messages, notes,
+/// and two small utilities.
+pub fn Board.fixture_laptop() -> Board {
+    Board.with(
+        laptop(
+            [
+                open_app("com.apple.Safari", 4, 1100, 760),
+                open_app("com.apple.Terminal", 1, 1100, 760),
+                open_app("com.apple.mail", 1, 1100, 760),
+                open_app("com.apple.MobileSMS", 1, 1100, 760),
+                open_app("com.apple.Notes", 1, 1100, 760),
+                open_app("com.apple.calculator", 1, 230, 408),
+                open_app("com.apple.Stickies", 2, 300, 220)
+            ]
+        )
+    )
+}
+
+/// The same desk with a wide second display: Web and Code stay on the laptop.
+pub fn Board.fixture_dual() -> Board {
+    let inventory = laptop(
+        [
+            open_app("com.apple.Safari", 2, 1100, 760),
+            open_app("com.apple.Terminal", 2, 1100, 760),
+            open_app("com.apple.mail", 1, 1100, 760),
+            open_app("com.apple.MobileSMS", 1, 1100, 760),
+            open_app("com.apple.Notes", 1, 1100, 760),
+            open_app("com.apple.calculator", 1, 230, 408)
+        ]
+    )
+    inventory.secondary = .Some(spaceman.onboarding_plan.Lane { width: 2560, workspaces: numbered(6, 10) })
+    Board.with(inventory)
+}
+
+/// A Mac with one window open: nothing to arrange.
+pub fn Board.fixture_single() -> Board { Board.with(laptop([open_app("com.apple.Safari", 1, 1100, 760)])) }
+
+pub fn Board.set_inventory(mut me: Board, move inventory: spaceman.onboarding_plan.Inventory) {
+    me.plan = spaceman.onboarding_plan.plan(inventory)
+    me.inventory = .Some(inventory)
+    me.drag = .None
+}
+
+/// The windows were read and at most one would move.
+pub fn Board.nothing_to_arrange(me: Board) -> bool { me.inventory.is_some() && me.plan.is_trivial() }
+
+/// Every app the board draws, for looking up names and icons.
+pub fn Board.bundle_ids(me: Board) -> Vec<str> {
+    let ids = me.plan.floating.clone()
+    for workspace in me.plan.workspaces { ids.append_move(workspace.tiles.clone()) }
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+/// A click on a tile: it moves to the next workspace shown.
+pub fn Board.click(mut me: Board, from: spaceman.WorkspaceId, index: u64) -> bool {
+    me.plan.next_workspace(from) is .Some(next) && me.plan.move_tile(from, index, next)
+}
+
+/// Floats an app's windows, or tiles them again where its role starts.
+pub fn Board.set_floating(mut me: Board, bundle_id: str, floating: bool) {
+    if me.inventory is .Some(inventory) { me.plan.set_floating(bundle_id, floating, inventory) }
+}
+
+/// Follows a press on a tile. An unmoved one is a click, which the tile's own press answers, so a
+/// release never counts twice.
+pub fn Board.drag_step(mut me: Board, event: spaceman.agent.map.DragEvent, tile: Tile, geometry: Geometry) {
+    if event.phase is .Down {
+        me.drag = .Some(TileDrag {
+            from: tile.workspace,
+            index: tile.index,
+            bundle_id: tile.bundle_id.clone(),
+            origin: (tile.frame[0], tile.frame[1]),
+            size: (tile.frame[2], tile.frame[3]),
+            grab: event.start,
+            delta: (0.0, 0.0),
+            moved: false,
+            target: .None
+        })
+        return
+    }
+    let .Some(drag) = std.mem.take(mut me.drag) else { return }
+    let is_same = drag.from == tile.workspace && drag.index == tile.index
+    if event.phase is .Move {
+        if is_same {
+            let (dx, dy) = event.delta
+            drag.delta = event.delta
+            drag.moved = drag.moved || std.num.max(dx.abs(), dy.abs()) > DRAG_SLOP
+            drag.target = geometry.target_at(drag.origin.0 + drag.grab.0 + dx, drag.origin.1 + drag.grab.1 + dy)
+        }
+        me.drag = .Some(move drag)
+        return
+    }
+    if !is_same || event.cancelled || !drag.moved { return }
+    match drag.target {
+        .Some(.Workspace(to)) => {
+            // Dropped back on its own card, it stays.
+            let _ = me.plan.move_tile(drag.from, drag.index, to)
+        }
+        .Some(.Float) => me.set_floating(drag.bundle_id, true)
+        .None => ()
+    }
+}
+
+/// Terminal held over workspace 3, for stills.
+pub fn Board.fixture_drag(mut me: Board) {
+    let geometry = Geometry.new(me.plan)
+    let .Some(at) = me.plan.workspaces.find_index({ planned => planned.tiles.contains("com.apple.Terminal") }) else { return }
+    if geometry.cards.len() < 3 { return }
+    let card = geometry.cards[at]
+    let target = geometry.cards[2]
+    let frame = geometry.tiles(card, me.plan.workspaces[at].tiles.len())[0]
+    let centre = (target.x + target.w / 2.0, target.y + HEAD_H + HEAD_GAP + target.mini_h / 2.0)
+    let grab = (frame[2] / 2.0, frame[3] / 2.0)
+    me.drag = .Some(TileDrag {
+        from: card.workspace,
+        index: 0,
+        bundle_id: "com.apple.Terminal",
+        origin: (frame[0], frame[1]),
+        size: (frame[2], frame[3]),
+        grab,
+        delta: (centre.0 - frame[0] - grab.0, centre.1 - frame[1] - grab.1),
+        moved: true,
+        target: geometry.target_at(centre.0, centre.1)
+    })
+}
+
+/// One drawn tile: which of a workspace's tiles it is, and where it sits on the board.
+@derive(Eq, Show)
+pub struct Tile {
+    pub workspace: spaceman.WorkspaceId
+    pub index: u64
+    pub bundle_id: str
+    pub frame: [f32; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub struct CardRect {
+    pub workspace: spaceman.WorkspaceId
+    /// The first card of its display, which carries the display's name when there are two.
+    pub caption: Option<spaceman.onboarding_plan.Screen>
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub mini_h: f32
+}
+
+/// Where every card and the Floating line sit, from the plan.
+@derive(Eq, Show)
+pub struct Geometry {
+    pub cards: Vec<CardRect>
+    pub strip_y: f32
+    pub height: f32
+}
+
+pub fn Geometry.new(plan: spaceman.onboarding_plan.Plan) -> Geometry {
+    let count = std.num.max(plan.workspaces.len(), 1)
+    let dual = plan.workspaces.any({ item => item.screen == .Secondary })
+    let per_row = std.num.min(count, PER_ROW)
+    let card_w = std.num.min(((WIDTH - CARD_GAP * (per_row - 1).to_f32()) / per_row.to_f32()), CARD_MAX_W).floor()
+    let mini_h = (card_w / ASPECT).round()
+    let caption_h = if dual { CAPTION_H } else { 0.0 }
+    let row_h = caption_h + HEAD_H + HEAD_GAP + mini_h
+    let named: Vec<spaceman.onboarding_plan.Screen> = []
+    let cards: Vec<CardRect> = Vec.with_capacity(plan.workspaces.len())
+    for index in 0..plan.workspaces.len() {
+        let screen = plan.workspaces[index].screen
+        let (line, column) = (index / per_row, index % per_row)
+        let in_line = std.num.min(count - line * per_row, per_row)
+        let line_w = in_line.to_f32() * card_w + (in_line - 1).to_f32() * CARD_GAP
+        let is_first = dual && !named.contains(screen)
+        if is_first { named.push(screen) }
+        cards.push(CardRect {
+            workspace: plan.workspaces[index].workspace,
+            caption: if is_first { .Some(screen) } else { .None },
+            x: ((WIDTH - line_w) / 2.0).round() + column.to_f32() * (card_w + CARD_GAP),
+            y: line.to_f32() * (row_h + ROW_GAP) + caption_h,
+            w: card_w,
+            mini_h
+        })
+    }
+    let lines = (count + per_row - 1) / per_row
+    let strip_y = lines.to_f32() * row_h + (lines - 1).to_f32() * ROW_GAP + STRIP_GAP
+    Geometry { cards, strip_y, height: strip_y + STRIP_H }
+}
+
+/// The miniature under a card's header.
+pub fn CardRect.mini(me: CardRect) -> [f32; 4] { [me.x, me.y + HEAD_H + HEAD_GAP, me.w, me.mini_h] }
+
+/// The board frames of a card's `count` tiles, in Dwindle's order.
+pub fn Geometry.tiles(me: Geometry, card: CardRect, count: u64) -> Vec<[f32; 4]> {
+    let mini = card.mini()
+    [tile_frame((mini[0], mini[2]), (mini[1], mini[3]), unit) for unit in spaceman.onboarding_plan.dwindle(count)]
+}
+
+priv fn tile_frame(across: (f32, f32), down: (f32, f32), unit: [f32; 4]) -> [f32; 4] {
+    let (x, w) = tile_span(across, unit[0], unit[2])
+    let (y, h) = tile_span(down, unit[1], unit[3])
+    [x, y, w, h]
+}
+
+/// A tile's start and length along one side of the miniature, `side` being its origin and size.
+priv fn tile_span(side: (f32, f32), start: f32, length: f32) -> (f32, f32) {
+    let inner = side.1 - 2.0 * INSET
+    let end = start + length
+    let lead = side.0 + INSET + start * inner + (if start > 0.001 { TILE_GAP / 2.0 } else { 0.0 })
+    let trail = side.0 + INSET + end * inner - (if end < 0.999 { TILE_GAP / 2.0 } else { 0.0 })
+    (lead, trail - lead)
+}
+
+/// What lies under a board point: a card (its header included) or the Floating line.
+pub fn Geometry.target_at(me: Geometry, x: f32, y: f32) -> Option<Target> {
+    for card in me.cards {
+        let bottom = card.y + HEAD_H + HEAD_GAP + card.mini_h
+        if x >= card.x && x <= card.x + card.w && y >= card.y && y <= bottom { return .Some(.Workspace(card.workspace)) }
+    }
+    let is_strip = y >= me.strip_y - STRIP_GAP / 2.0 && y <= me.height && x >= 0.0 && x <= WIDTH
+    if is_strip { .Some(.Float) } else { .None }
+}
+
+/// The side of a tile's icon, from the tile's size.
+pub fn icon_size(size: (f32, f32)) -> f32 { std.num.clamp(std.num.min(size.0, size.1) - 8.0, ICON_MIN, ICON_MAX) }

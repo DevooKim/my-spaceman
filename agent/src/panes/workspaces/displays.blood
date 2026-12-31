@@ -1,0 +1,265 @@
+/// The displays Settings › Workspaces offers: every connected screen, its friendly label, and
+/// the exact `config.toml` selector the engine resolves (the same one Option+Shift+Tab writes).
+namespace spaceman.agent.panes.workspaces
+
+/// The built-in selector for the display macOS marks as main.
+pub const MAIN: str = "main"
+
+/// The built-in selector for the first non-main display.
+pub const SECONDARY: str = "secondary"
+
+/// The longest display name a picker segment shows. A longer one ("Built-in Retina Display")
+/// gets its position in the segment and keeps its name in its card's heading.
+pub const SEGMENT_NAME_MAX: u64 = 16
+
+/// One connected display, read from `spaceman::macos::outputs`.
+@derive(Eq, Show)
+pub struct ConnectedDisplay {
+    /// `main`, `secondary`, or the display's UUID.
+    pub selector: str
+    /// The display's own ID, as `DisplayOutput::id` gives it.
+    pub id: str
+    /// The display's own name, as macOS reports it ("Built-in Retina Display").
+    pub name: str
+    pub frame: spaceman.Rect
+    pub is_main: bool
+    pub is_secondary: bool
+}
+
+pub fn ConnectedDisplay.is_built_in(me: ConnectedDisplay) -> bool { me.is_main || me.is_secondary }
+
+/// Every connected display with the selector Settings writes for it.
+pub fn connected(outputs: spaceman.macos.DisplayOutputs) -> Vec<ConnectedDisplay> {
+    let out: Vec<ConnectedDisplay> = []
+    for display in outputs.displays() {
+        let selector = outputs.selector_for(display).as_str().to_owned()
+        out.push(ConnectedDisplay {
+            is_secondary: selector == SECONDARY,
+            selector,
+            id: display.id.clone(),
+            name: display.name.clone(),
+            frame: display.frame,
+            is_main: display.is_main
+        })
+    }
+    out
+}
+
+/// One segment of a workspace's display picker and one section of the pane.
+@derive(Eq, Show)
+pub struct Choice {
+    /// The selector written to `config.toml` when this choice is picked.
+    pub selector: str
+    /// The picker segment's label, kept short so segments never overflow: the display's name,
+    /// or its position ("Display 3") when the name is long or four displays share the picker.
+    pub label: str
+    /// The section heading above the workspaces assigned to it: the display's own name at any
+    /// length, so a numbered segment always has a card that says which screen it is.
+    pub title: str
+    /// How a row's `Default:` note names this display: the built-in word (`Main`, `Secondary`)
+    /// while the picker uses it, else the display's own name, so the note points at a card the
+    /// reader can find.
+    pub note: str
+    /// The heading's trailing caption.
+    pub caption: str
+    /// The display's UUID, so a saved `monitor` naming it resolves here.
+    pub id: Option<str>
+    /// The display's name, so a saved `monitor` naming it resolves here.
+    pub name: Option<str>
+    /// Whether a display is plugged in for this choice.
+    pub connected: bool
+    /// The display's position in discovery order (`DisplayOutputs::displays`), which decides
+    /// which display a name shared by several screens resolves to.
+    pub discovery: Option<u64>
+}
+
+/// Whether the `monitor` value `selector` names this display by UUID or name.
+pub fn Choice.names(me: Choice, selector: str) -> bool {
+    (me.id is .Some(id) && id == selector) || (me.name is .Some(name) && name == selector)
+}
+
+/// The choice `selector` (a `config.toml` `monitor` value) resolves to, if any display here
+/// answers to it, exactly as `DisplayOutputs::resolve_exact` does: a built-in selector first,
+/// then the first display in discovery order whose UUID or name it is. Choices are sorted by
+/// position, so a name two screens share must not resolve to the leftmost one. Issue 420.
+pub fn index_of(choices: [Choice], selector: str) -> Option<u64> {
+    let built_in = choices.find_index({ choice => choice.selector == selector })
+    if built_in.is_some() { return built_in }
+    let best: Option<u64> = .None
+    for index in 0..choices.len() {
+        if !choices[index].names(selector) { continue }
+        if best is .Some(found) && choices[found].discovery <= choices[index].discovery { continue }
+        best = .Some(index)
+    }
+    best
+}
+
+/// Main, then Secondary, then every further display left to right. Main and Secondary are always
+/// offered, even when nothing is plugged into them, because workspaces fall back to main.
+pub fn choices(displays: [ConnectedDisplay]) -> Vec<Choice> {
+    // Each with its place in discovery order, which a later sort would lose.
+    let ordered: Vec<(u64, ConnectedDisplay)> = [(index, displays[index].clone()) for index in 0..displays.len()]
+    ordered.sort_by_key({ entry =>
+        (rank(entry.1), entry.1.frame.x, entry.1.frame.y, entry.1.selector.clone())
+    })
+    let main = ordered.find({ entry => entry.1.is_main })
+    let secondary = ordered.find({ entry => entry.1.is_secondary })
+    let choices: Vec<Choice> = [
+        built_in(MAIN, "Main", "Main display", main),
+        built_in(SECONDARY, "Secondary", "Secondary display", secondary)
+    ]
+    choices[0].caption = if main is .Some((_, display)) && !display.name.is_empty() {
+        "${display.name} · Default for 1–5"
+    } else { "Default for 1–5" }
+    choices[1].caption = match secondary {
+        .Some((_, display)) if !display.name.is_empty() => "${display.name} · Default for 6–10"
+        .Some(_) => "Default for 6–10"
+        .None => "Default for 6–10 · main when unplugged"
+    }
+    for (discovery, display) in ordered {
+        if display.is_built_in() { continue }
+        let position = choices.len() + 1
+        let title = extra_name(position, display, ordered)
+        choices.push(Choice {
+            selector: display.selector.clone(),
+            label: extra_label(position, title, ordered.len()),
+            title: title.clone(),
+            note: title,
+            caption: "Display $position",
+            id: .Some(display.id.clone()),
+            name: .Some(display.name.clone()),
+            connected: true,
+            discovery: .Some(discovery)
+        })
+    }
+    // Past two displays the picker names every screen, so Secondary names its own too: with two
+    // identically named monitors that reads "Studio Display 1" | "Studio Display 2" rather than
+    // "Secondary" | "Studio Display 2", and a row saved by its UUID says the same thing the card
+    // and the picker do.
+    if choices.len() > 2 && secondary is .Some((_, display)) {
+        let title = extra_name(2, display, ordered)
+        let label = extra_label(2, title, ordered.len())
+        // A numbered segment is found by its number, so the card says the number too.
+        let role = if label == title { "Secondary" } else { label.clone() }
+        choices[1].caption = "$role · Default for 6–10"
+        choices[1].label = label
+        choices[1].note = title.clone()
+        choices[1].title = title
+    }
+    choices
+}
+
+/// Main first, then Secondary, then the rest.
+priv fn rank(display: ConnectedDisplay) -> u8 {
+    if display.is_main { 0 } else if display.is_secondary { 1 } else { 2 }
+}
+
+priv fn built_in(selector: str, label: str, title: str, found: Option<(u64, ConnectedDisplay)>) -> Choice {
+    let choice = Choice {
+        selector: selector.clone(),
+        label: label.clone(),
+        title: title.clone(),
+        note: label.clone(),
+        caption: "",
+        id: .None,
+        name: .None,
+        connected: found.is_some(),
+        discovery: .None
+    }
+    if found is .Some((discovery, display)) {
+        choice.id = .Some(display.id.clone())
+        choice.name = .Some(display.name.clone())
+        choice.discovery = .Some(discovery)
+    }
+    choice
+}
+
+/// The heading for a display past Main: its own name at any length, "Studio Display 2" when
+/// two monitors share one, and its position ("Display 3") only when it has no name. Issue 349.
+priv fn extra_name(position: u64, display: ConnectedDisplay, displays: [(u64, ConnectedDisplay)]) -> str {
+    let name = display.name.trim()
+    if name.is_empty() { return "Display $position" }
+    let same: u64 = 0
+    let ordinal: u64 = 1
+    for (_, other) in displays {
+        if other.name.trim() != name { continue }
+        same += 1
+        if other.selector == display.selector { ordinal = same }
+    }
+    if same > 1 { "$name $ordinal" } else { name.clone() }
+}
+
+/// The picker segment for a display past Main. A long name, or any name once four displays
+/// share the segmented control, would crowd the row's title, so the segment gets the display's
+/// position and the heading keeps the name.
+priv fn extra_label(position: u64, name: str, displays: u64) -> str {
+    if displays > 3 || name.char_count() > SEGMENT_NAME_MAX { "Display $position" } else { name.clone() }
+}
+
+/// Two displays, as a fresh Mac reports them: the built-in main and one Studio Display.
+pub fn fixture_pair() -> Vec<ConnectedDisplay> {
+    [
+        ConnectedDisplay {
+            selector: MAIN.clone(),
+            id: "37D8832A-2D66-02CA-B9F7-8F30A301B230",
+            name: "Built-in Retina Display",
+            frame: spaceman.Rect { x: 0, y: 0, width: 1728, height: 1117 },
+            is_main: true,
+            is_secondary: false
+        },
+        ConnectedDisplay {
+            selector: SECONDARY.clone(),
+            id: "4A1B2C3D-5E6F-7081-92A3-B4C5D6E7F801",
+            name: "Studio Display",
+            frame: spaceman.Rect { x: 1728, y: 0, width: 2560, height: 1440 },
+            is_main: false,
+            is_secondary: true
+        }
+    ]
+}
+
+/// The third display's UUID in the Playground's three-display scene.
+pub const THIRD_FIXTURE_ID: str = "8F14E45F-EA61-4B2A-9C3D-1B2C3D4E5F60"
+
+/// The fourth display's UUID in the Playground's four-display scene.
+pub const FOURTH_FIXTURE_ID: str = "A1B2C3D4-E5F6-7081-92A3-B4C5D6E7F809"
+
+/// Three displays: the built-in main and two identically named external monitors.
+pub fn fixture_three() -> Vec<ConnectedDisplay> {
+    let pair = fixture_pair()
+    [
+        pair[0].clone(),
+        pair[1].clone(),
+        ConnectedDisplay {
+            selector: THIRD_FIXTURE_ID.clone(),
+            id: THIRD_FIXTURE_ID.clone(),
+            name: "Studio Display",
+            frame: spaceman.Rect { x: -2560, y: 0, width: 2560, height: 1440 },
+            is_main: false,
+            is_secondary: false
+        }
+    ]
+}
+
+/// Three displays where a MacBook's own screen is the third: a Studio Display as main, an LG
+/// as Secondary, and "Built-in Retina Display", whose name is too long for a segment.
+pub fn fixture_long_name() -> Vec<ConnectedDisplay> {
+    let displays = fixture_three()
+    let others = ["Studio Display", "LG UltraFine 5K", "Built-in Retina Display"]
+    for index in 0..others.len() { displays[index].name = others[index].clone() }
+    displays
+}
+
+/// Four displays: the three-display pair plus a differently named external on the right.
+pub fn fixture_quad() -> Vec<ConnectedDisplay> {
+    let displays = fixture_three()
+    displays.push(ConnectedDisplay {
+        selector: FOURTH_FIXTURE_ID.clone(),
+        id: FOURTH_FIXTURE_ID.clone(),
+        name: "LG UltraFine 5K",
+        frame: spaceman.Rect { x: 4288, y: 0, width: 2560, height: 1440 },
+        is_main: false,
+        is_secondary: false
+    })
+    displays
+}

@@ -1,0 +1,172 @@
+/// The Try it step's keyboard: the chords its four moves use now, what the desktop's key tap
+/// hears of them, and what is pressed and showing while they are learned.
+namespace spaceman.agent.onboarding
+
+/// The chord of each move, in `Move.ALL`'s order; `None` when nothing is bound to it.
+pub fn move_chords(doc: spaceman.agent.rules.Doc) -> [Option<spaceman.shortcuts.Chord>; 4] {
+    let shortcuts = doc.shortcuts()
+    let named = doc.named_workspaces()
+    [
+        spaceman.agent.panes.shortcuts.switch_chord(shortcuts, spaceman.WorkspaceId.TWO),
+        spaceman.agent.panes.shortcuts.switch_chord(shortcuts, spaceman.WorkspaceId.ONE),
+        spaceman.agent.panes.shortcuts.action_chord(shortcuts, named, "float"),
+        spaceman.agent.panes.shortcuts.action_chord(shortcuts, named, "fullscreen")
+    ]
+}
+
+/// The move `chord` asks for, if it is one of `chords`.
+pub fn asked(chords: [Option<spaceman.shortcuts.Chord>; 4], chord: spaceman.shortcuts.Chord) -> Option<Move> {
+    for mv in Move.ALL { if chords[mv.index()] == .Some(chord) { return .Some(mv) } }
+    .None
+}
+
+/// How each of `chords` is pressed: its key code and Carbon modifiers. Number-row and named keys have fixed key codes; a
+/// character's key depends on the keyboard layout, which `on_layout` answers.
+pub fn move_presses(
+    chords: [Option<spaceman.shortcuts.Chord>; 4],
+    on_layout: spaceman.shortcuts.Chord -> Option<(u32, u32)>
+) -> [Option<(u32, u32)>; 4] {
+    let presses: [Option<(u32, u32)>; 4] = [.None, .None, .None, .None]
+    for mv in Move.ALL {
+        let .Some(chord) = chords[mv.index()] else { continue }
+        let fixed: Option<u32> = if spaceman.hotkeys.logical_key(chord.key) is .Semantic(key) { spaceman.keyboard_layout.semantic_key_code(key).ok() } else { .None }
+        presses[mv.index()] = if fixed is .Some(code) { .Some((code, spaceman.hotkeys.carbon_modifiers(chord.modifiers))) } else { on_layout(chord) }
+    }
+    presses
+}
+
+/// Whether the key tap can hear a press: it reports only presses with Option held.
+pub fn hearable(press: Option<(u32, u32)>) -> bool {
+    press is .Some((_, modifiers)) && modifiers & spaceman.hotkeys.OPTION_KEY != 0
+}
+
+/// The move a press the key tap heard asks for, if it is one of `presses`.
+pub fn heard(presses: [Option<(u32, u32)>; 4], code: u32, modifiers: u32) -> Option<Move> {
+    for mv in Move.ALL { if presses[mv.index()] == .Some((code, modifiers)) { return .Some(mv) } }
+    .None
+}
+
+/// How long a pressed key stays down.
+pub const KEY_BEAT: u64 = spaceman.millis(140)
+
+/// How long a learned lesson keeps its tick before the next one is asked for.
+pub const TICK_BEAT: u64 = spaceman.millis(720)
+
+/// What the prompt under the desktop is showing.
+@derive(Copy, Eq, Show)
+pub enum Card {
+    /// A lesson: being asked for, or just learned and wearing its tick.
+    Lesson { index: u64, learned: bool }
+    /// Every lesson is learned.
+    Ready
+}
+
+/// The miniature desktop, and what is pressed and showing on it right now. Its beats are
+/// stamped with the window's clock, so a scripted run plays them exactly.
+@derive(Copy, Show, Default)
+pub struct Play {
+    pub demo: Demo = Demo {}
+    /// The move whose keys are down, and since when.
+    pub down: Option<(Move, u64)> = .None
+    /// The modifier keys held, while the stage has the keyboard.
+    pub held: spaceman.shortcuts.Modifiers = spaceman.shortcuts.Modifiers {}
+    /// The lesson just learned, the move that satisfied it, and since when its tick shows.
+    pub ticked: Option<(u64, Move, u64)> = .None
+}
+
+/// Presses `mv`'s keys at `now`: the desktop makes the move and the lesson asking for this
+/// press gets its tick.
+pub fn Play.press(mut me: Play, mv: Move, now: u64) -> Pressed {
+    let asked = me.demo.learned
+    let pressed = me.demo.press(mv)
+    me.down = .Some((mv, now))
+    if pressed.learned { me.ticked = .Some((asked, mv, now)) }
+    pressed
+}
+
+/// Skips any lesson whose shortcut is currently unbound. Returns whether the lesson changed.
+pub fn Play.sync_chords(mut me: Play, chords: [Option<spaceman.shortcuts.Chord>; 4]) -> bool {
+    me.demo.skip_unbound(chords)
+}
+
+/// The lesson shown at `index`, preserving the move just learned during its tick beat.
+pub fn Play.lesson(me: Play, index: u64) -> Lesson {
+    let lesson = me.demo.lesson(index)
+    if me.ticked is .Some((ticked, mv, _)) && ticked == index { lesson.mv = mv }
+    lesson
+}
+
+/// Lets a pressed key up and the tick go once each has had its beat.
+/// Returns whether anything changed.
+pub fn Play.settle(mut me: Play, now: u64) -> bool {
+    let is_up = me.down is .Some((_, at)) && now >= at + KEY_BEAT
+    let is_gone = me.ticked is .Some((_, _, at)) && now >= at + TICK_BEAT
+    if is_up { me.down = .None }
+    if is_gone { me.ticked = .None }
+    is_up || is_gone
+}
+
+/// When the next beat ends, on the window's clock.
+pub fn Play.due(me: Play) -> Option<u64> {
+    let up: Option<u64> = if me.down is .Some((_, at)) { .Some(at + KEY_BEAT) } else { .None }
+    let gone: Option<u64> = if me.ticked is .Some((_, _, at)) { .Some(at + TICK_BEAT) } else { .None }
+    match (up, gone) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
+        (.Some(at), _) | (_, .Some(at)) => .Some(at)
+        _ => .None
+    }
+}
+
+/// Everything at rest, as a scene draws it.
+pub fn Play.rest(mut me: Play) {
+    me.down = .None
+    me.ticked = .None
+    me.held = spaceman.shortcuts.Modifiers {}
+}
+
+pub fn Play.card(me: Play) -> Card {
+    match me.ticked {
+        .Some((index, _, _)) => Card.Lesson { index, learned: true }
+        .None if me.demo.complete() => .Ready
+        .None => Card.Lesson { index: me.demo.learned, learned: false }
+    }
+}
+
+/// The modifier keys now held. Returns whether that changed.
+pub fn Play.hold(mut me: Play, held: spaceman.shortcuts.Modifiers) -> bool {
+    let changed = me.held != held
+    me.held = held
+    changed
+}
+
+/// `chord`'s keys for `mv`, each with whether it is down: all of them while the move's
+/// press has its beat, and a modifier for as long as it is really held. Each modifier is
+/// itself from one chord to the next, and the last key is always the same key, whatever its
+/// legend.
+pub fn Play.caps(me: Play, mv: Move, chord: spaceman.shortcuts.Chord) -> Vec<Cap> {
+    let is_pressed = me.down is .Some((down, _)) && down == mv
+    let modifiers = chord.modifiers.keycaps().len()
+    let caps: Vec<Cap> = []
+    let legends = chord.keycaps()
+    for index in 0..legends.len() {
+        let (id, is_held) = if index >= modifiers { ("action", false) } else {
+            match legends[index] {
+                "⌃" => ("control", me.held.control)
+                "⌥" => ("option", me.held.option)
+                "⇧" => ("shift", me.held.shift)
+                _ => ("command", me.held.command)
+            }
+        }
+        caps.push(Cap { id, legend: legends[index].clone(), is_down: is_pressed || is_held })
+    }
+    caps
+}
+
+/// One key of a prompt's tray.
+@derive(Eq, Show)
+pub struct Cap {
+    /// Which key it is, the same from one chord to the next.
+    pub id: str
+    pub legend: str
+    pub is_down: bool
+}

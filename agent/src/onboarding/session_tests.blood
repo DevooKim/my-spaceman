@@ -1,0 +1,452 @@
+/// The tour played through a stand-in for the window: it carries out each chore on a snapshot, a
+/// document and a temporary folder, as a Playground scene does on its fixture.
+namespace spaceman.agent.onboarding
+
+struct Bench {
+    tour: Tour
+    is_closed: bool = false
+    doc: spaceman.agent.rules.Doc
+    agent: spaceman.app.UiAgentSnapshot
+    /// Where markers go.
+    directory: Option<str>
+    /// A live window waits for its agent; a scene plays the agent's part.
+    is_live: bool = false
+    /// Every chore so far, by order.
+    done: Vec<Chore> = []
+}
+
+fn tour_at(step: Step, accessibility: bool) -> Bench {
+    let doc = spaceman.agent.rules.Doc.parse("version = 1\n")
+    let agent = spaceman.app.UiAgentSnapshot {
+        accessibility,
+        // A first-run tour holds tiling until Arrange & start.
+        automatic: step == .TryIt,
+        launch_at_login: if step == .TryIt { .On } else { .Off }
+    }
+    let status = setup_state(.Some(agent.clone()))
+    let tour = Tour.scene(step, status, false, doc)
+    Bench { tour, doc, agent, directory: .None }
+}
+
+fn Bench.status(me: Bench) -> SetupState { setup_state(.Some(me.agent.clone())) }
+
+fn Bench.input(mut me: Bench, input: Input) needs { std.sys.Fs, std.sys.Process } {
+    let status = me.status()
+    if me.is_closed { return }
+    me.carry_out(me.tour.input(input, 0, me.doc, status))
+}
+
+fn Bench.poll(mut me: Bench, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    let status = me.status()
+    if me.is_closed { return }
+    me.carry_out(me.tour.poll(now, me.doc, status))
+}
+
+fn Bench.carry_out(mut me: Bench, chores: [Chore]) needs { std.sys.Fs, std.sys.Process } {
+    for chore in chores {
+        chore.show_on(mut me.agent, !me.is_live)
+        match chore {
+            .Mark(marker) => if me.directory is .Some(directory) {
+                spaceman.unwrap_ok(marker.write_at(directory))
+            }
+            .SaveRules(places) => for place in places { me.doc.set_app_place(place.0, .Some(place.1)) }
+            .UndoArrangement => if me.is_live { me.tour.pending_undo_ack = .Some(1) }
+            .Close => me.is_closed = true
+            _ => ()
+        }
+        me.done.push(chore.clone())
+    }
+    // A scene's agent answers at once.
+    let status = me.status()
+    if !me.is_live && !me.is_closed {
+        let _ = me.tour.flow.on(.Status(status))
+    }
+}
+
+fn Bench.step(me: Bench) -> Option<Step> { if me.is_closed { .None } else { .Some(me.tour.flow.step) } }
+
+fn Bench.wants_login(me: Bench) -> bool { !me.is_closed && me.tour.flow.view().launch_at_login }
+
+fn Bench.press(mut me: Bench, mv: Move) -> Option<Pressed> {
+    me.tour.press(mv, 0, me.doc)
+}
+
+test "launch at login defaults on across arrange and try it and can be unchecked on either" {
+    provide { std.sys.Host } {
+        // Permission steps ask for Accessibility alone.
+        for step in [Step.Welcome, .Setup] {
+            let flow = flow_at(step)
+            assert flow.on(.ToggleLaunchAtLogin) == .None
+        }
+        // Arrange defaults Launch at login ON without mutating SMAppService until Skip or Arrange & start.
+        let desk = tour_at(.Arrange, true)
+        assert desk.wants_login()
+        assert desk.agent.launch_at_login == .Off
+        // Dismissing with Close / Escape before confirming leaves Launch at login untouched.
+        desk.input(.Dismiss)
+        assert desk.agent.launch_at_login == .Off
+        // Leaving Launch at login checked on Arrange and clicking Skip enables it so Spaceman survives reboot.
+        desk = tour_at(.Arrange, true)
+        desk.input(.Skip)
+        assert desk.agent.launch_at_login == .On
+        // Unchecking Launch at login on Arrange and clicking Skip keeps it off.
+        desk = tour_at(.Arrange, true)
+        desk.input(.ToggleLaunchAtLogin)
+        assert !desk.wants_login()
+        desk.input(.Skip)
+        assert desk.agent.launch_at_login == .Off
+        // Confirming Arrange & start enables Launch at login on Try it; Undo & restore reverts it;
+        // unchecking on Try it turns it off in one click.
+        desk = tour_at(.Arrange, true)
+        desk.input(.Continue)
+        assert desk.step() == .Some(.TryIt)
+        assert desk.wants_login()
+        assert desk.agent.launch_at_login == .On
+        desk.input(.Undo)
+        assert desk.step() == .Some(.Arrange)
+        assert desk.wants_login()
+        assert desk.agent.launch_at_login == .Off
+        desk.input(.Continue)
+        assert desk.agent.launch_at_login == .On
+        desk.input(.ToggleLaunchAtLogin)
+        assert !desk.wants_login()
+        assert desk.agent.launch_at_login == .Off
+        desk.input(.ToggleLaunchAtLogin)
+        assert desk.wants_login()
+        assert desk.agent.launch_at_login == .On
+    }
+}
+
+test "try it never advances by itself" {
+    provide { std.sys.Host } {
+        let flow = flow_at(.TryIt)
+        // The grant that moves the permission step on does nothing here, however it arrives.
+        for next in [state(false, true), state(true, true), state(true, false)] {
+            assert flow.on(.Status(next)) == .None
+            assert flow.step == .TryIt
+        }
+        // Try it goes back only through Undo & restore.
+        assert !flow.view().can_go_back
+        assert flow.on(.Back) == .None
+        assert flow.step == .TryIt
+        // Making every move leaves the tour on Try it: Done is the only way on.
+        let desk = tour_at(.TryIt, true)
+        desk.doc.set_shortcut("fullscreen", .None, .Some(chord("alt+shift+f")))
+        for index in 0..ALL_LESSONS.len() {
+            let pressed = spaceman.unwrap(desk.press(ALL_LESSONS[index]))
+            assert pressed.learned
+            assert desk.tour.cue(pressed) == .Some(if index == 6 { .Chime } else { .Tick })
+        }
+        // Nor do the beats that let the keys up, the tick go and the HUD leave.
+        desk.poll(spaceman.seconds(10))
+        assert desk.step() == .Some(.TryIt)
+        assert desk.tour.play.card() == .Ready
+        desk.input(.Continue)
+        assert desk.is_closed
+    }
+}
+
+fn added(desk: Bench) -> Vec<(Option<str>, spaceman.agent.rules.Place)> {
+    [(rule.bundle_id.clone(), rule.place) for rule in desk.doc.rules()]
+}
+
+test "arrange and start saves no rules for utilities that float by default" {
+    provide { std.sys.Host } {
+        let desk = tour_at(.Arrange, true)
+        assert !desk.agent.automatic
+        desk.input(.Continue)
+        assert desk.step() == .Some(.TryIt)
+        assert desk.agent.automatic
+        // Stickies and Calculator float by default, so nothing needed a rule, and no browser,
+        // terminal, mail or notes app got a home.
+        assert added(desk).is_empty()
+        desk.input(.Undo)
+        assert desk.step() == .Some(.Arrange)
+        assert !desk.agent.automatic
+        // Arranging again writes nothing new.
+        desk.input(.Continue)
+        assert added(desk).is_empty()
+        // Undo once more, then Skip: the tour ends and starts tiling with windows left where they were (#898).
+        desk.input(.Undo)
+        assert !desk.agent.automatic
+        desk.input(.Skip)
+        assert desk.is_closed
+        assert desk.agent.automatic
+    }
+}
+
+test "tiling a built in float on the board saves a tile rule once" {
+    provide { std.sys.Host } {
+        let desk = tour_at(.Arrange, true)
+        desk.tour.board.set_floating(STICKIES, false)
+        desk.input(.Continue)
+        assert added(desk) == [(.Some(STICKIES.clone()), .Tile)]
+        desk.input(.Undo)
+        desk.done = []
+        desk.input(.Continue)
+        assert !desk.done.any({ chore => chore is .SaveRules(_) })
+    }
+}
+
+/// A Mac whose apps all say they are developer tools.
+layer DeveloperApps: spaceman.agent.apps.AppKit {
+    fn installed(bundle_id: str) -> Option<spaceman.agent.apps.App> { .None }
+    fn category(bundle_id: str) -> Option<str> { .Some("public.app-category.developer-tools") }
+    fn running() -> Vec<spaceman.agent.apps.RunningApp> { [] }
+    fn terminate(pid: i32) -> bool { false }
+}
+
+fn three_windows(bundle_id: str) -> spaceman.onboarding_plan.Inventory {
+    spaceman.onboarding_plan.Inventory {
+        apps: [spaceman.onboarding_plan.OpenApp {
+            bundle_id: bundle_id.clone(),
+            category: .None,
+            windows: Vec.filled(3, spaceman.onboarding_plan.OpenWindow { resizable: true, width: 900, height: 700 })
+        }],
+        main: spaceman.onboarding_plan.Lane {
+            width: 1512,
+            workspaces: [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.TWO, spaceman.WorkspaceId.THREE]
+        }
+    }
+}
+
+test "the worker inventory becomes the plan" {
+    let desk = tour_at(.Arrange, true)
+    let tour = move desk.tour
+    provide { spaceman.agent.apps.AppKit.Empty } { tour.take_inventory(three_windows(TERMINAL)) }
+    // Code starts on workspace 2; three terminals are two there and one on an empty one.
+    assert tiles_on(tour.board, spaceman.WorkspaceId.TWO) == [TERMINAL, TERMINAL]
+    assert tiles_on(tour.board, spaceman.WorkspaceId.ONE) == [TERMINAL]
+    // An app the role table doesn't know goes by its category.
+    provide { DeveloperApps } { tour.take_inventory(three_windows("com.example.Editor")) }
+    assert tiles_on(tour.board, spaceman.WorkspaceId.TWO).len() == 2
+}
+
+test "granting accessibility does not complete tour before arrange" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("grant-before-arrange")
+        assert launch_step_at(dir, false) == .Some(.Welcome)
+        let desk = tour_at(.Welcome, false)
+        desk.directory = .Some(dir.clone())
+        // Step from Welcome to Setup: records "setup".
+        desk.input(.Continue)
+        assert desk.step() == .Some(.Setup)
+        assert saved_step_at(dir) == .Some(.Setup)
+        // Grant Accessibility and run poll(): must NOT record completion before Arrange.
+        desk.is_live = true
+        desk.agent.accessibility = true
+        desk.poll(1_000)
+        assert desk.step() == .Some(.Setup)
+        assert desk.tour.due() == .Some(1_000 + ADVANCE_BEAT)
+        assert !completion_recorded_at(dir)
+        // Quitting immediately after grant still resumes onto Arrange on relaunch.
+        let resumed = spaceman.unwrap(launch_step_at(dir, true))
+        assert Flow.new(resumed, state(true, false), false).step == .Arrange
+        // The checkmark settles, then the tour goes on to Arrange by itself. Quitting there, before
+        // Arrange & start or Skip, completes nothing.
+        desk.poll(1_000 + ADVANCE_BEAT)
+        assert desk.step() == .Some(.Arrange)
+        assert desk.done.contains(.AskPlan)
+        assert !completion_recorded_at(dir)
+        assert launch_step_at(dir, true) == .Some(.Arrange)
+        // Finishing the tour (Skip or Done) is what records completion.
+        let ending = tour_at(.Arrange, true)
+        ending.directory = .Some(dir.clone())
+        ending.input(.Skip)
+        assert completion_recorded_at(dir)
+        assert launch_step_at(dir, true) == .None
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "undo partial restore notice surfaces on arrange and clears on rearrange" {
+    provide { std.sys.Host } {
+        let desk = tour_at(.Arrange, true)
+        assert !desk.tour.undo_kept(0)
+        assert desk.tour.undo_notice == .None
+        assert desk.tour.undo_kept(2)
+        assert desk.tour.undo_notice == .Some("2 windows kept their tiled size")
+
+        // Arranging again clears the previous notice.
+        desk.input(.Continue)
+        assert desk.tour.undo_notice == .None
+    }
+}
+
+/// Resumes from a skipped setup, as the menu does.
+fn Bench.resume(mut me: Bench) {
+    me.tour = Tour.new(Flow.resumed_arrange(me.status()))
+    me.is_closed = false
+}
+
+test "skip starts tiling in place while early dismiss and undo persist pause" {
+    provide { std.sys.Host } {
+        // Clicking Skip on first-run Arrange records completion, clears `paused-after-skip`, and
+        // starts automatic tiling right where the user's windows already are (#898).
+        let skip_dir = temp_dir("skip-starts-tiling")
+        let skipped = tour_at(.Arrange, true)
+        skipped.directory = .Some(skip_dir.clone())
+        skipped.input(.Skip)
+        assert completion_recorded_at(skip_dir)
+        assert !spaceman.config.paused_after_skip_at(skip_dir)
+        assert skipped.agent.automatic
+        assert skipped.done.contains(.FinishSetup { start_tiling: true })
+        assert launch_step_at(skip_dir, true) == .None
+        let _ = spaceman.files.remove_tree(skip_dir)
+        // Closing the tour window on Arrange (Dismiss) records completion AND `paused-after-skip`,
+        // so subsequent launches neither re-open Welcome nor start automatic tiling by surprise.
+        let dir = temp_dir("paused-after-skip-flow")
+        let desk = tour_at(.Arrange, true)
+        desk.directory = .Some(dir.clone())
+        desk.input(.Dismiss)
+        assert completion_recorded_at(dir)
+        assert spaceman.config.paused_after_skip_at(dir)
+        assert desk.done.contains(.SkipSetup)
+        assert !desk.agent.automatic
+        assert launch_step_at(dir, true) == .None
+        // Resuming from UI/menu bar opens Arrange directly with no Back button to Welcome/Setup.
+        desk.resume()
+        assert desk.step() == .Some(.Arrange)
+        assert !desk.tour.flow.view().can_go_back
+        // Dismissing the resumed preview keeps `paused-after-skip` intact.
+        desk.input(.Dismiss)
+        assert spaceman.config.paused_after_skip_at(dir)
+        assert !desk.agent.automatic
+        // Clicking Skip from the resumed preview (e.g. legacy v0.3.9 marker or post-dismiss resume)
+        // clears `paused-after-skip` and starts tiling without forcing auto-arrange (#898).
+        desk.resume()
+        desk.input(.Skip)
+        assert !spaceman.config.paused_after_skip_at(dir)
+        assert desk.agent.automatic
+        // Confirming Arrange & start clears `paused-after-skip`; Undo & restore re-arms it so
+        // quitting after Undo still stays paused on next launch; confirming again clears it.
+        desk.agent.automatic = false
+        spaceman.unwrap_ok(spaceman.config.record_paused_after_skip_at(dir))
+        desk.resume()
+        desk.input(.Continue)
+        assert !spaceman.config.paused_after_skip_at(dir)
+        assert desk.step() == .Some(.TryIt)
+        desk.input(.Undo)
+        assert spaceman.config.paused_after_skip_at(dir)
+        assert desk.step() == .Some(.Arrange)
+        desk.input(.Continue)
+        assert !spaceman.config.paused_after_skip_at(dir)
+        desk.input(.Continue)
+        assert desk.is_closed
+        assert !spaceman.config.paused_after_skip_at(dir)
+        // If headless `spaceman ctl resume` starts tiling while the Arrange preview is open,
+        // dismissing or closing the preview afterward must leave `paused-after-skip` cleared.
+        spaceman.unwrap_ok(spaceman.config.record_paused_after_skip_at(dir))
+        desk.agent.automatic = false
+        desk.resume()
+        spaceman.config.clear_paused_after_skip_at(dir)
+        desk.agent.automatic = true
+        desk.input(.Dismiss)
+        assert desk.is_closed
+        assert !spaceman.config.paused_after_skip_at(dir)
+        let _ = spaceman.files.remove_tree(dir)
+        // Closing the first-run window before arranging also records `paused-after-skip`.
+        let early_dir = temp_dir("early-dismiss-paused")
+        let early = tour_at(.Welcome, false)
+        early.directory = .Some(early_dir.clone())
+        early.input(.Dismiss)
+        assert completion_recorded_at(early_dir)
+        assert spaceman.config.paused_after_skip_at(early_dir)
+        let _ = spaceman.files.remove_tree(early_dir)
+    }
+}
+
+test "live undo poll keeps clamping stale true bridge snapshot" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("live-undo-stale-snap")
+        for do_skip in [true, false] {
+            let desk = tour_at(.TryIt, true)
+            desk.is_live = true
+            desk.directory = .Some(dir.clone())
+            desk.input(.Undo)
+            // Optimistic false poll before bridge news must NOT disarm snapshot clamping.
+            assert !desk.agent.automatic
+            desk.input(.Status(desk.status()))
+            let stale = desk.agent.clone()
+            stale.automatic = true
+            desk.tour.filter_snapshot(mut stale)
+            assert !stale.automatic
+            desk.agent = stale
+            desk.input(.Status(desk.status()))
+            assert !desk.tour.flow.view().tiling
+            desk.input(if do_skip { .Skip } else { .Dismiss })
+            assert desk.is_closed
+            assert spaceman.config.paused_after_skip_at(dir) == !do_skip
+        }
+        // Coalesced post-Undo ack: `automatic: false` overwritten by `ctl resume` `automatic: true`
+        // at `undo_ack == 1` (or Undo while already paused) passes through unclamped and clears Flow.
+        let desk = tour_at(.TryIt, true)
+        desk.is_live = true
+        desk.directory = .Some(dir.clone())
+        desk.agent.automatic = false
+        desk.input(.Undo)
+        let resumed = desk.agent.clone()
+        resumed.undo_ack = 1
+        resumed.automatic = true
+        desk.tour.filter_snapshot(mut resumed)
+        assert resumed.automatic
+        desk.agent = resumed
+        desk.input(.Status(desk.status()))
+        assert desk.tour.flow.view().tiling
+        desk.input(.Dismiss)
+        assert !spaceman.config.paused_after_skip_at(dir)
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+test "the modifier picker saves the base modifier and the prompt asks for the new chord" {
+    let desk = tour_at(.TryIt, true)
+    let presets = spaceman.agent.panes.shortcuts.PRESETS
+    desk.doc.set_shortcut_modifier(presets[1].1)
+    assert desk.doc.shortcuts().modifier == presets[1].1
+    assert move_chords(desk.doc) == [
+        .Some(chord("ctrl+alt+2")),
+        .Some(chord("ctrl+alt+1")),
+        .Some(chord("ctrl+alt+shift+space")),
+        .None
+    ]
+    // The lessons learned so far stay learned.
+    assert desk.press(.There) == .Some(LEARNED)
+    desk.doc.set_shortcut_modifier(presets[0].1)
+    assert desk.tour.play.demo.learned == 1
+    assert move_chords(desk.doc)[1] == .Some(chord("alt+1"))
+}
+
+test "a press counts only on try it and undo starts the desktop over" {
+    provide { std.sys.Host } {
+        let arranging = tour_at(.Arrange, true)
+        assert arranging.press(.There) == .None
+        let desk = tour_at(.TryIt, true)
+        assert desk.press(.Float) == .Some(MOVED)
+        // Even a press that moves nothing shows on its keys: a floating window keeps focus.
+        let floated = Demo {}
+        floated = desk.tour.play.demo
+        assert desk.press(.Back) == .Some(NOTHING)
+        assert desk.tour.play.demo == floated
+        assert desk.press(.There) == .Some(LEARNED)
+        assert desk.press(.Float) == .Some(MOVED)
+        assert (desk.tour.play.demo.workspace, desk.tour.play.demo.desks[1].mode) == (1, .Floated)
+
+        desk.input(.Undo)
+        assert desk.step() == .Some(.Arrange)
+        assert desk.tour.play.demo == Demo {}
+    }
+}
+
+test "unbinding float skips its lessons on the press before them" {
+    let desk = tour_at(.TryIt, true)
+    desk.doc.set_shortcut("fullscreen", .None, .Some(chord("alt+shift+f")))
+    desk.doc.set_shortcut("float", .Some(chord("alt+shift+space")), .None)
+    assert move_chords(desk.doc)[Move.Float.index()] == .None
+    for mv in [Move.There, .Back] { assert desk.press(mv) == .Some(LEARNED) }
+    assert desk.tour.play.demo.learned == 4
+    for mv in [Move.Fullscreen, .Back, .Fullscreen] { assert desk.press(mv) == .Some(LEARNED) }
+    desk.tour.play.rest()
+    assert desk.tour.play.card() == .Ready
+
+}

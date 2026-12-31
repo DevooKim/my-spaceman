@@ -1,0 +1,333 @@
+/// The setup tour as one value: its step, the plan, the miniature desktop, and what each input
+/// asks of the app. Nothing here acts; the window carries out the `Chore`s a call answers with.
+namespace spaceman.agent.onboarding
+
+pub const ADVANCE_BEAT: u64 = spaceman.millis(700)
+
+/// Wait briefly after Quit / Turn off before re-reading conflicts, so an app that quits
+/// asynchronously disappears once it actually exits rather than optimistically.
+pub const CONFLICT_RECHECK_BEAT: u64 = spaceman.millis(450)
+
+/// Something the tour needs done, in order. A Playground scene has no agent, files or conflicts,
+/// so it only shows what [[Chore.show_on]] says.
+@derive(Eq, Show)
+pub enum Chore {
+    OpenAccessibility
+    SetLaunchAtLogin(bool)
+    /// Read [[current_conflicts]] into `Tour.conflicts`.
+    ReadConflicts
+    /// Ask the worker for the open windows; [[Tour.take_inventory]] takes the answer.
+    AskPlan
+    /// Try it shows, or stopped showing. While it does, the window floats above the tiles
+    /// Arrange & start just placed, the real hotkeys are held off whenever it has the keyboard,
+    /// and a key tap hears the shortcuts wherever the keyboard is (`Tour.tap`).
+    Practice(bool)
+    /// Only a first-run or resumed tour, or a finished one, leaves a marker.
+    Mark(Marker)
+    /// Save these apps' places.
+    SaveRules(Vec<(str, spaceman.agent.rules.Place)>)
+    Arrange(spaceman.onboarding_plan.Arrangement)
+    /// Pause tiling and restore every window; the action's number goes in `Tour.pending_undo_ack`.
+    UndoArrangement
+    /// The tour ended or was undone without tiling: stay paused.
+    SkipSetup
+    /// The tour ended with tiling on, or with it to start where the windows are.
+    FinishSetup { start_tiling: bool }
+    /// The tour is over.
+    Close
+}
+
+/// Shows on `agent` what the chore will make true, before the agent says so. A scene has no
+/// agent to answer, so there it also plays the agent's part.
+pub fn Chore.show_on(me: Chore, mut agent: spaceman.app.UiAgentSnapshot, is_scene: bool) {
+    match me {
+        .SetLaunchAtLogin(false) => agent.launch_at_login = .Off
+        .SetLaunchAtLogin(true) => if agent.launch_at_login != .NeedsApproval { agent.launch_at_login = .On }
+        .UndoArrangement => agent.automatic = false
+        .Arrange(_) => if is_scene { agent.automatic = true }
+        .FinishSetup { start_tiling } => if is_scene && start_tiling { agent.automatic = true }
+        _ => ()
+    }
+}
+
+pub struct Tour {
+    pub flow: Flow
+    /// What is on and would fight Spaceman, read on Setup and Arrange.
+    pub conflicts: Vec<Conflict> = []
+    /// The Arrange step's plan.
+    pub board: Board
+    /// The Try it step's miniature desktop, and what is pressed on it.
+    pub play: Play = Play {}
+    /// Concise notice shown on Arrange when Undo couldn't resize some windows back.
+    pub undo_notice: Option<str> = .None
+    /// Since when the granted permission's checkmark settles.
+    pub advance_at: Option<u64> = .None
+    pub recheck_conflicts_at: Option<u64> = .None
+    /// Arrange & start was pressed, so tiling runs with the plan applied.
+    pub started: bool = false
+    /// Expected `UiAgentSnapshot.undo_ack` sequence from the latest live `Undo & restore`.
+    /// Snapshots strictly older than this clamp `automatic = false`; any snapshot at or newer
+    /// clears it (surviving both deduplication and `false -> true` coalescing in `UiBridge`).
+    pub pending_undo_ack: Option<u64> = .None
+    /// The step the tour's side effects (reading conflicts, asking for the plan, listening
+    /// for shortcuts) were last brought in line with.
+    pub synced: Option<Step> = .None
+    /// The presses the key tap listens for while it is up.
+    pub tap: Option<[Option<(u32, u32)>; 4]> = .None
+}
+
+pub fn Tour.new(flow: Flow) -> Tour { Tour { flow, board: Board.default() } }
+
+/// `step` as a scene draws it. It shows the data it was given, not this Mac's.
+pub fn Tour.scene(step: Step, status: SetupState, asked: bool, doc: spaceman.agent.rules.Doc) -> Tour {
+    let flow = Flow.new(.Welcome, status, false)
+    // Without Accessibility there is nothing past Setup.
+    while flow.step != step && (flow.step != .Setup || status.accessibility) {
+        let _ = flow.on(.Continue)
+    }
+    if step == .Setup && asked && !status.accessibility {
+        let _ = flow.on(.GrantAccessibility)
+    }
+    let tour = Tour { flow, board: Board.fixture_laptop(), started: step == .TryIt, synced: .Some(step) }
+    if step == .TryIt {
+        let _ = tour.play.sync_chords(move_chords(doc))
+    }
+    tour
+}
+
+/// The presses that learn every lesson, in order.
+pub const ALL_LESSONS: [Move; 7] = [.There, .Back, .Float, .Float, .Fullscreen, .Back, .Fullscreen]
+
+/// What the tour reads of the agent.
+pub fn setup_state(agent: Option<spaceman.app.UiAgentSnapshot>) -> SetupState {
+    let .Some(agent) = agent else { return SetupState {} }
+    SetupState {
+        accessibility: agent.accessibility,
+        launch_at_login: agent.launch_at_login is .On | .NeedsApproval,
+        tiling: agent.automatic
+    }
+}
+
+/// Whether the key tap hears `mv`'s chord, so the window's own key events leave it alone.
+pub fn Tour.tap_hears(me: Tour, mv: Move) -> bool { me.tap is .Some(presses) && hearable(presses[mv.index()]) }
+
+/// Clamps strictly pre-Undo `automatic: true` snapshots from `UiBridge` until a snapshot with
+/// `undo_ack >= expected` arrives (surviving both dedup and `false -> true` coalescing).
+pub fn Tour.filter_snapshot(mut me: Tour, mut snapshot: spaceman.app.UiAgentSnapshot) {
+    let .Some(expected) = me.pending_undo_ack else { return }
+    if snapshot.undo_ack >= expected {
+        me.pending_undo_ack = .None
+        me.flow.clear_awaiting_pause()
+    } else { snapshot.automatic = false }
+}
+
+/// Takes the agent's news and whatever beat is over at `now`.
+pub fn Tour.poll(
+    mut me: Tour,
+    now: u64,
+    doc: spaceman.agent.rules.Doc,
+    status: SetupState
+) -> Vec<Chore> {
+    let before = me.flow.step
+    let effect = me.flow.on(.Status(status))
+    if me.advance_at is .Some(at) && now.saturating_sub(at) >= ADVANCE_BEAT {
+        me.advance_at = .None
+        if me.flow.step == .Setup { effect = me.flow.on(.Continue) }
+    }
+    let chores: Vec<Chore> = []
+    if me.recheck_conflicts_at is .Some(at) && now.saturating_sub(at) >= CONFLICT_RECHECK_BEAT {
+        me.recheck_conflicts_at = .None
+        chores.push(.ReadConflicts)
+    }
+    me.act(effect, now, doc, status, mut chores)
+    me.follow(before, doc, mut chores)
+    if me.flow.step == .TryIt {
+        let _ = me.play.sync_chords(move_chords(doc))
+    }
+    // The beats show through `play`, which the window draws again.
+    let _ = me.play.settle(now)
+    chores
+}
+
+/// When [[Tour.poll]] next has something to do on its own.
+pub fn Tour.due(me: Tour) -> Option<u64> {
+    let due = me.play.due()
+    if me.advance_at is .Some(at) { due = .Some(std.num.min(due ?? std.u64.MAX, at + ADVANCE_BEAT)) }
+    if me.recheck_conflicts_at is .Some(at) {
+        due = .Some(std.num.min(due ?? std.u64.MAX, at + CONFLICT_RECHECK_BEAT))
+    }
+    due
+}
+
+/// Takes one of the user's inputs. `status` is what the agent last said.
+pub fn Tour.input(
+    mut me: Tour,
+    input: Input,
+    now: u64,
+    doc: spaceman.agent.rules.Doc,
+    status: SetupState
+) -> Vec<Chore> {
+    let before = me.flow.step
+    let chores: Vec<Chore> = []
+    me.act(me.flow.on(input), now, doc, status, mut chores)
+    me.follow(before, doc, mut chores)
+    chores
+}
+
+/// Remembers a new step for the next launch and brings the side effects in line with it, unless
+/// the tour just ended.
+priv fn Tour.follow(mut me: Tour, before: Step, doc: spaceman.agent.rules.Doc, mut chores: Vec<Chore>) {
+    if chores.contains(.Close) { return }
+    if !me.flow.manual && me.flow.step != before { chores.push(.Mark(.Step(me.flow.step))) }
+    me.sync(doc, mut chores)
+}
+
+/// Brings the tour's side effects in line with the step on screen: Setup and Arrange read
+/// what is in the way, Arrange asks the worker for the open windows, and Try it listens for
+/// its shortcuts with the window kept above the tiles and the real hotkeys held off.
+pub fn Tour.sync(mut me: Tour, doc: spaceman.agent.rules.Doc, mut chores: Vec<Chore>) {
+    let step = me.flow.step
+    if me.synced == .Some(step) { return }
+    me.synced = .Some(step)
+    me.board.drag = .None
+    if step != .Arrange { me.undo_notice = .None }
+    if step == .TryIt {
+        let _ = me.play.sync_chords(move_chords(doc))
+    }
+    if step is .Setup | .Arrange {
+        me.recheck_conflicts_at = .None
+        chores.push(.ReadConflicts)
+    }
+    chores.push(.Practice(step == .TryIt))
+    if step == .Arrange { chores.push(.AskPlan) }
+}
+
+priv fn Tour.act(
+    mut me: Tour,
+    effect: Effect,
+    now: u64,
+    doc: spaceman.agent.rules.Doc,
+    status: SetupState,
+    mut chores: Vec<Chore>
+) {
+    match effect {
+        .None => ()
+        .OpenAccessibility => chores.push(.OpenAccessibility)
+        .SetLaunchAtLogin(enabled) => chores.push(.SetLaunchAtLogin(enabled))
+        .AdvanceSoon => me.advance_at = .Some(now)
+        .Arrange { launch_at_login } => {
+            chores.push(.SetLaunchAtLogin(launch_at_login))
+            me.arrange_and_start(doc, mut chores)
+        }
+        .Undo { revert_launch_at_login } => {
+            if revert_launch_at_login { chores.push(.SetLaunchAtLogin(false)) }
+            chores.push(.UndoArrangement)
+            me.started = false
+            me.undo_notice = .None
+            me.play = Play {}
+            if !me.flow.manual {
+                chores.push(.Mark(.PausedAfterSkip(true)))
+                chores.push(.SkipSetup)
+            }
+        }
+        .Finish { apply_launch_at_login, start_tiling } => {
+            if apply_launch_at_login is .Some(enabled) { chores.push(.SetLaunchAtLogin(enabled)) }
+            me.finish(start_tiling, status, mut chores)
+        }
+    }
+}
+
+/// Arrange & start: the open windows move to the plan's workspaces and tiling starts. The
+/// only things saved are a `float` rule for each app the plan floats that Spaceman would tile,
+/// and a `tile` rule for each built-in floating utility the plan tiles; no window is routed by
+/// rule, so a browser's or a terminal's next window opens where you are.
+priv fn Tour.arrange_and_start(mut me: Tour, doc: spaceman.agent.rules.Doc, mut chores: Vec<Chore>) {
+    me.started = true
+    me.pending_undo_ack = .None
+    me.undo_notice = .None
+    me.play = Play {}
+    let _ = me.play.sync_chords(move_chords(doc))
+    chores.push(.Mark(.Completion))
+    chores.push(.Mark(.PausedAfterSkip(false)))
+    if me.board.inventory is .Some(inventory) {
+        let wanted: Vec<(str, spaceman.agent.rules.Place)> = []
+        for bundle_id in me.board.plan.float_rules(inventory) { wanted.push((bundle_id.clone(), .Float)) }
+        for bundle_id in me.board.plan.tile_rules(inventory) { wanted.push((bundle_id.clone(), .Tile)) }
+        let rules = doc.rules()
+        let unsaved = [
+            (want.0.clone(), want.1) for want in wanted
+                if !rules.any({ rule => rule.covers_app(want.0) && rule.place == want.1 })
+        ]
+        if !unsaved.is_empty() { chores.push(.SaveRules(unsaved)) }
+    }
+    chores.push(.Arrange(me.board.plan.arrangement()))
+}
+
+/// Ends the tour. A first-run tour holds automatic tiling, and how it ends decides what
+/// happens to that hold: started with Arrange & start, or ended with Skip on Arrange
+/// (`start_tiling = true`, #898), tiling starts (without moving windows across workspaces when
+/// skipped) and any `paused-after-skip` marker is cleared; closing the tour window early before
+/// choosing writes `paused-after-skip` so Spaceman stays paused until resumed.
+priv fn Tour.finish(me: Tour, start_tiling: bool, status: SetupState, mut chores: Vec<Chore>) {
+    chores.push(.Practice(false))
+    chores.push(.Mark(.Completion))
+    if !me.flow.manual {
+        let is_live = me.pending_undo_ack.is_none() && status.tiling
+        if start_tiling || me.started || me.flow.status.tiling || is_live {
+            chores.push(.Mark(.PausedAfterSkip(false)))
+            chores.push(.FinishSetup { start_tiling })
+        } else {
+            chores.push(.Mark(.PausedAfterSkip(true)))
+            chores.push(.SkipSetup)
+        }
+    }
+    chores.push(.Close)
+}
+
+/// The worker's answer to the Arrange step: the open windows, title-free. Each app gets its
+/// Launch Services category here, on the main thread.
+pub fn Tour.take_inventory(
+    mut me: Tour,
+    move inventory: spaceman.onboarding_plan.Inventory
+) needs { spaceman.agent.apps.AppKit } {
+    for index in 0..inventory.apps.len() {
+        inventory.apps[index].category = spaceman.agent.apps.AppKit.category(inventory.apps[index].bundle_id)
+    }
+    me.board.set_inventory(move inventory)
+}
+
+/// The worker reported that Undo couldn't resize `kept` windows back to their pre-arrangement
+/// frames; the Arrange step says so. Answers whether it has something to say.
+pub fn Tour.undo_kept(mut me: Tour, kept: u64) -> bool {
+    me.undo_notice = spaceman.app.undo_partial_restore_message(kept)
+    me.undo_notice.is_some()
+}
+
+/// A move's shortcut was pressed at `now` on the window's clock: its keys go down and the
+/// miniature desktop makes the move. `None` on any step but Try it.
+pub fn Tour.press(mut me: Tour, mv: Move, now: u64, doc: spaceman.agent.rules.Doc) -> Option<Pressed> {
+    if me.flow.step != .TryIt { return .None }
+    let pressed = me.play.press(mv, now)
+    let _ = me.play.sync_chords(move_chords(doc))
+    .Some(pressed)
+}
+
+/// The sound of a press that learned a lesson.
+pub fn Tour.cue(me: Tour, pressed: Pressed) -> Option<Cue> {
+    if !pressed.learned { .None } else if me.play.demo.complete() { .Some(.Chime) } else { .Some(.Tick) }
+}
+
+/// The button on a conflict's row: turns the macOS feature off, or quits the other window
+/// manager. The rows are read again rather than one removed optimistically, and once more
+/// after a short beat if it hasn't cleared yet.
+pub fn Tour.resolve(
+    mut me: Tour,
+    index: u64,
+    now: u64
+) needs { SystemSwitches, spaceman.agent.apps.AppKit } {
+    if index >= me.conflicts.len() { return }
+    let wanted = me.conflicts[index].clone()
+    wanted.resolve()
+    me.conflicts = current_conflicts()
+    if me.conflicts.contains(wanted) { me.recheck_conflicts_at = .Some(now) }
+}
