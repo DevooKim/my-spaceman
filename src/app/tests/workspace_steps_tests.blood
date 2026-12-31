@@ -1,0 +1,151 @@
+/// Workspace steps: `switch next|prev` takes the swipe's stops on the focused display,
+/// `move next|prev` sends the focused window along every enabled workspace of its display.
+namespace spaceman.app
+
+/// A tile on Workspace 1 and a float on 3, both on the main display, which shows 1.
+fn stepping_runtime(move config: spaceman.config.Config, focused: bool) -> TestRuntime {
+    let tiled = window(10)
+    let backend = FakeBackend {
+        focused: if focused { .Some(tiled) } else { .None },
+        observation: .Some(observation(tiled, frame(50)))
+    }
+    backend.frames.insert(tiled, frame(50))
+    backend.frames.insert(window(11), frame(60))
+    let runtime = runtime_with_config(backend, config)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+    runtime.rt.workspaces.own_floating(window(11), spaceman.WorkspaceId.THREE)
+    runtime
+}
+
+/// What every display shows after a workspace step.
+fn stepped(mut runtime: TestRuntime, step: spaceman.WorkspaceStep) -> Vec<spaceman.WorkspaceId> needs { spaceman.Log } {
+    spaceman.unwrap_ok(runtime.step_workspace(step, outputs(), std.sync.Atomic.new(false))).active.clone()
+}
+
+test "switch steps through the occupied workspaces of the focused display and stops at the ends" {
+    provide { spaceman.Log.Null } {
+        let runtime = stepping_runtime(spaceman.config.Config.default(), false)
+        // Empty Workspace 2 is skipped, and the other display keeps showing 6.
+        assert stepped(mut runtime, .Next) == [spaceman.WorkspaceId.THREE, spaceman.WorkspaceId.SIX]
+        assert stepped(mut runtime, .Next) == [spaceman.WorkspaceId.THREE, spaceman.WorkspaceId.SIX]
+        assert stepped(mut runtime, .Prev) == [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX]
+        assert stepped(mut runtime, .Prev) == [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX]
+    }
+}
+
+test "move sends the focused window to the next workspace even when it is empty" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = stepping_runtime(spaceman.config.Config.default(), true)
+        // At the start of the display's workspaces nothing moves.
+        let _ = spaceman.unwrap_ok(runtime.move_focused_step(.Prev, false, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window(10)) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(runtime.move_focused_step(.Next, false, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window(10)) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// A tile on Workspace 6 and a float on 8, both on the secondary display, which shows 6.
+fn side_display_runtime(focused: bool) -> TestRuntime {
+    let tiled = window(20)
+    let eight = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+    let backend = FakeBackend {
+        focused: if focused { .Some(tiled) } else { .None },
+        observation: .Some(observation(tiled, frame(1050)))
+    }
+    backend.frames.insert(tiled, frame(1050))
+    backend.frames.insert(window(21), frame(1100))
+    let runtime = runtime_with_config(backend, spaceman.config.Config.default())
+    bind(mut runtime, spaceman.WorkspaceId.SIX, tiled)
+    runtime.rt.workspaces.own_floating(window(21), eight)
+    runtime
+}
+
+test "switch steps on the side display that has focus" {
+    provide { spaceman.Log.Null } {
+        let eight = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+        let runtime = side_display_runtime(true)
+        // The main display keeps showing 1 throughout.
+        assert stepped(mut runtime, .Next) == [spaceman.WorkspaceId.ONE, eight]
+        assert stepped(mut runtime, .Next) == [spaceman.WorkspaceId.ONE, eight]
+        assert stepped(mut runtime, .Prev) == [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX]
+    }
+}
+
+test "with no window focused switch steps the display switched to last and move refuses" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let eight = spaceman.unwrap_ok(spaceman.WorkspaceId.new(8))
+        let runtime = side_display_runtime(false)
+        runtime.record_focused_workspace(spaceman.WorkspaceId.SIX)
+        let refused = runtime.move_focused_step(.Next, false, outputs(), std.sync.Atomic.new(false))
+        assert spaceman.unwrap_err(refused) == .Message("Focused window is unavailable")
+        assert runtime.rt.workspaces.workspace_of(window(20)) == .Some(spaceman.WorkspaceId.SIX)
+        let active = spaceman.unwrap_ok(runtime.step_workspace(.Next, outputs(), std.sync.Atomic.new(false))).active
+        assert active == [spaceman.WorkspaceId.ONE, eight]
+    }
+}
+
+test "move next with follow twice ends on three with the window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moved = window(10)
+        let backend = FakeBackend { focused: .Some(moved), observation: .Some(observation(moved, frame(50))) }
+        backend.frames.insert(moved, frame(50))
+        let runtime = runtime_with_config(backend, spaceman.config.Config.default())
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moved)
+        for item in 0..2 {
+            let _ = spaceman.unwrap_ok(runtime.move_focused_step(.Next, true, outputs(), std.sync.Atomic.new(false)))
+        }
+        assert runtime.rt.workspaces.workspace_of(moved) == .Some(spaceman.WorkspaceId.THREE)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.THREE)
+        assert runtime.backend.focused == .Some(moved)
+    }
+}
+
+/// Named workspaces Q and W on the main display, ordered after 1 as W, then Q.
+pub const ORDERED: str = "\nversion = 1\n[settings]\nworkspace_order = [1, \"W\", \"Q\"]\n[[workspaces]]\nworkspace = \"Q\"\nmonitor = \"main\"\n[[workspaces]]\nworkspace = \"W\"\nmonitor = \"main\"\n"
+
+test "switch follows the workspace order and named workspaces" {
+    provide { spaceman.Log.Null } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(ORDERED))
+        let runtime = runtime_with_config(FakeBackend.default(), config)
+        let items: Vec<(u32, spaceman.WorkspaceId)> = [
+            (10, spaceman.WorkspaceId.ONE),
+            (11, named('Q')),
+            (12, named('W'))
+        ]
+        for item in items {
+            let window = window(item.0)
+            runtime.backend.frames.insert(window, frame(50))
+            bind(mut runtime, item.1, window)
+        }
+        assert stepped(mut runtime, .Next)[0] == named('W')
+        assert stepped(mut runtime, .Next)[0] == named('Q')
+        assert stepped(mut runtime, .Next)[0] == named('Q')
+        assert stepped(mut runtime, .Prev)[0] == named('W')
+    }
+}
+
+test "switch skips a hidden workspace whose only parked window closed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let hidden = window(12)
+        // Control: a live parked window keeps Workspace 2 a stop.
+        let runtime = stepping_runtime(spaceman.config.Config.default(), true)
+        parked_on_two(mut runtime, hidden)
+        assert stepped(mut runtime, .Next) == [spaceman.WorkspaceId.TWO, spaceman.WorkspaceId.SIX]
+        // The parked window closes while its app keeps running (#553).
+        let runtime = stepping_runtime(spaceman.config.Config.default(), true)
+        parked_on_two(mut runtime, hidden)
+        let _ = runtime.backend.frames.remove(hidden)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(hidden) == .None
+        assert !runtime.rt.parked.contains_key(hidden)
+        assert stepped(mut runtime, .Next) == [spaceman.WorkspaceId.THREE, spaceman.WorkspaceId.SIX]
+    }
+}
+
+fn parked_on_two(mut runtime: TestRuntime, hidden: spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    runtime.backend.frames.insert(hidden, frame(70))
+    bind(mut runtime, spaceman.WorkspaceId.TWO, hidden)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.parked.contains_key(hidden)
+}

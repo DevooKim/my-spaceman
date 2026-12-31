@@ -1,0 +1,457 @@
+/// The Desk Switcher's worker side: the cross-workspace window history, the atomic
+/// `switch-target` commit, and the title-free snapshot published after every command.
+namespace spaceman.app
+
+pub const SWITCHER_BUNDLE: str = "com.example.Test"
+
+pub const SWITCHER_TITLE: str = "Q3 layoffs draft"
+
+pub const DOCUMENT: str = "/Users/someone/Secret/plan.pages"
+
+fn slot(window_id: u32) -> spaceman.window_mru.SwitchWindowTarget {
+    .Slot(spaceman.SlotId { raw: window_id.to_u64() })
+}
+
+fn tile(workspace: spaceman.WorkspaceId, window_id: u32) -> spaceman.window_mru.WindowIdentity {
+    spaceman.window_mru.WindowIdentity.Tile { workspace, slot: spaceman.SlotId { raw: window_id.to_u64() } }
+}
+
+/// Workspace 1 shows tiles 10 and 20 on the main display; hidden workspace 2 holds tiles 30
+/// and 31 and the float 35, parked. Focus is on 10.
+fn desks_with(move config: spaceman.config.Config) -> TestRuntime {
+    let shown: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [(window(10), frame(50)), (window(20), frame(500))]
+    let hidden: [(spaceman.PhysicalWindowId, spaceman.Rect); 3] = [
+        (window(30), frame(100)),
+        (window(31), frame(300)),
+        (window(35), frame(200))
+    ]
+    let backend = FakeBackend {
+        focused: .Some(window(10)),
+        observation: .Some(observation_for_windows(SWITCHER_BUNDLE, window(10), shown))
+    }
+    for item in shown {
+        backend.frames.insert(item.0, item.1)
+    }
+    for item in hidden {
+        backend.frames.insert(item.0, main_parked_frame(item.1))
+    }
+    let runtime = TestRuntime.with_backend_and_config(
+        .Both,
+        backend,
+        {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for item in hidden {
+                out.insert(item.0, item.1)
+            }
+            out
+        },
+        config
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(20))
+    bind(mut runtime, ws(2), window(30))
+    bind(mut runtime, ws(2), window(31))
+    runtime.rt.workspaces.own_floating(window(35), ws(2))
+    runtime.rt.workspaces.remember_focus(ws(2), window(30))
+    runtime
+}
+
+fn switcher_desks() -> TestRuntime {
+    desks_with(spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\ncommand_tab = true\n")))
+}
+
+/// Runs `action` through the worker, as the main loop does, with what it publishes.
+fn switcher_run(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> (Result<CycleStatus, WorkerError>, UiSwitcherSnapshot) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, switcher, .. }) = runtime.execute(
+        .Action(action, outputs()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    (result, spaceman.unwrap(switcher))
+}
+
+/// Accessibility reports `focused`, and a retile reads it.
+fn report(
+    mut runtime: TestRuntime,
+    focused: u32
+) -> UiSwitcherSnapshot needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    runtime.backend.focused = .Some(window(focused))
+    runtime.backend.frontmost = .Some(window(focused).app)
+    let (result, snapshot) = switcher_run(mut runtime, .Retile)
+    let _ = spaceman.unwrap_ok(result)
+    snapshot
+}
+
+fn switcher_history(runtime: TestRuntime) -> Vec<u32> {
+    [entry.window.window_id for entry in runtime.rt.focus.mru().entries()]
+}
+
+fn recent(snapshot: UiSwitcherSnapshot) -> Vec<(spaceman.WorkspaceId, spaceman.window_mru.SwitchWindowTarget)> {
+    [(window.workspace, window.target) for window in snapshot.recent]
+}
+
+fn switcher_focus_calls(runtime: TestRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for call in runtime.backend.calls { if call is .Focus(window) { out.push(window.window_id) } }
+    out
+}
+
+fn switcher_main_workspace(runtime: TestRuntime) -> Option<spaceman.WorkspaceId> {
+    runtime.rt.workspaces.active_for(.Main)
+}
+
+test "history orders windows across workspaces by accepted focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        let _ = report(mut runtime, 20)
+        assert switcher_history(runtime) == [20, 10]
+        let (result, snapshot) = switcher_run(mut runtime, .SwitchWorkspace(ws(2)))
+        let _ = spaceman.unwrap_ok(result)
+        assert switcher_main_workspace(runtime) == .Some(ws(2))
+        assert recent(snapshot) == [
+            (ws(2), slot(30)),
+            (spaceman.WorkspaceId.ONE, slot(20)),
+            (spaceman.WorkspaceId.ONE, slot(10))
+        ]
+        assert (if snapshot.active is .Some(window) {
+            Option.Some(window.target)
+        } else { Option<spaceman.window_mru.SwitchWindowTarget>.None }) == .Some(slot(30))
+        // A quick ⌘Tab goes back to the window focus came from, on its own workspace.
+        let previous = spaceman.unwrap(snapshot.previous_target())
+        assert (previous.workspace, previous.target) == (spaceman.WorkspaceId.ONE, slot(20))
+        let mru = runtime.rt.focus.mru()
+        assert (if mru.previous_target(.Some(tile(ws(2), 30))) is .Some(entry) {
+            Option.Some(entry.window.window_id)
+        } else { Option<u32>.None }) == .Some(20)
+        let one = [entry.window.window_id for entry in mru.in_workspace(spaceman.WorkspaceId.ONE)]
+        assert one == [20, 10]
+    }
+}
+
+test "a held back focus report does not reorder the history" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 20)
+        let (result, _) = switcher_run(mut runtime, .SwitchWorkspace(ws(2)))
+        let _ = spaceman.unwrap_ok(result)
+        assert switcher_history(runtime) == [30, 20]
+        // Accessibility still reports the window the switch parked, while the focus request
+        // settles and after: the departure guard holds it back, so nothing follows it.
+        for item in 0..2 {
+            let _ = report(mut runtime, 20)
+            assert switcher_history(runtime) == [30, 20]
+            assert switcher_main_workspace(runtime) == .Some(ws(2))
+            runtime.rt.focus.age_request(FOCUS_SETTLE)
+        }
+    }
+}
+
+test "a native tab replacement keeps its slots place" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        let _ = report(mut runtime, 20)
+        // Slot 10's window became a new native tab, window 11.
+        let tab = window(11)
+        assert runtime.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].rebind_window(window(10), tab)
+        let _ = runtime.backend.frames.remove(window(10))
+        runtime.backend.frames.insert(tab, frame(50))
+        runtime.backend.observation = .Some(observation_for_windows(
+            SWITCHER_BUNDLE,
+            window(20),
+            [(tab, frame(50)), (window(20), frame(500))]
+        ))
+        let snapshot = report(mut runtime, 20)
+        assert recent(snapshot) == [(spaceman.WorkspaceId.ONE, slot(20)), (spaceman.WorkspaceId.ONE, slot(10))]
+        assert switcher_history(runtime) == [20, 11]
+        // Focusing the tab moves its slot up; it adds no entry of its own.
+        let snapshot = report(mut runtime, 11)
+        assert recent(snapshot) == [(spaceman.WorkspaceId.ONE, slot(10)), (spaceman.WorkspaceId.ONE, slot(20))]
+    }
+}
+
+test "switcher snapshot is skipped when command tab lab is off or mid drag preview" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let off = desks_with(spaceman.config.Config.default())
+        let .Some(.Status { switcher, .. }) = off.execute(
+            .Action(.Retile, outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert switcher.is_none()
+        let on = switcher_desks()
+        let .Some(.Status { switcher, .. }) = on.execute(
+            .Gesture(FinalGesture.drop(window(10), (500, 100)), true, outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert switcher.is_none()
+        let scrub_only = desks_with(
+            spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nswipe_scrub = true\n"))
+        )
+        let .Some(.Status { switcher, .. }) = scrub_only.execute(
+            .Action(.Retile, outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert switcher.is_some()
+    }
+}
+
+test "hidden scratchpad and retired windows leave the history" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[labs]\ncommand_tab = true\nscratchpad = true\n"
+        ))
+        let runtime = desks_with(config)
+        let note = window(40)
+        runtime.backend.frames.insert(note, frame(700))
+        runtime.rt.workspaces.own_floating(note, spaceman.WorkspaceId.ONE)
+        let _ = report(mut runtime, 10)
+        let _ = report(mut runtime, 20)
+        let snapshot = report(mut runtime, 40)
+        assert switcher_history(runtime) == [40, 20, 10]
+        assert snapshot.recent[0].target == .Window(40)
+        // Hidden in the Scratchpad: no workspace owns it, so ⌘Tab does not offer it.
+        let scratchpad: fn(spaceman.scratchpad.ScratchpadCommand) -> WorkerAction = { command =>
+            WorkerAction.Scratchpad(command)
+        }
+        let (result, _) = switcher_run(mut runtime, scratchpad(.Mark))
+        let _ = spaceman.unwrap_ok(result)
+        assert runtime.rt.workspaces.scratchpad().contains(note)
+        let _ = report(mut runtime, 10)
+        assert switcher_history(runtime) == [10, 20]
+        // Summoned, it floats on the workspace it shows on and leads again.
+        let (result, _) = switcher_run(mut runtime, scratchpad(.Toggle))
+        let _ = spaceman.unwrap_ok(result)
+        assert runtime.rt.workspaces.floating_workspace_of(note) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = report(mut runtime, 40)
+        assert switcher_history(runtime) == [40, 10, 20]
+        // A closed tile, once retired, leaves too.
+        let _ = runtime.backend.frames.remove(window(20))
+        runtime.backend.observation = .Some(observation_for_windows(
+            SWITCHER_BUNDLE,
+            window(10),
+            [(window(10), frame(50)), (note, frame(700))]
+        ))
+        runtime.forget_window(spaceman.WorkspaceId.ONE, window(20))
+        let _ = report(mut runtime, 40)
+        assert switcher_history(runtime) == [40, 10]
+    }
+}
+
+test "switch target reveals the workspace and focuses the exact tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        runtime.backend.calls.clear()
+        let (result, snapshot) = switcher_run(
+            mut runtime,
+            WorkerAction.SwitchTarget { workspace: ws(2), target: .Some(slot(31)), from_control: false }
+        )
+        let status = spaceman.unwrap_ok(result)
+        assert switcher_main_workspace(runtime) == .Some(ws(2))
+        // The target is the only window focused: the remembered tile 30 never is.
+        assert switcher_focus_calls(runtime) == [31]
+        assert runtime.backend.focused == .Some(window(31))
+        assert runtime.rt.parked.contains_key(window(10))
+        assert runtime.rt.parked.contains_key(window(20))
+        assert !runtime.rt.parked.contains_key(window(31))
+        assert runtime.rt.workspaces.preferred_focus(ws(2)) == .Some(window(31))
+        assert status.hud is .Some(hud) && hud.workspace == ws(2)
+        assert recent(snapshot) == [(ws(2), slot(31)), (spaceman.WorkspaceId.ONE, slot(10))]
+        // macOS still reports the parked window: no focus follow pulls workspace 1 back.
+        let _ = report(mut runtime, 10)
+        assert switcher_main_workspace(runtime) == .Some(ws(2))
+        assert switcher_history(runtime) == [31, 10]
+    }
+}
+
+test "switch target focuses a float by its window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        runtime.backend.calls.clear()
+        let (result, _) = switcher_run(
+            mut runtime,
+            WorkerAction.SwitchTarget { workspace: ws(2), target: .Some(.Window(35)), from_control: false }
+        )
+        let _ = spaceman.unwrap_ok(result)
+        assert switcher_main_workspace(runtime) == .Some(ws(2))
+        assert switcher_focus_calls(runtime) == [35]
+        assert switcher_history(runtime)[0] == 35
+    }
+}
+
+test "switch target on a shown workspace only moves focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        runtime.backend.calls.clear()
+        let (result, _) = switcher_run(
+            mut runtime,
+            WorkerAction.SwitchTarget {
+                workspace: spaceman.WorkspaceId.ONE,
+                target: .Some(slot(20)),
+                from_control: false
+            }
+        )
+        let _ = spaceman.unwrap_ok(result)
+        assert switcher_main_workspace(runtime) == .Some(spaceman.WorkspaceId.ONE)
+        assert switcher_focus_calls(runtime) == [20]
+        assert runtime.rt.parked.contains_key(window(30))
+        assert switcher_history(runtime) == [20, 10]
+    }
+}
+
+test "a failed switch target rolls back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        let _ = runtime.backend.refuses_parking.insert(window(20))
+        runtime.backend.calls.clear()
+        let frames_before = runtime.backend.frames.clone()
+        let (result, snapshot) = switcher_run(
+            mut runtime,
+            WorkerAction.SwitchTarget { workspace: ws(2), target: .Some(slot(31)), from_control: false }
+        )
+        assert result.is_err()
+        assert switcher_main_workspace(runtime) == .Some(spaceman.WorkspaceId.ONE)
+        assert switcher_focus_calls(runtime).is_empty()
+        assert runtime.backend.focused == .Some(window(10))
+        // Workspace 2 still remembers the tile it did, and every window is back where it was.
+        assert runtime.rt.workspaces.preferred_focus(ws(2)) == .Some(window(30))
+        for hidden in [30u32, 31, 35] {
+            assert runtime.rt.parked.contains_key(window(hidden))
+        }
+        assert spaceman.at(runtime.backend.frames, window(10)) == spaceman.at(frames_before, window(10))
+        assert recent(snapshot) == [(spaceman.WorkspaceId.ONE, slot(10))]
+    }
+}
+
+test "switch target rejects a window the workspace does not have" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        runtime.backend.calls.clear()
+        let (result, _) = switcher_run(
+            mut runtime,
+            WorkerAction.SwitchTarget { workspace: ws(2), target: .Some(slot(10)), from_control: false }
+        )
+        assert spaceman.unwrap_err(result) == .Message("Workspace 2 has no slot 10")
+        assert switcher_main_workspace(runtime) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.backend.calls.is_empty()
+        assert runtime.rt.workspaces.preferred_focus(ws(2)) == .Some(window(30))
+    }
+}
+
+test "the switcher snapshot is title free" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let observation = spaceman.unwrap(std.mem.take(mut runtime.backend.observation))
+        for app in move std.mem.take(mut observation.applications) {
+            let titled: spaceman.AppObservation = match move app {
+                .Complete { app, focused, windows } => {
+                    for window in mut windows {
+                        window.title = .Some(SWITCHER_TITLE)
+                        window.document = .Some(DOCUMENT)
+                    }
+                    .Complete { app, focused, windows }
+                }
+                other => other
+            }
+            observation.applications.push(move titled)
+        }
+        runtime.backend.observation = .Some(observation)
+        let _ = report(mut runtime, 10)
+        let snapshot = report(mut runtime, 20)
+        let printed = "$snapshot"
+        assert !printed.contains(SWITCHER_TITLE)
+        assert !printed.contains(DOCUMENT)
+        assert printed.contains(SWITCHER_BUNDLE)
+        // One row per display, each workspace a card with the HUD's tiles and its float chips.
+        let ids = [d.id.clone() for d in snapshot.displays]
+        assert ids == ["main-id", "secondary-id"]
+        let main = snapshot.displays[0]
+        assert main.visible == .Some(spaceman.WorkspaceId.ONE)
+        let one = main.workspaces[0]
+        assert one.workspace == spaceman.WorkspaceId.ONE
+        assert one.rank == .Some(0)
+        let tiles = [(tile.tile.key, tile.rank, tile.active) for tile in one.tiles]
+        assert tiles == [(10, .Some(1), false), (20, .Some(0), true)]
+        let two = spaceman.unwrap(spaceman.find_view(main.workspaces, { item => item.workspace == ws(2) }))
+        assert two.rank == .None
+        assert two.tiles.len() == 2
+        let chips = [chip.window_id for chip in two.floating]
+        assert chips == [35]
+    }
+}
+
+test "an unmanaged window s focus leaves no active window so a quick command tab returns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = switcher_desks()
+        let _ = report(mut runtime, 10)
+        let snapshot = report(mut runtime, 20)
+        assert snapshot.active is .Some(window) && window.window == 20
+        assert snapshot.previous_target() is .Some(window) && window.window == 10
+        assert snapshot.focused_visible_workspace == .Some(spaceman.WorkspaceId.ONE)
+        // Settings, Spotlight or a dialog takes focus: no workspace owns it.
+        let snapshot = report(mut runtime, 99)
+        assert switcher_history(runtime) == [20, 10]
+        assert snapshot.active == .None
+        // A quick ⌘Tab goes back to the window focus left, not past it.
+        assert snapshot.previous_target() is .Some(window) && window.window == 20
+        assert snapshot.focused_visible_workspace == .Some(spaceman.WorkspaceId.ONE)
+        let tiles = [(tile.tile.key, tile.active) for tile in snapshot.displays[0].workspaces[0].tiles]
+        assert tiles == [(10, false), (20, false)]
+        // Focus comes back: the window is active again.
+        let snapshot = report(mut runtime, 20)
+        assert snapshot.active is .Some(window) && window.window == 20
+    }
+}
+
+/// The card of `workspace`, on whichever display it is.
+fn switcher_card(snapshot: UiSwitcherSnapshot, workspace: spaceman.WorkspaceId) -> UiSwitcherWorkspace {
+    for display in snapshot.displays {
+        if spaceman.find_view(display.workspaces, { card => card.workspace == workspace }) is .Some(card) { return card.to_owned() }
+    }
+    spaceman.unreachable()
+}
+
+test "a recent float keeps its chip past the chip limit" {
+    let runtime = switcher_desks()
+    // Workspace 2 already floats 35; ten more puts it past the limit.
+    for id in 50..60u32 {
+        runtime.rt.workspaces.own_floating(window(id), ws(2))
+    }
+    // The last of them by window order is the one focused most recently.
+    runtime.note_mru_focus(window(59))
+    let snapshot = runtime.switcher_snapshot(outputs(), .None)
+    let two = switcher_card(snapshot, ws(2))
+    let chips = [chip.window_id for chip in two.floating]
+    assert chips.len() == HUD_MAX_FLOATING
+    assert chips.contains(59)
+    let sorted = chips.clone()
+    sorted.sort()
+    assert chips == sorted
+    let ranked = spaceman.unwrap(spaceman.find_view(two.floating, { item => item.window_id == 59 }))
+    assert ranked.rank == .Some(0)
+    assert !ranked.active
+}
+
+test "fullscreen unvisited orders front tile first while keeping layout tile order" {
+    let runtime = switcher_desks()
+    // Workspace 2 holds two unvisited tiled windows (30, 31) in Fullscreen Layout with 31 in front.
+    runtime.rt.workspaces.set_deck(ws(2), .Monocle)
+    runtime.rt.workspaces.remember_focus(ws(2), window(31))
+    let snapshot = runtime.switcher_snapshot(outputs(), .None)
+    let two = switcher_card(snapshot, ws(2))
+    assert two.fullscreen
+    assert two.tiles.len() == 2
+    // Tiles keep stable layout order [30, 31] while front_tile names 31's slot.
+    assert [tile.window for tile in two.tiles] == [.Some(30), .Some(31)]
+    assert two.front_tile == .Some(two.tiles[1].tile.key)
+    // Unvisited windows on Workspace 2 list the front tile (31) before the buried back tile (30).
+    let ws2_unvisited: Vec<u32> = [entry.window for entry in snapshot.unvisited if entry.workspace == ws(2)]
+    assert ws2_unvisited[0] == 31
+    assert ws2_unvisited.contains(30)
+}

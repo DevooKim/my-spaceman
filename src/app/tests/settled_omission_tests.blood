@@ -1,0 +1,284 @@
+/// A second window its app leaves out of the Accessibility snapshot past the omission settle,
+/// while still on screen, then lists again (Slack's second window did this repeatedly): it
+/// floats in place until observed steadily, instead of splitting its app's tile each time.
+namespace spaceman.app
+
+pub const MAIN: u32 = 10
+
+pub const SECOND: u32 = 11
+
+fn listed(runtime: TestRuntime, focused: u32, ids: [u32]) -> spaceman.NativeObservation {
+    let windows = [((window(id), runtime.backend.frames.get_cloned(window(id)) ?? frame(50))) for id in ids]
+    observation_for_windows("com.example.Test", window(focused), windows)
+}
+
+fn cycle(mut runtime: TestRuntime) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+}
+
+fn written(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    runtime.backend.calls.any({ item =>
+        (item is .Apply(applied, _) | .SetPosition(applied, _) && applied == window)
+    })
+}
+
+fn settled_omission_tiles(runtime: TestRuntime, workspace: spaceman.WorkspaceId) -> Vec<spaceman.PhysicalWindowId> {
+    runtime.rt.workspaces.engine(workspace).bound_windows()
+}
+
+/// The main window tiled alone; the second window shows up and tiles beside it at once.
+fn split_pair() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let backend = FakeBackend {
+        frames: {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for item in [(window(MAIN), frame(50)), (window(SECOND), frame(50))] {
+                out.insert(item.0, item.1)
+            }
+            out
+        },
+        focused: .Some(window(MAIN)),
+        frontmost: .Some(window(MAIN).app)
+    }
+    let runtime = runtime(backend)
+    runtime.backend.observation = .Some(listed(runtime, MAIN, [MAIN, SECOND]))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(MAIN))
+    cycle(mut runtime)
+    runtime
+}
+
+/// Drops the second window from the snapshot until its tile retires, while the window server
+/// keeps it on screen.
+fn omit_until_retired(mut runtime: TestRuntime) needs { spaceman.Log, std.sys.Clock } {
+    runtime.backend.observation = .Some(listed(runtime, MAIN, [MAIN]))
+    cycle(mut runtime)
+    assert runtime.rt.workspaces.workspace_of(window(SECOND)) == .Some(spaceman.WorkspaceId.ONE)
+    runtime.backend.advance(OMISSION_SETTLE + spaceman.millis(100))
+    cycle(mut runtime)
+    assert runtime.rt.workspaces.residency(window(SECOND)) == .None
+    assert spaceman.at(runtime.backend.frames, window(MAIN)) == outputs().main().frame
+}
+
+fn relist(mut runtime: TestRuntime, focused: u32) needs { spaceman.Log, std.sys.Clock } {
+    runtime.backend.observation = .Some(listed(runtime, focused, [MAIN, SECOND]))
+    runtime.backend.calls.clear()
+    cycle(mut runtime)
+}
+
+/// The second window back after a settled omission, floating in place on workspace one.
+fn held() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let runtime = split_pair()
+    omit_until_retired(mut runtime)
+    relist(mut runtime, MAIN)
+    assert_floats_in_place(runtime, "first listing back")
+    runtime
+}
+
+fn assert_floats_in_place(runtime: TestRuntime, context: str) {
+    assert runtime.rt.workspaces.residency(window(SECOND)) is .Some(
+        .Floating { workspace, cause: .Automatic, .. }
+    ) && workspace == spaceman.WorkspaceId.ONE
+    assert !written(runtime, window(SECOND))
+    assert spaceman.at(runtime.backend.frames, window(MAIN)) == outputs().main().frame
+}
+
+test "a relisted second window floats in place until steady then tiles once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = held()
+        // Dropped again for a moment, then back: the steady wait starts over.
+        runtime.backend.advance(OMISSION_SETTLE / 2)
+        runtime.backend.observation = .Some(listed(runtime, MAIN, [MAIN]))
+        cycle(mut runtime)
+        runtime.backend.advance(OMISSION_SETTLE / 2)
+        relist(mut runtime, MAIN)
+        assert_floats_in_place(runtime, "back after a brief omission")
+        runtime.backend.advance(OMISSION_SETTLE / 2)
+        relist(mut runtime, MAIN)
+        assert_floats_in_place(runtime, "observed for less than the settle")
+        runtime.backend.advance(OMISSION_SETTLE / 2)
+        relist(mut runtime, MAIN)
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.ONE) == [window(MAIN), window(SECOND)]
+        assert runtime.rt.settled_omissions.is_empty()
+        runtime.backend.advance(OMISSION_SETTLE)
+        relist(mut runtime, MAIN)
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.ONE) == [window(MAIN), window(SECOND)]
+    }
+}
+
+test "an unavailable snapshot proves nothing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = held()
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [spaceman.AppObservation.Unavailable { app: window(MAIN).app, error: "timed out" }]
+        })
+        runtime.backend.advance(OMISSION_SETTLE / 2)
+        cycle(mut runtime)
+        assert runtime.rt.settled_omissions.contains(window(SECOND))
+        // The listing it already had still counts toward steady.
+        runtime.backend.advance(OMISSION_SETTLE / 2)
+        relist(mut runtime, MAIN)
+        assert runtime.rt.workspaces.workspace_of(window(SECOND)) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "another new window tiles at once while one is held" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = held()
+        runtime.backend.frames.insert(window(12), frame(50))
+        runtime.backend.observation = .Some(listed(runtime, MAIN, [MAIN, SECOND, 12]))
+        cycle(mut runtime)
+        assert runtime.rt.workspaces.workspace_of(window(12)) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(window(SECOND)).is_some()
+    }
+}
+
+test "a lone window back after a settled omission tiles at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = split_pair()
+        omit_until_retired(mut runtime)
+        // Its app no longer holds a tile: nothing to split, so nothing to wait for.
+        let _ = runtime.backend.frames.remove(window(MAIN))
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(listed(runtime, SECOND, []))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        cycle(mut runtime)
+        cycle(mut runtime)
+        assert runtime.rt.workspaces.workspace_of(window(MAIN)) == .None
+        runtime.backend.focused = .Some(window(SECOND))
+        runtime.backend.observation = .Some(listed(runtime, SECOND, [SECOND]))
+        cycle(mut runtime)
+        assert runtime.rt.workspaces.workspace_of(window(SECOND)) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.settled_omissions.is_empty()
+    }
+}
+
+test "a float or tile rule still decides" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<str> = ["float", "tile"]
+        for action in items {
+            let runtime = split_pair()
+            omit_until_retired(mut runtime)
+            runtime.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = '$action'"
+            ))
+            relist(mut runtime, MAIN)
+            cycle(mut runtime)
+            let floats = runtime.rt.workspaces.floating_workspace_of(window(SECOND)).is_some()
+            assert floats == (action == "float")
+            assert runtime.rt.settled_omissions.is_empty()
+        }
+    }
+}
+
+test "a route for the first window only still holds the second" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = split_pair()
+        omit_until_retired(mut runtime)
+        runtime.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 1"
+        ))
+        relist(mut runtime, MAIN)
+        assert_floats_in_place(runtime, "bundle-level route")
+    }
+}
+
+test "toggle float on a held window tiles it at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = held()
+        runtime.backend.focused = .Some(window(SECOND))
+        relist(mut runtime, SECOND)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.ONE) == [window(MAIN), window(SECOND)]
+        cycle(mut runtime)
+        assert runtime.rt.settled_omissions.is_empty()
+        // Toggled again it floats by hand, as any tile does.
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.is_manual_float(window(SECOND))
+    }
+}
+
+test "pin or move keeps a held window where the user put it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = held()
+        runtime.backend.focused = .Some(window(SECOND))
+        relist(mut runtime, SECOND)
+        let _ = spaceman.unwrap_ok(runtime.toggle_pin(outputs(), std.sync.Atomic.new(false)))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        relist(mut runtime, SECOND)
+        assert runtime.rt.workspaces.is_manual_float(window(SECOND))
+        assert runtime.rt.workspaces.is_pinned_by_hand(window(SECOND))
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.ONE) == [window(MAIN)]
+        let runtime = held()
+        let _ = spaceman.unwrap_ok(runtime.move_window(
+            window(SECOND),
+            spaceman.WorkspaceId.TWO,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        relist(mut runtime, MAIN)
+        assert runtime.rt.workspaces.floating_workspace_of(window(SECOND)) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.is_manual_float(window(SECOND))
+        assert runtime.rt.settled_omissions.is_empty()
+    }
+}
+
+test "it tiles on the workspace it came back on not the one switched to" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = held()
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false)))
+        // Even listed while workspace two shows, it waits with workspace one.
+        for item in 0..3 {
+            runtime.backend.advance(OMISSION_SETTLE)
+            relist(mut runtime, MAIN)
+        }
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.TWO).is_empty()
+        assert runtime.rt.workspaces.floating_workspace_of(window(SECOND)) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), std.sync.Atomic.new(false)))
+        relist(mut runtime, MAIN)
+        assert runtime.rt.workspaces.floating_workspace_of(window(SECOND)).is_some()
+        runtime.backend.advance(OMISSION_SETTLE)
+        relist(mut runtime, MAIN)
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.ONE) == [window(MAIN), window(SECOND)]
+        assert settled_omission_tiles(runtime, spaceman.WorkspaceId.TWO).is_empty()
+    }
+}
+
+test "a window that really closes leaves nothing behind" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = held()
+        let _ = runtime.backend.frames.remove(window(SECOND))
+        runtime.backend.observation = .Some(listed(runtime, MAIN, [MAIN]))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        cycle(mut runtime)
+        cycle(mut runtime)
+        assert runtime.rt.workspaces.residency(window(SECOND)) == .None
+        assert runtime.rt.settled_omissions.is_empty()
+    }
+}
+
+test "a pinned hand float comes back pinned in place" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = split_pair()
+        runtime.backend.focused = .Some(window(SECOND))
+        relist(mut runtime, SECOND)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), std.sync.Atomic.new(false)))
+        let _ = spaceman.unwrap_ok(runtime.toggle_pin(outputs(), std.sync.Atomic.new(false)))
+        let floated = spaceman.at(runtime.backend.frames, window(SECOND))
+        runtime.backend.focused = .Some(window(MAIN))
+        runtime.backend.observation = .Some(listed(runtime, MAIN, [MAIN]))
+        cycle(mut runtime)
+        runtime.backend.advance(spaceman.millis(2500))
+        cycle(mut runtime)
+        assert runtime.rt.workspaces.residency(window(SECOND)) == .None
+        relist(mut runtime, MAIN)
+        assert runtime.rt.workspaces.is_manual_float(window(SECOND))
+        assert runtime.rt.workspaces.is_pinned_by_hand(window(SECOND))
+        assert spaceman.at(runtime.backend.frames, window(SECOND)) == floated
+        assert spaceman.at(runtime.backend.frames, window(MAIN)) == outputs().main().frame
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false)))
+        relist(mut runtime, MAIN)
+        assert !runtime.rt.parked.contains_key(window(SECOND))
+    }
+}

@@ -1,0 +1,68 @@
+namespace spaceman.app
+
+test "background unhide during a fresh park is re parked without waiting for the grace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let unhidden = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                tiled,
+                [(tiled, frame(50)), (unhidden, frame(600))]
+            )),
+            frontmost: .Some(spaceman.AppInstanceId { pid: 999, launched_at: 999 })
+        }
+        backend.frames.insert(tiled, frame(50))
+        // Unhiding the app in the background put the window back on screen, away
+        // from its pre-park frame (#693).
+        backend.frames.insert(unhidden, frame(600))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, unhidden)
+        let _ = runtime.rt.parked.insert(unhidden, frame(400), .None)
+        // Parked from frame(400) a second ago; the grace is still running.
+        let now = runtime.backend.now()
+        runtime.rt.parked.park_applied_from(unhidden, now, frame(400))
+        runtime.backend.advance(spaceman.seconds(1))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.parked.get(unhidden) == .Some(frame(400))
+        assert runtime.rt.workspaces.workspace_of(unhidden) == .Some(hidden)
+        assert !outputs().union().contains_center(spaceman.at(runtime.backend.frames, unhidden))
+    }
+}
+
+test "stale readback after a cross display park waits out the grace" {
+    provide { spaceman.Log.Null } {
+        let tiled = window(10)
+        let moved = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation(tiled, frame(50))),
+            frontmost: .Some(spaceman.AppInstanceId { pid: 999, launched_at: 999 }),
+            // The window server still reports the pre-park frame for a moment.
+            frozen_server_frames: true
+        }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(moved, frame(400))
+        backend.server_frames.insert(moved, frame(400))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, moved)
+        let main = outputs().main().frame
+        let secondary = spaceman.unwrap(spaceman.find(outputs().frames(), { item => item != main }))
+        assert runtime.park_window_across(moved, main, secondary, outputs()) == .Applied
+        // The recovery frame moved onto the other display; the window did not.
+        let recovery = spaceman.unwrap(runtime.rt.parked.get(moved))
+        assert recovery != frame(400)
+        let writes = runtime.backend.parked_writes.len()
+        runtime.backend.advance(spaceman.seconds(1))
+        let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+        let visible = runtime.visible_workspaces(outputs())
+        let _ = runtime.park_inactive(outputs(), visible, server_frames, std.sync.Atomic.new(false), mut 0)
+        assert runtime.backend.parked_writes.len() == writes
+        assert runtime.rt.parked.reparks(moved) == 0
+        assert runtime.rt.parked.get(moved) == .Some(recovery)
+        assert runtime.rt.workspaces.workspace_of(moved) == .Some(hidden)
+    }
+}

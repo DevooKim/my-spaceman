@@ -1,0 +1,329 @@
+/// `[labs] window_overlay`: the card buttons act on their own window, focused or not.
+namespace spaceman.app
+
+/// Two tiles on workspace 1, the left one (`window(10)`) focused.
+fn two_tiles() -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [(window(10), frame(50)), (window(20), frame(500))]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(windows.to_vec()),
+        focused: .Some(window(10)),
+        frontmost: .Some(window(10).app),
+        observation: .Some(observation_for_windows("com.example.Test", window(10), windows))
+    }
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(20))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    runtime.backend.calls.clear()
+    runtime
+}
+
+fn window_overlay_run(
+    mut runtime: TestRuntime,
+    command: WindowOverlayCommand
+) -> UiWindowOverlay needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let status = spaceman.unwrap_ok(runtime.window_overlay_command(command, outputs(), std.sync.Atomic.new(false)))
+    spaceman.unwrap(status.window_overlay)
+}
+
+fn card(overlay: UiWindowOverlay, id: u32) -> UiWindowOverlayWindow {
+    for display in overlay.displays {
+        if spaceman.find_view(display.windows, { card => card.window == window(id) }) is .Some(card) { return card.to_owned() }
+    }
+    spaceman.unreachable()
+}
+
+test "the snapshot lists each visible window title free with its swaps" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let overlay = window_overlay_run(mut runtime, .Snapshot)
+        let main = overlay.displays[0]
+        assert main.id == "main-id"
+        assert main.workspace == spaceman.WorkspaceId.ONE
+        assert !main.fullscreen
+        assert main.screen == outputs().main().frame
+        let left = card(overlay, 10)
+        let right = card(overlay, 20)
+        assert left.bundle_id == .Some("com.example.Test")
+        assert (left.floating, left.pinned) == (false, false)
+        assert left.swaps == [.Right]
+        assert right.swaps == [.Left]
+        // Every numbered workspace can be sent to; the first five sit on this display.
+        let listed = [entry.workspace for entry in main.workspaces]
+        assert listed == [item for item in spaceman.WorkspaceId.numbered()]
+        let one = main.workspaces[0]
+        assert one.occupied() && one.on_this_display
+        // Workspace 1 is the one the main display (display 1) shows.
+        assert (one.display, one.visible) == (1, true)
+        assert !main.workspaces[1].visible
+        assert one.windows == 2
+        // Two windows of one app name it once.
+        assert one.apps == ["com.example.Test"]
+        let six = main.workspaces[5]
+        assert !six.occupied() && !six.on_this_display
+        // The secondary display is display 2, and shows workspace 6.
+        assert (six.display, six.visible) == (2, true)
+        assert six.apps.is_empty()
+        // The card of the window with keyboard focus says so, and only that one.
+        assert left.focused && !right.focused
+        // Nothing a window shows but its app: the debug form carries no title field at all.
+        assert !"$overlay".contains("title")
+    }
+}
+
+test "floating an unfocused window floats that window not the focused one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let overlay = window_overlay_run(mut runtime, .ToggleFloat(window(20)))
+        assert runtime.rt.workspaces.workspace_of(window(20)) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(window(20)) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(window(10)) == .Some(spaceman.WorkspaceId.ONE)
+        assert card(overlay, 20).floating
+        assert card(overlay, 10).swaps.is_empty()
+        // And back: it tiles again.
+        let overlay = window_overlay_run(mut runtime, .ToggleFloat(window(20)))
+        assert runtime.rt.workspaces.workspace_of(window(20)) == .Some(spaceman.WorkspaceId.ONE)
+        assert !card(overlay, 20).floating
+    }
+}
+
+test "pinning an unfocused window pins that window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let overlay = window_overlay_run(mut runtime, .TogglePin(window(20)))
+        assert runtime.rt.workspaces.is_pinned(window(20))
+        assert !runtime.rt.workspaces.is_pinned(window(10))
+        let pinned = card(overlay, 20)
+        assert pinned.pinned && pinned.floating
+        let _ = window_overlay_run(mut runtime, .TogglePin(window(20)))
+        assert !runtime.rt.workspaces.is_pinned(window(20))
+    }
+}
+
+test "sending an unfocused window moves it without moving focus or the pointer" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let overlay = window_overlay_run(
+            mut runtime,
+            WindowOverlayCommand.MoveTo { window: window(20), workspace: spaceman.WorkspaceId.TWO }
+        )
+        assert runtime.rt.workspaces.workspace_of(window(20)) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.workspace_of(window(10)) == .Some(spaceman.WorkspaceId.ONE)
+        assert overlay.displays[0].windows.all({ item => item.window != window(20) })
+        // The chips say where it went: one window left here, one now there.
+        let chips = overlay.displays[0].workspaces
+        assert (chips[0].windows, chips[1].windows) == (1, 1)
+        assert chips[1].apps == ["com.example.Test"]
+        assert !runtime.backend.calls.any({ item => item is .WarpPointer(_) | .Focus(_) })
+    }
+}
+
+test "swapping an unfocused tile swaps it with its neighbour" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let before = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows()
+        assert before == [window(10), window(20)]
+        let overlay = window_overlay_run(mut runtime, .Swap(window(20), .Left))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [window(20), window(10)]
+        assert card(overlay, 20).swaps == [.Right]
+    }
+}
+
+test "fullscreen layout from a card puts that window in front and shows only it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let overlay = window_overlay_run(mut runtime, .ToggleFullscreen(window(20)))
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        let main = overlay.displays[0]
+        assert main.fullscreen
+        let shown = [card.window for card in main.windows]
+        assert shown == [window(20)]
+        assert main.windows[0].swaps.is_empty()
+    }
+}
+
+test "hidden minimized and dismissed windows have no cards even with live ax frames" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for floating in items {
+            let runtime = two_tiles()
+            if floating { let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20))) }
+            // A dismissed accessory panel can retain both its AXWindow and its old CG bounds.
+            // Cmd+H and minimize likewise remove it only from CG's on-screen list.
+            let _ = runtime.backend.ordered_out.insert(20)
+            assert runtime.backend.window_server_frame(window(20)).is_some()
+            assert runtime.backend.frame(window(20)).is_ok()
+            let overlay = window_overlay_run(mut runtime, .Snapshot)
+            assert overlay.displays[0].windows.len() == 1
+            assert overlay.displays[0].windows[0].window == window(10)
+        }
+    }
+}
+
+test "missing window server evidence never falls back to a layout frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for floating in items {
+            let items: Vec<bool> = [false, true]
+            for unavailable in items {
+                let runtime = two_tiles()
+                if floating { let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20))) }
+                let _ = runtime.backend.frames.remove(window(20))
+                let _ = runtime.backend.server_frames.remove(window(20))
+                runtime.backend.server_snapshot_unavailable = unavailable
+                let overlay = window_overlay_run(mut runtime, .Snapshot)
+                assert overlay.displays.all({ item =>
+                    (item.windows.all({ item => item.window != window(20) && !unavailable }))
+                })
+            }
+        }
+    }
+}
+
+test "off display empty and parking strip frames have no cards" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let screen = outputs().main().frame
+        let invalid: [spaceman.Rect; 6] = [
+            spaceman.Rect { x: -10000, ..frame(0) },
+            spaceman.Rect { width: 0, ..frame(50) },
+            spaceman.Rect { height: 0, ..frame(50) },
+            spaceman.Rect { width: -10, ..frame(50) },
+            spaceman.Rect { x: screen.x + screen.width - 1, ..frame(0) },
+            outputs().displays()[1].frame
+        ]
+        let items: Vec<bool> = [false, true]
+        for floating in items {
+            for frame in invalid {
+                let runtime = two_tiles()
+                if floating { let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20))) }
+                runtime.backend.server_frames.insert(window(20), frame)
+                let overlay = window_overlay_run(mut runtime, .Snapshot)
+                assert overlay.displays[0].windows.all({ item => item.window != window(20) })
+            }
+        }
+    }
+}
+
+test "a visible float with its center off display still has a card" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20)))
+        let frame = spaceman.Rect { x: -300, y: 100, width: 400, height: 300 }
+        runtime.backend.server_frames.insert(window(20), frame)
+        // AX observations may omit a window temporarily; fresh CG visibility is sufficient.
+        runtime.backend.observation = .None
+        let overlay = window_overlay_run(mut runtime, .Snapshot)
+        assert card(overlay, 20).frame == frame
+    }
+}
+
+test "fullscreen layout skips an ordered out front tile for the visible one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let _ = window_overlay_run(mut runtime, .ToggleFullscreen(window(20)))
+        let _ = runtime.backend.ordered_out.insert(20)
+        let overlay = window_overlay_run(mut runtime, .Snapshot)
+        let shown = [card.window for card in overlay.displays[0].windows]
+        assert shown == [window(10)]
+    }
+}
+
+test "a pinned float straddling two displays gets one card where its center sits" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let _ = window_overlay_run(mut runtime, .TogglePin(window(20)))
+        // Center is at x=1050 (secondary display: 1000..2000), while 150px overlaps main (0..1000).
+        let straddling = spaceman.Rect { x: 850, y: 100, width: 400, height: 300 }
+        runtime.backend.server_frames.insert(window(20), straddling)
+        let overlay = window_overlay_run(mut runtime, .Snapshot)
+        let cards = [display.id.clone() for display in overlay.displays if display.windows.any({ item =>
+            item.window == window(20)
+        })]
+        assert cards == ["secondary-id"]
+    }
+}
+
+/// The main display's cards, back to front, by window ID.
+fn window_overlay_stacked(overlay: UiWindowOverlay) -> Vec<u32> {
+    [card.window.window_id for card in overlay.displays[0].windows]
+}
+
+/// `window(10)` tiled across the main display, `window(20)` floating where `float` puts it.
+fn tile_and_float(
+    float: spaceman.Rect,
+    move stacking: Option<Vec<u32>>
+) -> UiWindowOverlay needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let runtime = two_tiles()
+    let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20)))
+    let screen = outputs().main().frame
+    runtime.backend.server_frames.insert(window(10), screen)
+    runtime.backend.server_frames.insert(window(20), float)
+    runtime.backend.stacking = stacking
+    window_overlay_run(mut runtime, .Snapshot)
+}
+
+test "a float wholly behind a tile has no card" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // System Settings floating behind a tile that fills the display: nothing of it shows, so
+        // it can't take the pointer, cut a hole in the tile's dim or push the tile's card aside.
+        let overlay = tile_and_float(support_rect(600, 100, 300, 300), .Some([10, 20]))
+        assert window_overlay_stacked(overlay) == [10]
+        // In front of the tile, the same float is listed after it.
+        let overlay = tile_and_float(support_rect(600, 100, 300, 300), .Some([20, 10]))
+        assert window_overlay_stacked(overlay) == [10, 20]
+    }
+}
+
+test "a float peeking out from behind a tile is listed behind it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20)))
+        runtime.backend.server_frames.insert(window(10), support_rect(0, 20, 700, 780))
+        runtime.backend.server_frames.insert(window(20), support_rect(500, 100, 400, 300))
+        runtime.backend.stacking = .Some([10, 20])
+        let overlay = window_overlay_run(mut runtime, .Snapshot)
+        assert window_overlay_stacked(overlay) == [20, 10]
+    }
+}
+
+test "overlapping floats follow the window servers stacking not their ids" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = two_tiles()
+        let _ = window_overlay_run(mut runtime, .ToggleFloat(window(10)))
+        let _ = window_overlay_run(mut runtime, .ToggleFloat(window(20)))
+        let (first, second) = (support_rect(100, 100, 400, 300), support_rect(300, 200, 400, 300))
+        runtime.backend.server_frames.insert(window(10), first)
+        runtime.backend.server_frames.insert(window(20), second)
+        let orders: Vec<(Vec<u32>, Vec<u32>)> = [([10, 20], [20, 10]), ([20, 10], [10, 20])]
+        for item in orders {
+            runtime.backend.stacking = .Some(item.0.clone())
+            let overlay = window_overlay_run(mut runtime, .Snapshot)
+            assert window_overlay_stacked(overlay) == item.1
+        }
+        // A float in front that hides the other whole leaves it no card.
+        runtime.backend.server_frames.insert(window(20), support_rect(150, 150, 100, 100))
+        runtime.backend.stacking = .Some([10, 20])
+        let overlay = window_overlay_run(mut runtime, .Snapshot)
+        assert window_overlay_stacked(overlay) == [10]
+    }
+}
+
+test "without stacking evidence every window keeps its card tiles then floats" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // No order from the window server, or one that names neither window: nothing proves the
+        // float is behind the tile, so neither is dropped, and the order is the same every time.
+        let orders: Vec<Option<Vec<u32>>> = [.None, .Some([]), .Some([999])]
+        for stacking in orders {
+            for item in 0..2 {
+                let overlay = tile_and_float(support_rect(600, 100, 300, 300), stacking.clone())
+                assert window_overlay_stacked(overlay) == [10, 20]
+            }
+        }
+        // A window the order leaves out sits at the back but hides nothing; one it lists still
+        // hides what is behind it.
+        let overlay = tile_and_float(support_rect(600, 100, 300, 300), .Some([20]))
+        assert window_overlay_stacked(overlay) == [10, 20]
+        let overlay = tile_and_float(support_rect(600, 100, 300, 300), .Some([10]))
+        assert window_overlay_stacked(overlay) == [10]
+    }
+}

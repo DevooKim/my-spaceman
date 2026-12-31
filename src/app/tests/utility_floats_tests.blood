@@ -1,0 +1,785 @@
+/// Built-in float defaults (Stickies), `title_contains` rules and pinned floats.
+namespace spaceman.app
+
+pub const UTILITY_FLOATS_STICKIES: str = "com.apple.Stickies"
+
+pub const UTILITY_FLOATS_SAFARI: str = "com.apple.Safari"
+
+fn sticky(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 5, launched_at: 5 }, window_id: id }
+}
+
+fn note(x: i32) -> spaceman.Rect { spaceman.Rect { x, y: 100, width: 220, height: 180 } }
+
+fn stickies_backend(notes: [(spaceman.PhysicalWindowId, spaceman.Rect)]) -> FakeBackend {
+    FakeBackend {
+        frames: {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for item in notes {
+                out.insert(item.0, item.1)
+            }
+            out
+        },
+        observation: .Some(observation_for_windows(UTILITY_FLOATS_STICKIES, notes[0].0, notes))
+    }
+}
+
+fn observe_notes(mut runtime: TestRuntime, notes: [(spaceman.PhysicalWindowId, spaceman.Rect)]) {
+    for item in notes {
+        let at = runtime.backend.frames.ensure(item.0, item.1)
+        let slots = runtime.backend.frames.values_view_mut()
+        let _ = slots[at]
+    }
+    runtime.backend.observation = .Some(observation_for_windows(UTILITY_FLOATS_STICKIES, notes[0].0, notes))
+}
+
+fn active(runtime: TestRuntime) -> Option<spaceman.WorkspaceId> { runtime.rt.workspaces.active_for(.Main) }
+
+test "stickies float at their own size and live on their own workspaces" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = sticky(1)
+        let second = sticky(2)
+        let runtime = runtime(stickies_backend([(first, note(600))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, first) == note(600)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(first)
+        observe_notes(mut runtime, [(first, note(600)), (second, note(300))])
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(second) == .Some(spaceman.WorkspaceId.TWO)
+        assert spaceman.at(runtime.backend.frames, second) == note(300)
+        assert runtime.rt.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.contains_key(first)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(first)
+        assert spaceman.at(runtime.backend.frames, first) == note(600)
+        assert runtime.rt.parked.contains_key(second)
+    }
+}
+
+test "a tile rule overrides the built in stickies default" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = sticky(1)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\naction = 'tile'"
+        ))
+        let runtime = runtime_with_config(stickies_backend([(window, note(600))]), config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(window) == .None
+        assert spaceman.at(runtime.backend.frames, window) == outputs().main().frame
+    }
+}
+
+/// Gives each app's windows these titles, in order.
+fn set_titles(mut observation: spaceman.NativeObservation, titles: [str]) {
+    for app in move std.mem.take(mut observation.applications) {
+        let titled: spaceman.AppObservation = match move app {
+            .Complete { app, focused, windows } => {
+                for at in 0..windows.len() { windows[at].title = .Some(titles[at].clone()) }
+                .Complete { app, focused, windows }
+            }
+            other => other
+        }
+        observation.applications.push(move titled)
+    }
+}
+
+test "title contains routes matching windows without persisting titles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let work = window(10)
+        let personal = window(11)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_SAFARI'\ntitle_contains = 'work'\naction = 'route'\nworkspace = 2"
+        ))
+        let observation = observation_for_windows(
+            UTILITY_FLOATS_SAFARI,
+            work,
+            [(work, frame(50)), (personal, frame(500))]
+        )
+        set_titles(mut observation, ["WORK — Pull Request #42", "Weekend plans"])
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(work, frame(50)), (personal, frame(500))]),
+            observation: .Some(observation)
+        }
+        let runtime = runtime_with_config(backend, config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(work) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.workspace_of(personal) == .Some(spaceman.WorkspaceId.ONE)
+        let persisted = spaceman.encode(spaceman.unwrap(runtime.backend.workspace_state.clone()))
+        assert !persisted.lower().contains("work —")
+        assert !persisted.contains("Weekend")
+    }
+}
+
+fn pin_config() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\naction = 'pin'"
+    ))
+}
+
+test "a pinned float stays visible across switches and never pulls focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = sticky(1)
+        let runtime = runtime_with_config(stickies_backend([(window, note(600))]), pin_config())
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.is_pinned(window)
+        let items: Vec<spaceman.WorkspaceId> = [
+            spaceman.WorkspaceId.TWO,
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        ]
+        for workspace in items {
+            let _ = spaceman.unwrap_ok(runtime.switch(workspace, outputs(), cancelled))
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert !runtime.rt.parked.contains_key(window)
+            assert spaceman.at(runtime.backend.frames, window) == note(600)
+            assert !runtime.backend.parked_writes.contains(window)
+        }
+        // Clicking the note on workspace 3 does not switch back to its owner.
+        runtime.backend.focused = .Some(window)
+        runtime.backend.frontmost = .Some(window.app)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert active(runtime) == spaceman.WorkspaceId.new(3).ok()
+        // Pause and quit restore everything parked; the pinned note never was.
+        assert runtime.restore_all() == 0
+        assert runtime.rt.parked.is_empty()
+        assert spaceman.at(runtime.backend.frames, window) == note(600)
+    }
+}
+
+test "activating an app whose only window is pinned never switches to its owner" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = sticky(1)
+        let runtime = runtime_with_config(stickies_backend([(window, note(600))]), pin_config())
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.floating_workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.is_pinned(window)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // Clicking the app in the Dock (or unminimizing it) makes it frontmost
+        // before Accessibility reports its window as focused (#465).
+        runtime.backend.focused = .None
+        runtime.backend.frontmost = .Some(window.app)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert active(runtime) == .Some(spaceman.WorkspaceId.TWO)
+        assert !runtime.rt.parked.contains_key(window)
+    }
+}
+
+test "a pin rule added while a note is parked brings it back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = sticky(1)
+        let runtime = runtime(stickies_backend([(window, note(600))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(window)
+        // Some time later (past the restore retry throttle) the user adds a pin rule.
+        runtime.backend.advance(spaceman.seconds(3))
+        runtime.replace_config(pin_config())
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.is_pinned(window)
+        assert !runtime.rt.parked.contains_key(window)
+        assert spaceman.at(runtime.backend.frames, window) == note(600)
+        assert active(runtime) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+/// As after a restart with every Stickies note minimized: no observation lists the app, so
+/// neither its bundle nor its notes' titles are known, and only the rule probe can read them.
+fn forget_stickies_as_after_a_restart(mut runtime: TestRuntime, probes: [(u32, Option<str>, bool)]) {
+    runtime.rt.memory.bundles.clear()
+    runtime.rt.memory.identities.clear()
+    runtime.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+    runtime.backend.rule_probes = spaceman.map_of([(item.0, (UTILITY_FLOATS_STICKIES.clone(), item.1.clone(), item.2)) for item in probes])
+}
+
+test "a pin rule matches a parked window whose app was never observed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // After a restart, an app whose every window is minimized is in no observation, so its
+        // bundle is not known yet; the pin rule still finds the window by asking its app (#697).
+        let window = sticky(1)
+        let runtime = runtime(stickies_backend([(window, note(600))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(window)
+        forget_stickies_as_after_a_restart(mut runtime, [(1, .None, true)])
+        runtime.backend.advance(spaceman.seconds(3))
+        runtime.replace_config(pin_config())
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.is_pinned(window)
+        assert !runtime.rt.parked.contains_key(window)
+        // Read once; the answer is remembered.
+        assert runtime.backend.rule_probe_calls == [1]
+    }
+}
+
+test "a never observed parked note keeps an earlier title rule over a pin rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // The title read from the running app decides as an observed one would (#549, #697); a
+        // title it could not read yet waits rather than let the bundle-wide pin win.
+        let (quiet, public, unread) = (sticky(1), sticky(2), sticky(3))
+        let notes: [(spaceman.PhysicalWindowId, spaceman.Rect); 3] = [
+            (quiet, note(600)),
+            (public, note(300)),
+            (unread, note(750))
+        ]
+        // Keep the center on main, whose right edge is x=1000.
+        let rules: fn(str) -> spaceman.config.Config = { action: str =>
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\ntitle_contains = 'qUiEt'\naction = 'float'\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\naction = '$action'"
+            ))
+        }
+        let runtime = runtime_with_config(stickies_backend(notes), rules("float"))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        for item in notes {
+            assert runtime.rt.workspaces.floating_workspace_of(item.0) == .Some(spaceman.WorkspaceId.ONE)
+        }
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        for item in notes {
+            assert runtime.rt.parked.contains_key(item.0)
+        }
+        forget_stickies_as_after_a_restart(
+            mut runtime,
+            [(1, .Some("C1 Quiet"), true), (2, .Some("C2 Public"), true), (3, .None, false)]
+        )
+        runtime.backend.advance(spaceman.seconds(3))
+        runtime.replace_config(rules("pin"))
+        for item in 0..3 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert runtime.rt.workspaces.is_pinned(public)
+            assert !runtime.rt.parked.contains_key(public)
+            let items: Vec<spaceman.PhysicalWindowId> = [quiet, unread]
+            for window in items {
+                assert !runtime.rt.workspaces.is_pinned(window)
+                assert runtime.rt.parked.contains_key(window)
+            }
+            runtime.backend.advance(spaceman.seconds(3))
+        }
+        assert active(runtime) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+test "a pin rule added while a tile is parked floats and brings it back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let editor = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(editor, frame(50))]),
+                observation: .Some(observation(editor, frame(50)))
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(editor) == .Some(spaceman.WorkspaceId.ONE)
+        let tiled_at = spaceman.at(runtime.backend.frames, editor)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(editor)
+        runtime.backend.advance(spaceman.seconds(3))
+        runtime.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'pin'"
+            ))
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(editor) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(editor) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.is_pinned(editor)
+        assert !runtime.rt.parked.contains_key(editor)
+        assert spaceman.at(runtime.backend.frames, editor) == tiled_at
+        // It came from a tile, so its app's first-window route stays used (#664).
+        assert runtime.rt.workspaces.app_holds_route(editor.app)
+        assert active(runtime) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+test "ctl pin floats and pins the focused window then unpins where it is seen" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let editor = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(editor, frame(50))]),
+                observation: .Some(observation(editor, frame(50))),
+                focused: .Some(editor)
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(editor) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(runtime.toggle_pin(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(editor) == .None
+        assert runtime.rt.workspaces.is_pinned_by_hand(editor)
+        assert runtime.backend.workspace_state is .Some(state) && (state.validate().is_ok()
+            && state != spaceman.workspace.WorkspaceState.default())
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(editor)
+        runtime.backend.focused = .Some(editor)
+        let _ = spaceman.unwrap_ok(runtime.toggle_pin(outputs(), cancelled))
+        assert !runtime.rt.workspaces.is_pinned(editor)
+        assert runtime.rt.workspaces.floating_workspace_of(editor) == .Some(spaceman.WorkspaceId.TWO)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(editor)
+    }
+}
+
+test "a pin rule reload leaves a parked note an earlier title rule floats" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        a_pin_rule_reload_leaves_a_parked_note_titled("B1 Quiet")
+    }
+}
+
+test "a pin rule reload leaves a parked note matched past the remembered title length" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let long = "${"a".repeat(spaceman.window_memory.MAX_TITLE_LEN + 8)} Quiet"
+        a_pin_rule_reload_leaves_a_parked_note_titled(long)
+    }
+}
+
+fn a_pin_rule_reload_leaves_a_parked_note_titled(quiet_title: str) needs { spaceman.Log, std.sys.Clock } {
+    let quiet = sticky(1)
+    let public = sticky(2)
+    let notes: [(spaceman.PhysicalWindowId, spaceman.Rect); 2] = [(quiet, note(600)), (public, note(300))]
+    let rules: fn(str) -> spaceman.config.Config = { action: str =>
+        spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\ntitle_contains = 'qUiEt'\naction = 'float'\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\naction = '$action'"
+        ))
+    }
+    let backend = stickies_backend(notes)
+    let observation = spaceman.unwrap(std.mem.take(mut backend.observation))
+    set_titles(mut observation, [quiet_title.clone(), "B2 Public"])
+    backend.observation = .Some(observation)
+    let runtime = runtime_with_config(backend, rules("float"))
+    let cancelled = std.sync.Atomic.new(false)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+    let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+    assert runtime.rt.parked.contains_key(quiet)
+    assert runtime.rt.parked.contains_key(public)
+    let parked_at = spaceman.at(runtime.backend.frames, quiet)
+    runtime.backend.advance(spaceman.seconds(3))
+    runtime.replace_config(rules("pin"))
+    for item in 0..4 {
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.is_pinned(public)
+        assert !runtime.rt.parked.contains_key(public)
+        assert !runtime.rt.workspaces.is_pinned(quiet)
+        assert runtime.rt.parked.contains_key(quiet)
+        assert spaceman.at(runtime.backend.frames, quiet) == parked_at
+        runtime.backend.advance(spaceman.seconds(3))
+    }
+    assert active(runtime) == .Some(spaceman.WorkspaceId.TWO)
+}
+
+test "toggle float on focused pinned float tiles it onto shown workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let editor = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(editor, frame(50))]),
+                observation: .Some(observation(editor, frame(50))),
+                focused: .Some(editor)
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(editor) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(runtime.toggle_pin(outputs(), cancelled))
+        assert runtime.rt.workspaces.is_pinned_by_hand(editor)
+        assert runtime.rt.workspaces.floating_workspace_of(editor) == .Some(spaceman.WorkspaceId.ONE)
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert active(runtime) == .Some(spaceman.WorkspaceId.TWO)
+        assert !runtime.rt.parked.contains_key(editor)
+        runtime.backend.focused = .Some(editor)
+        let editor_frame = spaceman.at(runtime.backend.frames, editor)
+        runtime.backend.observation = .Some(observation(editor, editor_frame))
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert !runtime.rt.workspaces.is_pinned(editor)
+        assert runtime.rt.workspaces.floating_workspace_of(editor) == .None
+        assert runtime.rt.workspaces.workspace_of(editor) == .Some(spaceman.WorkspaceId.TWO)
+        assert !runtime.rt.parked.contains_key(editor)
+        let tiled_frame = spaceman.at(runtime.backend.frames, editor)
+        runtime.backend.observation = .Some(observation(editor, tiled_frame))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(editor) == .Some(spaceman.WorkspaceId.TWO)
+        assert !runtime.rt.parked.contains_key(editor)
+    }
+}
+
+test "toggle float on rule pinned float away from home reports stays floating" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let note_win = sticky(10)
+        let runtime = runtime_with_config(stickies_backend([(note_win, note(40))]), pin_config())
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        runtime.backend.focused = .Some(note_win)
+        let err = spaceman.unwrap(runtime.toggle_float(outputs(), cancelled).err())
+        assert "${err}".contains("stays floating")
+        assert runtime.rt.workspaces.is_pinned(note_win)
+    }
+}
+
+test "toggle float refuses to tile pinned float dragged onto unmanaged display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let editor = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(editor, frame(50))]),
+                observation: .Some(observation(editor, frame(50))),
+                focused: .Some(editor)
+            }
+        )
+        runtime.rt.scope = .Main
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.toggle_pin(outputs(), cancelled))
+        assert runtime.rt.workspaces.is_pinned_by_hand(editor)
+        let on_secondary = frame(1150)
+        runtime.backend.frames.insert(editor, on_secondary)
+        runtime.backend.observation = .Some(observation(editor, on_secondary))
+        runtime.backend.focused = .Some(editor)
+        let err = spaceman.unwrap(runtime.toggle_float(outputs(), cancelled).err())
+        assert "${err}".contains("outside the managed display scope")
+        assert runtime.rt.workspaces.is_pinned_by_hand(editor)
+        assert runtime.rt.workspaces.workspace_of(editor) == .None
+    }
+}
+
+test "per display status menu tracks pinned and ignored focus on secondary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = window(10)
+        let pin = sticky(11)
+        let ignored = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 9, launched_at: 9 },
+            window_id: 12
+        }
+        let on_secondary = note(1150)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'pin'\n[[rules]]\nbundle_id = 'com.example.Ignored'\naction = 'ignore'\n"
+        ))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(tile, frame(50)), (pin, on_secondary), (ignored, on_secondary)]),
+            focused: .Some(tile),
+            frontmost: .Some(tile.app),
+            observation: .Some(observe_6(frame(50), tile, tile, pin, on_secondary, ignored))
+        }
+        let rt = runtime_with_config(backend, config)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let tile_frame = spaceman.at(rt.backend.frames, tile)
+        rt.backend.observation = .Some(observe_6(tile_frame, tile, tile, pin, on_secondary, ignored))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.is_pinned(pin)
+        assert rt.rt.workspaces.workspace_of_any(ignored) == .None
+        assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+        assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+        // Focus pinned window on Secondary: history.current stays on Main, but menu shortcuts move.
+        rt.backend.focused = .Some(pin)
+        rt.backend.frontmost = .Some(pin.app)
+        rt.backend.observation = .Some(observe_6(tile_frame, pin, tile, pin, on_secondary, ignored))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        // Switching Main to an empty workspace guards the pin and returns shortcuts to Main.
+        let status = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+        // Focusing an ignored window on Secondary moves shortcuts to Secondary too.
+        rt.backend.focused = .Some(ignored)
+        rt.backend.frontmost = .Some(ignored.app)
+        rt.backend.observation = .Some(observe_6(tile_frame, ignored, tile, pin, on_secondary, ignored))
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        // Switching Main back to its occupied workspace immediately records shown_focus on Main.
+        let status = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+    }
+}
+
+priv fn observe_6(
+    tile_frame: spaceman.Rect,
+    focused: spaceman.PhysicalWindowId,
+    tile: spaceman.PhysicalWindowId,
+    pin: spaceman.PhysicalWindowId,
+    on_secondary: spaceman.Rect,
+    ignored: spaceman.PhysicalWindowId
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: tile.app, bundle_id: "com.example.Editor" },
+                focused: if (focused == tile) { .Some(tile) } else { .None },
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: tile,
+                        frame: tile_frame,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            },
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: pin.app, bundle_id: UTILITY_FLOATS_STICKIES.clone() },
+                focused: if (focused == pin) { .Some(pin) } else { .None },
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: pin,
+                        frame: on_secondary,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            },
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: ignored.app, bundle_id: "com.example.Ignored" },
+                focused: if (focused == ignored) { .Some(ignored) } else { .None },
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: ignored,
+                        frame: on_secondary,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+/// A window, its app's bundle ID and its frame, `.None` once it closed.
+pub struct Listed {
+    pub window: spaceman.PhysicalWindowId
+    pub bundle_id: str
+    pub frame: Option<spaceman.Rect>
+}
+
+/// One app with one window or none, as Accessibility lists it.
+fn listed_app(listed: Listed, focused: Option<spaceman.PhysicalWindowId>) -> spaceman.AppObservation {
+    let id = listed.window
+    let windows: Vec<spaceman.ObservedWindow> = []
+    if listed.frame is .Some(frame) {
+        windows.push(spaceman.ObservedWindow { id, frame, resizable: true, title: .None, document: .None })
+    }
+    .Complete {
+        app: spaceman.ObservedApplication { id: id.app, bundle_id: listed.bundle_id.clone() },
+        focused: if focused == .Some(id) { focused } else { .None },
+        windows
+    }
+}
+
+fn two_app_obs(first: Listed, second: Listed, focused: Option<spaceman.PhysicalWindowId>) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [listed_app(first, focused), listed_app(second, focused)]
+    }
+}
+
+test "per display status menu falls back to main when secondary pin or ignored closes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let secondary_ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let items: Vec<str> = ["pin", "ignore"]
+        for action in items {
+            let (tile, aux, on_secondary) = (window(10), sticky(11), note(1150))
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\naction = '$action'\n"
+            ))
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(tile, frame(50)), (aux, on_secondary)]),
+                focused: .Some(tile),
+                frontmost: .Some(tile.app),
+                observation: .Some(two_app_obs(
+                    Listed { window: tile, bundle_id: "com.example.Editor", frame: .Some(frame(50)) },
+                    Listed { window: aux, bundle_id: UTILITY_FLOATS_STICKIES.clone(), frame: .Some(on_secondary) },
+                    .Some(tile)
+                ))
+            }
+            let rt = runtime_with_config(backend, config)
+            let cancelled = std.sync.Atomic.new(false)
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            let tile_frame = spaceman.at(rt.backend.frames, tile)
+            rt.backend.observation = .Some(two_app_obs(
+                Listed { window: tile, bundle_id: "com.example.Editor", frame: .Some(tile_frame) },
+                Listed { window: aux, bundle_id: UTILITY_FLOATS_STICKIES.clone(), frame: .Some(on_secondary) },
+                .Some(tile)
+            ))
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            rt.backend.focused = .Some(aux)
+            rt.backend.frontmost = .Some(aux.app)
+            rt.backend.observation = .Some(two_app_obs(
+                Listed { window: tile, bundle_id: "com.example.Editor", frame: .Some(tile_frame) },
+                Listed { window: aux, bundle_id: UTILITY_FLOATS_STICKIES.clone(), frame: .Some(on_secondary) },
+                .Some(aux)
+            ))
+            let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+            // Close aux while its app stays frontmost (focused = None): shown_focus is retained for
+            // the sibling-focus guard, but live_shown_focus clears and shortcuts fall back to Main.
+            let _ = rt.backend.frames.remove(aux)
+            let _ = rt.backend.server_frames.remove(aux)
+            rt.backend.focused = .None
+            rt.backend.frontmost = .Some(aux.app)
+            rt.backend.observation = .Some(two_app_obs(
+                Listed { window: tile, bundle_id: "com.example.Editor", frame: .Some(tile_frame) },
+                Listed { window: aux, bundle_id: UTILITY_FLOATS_STICKIES.clone(), frame: .None },
+                .None
+            ))
+            let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.focus.shown_focus() == .Some((aux, secondary_ws))
+            assert rt.rt.focus.live_shown_focus() == .None
+            assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+        }
+    }
+}
+
+test "per display unpin and toggle float on secondary keep menu shortcuts on secondary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let secondary_ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let items: Vec<bool> = [false, true]
+        for tile_it in items {
+            let main_tile = window(10)
+            let pin = spaceman.PhysicalWindowId {
+                app: spaceman.AppInstanceId { pid: 2, launched_at: 2 },
+                window_id: 11
+            }
+            let on_secondary = frame(1150)
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[settings]\nper_display_workspaces = true\n"
+            ))
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(main_tile, frame(50)), (pin, on_secondary)]),
+                focused: .Some(pin),
+                frontmost: .Some(pin.app),
+                observation: .Some(two_app_obs(
+                    Listed { window: main_tile, bundle_id: "com.example.Editor", frame: .Some(frame(50)) },
+                    Listed { window: pin, bundle_id: "com.example.Notes", frame: .Some(on_secondary) },
+                    .Some(pin)
+                ))
+            }
+            let rt = runtime_with_config(backend, config)
+            let cancelled = std.sync.Atomic.new(false)
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            let main_frame = spaceman.at(rt.backend.frames, main_tile)
+            let _ = spaceman.unwrap_ok(rt.toggle_pin(outputs(), cancelled))
+            assert rt.rt.workspaces.is_pinned_by_hand(pin)
+            let pin_frame = spaceman.at(rt.backend.frames, pin)
+            rt.backend.focused = .Some(main_tile)
+            rt.backend.frontmost = .Some(main_tile.app)
+            rt.backend.observation = .Some(two_app_obs(
+                Listed { window: main_tile, bundle_id: "com.example.Editor", frame: .Some(main_frame) },
+                Listed { window: pin, bundle_id: "com.example.Notes", frame: .Some(pin_frame) },
+                .Some(main_tile)
+            ))
+            let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+            assert status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts
+            rt.backend.focused = .Some(pin)
+            rt.backend.frontmost = .Some(pin.app)
+            rt.backend.observation = .Some(two_app_obs(
+                Listed { window: main_tile, bundle_id: "com.example.Editor", frame: .Some(main_frame) },
+                Listed { window: pin, bundle_id: "com.example.Notes", frame: .Some(pin_frame) },
+                .Some(pin)
+            ))
+            let status = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+            let status = if tile_it { spaceman.unwrap_ok(rt.toggle_float(outputs(), cancelled)) } else {
+                spaceman.unwrap_ok(rt.toggle_pin(outputs(), cancelled))
+            }
+            assert !rt.rt.workspaces.is_pinned(pin)
+            assert rt.rt.focus.history().current == .Some(secondary_ws)
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        }
+    }
+}
+
+test "request focus and cycle focus on dragged pin record live display workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let secondary_ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let (main_tile, pin, on_main, on_secondary) = (window(10), sticky(11), note(60), note(1150))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = '$UTILITY_FLOATS_STICKIES'\naction = 'pin'\n"
+        ))
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(main_tile, frame(50)), (pin, on_main)]),
+            focused: .Some(main_tile),
+            frontmost: .Some(main_tile.app),
+            observation: .Some(two_app_obs(
+                Listed { window: main_tile, bundle_id: "com.example.Editor", frame: .Some(frame(50)) },
+                Listed { window: pin, bundle_id: UTILITY_FLOATS_STICKIES.clone(), frame: .Some(on_main) },
+                .Some(main_tile)
+            ))
+        }
+        let rt = runtime_with_config(backend, config)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.is_pinned(pin)
+        assert rt.rt.workspaces.floating_workspace_of(pin) == .Some(spaceman.WorkspaceId.ONE)
+        // Drag the pinned float onto Secondary while its home stays WorkspaceId::ONE.
+        rt.backend.frames.insert(pin, on_secondary)
+        rt.backend.server_frames.insert(pin, on_secondary)
+        // Raw request_focus must not blindly record the pin's home workspace on Main.
+        rt.rt.focus.forget_shown_focus()
+        assert rt.request_focus(pin, [.Some(main_tile)])
+        assert rt.rt.focus.shown_focus() == .None
+        // Cycling focus from main_tile onto the dragged pin records Secondary's visible workspace.
+        rt.backend.focused = .Some(main_tile)
+        rt.backend.frontmost = .Some(main_tile.app)
+        rt.rt.focus.end_request()
+        let status = spaceman.unwrap_ok(rt.cycle_focus(outputs(), cancelled))
+        assert rt.rt.focus.shown_focus() == .Some((pin, secondary_ws))
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        // Explicit switch_target to the dragged pin on its home workspace also records Secondary.
+        rt.backend.focused = .Some(main_tile)
+        rt.backend.frontmost = .Some(main_tile.app)
+        rt.rt.focus.end_request()
+        let status = spaceman.unwrap_ok(rt.switch_target(
+            spaceman.WorkspaceId.ONE,
+            .Some(.Window(pin.window_id)),
+            outputs(),
+            cancelled,
+            .Explicit
+        ))
+        assert rt.rt.focus.shown_focus() == .Some((pin, secondary_ws))
+        assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+    }
+}
+
+test "shortcut section resolves hidden home pin to its visible display" {
+    provide { spaceman.Log.Null } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n"
+        ))
+        let secondary_shown = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let secondary_hidden_home = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        let pin = sticky(99)
+        let backend = FakeBackend.default()
+        backend.frames.insert(pin, support_rect(1100, 120, 320, 220))
+        let rt = runtime_with_config(backend, config)
+        rt.note_outputs(outputs())
+        rt.rt.workspaces.own_floating(pin, secondary_hidden_home)
+        assert rt.rt.workspaces.pin(pin)
+        rt.rt.workspaces.show_on("secondary-id", secondary_shown)
+        // Simulate a pin focused under its hidden home workspace when no live_shown_focus is recorded.
+        rt.rt.focus.forget_shown_focus()
+        rt.record_focused_workspace(secondary_hidden_home)
+        let visible = rt.visible_workspaces(outputs())
+        let menu = rt.workspace_menu(visible, outputs())
+        assert !menu[0].bind_number_shortcuts && menu[1].bind_number_shortcuts
+    }
+}

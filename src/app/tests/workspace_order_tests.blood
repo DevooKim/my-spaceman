@@ -1,0 +1,150 @@
+/// `settings.workspace_order`: `listed_workspaces` (the HUD row and
+/// three-finger swipes) gives the configured workspaces first, then the rest in default order.
+namespace spaceman.app
+
+fn named(letter: u32) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.named(letter)) }
+
+fn workspace_order_config(order: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "\nversion = 1\n[settings]\n$order\n[[workspaces]]\nworkspace = \"Q\"\nmonitor = \"main\"\n[[workspaces]]\nworkspace = \"W\"\nmonitor = \"main\"\n[[workspaces]]\nworkspace = \"E\"\nmonitor = \"main\"\n"
+    ))
+}
+
+/// Workspaces 1, Q, W and E on the main display, each holding one window; 1 is visible.
+fn keyboard_row(order: str) -> TestRuntime {
+    let runtime = runtime_with_config(FakeBackend.default(), workspace_order_config(order))
+    let items: Vec<(u32, spaceman.WorkspaceId)> = [
+        (10, spaceman.WorkspaceId.ONE),
+        (11, named('Q')),
+        (12, named('W')),
+        (13, named('E'))
+    ]
+    for item in items {
+        let window = window(item.0)
+        runtime.backend.frames.insert(window, frame(50))
+        bind(mut runtime, item.1, window)
+    }
+    runtime
+}
+
+fn workspace_order_listed(runtime: TestRuntime) -> Vec<spaceman.WorkspaceId> {
+    runtime.listed_workspaces("main-id", .Some(spaceman.WorkspaceId.ONE), outputs())
+}
+
+test "listed workspaces come first in the configured order and the rest follow" {
+    // P isn't configured and 4 is empty: listing them enables and shows neither.
+    let runtime = keyboard_row("workspace_order = [\"P\", \"Q\", 4, \"W\", \"E\"]")
+    assert !runtime.rt.workspaces.is_enabled(named('P'))
+    assert workspace_order_listed(runtime) == [named('Q'), named('W'), named('E'), spaceman.WorkspaceId.ONE]
+}
+
+test "the hud row follows the configured order" {
+    provide { spaceman.Log.Null } {
+        let runtime = keyboard_row("workspace_order = [1, \"Q\", \"W\", \"E\"]")
+        let status = spaceman.unwrap_ok(runtime.switch(named('W'), outputs(), std.sync.Atomic.new(false)))
+        let hud = spaceman.unwrap(status.hud.clone())
+        let main = spaceman.unwrap(spaceman.find_view(hud.displays, { item => item.id == "main-id" }))
+        assert main.visible == .Some(named('W'))
+        assert main.order[..4] == [spaceman.WorkspaceId.ONE, named('Q'), named('W'), named('E')]
+        assert [entry.workspace for entry in main.workspaces] == [
+            spaceman.WorkspaceId.ONE,
+            named('Q'),
+            named('W'),
+            named('E')
+        ]
+    }
+}
+
+test "swipes step through workspaces in the configured order" {
+    provide { spaceman.Log.Null } {
+        let runtime = keyboard_row("workspace_order = [1, \"Q\", \"W\", \"E\"]")
+        assert swiped_main(mut runtime, .Left, .Three) == named('Q')
+        assert swiped_main(mut runtime, .Left, .Three) == named('W')
+        assert swiped_main(mut runtime, .Right, .Three) == named('Q')
+    }
+}
+
+/// The main display's workspace after a swipe over it.
+fn swiped_main(
+    mut runtime: TestRuntime,
+    swipe: spaceman.swipe.Swipe,
+    fingers: spaceman.swipe.Fingers
+) -> spaceman.WorkspaceId needs { spaceman.Log } { swiped(mut runtime, swipe, fingers, (500, 400))[0] }
+
+test "a config reload applies and clears the order" {
+    provide { spaceman.Log.Null } {
+        let runtime = keyboard_row("")
+        runtime.replace_config(workspace_order_config("workspace_order = [\"W\", \"Q\", \"E\"]"))
+        assert workspace_order_listed(runtime) == [named('W'), named('Q'), named('E'), spaceman.WorkspaceId.ONE]
+        runtime.replace_config(workspace_order_config(""))
+        assert workspace_order_listed(runtime) == [spaceman.WorkspaceId.ONE, named('E'), named('Q'), named('W')]
+    }
+}
+
+test "trackpad swipe off stops swipes directly and reloads live" {
+    provide { spaceman.Log.Null } {
+        let off = "trackpad_swipe = false"
+        // Off stops the swipe in either direction without needing any Lab switch.
+        let runtime = keyboard_row(off)
+        assert swiped_main(mut runtime, .Left, .Three) == spaceman.WorkspaceId.ONE
+        assert swiped_main(mut runtime, .Right, .Three) == spaceman.WorkspaceId.ONE
+        // Back on (or unset) after a reload, swipes step through workspaces again.
+        runtime.replace_config(workspace_order_config(""))
+        assert swiped_main(mut runtime, .Left, .Three) == named('E')
+        assert swiped_main(mut runtime, .Right, .Three) == spaceman.WorkspaceId.ONE
+    }
+}
+
+test "trackpad swipe fingers moves the swipe to four fingers and reloads live" {
+    provide { spaceman.Log.Null } {
+        let four = "trackpad_swipe_fingers = 4"
+        // By default, four-finger swipes stay with macOS.
+        let runtime = keyboard_row("")
+        assert swiped_main(mut runtime, .Left, .Four) == spaceman.WorkspaceId.ONE
+        // Set to 4, four fingers step and three are left to macOS.
+        runtime.replace_config(workspace_order_config(four))
+        assert swiped_main(mut runtime, .Left, .Three) == spaceman.WorkspaceId.ONE
+        assert swiped_main(mut runtime, .Left, .Four) == named('E')
+        // Back to default (3) after a reload, three fingers step once more.
+        runtime.replace_config(workspace_order_config(""))
+        assert swiped_main(mut runtime, .Left, .Three) == named('Q')
+    }
+}
+
+test "menu workspaces includes first empty in configured order without changing hud" {
+    // P is disabled and skipped; 4 is the first empty enabled workspace in configured order.
+    let runtime = keyboard_row("workspace_order = [\"P\", \"Q\", 4, \"W\", \"E\"]")
+    assert runtime.menu_workspaces("main-id", .Some(spaceman.WorkspaceId.ONE), outputs()) == [
+        named('Q'),
+        spaceman.WorkspaceId.FOUR,
+        named('W'),
+        named('E'),
+        spaceman.WorkspaceId.ONE
+    ]
+    // HUD and swipe ordering remain strictly occupied + visible.
+    assert workspace_order_listed(runtime) == [named('Q'), named('W'), named('E'), spaceman.WorkspaceId.ONE]
+    // Switching onto that empty workspace keeps it in place without adding a second empty row.
+    let _ = runtime.rt.workspaces.switch(spaceman.WorkspaceId.FOUR)
+    assert runtime.menu_workspaces("main-id", .Some(spaceman.WorkspaceId.FOUR), outputs()) == [
+        named('Q'),
+        spaceman.WorkspaceId.FOUR,
+        named('W'),
+        named('E'),
+        spaceman.WorkspaceId.ONE
+    ]
+    // Filling every remaining workspace on Main leaves no empty row to append.
+    let items: Vec<(u32, spaceman.WorkspaceId)> = [
+        (20, spaceman.WorkspaceId.TWO),
+        (21, spaceman.WorkspaceId.THREE),
+        (22, spaceman.WorkspaceId.FOUR),
+        (23, spaceman.unwrap_ok(spaceman.WorkspaceId.new(5)))
+    ]
+    for item in items {
+        let win = window(item.0)
+        runtime.backend.frames.insert(win, frame(50))
+        bind(mut runtime, item.1, win)
+    }
+    assert runtime.menu_workspaces("main-id", .Some(spaceman.WorkspaceId.ONE), outputs()).count({ ws => runtime.rt.workspaces.windows(
+        ws
+    ).is_empty() }) == 0
+}

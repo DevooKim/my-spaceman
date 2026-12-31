@@ -1,0 +1,253 @@
+namespace spaceman.app
+
+/// The main display is 1000 × 800 at the origin.
+fn spaced() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nsingle_window_max_width = 640\n[settings.gaps]\ninner = 10\nleft = 20\ntop = 30\n"
+    ))
+}
+
+test "layout applies gaps padding and the single window width" {
+    provide { spaceman.Log.Null } {
+        let (left, right) = (window(10), window(11))
+        let backend = FakeBackend.default()
+        backend.frames.insert(left, frame(0))
+        backend.frames.insert(right, frame(0))
+        let runtime = runtime_with_config(backend, spaced())
+        let output = outputs().main().frame
+        let cancelled = std.sync.Atomic.new(false)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, left)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, cancelled)
+        let lone = spaceman.at(runtime.backend.frames, left)
+        // Usable: x 20..1000, y 30..800; 640 wide centered in its 980.
+        assert lone == spaceman.Rect { x: 20 + (980 - 640) / 2, y: 30, width: 640, height: 770 }
+        bind(mut runtime, spaceman.WorkspaceId.ONE, right)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, cancelled)
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.y, a.height) == (20, 30, 770)
+        assert b.x - (a.x + a.width) == 10
+        assert b.x + b.width == 1000
+        assert (a.width - b.width).abs() <= 1
+        runtime.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, cancelled)
+        assert spaceman.at(runtime.backend.frames, left) == lone
+        assert spaceman.at(runtime.backend.frames, right) == lone
+    }
+}
+
+test "layout pads the edges outer covers and skips the one set to zero" {
+    provide { spaceman.Log.Null } {
+        let (left, right) = (window(10), window(11))
+        let backend = FakeBackend.default()
+        backend.frames.insert(left, frame(0))
+        backend.frames.insert(right, frame(0))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings.gaps]\ninner = 6\nouter = 8\ntop = 0\n"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, left)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, right)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.y, a.width, a.height) == (8, 0, 489, 792)
+        assert (b.x, b.y, b.width, b.height) == (503, 0, 489, 792)
+    }
+}
+
+test "a config without spacing tiles edge to edge" {
+    provide { spaceman.Log.Null } {
+        let (left, right) = (window(10), window(11))
+        let backend = FakeBackend.default()
+        backend.frames.insert(left, frame(0))
+        backend.frames.insert(right, frame(0))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, left)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, right)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+    }
+}
+
+fn config_with_inner_gap(inner: i32) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings.gaps]\ninner = $inner\n"))
+}
+
+fn observe_windows(windows: [spaceman.PhysicalWindowId]) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 1,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: windows[0].app, bundle_id: "com.example.Test" },
+                focused: .Some(windows[0]),
+                windows: [spaceman.ObservedWindow { id, frame: frame(0), resizable: true, title: .None, document: .None } for id in windows]
+            }
+        ]
+    }
+}
+
+fn spacing_retile(mut runtime: TestRuntime) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let result = runtime.execute(.Action(.Retile, outputs()), std.sync.Atomic.new(false))
+    let .Some(.Status { result: .Ok(status), .. }) = result else { assert false }
+    assert status.failed == 0
+}
+
+test "small inner gap change from zero to four separates adjacent tiles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (left, right) = (window(10), window(11))
+        let fake = FakeBackend { honors_tolerance: true, observation: .Some(observe_windows([left, right])) }
+        fake.frames.insert(left, frame(0))
+        fake.frames.insert(right, frame(100))
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            fake,
+            Map.new(),
+            spaceman.config.Config.default()
+        )
+        // Baseline: zero inner gap tiles edge-to-edge at 500 + 500.
+        spacing_retile(mut runtime)
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+        assert b.x - (a.x + a.width) == 0
+        // Changing inner gap from 0 to 4 moves each tile by at most 2 pt (within default tolerance).
+        runtime.replace_config(config_with_inner_gap(4))
+        spacing_retile(mut runtime)
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.width, b.x, b.width) == (0, 498, 502, 498)
+        assert b.x - (a.x + a.width) == 4
+        // Control: 6-point gap separates by 6 points.
+        runtime.replace_config(config_with_inner_gap(6))
+        spacing_retile(mut runtime)
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.width, b.x, b.width) == (0, 497, 503, 497)
+        assert b.x - (a.x + a.width) == 6
+        // Returning to 0 restores edge-to-edge touching tiles.
+        runtime.replace_config(config_with_inner_gap(0))
+        spacing_retile(mut runtime)
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+        assert b.x - (a.x + a.width) == 0
+        // Even a 1- or 2-point gap applies accurately from zero.
+        let items: Vec<i32> = [1, 2, 3, 4]
+        for inner in items {
+            runtime.replace_config(config_with_inner_gap(0))
+            spacing_retile(mut runtime)
+            runtime.replace_config(config_with_inner_gap(inner))
+            spacing_retile(mut runtime)
+            let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+            assert b.x - (a.x + a.width) == inner
+        }
+    }
+}
+
+test "startup with small inner gap separates already touching windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (left, right) = (window(10), window(11))
+        let fake = FakeBackend { honors_tolerance: true, observation: .Some(observe_windows([left, right])) }
+        fake.frames.insert(left, spaceman.Rect { x: 0, y: 0, width: 500, height: 800 })
+        fake.frames.insert(right, spaceman.Rect { x: 500, y: 0, width: 500, height: 800 })
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            fake,
+            Map.new(),
+            config_with_inner_gap(4)
+        )
+        let items = [left, right]
+        for index in 0..items.len() {
+            runtime.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+                spaceman.Slot { id: spaceman.SlotId { raw: (index + 1) }, binding: .Bound(items[index]) }
+            )
+        }
+        spacing_retile(mut runtime)
+        let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+        assert (a.x, a.width, b.x, b.width) == (0, 498, 502, 498)
+        assert b.x - (a.x + a.width) == 4
+    }
+}
+
+/// #614: layout toggles while the button is held write nothing, so a small gap
+/// change made during the drag must still reach the seam after release.
+/// Reported by @coygeek.
+test "layout toggles during a held drag keep a small gap change owed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<i32> = [0, 2]
+        for toggles in items {
+            let (left, right) = (window(10), window(11))
+            let fake = FakeBackend { honors_tolerance: true, observation: .Some(observe_windows([left, right])), focused: .Some(left) }
+            fake.frames.insert(left, frame(0))
+            fake.frames.insert(right, frame(100))
+            let runtime = TestRuntime.with_backend_and_config(
+                .Both,
+                fake,
+                Map.new(),
+                spaceman.config.Config.default()
+            )
+            spacing_retile(mut runtime)
+            let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+            assert (a.x, a.width, b.x, b.width) == (0, 500, 500, 500)
+            // Held: the native writer defers every write.
+            runtime.backend.mouse_down = true
+            runtime.backend.managed_outcome = Option.Some(spaceman.macos.ApplyOutcome.Deferred)
+            runtime.replace_config(config_with_inner_gap(2))
+            for item in 0..toggles {
+                let result = runtime.execute(.Action(.ToggleLayout, outputs()), std.sync.Atomic.new(false))
+                assert result is .Some(.Status { result: .Ok(_), .. })
+            }
+            assert spaceman.at(runtime.backend.frames, left) == a
+            runtime.backend.mouse_down = false
+            runtime.backend.managed_outcome = Option.None
+            spacing_retile(mut runtime)
+            let (a, b) = (spaceman.at(runtime.backend.frames, left), spaceman.at(runtime.backend.frames, right))
+            assert (a.x, a.width, b.x, b.width) == (0, 499, 501, 499)
+        }
+    }
+}
+
+/// My Spaceman: three new windows opened on workspace 1 under `config`, as laid out.
+fn three_opened(config: str) -> Vec<spaceman.Rect> needs { spaceman.Log, std.sys.Clock } {
+    let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 3] = [
+        (window(10), frame(0)),
+        (window(11), frame(0)),
+        (window(12), frame(0))
+    ]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(windows.to_vec()),
+        focused: .Some(window(12)),
+        frontmost: .Some(window(12).app),
+        observation: .Some(observation_for_windows("com.example.Test", window(12), windows))
+    }
+    let runtime = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(config)))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows().len() == 3
+    [spaceman.at(runtime.backend.frames, item.0) for item in windows]
+}
+
+test "a workspace layout overrides the global layout only there" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let columns = three_opened("version = 1\n[[workspace_settings]]\nworkspace = 1\nlayout = 'columns'\n")
+        assert columns.all({ item => item.y == 0 && item.height == 800 })
+        let dwindle = three_opened("version = 1\n[[workspace_settings]]\nworkspace = 2\nlayout = 'columns'\n")
+        assert dwindle.any({ item => item.height < 800 })
+    }
+}
+
+test "a workspace single window width overrides the global one" {
+    provide { spaceman.Log.Null } {
+        let config = "version = 1\n[settings]\nsingle_window_max_width = 640\n[[workspace_settings]]\nworkspace = 2\nsingle_window_max_width = 0\n[[workspace_settings]]\nworkspace = 3\nsingle_window_max_width = 400\n"
+        assert lone(spaceman.WorkspaceId.ONE, config).width == 640
+        assert lone(spaceman.WorkspaceId.TWO, config).width == 1000
+        let three = lone(spaceman.WorkspaceId.THREE, config)
+        assert (three.x, three.width) == (300, 400)
+    }
+}
+
+priv fn lone(workspace: spaceman.WorkspaceId, config: str) -> spaceman.Rect needs { spaceman.Log } {
+    let window = window(10)
+    let backend = FakeBackend.default()
+    backend.frames.insert(window, frame(0))
+    let runtime = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(config)))
+    bind(mut runtime, workspace, window)
+    let _ = runtime.layout_workspace(workspace, outputs().main().frame, std.sync.Atomic.new(false))
+    spaceman.at(runtime.backend.frames, window)
+}

@@ -1,0 +1,392 @@
+/// An automatic stack is temporary, so an edit made while it shows must not
+/// save the stack as the requested split: a keyboard resize (#197), a swap, a
+/// drag-nest, or a perpendicular move.
+namespace spaceman.app
+
+fn stacked_resize_stacked_pair() -> (TestRuntime, [spaceman.PhysicalWindowId; 2]) needs { spaceman.Log } {
+    let windows: [spaceman.PhysicalWindowId; 2] = [window(10), window(11)]
+    let backend = FakeBackend { focused: .Some(windows[0]) }
+    for w in windows {
+        backend.frames.insert(w, frame(0))
+        backend.minimum_widths.insert(w, 600)
+    }
+    let rt = runtime(backend)
+    for w in windows {
+        bind(mut rt, spaceman.WorkspaceId.ONE, w)
+    }
+    for item in 0..2 {
+        let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+    }
+    (rt, windows)
+}
+
+fn side_by_side_when_wider(resize: bool) -> bool needs { spaceman.Log, std.sys.Clock } {
+    let (rt, items1) = stacked_resize_stacked_pair()
+    let a = items1[0]
+    let b = items1[1]
+    assert spaceman.at(rt.backend.frames, a).x == spaceman.at(rt.backend.frames, b).x
+    let before = rt.rt.workspaces.state()
+    if resize {
+        let stacked = (spaceman.at(rt.backend.frames, a), spaceman.at(rt.backend.frames, b))
+        let _ = spaceman.unwrap_ok(rt.resize_focused(.Grow, outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.state() == before
+        assert (spaceman.at(rt.backend.frames, a), spaceman.at(rt.backend.frames, b)) != stacked
+    }
+    let wide = spaceman.Rect { width: 1400, ..outputs().main().frame }
+    let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, wide, std.sync.Atomic.new(false))
+    spaceman.at(rt.backend.frames, a).x != spaceman.at(rt.backend.frames, b).x
+}
+
+test "resizing a temporary stack keeps the requested row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert side_by_side_when_wider(true)
+    }
+}
+
+test "control the row returns without a resize" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        assert side_by_side_when_wider(false)
+    }
+}
+
+test "flipping there and back after a resize keeps the row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Flipping the split there and back after a resize still lands on the row.
+        let (rt, items1) = stacked_resize_stacked_pair()
+        let a = items1[0]
+        let b = items1[1]
+        let _ = spaceman.unwrap_ok(rt.resize_focused(.Grow, outputs(), std.sync.Atomic.new(false)))
+        let _ = spaceman.unwrap_ok(rt.toggle_layout(outputs(), std.sync.Atomic.new(false)))
+        let _ = spaceman.unwrap_ok(rt.toggle_layout(outputs(), std.sync.Atomic.new(false)))
+        let wide = spaceman.Rect { width: 1400, ..outputs().main().frame }
+        let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, wide, std.sync.Atomic.new(false))
+        assert spaceman.at(rt.backend.frames, a).x != spaceman.at(rt.backend.frames, b).x
+    }
+}
+
+fn swap_retains_requested_row(pointer: bool) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let (runtime, windows) = stacked_resize_stacked_pair()
+    let items1 = windows
+    let a = items1[0]
+    let b = items1[1]
+    let command = if pointer {
+        let target = spaceman.at(runtime.backend.frames, b)
+        WorkerCommand.Gesture(
+            FinalGesture.drop(a, (target.x + target.width / 2, target.y + target.height / 2)),
+            false,
+            outputs()
+        )
+    } else {
+        WorkerCommand.Action(.Reorder(.Down), outputs())
+    }
+    let .Some(.Status { result, .. }) = runtime.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    assert spaceman.unwrap_ok(result).failed == 0
+    assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [b, a]
+    assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().root_axis() == .Horizontal
+    // On a wide display the reversed row returns, including after persistence round-trip.
+    let wide = spaceman.Rect { width: 1400, ..outputs().main().frame }
+    let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, wide, std.sync.Atomic.new(false))
+    assert spaceman.at(runtime.backend.frames, b).x == 0
+    assert spaceman.at(runtime.backend.frames, a).x > spaceman.at(runtime.backend.frames, b).x
+    let state = spaceman.unwrap(runtime.backend.workspace_state.clone())
+    let backend = FakeBackend { frames: runtime.backend.frames.clone(), focused: .Some(a) }
+    let restored = TestRuntime.with_backend_config_state(
+        .Both,
+        backend,
+        Map.new(),
+        spaceman.config.Config.default(),
+        .Some(state)
+    )
+    let _ = restored.layout_workspace(spaceman.WorkspaceId.ONE, wide, std.sync.Atomic.new(false))
+    assert spaceman.at(restored.backend.frames, b).x == 0
+    assert spaceman.at(restored.backend.frames, a).x > spaceman.at(restored.backend.frames, b).x
+}
+
+test "keyboard swap of temporarily stacked tiles keeps requested row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        swap_retains_requested_row(false)
+    }
+}
+
+test "pointer swap of temporarily stacked tiles keeps requested row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        swap_retains_requested_row(true)
+    }
+}
+
+/// `| A | B | C |` (windows 10, 20 and 30) on the main display with these
+/// minimum widths, laid out until the display shows the fit.
+fn three_with_minimums(minimums: [i32; 3]) -> (TestRuntime, [spaceman.PhysicalWindowId; 3]) needs { spaceman.Log } {
+    let windows: [spaceman.PhysicalWindowId; 3] = [window(10), window(20), window(30)]
+    let backend = FakeBackend { focused: .Some(windows[0]) }
+    for index in 0..std.num.min(windows.len(), minimums.len()) {
+        backend.frames.insert(windows[index], frame(0))
+        backend.minimum_widths.insert(windows[index], minimums[index])
+    }
+    let runtime = runtime(backend)
+    for w in windows {
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w)
+    }
+    for item in 0..2 {
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+    }
+    runtime.backend.workspace_state = .None
+    (runtime, windows)
+}
+
+fn drop_on(
+    mut runtime: TestRuntime,
+    window: spaceman.PhysicalWindowId,
+    point: (i32, i32),
+    preview: bool
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let command = WorkerCommand.Gesture(FinalGesture.drop(window, point), preview, outputs())
+    let .Some(.Status { result, .. }) = runtime.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    assert spaceman.unwrap_ok(result).failed == 0
+}
+
+fn requested_axis(runtime: TestRuntime) -> spaceman.Axis {
+    runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().root_axis()
+}
+
+pub const WIDE: spaceman.Rect = spaceman.Rect { x: 0, y: 0, width: 1400, height: 800 }
+
+/// Where the requested row fits, `| B | A/C |`: B in its own half, A above C.
+fn b_beside_a_over_c(runtime: TestRuntime, windows: [spaceman.PhysicalWindowId; 3]) -> bool {
+    let (a, b, c) = (windows[0], windows[1], windows[2])
+    let frames = runtime.backend.frames
+    spaceman.at(frames, b) == spaceman.Rect { width: 700, ..WIDE }
+        && spaceman.at(frames, a).x == 700
+        && spaceman.at(frames, c).x == 700
+        && spaceman.at(frames, a).y < spaceman.at(frames, c).y
+}
+
+/// Dropping a tile near a stacked tile's edge nests it in the requested
+/// layout: `| A | B | C |` shown as `| A | B/C |`, A dragged to C's top edge
+/// saves `| B | A/C |`, not the temporary stack with A inside it. The preview
+/// shows it without mutating or persisting the layout, and mouse-up commits it.
+test "drag nest into a temporary stack keeps the requested layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, items1) = three_with_minimums([400, 250, 450])
+        let a = items1[0]
+        let b = items1[1]
+        let c = items1[2]
+        let target = spaceman.at(runtime.backend.frames, c)
+        assert spaceman.at(runtime.backend.frames, b).x == target.x
+        let point = (target.x + target.width / 2, target.y + 10)
+        drop_on(mut runtime, a, point, true)
+        assert runtime.backend.workspace_state.is_none()
+        assert requested_axis(runtime) == .Horizontal
+        drop_on(mut runtime, a, point, false)
+        assert requested_axis(runtime) == .Horizontal
+        let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+        assert engine.model().workspace.slots.all({ item => engine.layout().weight(item.id) == .Some(1) })
+        // Where the row fits, B has its own half and A sits above C, also after
+        // a persistence round-trip.
+        let windows: [spaceman.PhysicalWindowId; 3] = [a, b, c]
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, WIDE, std.sync.Atomic.new(false))
+        assert b_beside_a_over_c(runtime, windows)
+        let backend = FakeBackend { frames: runtime.backend.frames.clone(), focused: .Some(a) }
+        let restored = TestRuntime.with_backend_config_state(
+            .Both,
+            backend,
+            Map.new(),
+            spaceman.config.Config.default(),
+            .Some(spaceman.unwrap(runtime.backend.workspace_state.clone()))
+        )
+        let _ = restored.layout_workspace(spaceman.WorkspaceId.ONE, WIDE, std.sync.Atomic.new(false))
+        assert b_beside_a_over_c(restored, windows)
+    }
+}
+
+/// The same drop with no preview first edits the requested layout on the
+/// drop itself.
+test "drag nest without a preview keeps the requested layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, windows) = three_with_minimums([400, 250, 450])
+        let items1 = windows
+        let a = items1[0]
+        let c = items1[2]
+        let target = spaceman.at(runtime.backend.frames, c)
+        let requested = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        drop_on(mut runtime, a, (target.x + target.width / 2, target.y + 10), false)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() != requested
+        assert requested_axis(runtime) == .Horizontal
+        assert runtime.backend.workspace_state.is_some()
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, WIDE, std.sync.Atomic.new(false))
+        assert b_beside_a_over_c(runtime, windows)
+    }
+}
+
+/// Previews evaluate against the gesture-start layout (#340), so holding A on
+/// B's top edge in `| A | B/C |` keeps targeting B across repeated previews
+/// and commits `| A/B | C |`, matching a drop there with no previews.
+test "drag nest on the other stacked tile commits against gesture start" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, windows) = three_with_minimums([400, 250, 450])
+        let items1 = windows
+        let a = items1[0]
+        let b = items1[1]
+        let c = items1[2]
+        let target = spaceman.at(runtime.backend.frames, b)
+        let point = (target.x + target.width / 2, target.y + 10)
+        drop_on(mut runtime, a, point, true)
+        drop_on(mut runtime, a, point, true)
+        assert runtime.backend.workspace_state.is_none()
+        drop_on(mut runtime, a, point, false)
+        assert requested_axis(runtime) == .Horizontal
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, WIDE, std.sync.Atomic.new(false))
+        let frames = runtime.backend.frames
+        assert spaceman.at(frames, c) == spaceman.Rect { x: 700, width: 700, ..WIDE }
+        assert spaceman.at(frames, a).x == 0
+        assert spaceman.at(frames, b).x == 0
+        assert spaceman.at(frames, a).y < spaceman.at(frames, b).y
+    }
+}
+
+/// A fit that only reweights the row: a drag-nest keeps the requested
+/// weights rather than saving the fit's.
+test "drag nest through a reweighting fit keeps the requested weights" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, items1) = three_with_minimums([500, 200, 200])
+        let a = items1[0]
+        let b = items1[1]
+        let c = items1[2]
+        let frames = runtime.backend.frames
+        assert spaceman.at(frames, a).x < spaceman.at(frames, b).x
+            && spaceman.at(frames, b).x < spaceman.at(frames, c).x
+        assert spaceman.at(frames, a).width >= 500
+        let target = spaceman.at(frames, c)
+        drop_on(mut runtime, a, (target.x + target.width / 2, target.y + 10), false)
+        let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+        assert engine.bound_windows() == [b, a, c]
+        assert engine.model().workspace.slots.all({ item => engine.layout().weight(item.id) == .Some(1) })
+    }
+}
+
+/// A perpendicular move with no tile that way splits the requested row:
+/// `| A | B | C |` shown as `| A | B/C |`, A moved up, saves A above `B | C`.
+test "perpendicular move through a temporary stack keeps the requested row" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, items1) = three_with_minimums([400, 250, 450])
+        let a = items1[0]
+        let b = items1[1]
+        let c = items1[2]
+        assert spaceman.at(runtime.backend.frames, b).x == spaceman.at(runtime.backend.frames, c).x
+        let .Some(.Status { result, .. }) = runtime.execute(
+            .Action(.Reorder(.Up), outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert spaceman.unwrap_ok(result).failed == 0
+        assert runtime.backend.workspace_state.is_some()
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, WIDE, std.sync.Atomic.new(false))
+        let frames = runtime.backend.frames
+        assert spaceman.at(frames, a) == spaceman.Rect { height: 400, ..WIDE }
+        assert spaceman.at(frames, b).y == 400
+        assert spaceman.at(frames, c).y == 400
+        assert spaceman.at(frames, b).x < spaceman.at(frames, c).x
+    }
+}
+
+/// #373: moving the first tile left or the last tile right in a temporarily
+/// stacked horizontal pair would recreate the same saved split, so it crosses
+/// to the adjacent display's active workspace (empty or occupied) in both
+/// Columns and default Dwindle layouts.
+test "outward move from temporarily stacked pair crosses displays" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let cancelled = std.sync.Atomic.new(false)
+        let main = outputs().main().frame
+        let items: Vec<spaceman.config.LayoutMode> = [.Columns, .Dwindle]
+        for mode in items {
+            let items: Vec<(spaceman.Direction, i32, u64)> = [(.Left, -1000, 0), (.Right, 1000, 1)]
+            for item in items {
+                let displays = outputs().displays().to_vec()
+                displays[1].frame.x = item.1
+                let displays = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(displays))
+                let items: Vec<bool> = [false, true]
+                for occupied in items {
+                    let pair: [spaceman.PhysicalWindowId; 2] = [window(10), window(11)]
+                    let focused = pair[item.2]
+                    let backend = FakeBackend { focused: .Some(focused) }
+                    for tile in pair {
+                        backend.frames.insert(tile, frame(0))
+                        backend.minimum_widths.insert(tile, 600)
+                    }
+                    if occupied { backend.frames.insert(window(20), frame(item.1 + 50)) }
+                    let config = match mode {
+                        .Dwindle => spaceman.config.Config.default()
+                        .Columns => spaceman.unwrap_ok(spaceman.config.Config.parse(
+                            "version = 1\n[settings]\nlayout = \"columns\"\n"
+                        ))
+                        .Scroll => spaceman.unwrap_ok(spaceman.config.Config.parse(
+                            "version = 1\n[settings]\nlayout = \"scroll\"\n"
+                        ))
+                    }
+                    let rt = runtime_with_config(backend, config)
+                    for index in 0..pair.len() {
+                        let anchor = if (index > 0) { Option.Some(spaceman.SlotId { raw: pair[0].window_id.to_u64() }) } else { Option<spaceman.SlotId>.None }
+                        rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot_with(
+                            spaceman.Slot {
+                                id: spaceman.SlotId { raw: pair[index].window_id.to_u64() },
+                                binding: .Bound(pair[index])
+                            },
+                            mode,
+                            main,
+                            anchor
+                        )
+                    }
+                    if occupied {
+                        bind(mut rt, spaceman.WorkspaceId.SIX, window(20))
+                        let _ = rt.layout_workspace(spaceman.WorkspaceId.SIX, displays.displays()[1].frame, cancelled)
+                    }
+                    for item in 0..2 {
+                        let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, main, cancelled)
+                    }
+                    assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().root_axis() == .Horizontal
+                    assert spaceman.at(rt.backend.frames, pair[0]).x == spaceman.at(rt.backend.frames, pair[1]).x
+                    assert spaceman.at(rt.backend.frames, pair[0]).y < spaceman.at(rt.backend.frames, pair[1]).y
+                    let .Some(.Status { result, .. }) = rt.execute(
+                        .Action(.Reorder(item.0), displays.clone()),
+                        cancelled
+                    ) else { assert false }
+                    assert spaceman.unwrap_ok(result).failed == 0
+                    assert rt.rt.workspaces.workspace_of(focused) == .Some(spaceman.WorkspaceId.SIX)
+                    assert rt.backend.focused == .Some(focused)
+                    let remaining = pair[1 - item.2]
+                    assert rt.rt.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.ONE)
+                    assert spaceman.at(rt.backend.frames, remaining) == main
+                }
+            }
+        }
+    }
+}
+
+/// #373 control: moving A up in `A | B | C` temporarily fitted as `A | (B / C)`
+/// changes the saved tree to `A / (B | C)`, so it stays on the source workspace
+/// even when another display sits above it.
+test "perpendicular move through stack stays local when saved tree changes even with adjacent display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let cancelled = std.sync.Atomic.new(false)
+        let (runtime, items1) = three_with_minimums([400, 250, 450])
+        let a = items1[0]
+        let b = items1[1]
+        let c = items1[2]
+        assert spaceman.at(runtime.backend.frames, b).x == spaceman.at(runtime.backend.frames, c).x
+        let displays = outputs().displays().to_vec()
+        displays[1].frame.x = 0
+        displays[1].frame.y = -800
+        let displays = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(displays))
+        let .Some(.Status { result, .. }) = runtime.execute(.Action(.Reorder(.Up), displays), cancelled) else {
+            assert false
+        }
+        assert spaceman.unwrap_ok(result).failed == 0
+        assert runtime.rt.workspaces.workspace_of(a) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.backend.workspace_state.is_some()
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, WIDE, cancelled)
+        let frames = runtime.backend.frames
+        assert spaceman.at(frames, a) == spaceman.Rect { height: 400, ..WIDE }
+        assert spaceman.at(frames, b).y == 400
+        assert spaceman.at(frames, c).y == 400
+        assert spaceman.at(frames, b).x < spaceman.at(frames, c).x
+    }
+}

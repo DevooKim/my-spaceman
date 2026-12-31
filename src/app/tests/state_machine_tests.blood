@@ -1,0 +1,337 @@
+/// A seeded, virtual-time state machine over the whole worker: thousands of
+/// random switches, moves, floats, pins, scratchpad toggles, drags, resizes,
+/// display changes, macOS Space slides, restorations, window opens and closes
+/// and outside focus changes, with the core invariants checked after every
+/// step. Time only moves when the machine advances the fake clock, so a run
+/// replays from its seed and takes well under a second.
+namespace spaceman.app
+
+pub const STEPS: u64 = 1_500
+
+pub const SEEDS: [u64; 2] = [0x5eed_5ace_0001, 0x0dd_ba11_c0de]
+
+/// SplitMix64: small, seedable and the same on every machine.
+@derive(Copy)
+pub struct Rng {
+    pub raw: u64
+}
+
+fn Rng.next(mut me: Rng) -> u64 {
+    me.raw = me.raw.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = me.raw
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.below(mut me: Rng, bound: u64) -> u64 { me.next() % bound }
+
+fn Rng.pick<T: std.Clone>(mut me: Rng, items: [T]) -> Option<T> {
+    if (!items.is_empty()) { .Some(items[me.below(items.len())].clone()) } else { .None }
+}
+
+fn Rng.workspace(mut me: Rng) -> spaceman.WorkspaceId {
+    ws((1 + me.below(4)).to_u8())
+}
+
+fn Rng.direction(mut me: Rng) -> spaceman.Direction {
+    [spaceman.Direction.Left, spaceman.Direction.Right, spaceman.Direction.Up, spaceman.Direction.Down][me.below(4)]
+}
+
+fn single_output() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().displays()[0].clone()]))
+}
+
+fn sim_window(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId {
+        app: spaceman.AppInstanceId { pid: id.to_i32(), launched_at: 1 },
+        window_id: id
+    }
+}
+
+/// The desktop the machine drives: which windows are open, which sit on
+/// another macOS desktop, and the displays now connected.
+pub struct World {
+    pub rng: Rng
+    pub open: Vec<spaceman.PhysicalWindowId>
+    pub away: Set<spaceman.PhysicalWindowId>
+    pub next_id: u32
+    pub outputs: spaceman.macos.DisplayOutputs
+}
+
+fn World.new(seed: u64) -> (World, TestRuntime) { World.with_per_display(seed, false) }
+
+fn World.with_per_display(seed: u64, per_display: bool) -> (World, TestRuntime) {
+    let world = World { rng: Rng { raw: seed }, open: [], away: Set.new(), next_id: 10, outputs: outputs() }
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nper_display_workspaces = $per_display\n[labs]\nscratchpad = true\n"
+    ))
+    let rt = runtime_with_config(FakeBackend.default(), config)
+    for item in 0..5 {
+        world.open_window(mut rt)
+    }
+    (world, rt)
+}
+
+fn World.open_window(mut me: World, mut rt: TestRuntime) {
+    let window = sim_window(me.next_id)
+    me.next_id += 1
+    let display = spaceman.unwrap(me.rng.pick(me.outputs.displays())).frame
+    let frame = spaceman.Rect {
+        x: display.x + me.rng.below(400).to_i32(),
+        y: display.y + 20 + me.rng.below(300).to_i32(),
+        width: 300 + me.rng.below(300).to_i32(),
+        height: 200 + me.rng.below(200).to_i32()
+    }
+    rt.backend.frames.insert(window, frame)
+    rt.backend.focused = .Some(window)
+    rt.backend.frontmost = .Some(window.app)
+    me.open.push(window)
+}
+
+fn World.here(me: World) -> Vec<spaceman.PhysicalWindowId> {
+    [window for window in me.open if !me.away.contains(window)]
+}
+
+/// What Accessibility lists: every app, with its windows on this desktop.
+fn World.observe(me: World, mut rt: TestRuntime) {
+    let focused = rt.backend.focused
+    let applications: Vec<spaceman.AppObservation> = []
+    for id in 10..me.next_id {
+        let window = sim_window(id)
+        if me.away.contains(window) { continue }
+        let open = me.open.contains(window)
+        let windows: Vec<spaceman.ObservedWindow> = []
+        if open {
+            let frame = spaceman.at(rt.backend.frames, window)
+            windows.push(spaceman.ObservedWindow { id: window, frame, resizable: true, title: .None, document: .None })
+        }
+        applications.push(.Complete {
+            app: spaceman.ObservedApplication { id: window.app, bundle_id: "com.example.Sim${id % 3}" },
+            focused: if open && focused == .Some(window) { focused } else { .None },
+            windows
+        })
+    }
+    rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+}
+
+fn World.point(mut me: World) -> (i32, i32) {
+    let display = spaceman.unwrap(me.rng.pick(me.outputs.displays())).frame
+    (
+        display.x + me.rng.below(display.width.unsigned_abs().to_u64()).to_i32(),
+        display.y + me.rng.below(display.height.unsigned_abs().to_u64()).to_i32()
+    )
+}
+
+/// One random step; returns what it did, for the failure message.
+fn World.step(mut me: World, mut rt: TestRuntime) -> str needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let cancelled = std.sync.Atomic.new(false)
+    let shown = me.outputs.clone()
+    let window = me.rng.pick(me.here())
+    let action: WorkerAction = match me.rng.below(24) {
+        0 | 1 | 2 => .Retile
+        3 | 4 => .SwitchWorkspace(me.rng.workspace())
+        5 => .WorkspaceBackAndForth
+        6 => .MoveFocused(me.rng.workspace())
+        7 => .MoveFocusedFollow(me.rng.workspace())
+        8 => .Focus(me.rng.direction())
+        9 => .Reorder(me.rng.direction())
+        10 => .ToggleFloat
+        11 => .TogglePin
+        12 => .Scratchpad(if me.rng.below(2) == 0 { .Toggle } else { .Mark })
+        13 => match me.rng.below(6) {
+            0 => .ToggleLayout
+            1 => .ToggleFullscreenLayout
+            2 => .Balance
+            3 => .Resize(.Grow)
+            4 => .ResizeTo(.Horizontal, 400)
+            _ => .CycleFocus
+        }
+        14 => {
+            let .Some(window) = window else { return "drop (no window)" }
+            let point = me.point()
+            let preview = me.rng.below(2) == 0
+            let gesture = WorkerCommand.Gesture(FinalGesture.drop(window.clone(), point), preview, shown)
+            let _ = rt.execute(gesture, cancelled)
+            return "drop $window at $point preview=$preview"
+        }
+        15 => {
+            let .Some(window) = window else { return "resize (no window)" }
+            let frame = spaceman.at(rt.backend.frames, window)
+            let resized = spaceman.Rect {
+                width: std.num.max(
+                    (frame.width + me.rng.below(300).to_i32() - 150),
+                    50
+                ),
+                ..frame
+            }
+            let preview = me.rng.below(2) == 0
+            let gesture = WorkerCommand.Gesture(.Resize(window.clone(), resized), preview, shown)
+            let _ = rt.execute(gesture, cancelled)
+            return "resize $window to $resized preview=$preview"
+        }
+        16 => {
+            me.outputs = match me.rng.below(3) {
+                0 => single_output()
+                1 => outputs()
+                _ => three_outputs()
+            }
+            rt.note_outputs(me.outputs)
+            return "displays now ${me.outputs.displays().len()}"
+        }
+        17 => {
+            // A macOS Space slide carries one window to or from the other desktop.
+            let .Some(moved) = me.rng.pick(me.open) else { return "space slide (no window)" }
+            if !me.away.remove(moved) {
+                let _ = me.away.insert(moved.clone())
+                let _ = rt.backend.ordered_out.insert(moved.window_id)
+            } else {
+                let _ = rt.backend.ordered_out.remove(moved.window_id)
+            }
+            rt.backend.space_changed_at = .Some(rt.backend.now())
+            return "space slide moves $moved"
+        }
+        18 => {
+            let restored = rt.execute(.RestoreAll(.Some(shown)), cancelled)
+            return "restore all: ${restored.is_some()}"
+        }
+        19 => {
+            if me.open.len() < 9 { me.open_window(mut rt) }
+            return "open window"
+        }
+        20 => {
+            let .Some(closed) = window else { return "close (kept)" }
+            if me.open.len() <= 2 { return "close (kept)" }
+            me.open.retain({ window => window != closed })
+            let _ = rt.backend.frames.remove(closed)
+            let _ = rt.backend.server_frames.remove(closed)
+            return "close $closed"
+        }
+        21 => {
+            if window is .Some(window) {
+                rt.backend.frontmost = .Some(window.app.clone())
+                rt.backend.focused = .Some(window)
+            }
+            return "outside focus change"
+        }
+        _ => {
+            let by = spaceman.millis(me.rng.next() % 1_500)
+            rt.backend.advance(by)
+            return "advance ${spaceman.show_duration(by)}"
+        }
+    }
+    let label = "$action"
+    let _ = rt.execute(.Action(action, shown), cancelled)
+    label
+}
+
+/// The invariants every step must keep.
+fn check(rt: TestRuntime) -> Result<(), str> {
+    // One residency per window: a tile on one workspace, or one record.
+    let tiled: Map<spaceman.PhysicalWindowId, spaceman.WorkspaceId> = Map.new()
+    for workspace in spaceman.WorkspaceId.all_slots() {
+        let engine = rt.rt.workspaces.engine(workspace)
+        for window in engine.bound_windows() {
+            if tiled.get_cloned(window) is .Some(other) { return .Err("$window tiled on $other and $workspace") }
+            tiled.insert(window, workspace)
+        }
+        // Layout tree integrity: its leaves are exactly the workspace's slots.
+        if engine.layout().validate(engine.model().workspace.slots) is .Err(error) { return .Err("workspace $workspace layout: $error") }
+    }
+    for item in rt.rt.workspaces.floating_entries() {
+        if tiled.get_view(item.0) is .Some(tile) { return .Err("${item.0} floats on ${item.1} and tiles on $tile") }
+    }
+    let scratchpad = rt.rt.workspaces.scratchpad()
+    for window in tiled.keys_view() {
+        if scratchpad.contains(window) { return .Err("$window is tiled and in the scratchpad") }
+    }
+    if rt.rt.workspaces.state().validate() is .Err(error) { return .Err("persisted workspace state: $error") }
+    // No orphaned parks: a parked window belongs somewhere and its recovery
+    // frame was persisted before it moved.
+    for window in rt.rt.parked.keys() {
+        if rt.rt.workspaces.workspace_of_any(window).is_none() && !scratchpad.contains(window) {
+            return .Err("$window is parked but owned by nothing")
+        }
+        if !rt.backend.persisted.contains(window) {
+            return .Err("$window is parked without a persisted recovery frame")
+        }
+    }
+    // FocusTracker consistency.
+    let history = rt.rt.focus.history()
+    if history.current.is_some() && history.current == history.previous {
+        return .Err("focus history repeats ${history.current}")
+    }
+    if rt.rt.focus.phase() is .InFlight { request, .. } && request.stale.contains(.Some(request.target)) {
+        return .Err("${request.target} is both the focus target and stale")
+    }
+    .Ok(())
+}
+
+/// The states a run reached, so a machine that stopped exercising one fails.
+@derive(Copy, Show, Default)
+pub struct Coverage {
+    pub tiled_on_two_workspaces: bool = false
+    pub parked: bool = false
+    pub floating: bool = false
+    pub pinned: bool = false
+    pub scratchpad: bool = false
+    pub slide_held: bool = false
+    pub three_displays: bool = false
+}
+
+fn Coverage.note(mut me: Coverage, mut rt: TestRuntime, world: World) {
+    let tiled = spaceman.WorkspaceId.all_slots().count({ workspace => !rt.rt.workspaces.engine(
+        workspace
+    ).bound_windows().is_empty() })
+    me.tiled_on_two_workspaces = me.tiled_on_two_workspaces || tiled >= 2
+    me.parked = me.parked || !rt.rt.parked.is_empty()
+    me.floating = me.floating || spaceman.nth(rt.rt.workspaces.floating_entries(), 0).is_some()
+    me.pinned = me.pinned || world.open.any({ item => rt.rt.workspaces.is_pinned(item) })
+    me.scratchpad = me.scratchpad || world.open.any({ item => rt.rt.workspaces.scratchpad().contains(item) })
+    me.slide_held = me.slide_held || rt.space_transition_until().is_some()
+    me.three_displays = me.three_displays || world.outputs.displays().len() == 3
+}
+
+fn Coverage.complete(me: Coverage) -> bool {
+    me.tiled_on_two_workspaces
+        && me.parked
+        && me.floating
+        && me.pinned
+        && me.scratchpad
+        && me.slide_held
+        && me.three_displays
+}
+
+test "thousands of random steps keep every core invariant" {
+    provide { std.sys.Host, spaceman.Log.Null } {
+        let started = std.sys.Clock.now()
+        for seed in SEEDS {
+            let (world, rt) = World.new(seed)
+            let coverage = Coverage.default()
+            for step in 0..STEPS {
+                world.observe(mut rt)
+                let op = world.step(mut rt)
+                if check(rt) is .Err(violation) { std.sys.Stdio.eprintln("seed $seed, step $step ($op): $violation"); assert false }
+                coverage.note(mut rt, world)
+            }
+            assert coverage.complete()
+        }
+        std.sys.Stdio.eprintln("state machine: ${STEPS * SEEDS.len()} steps in ${spaceman.show_duration((std.sys.Clock.now() - started))}")
+    }
+}
+
+test "thousands of random steps keep every core invariant in per display mode" {
+    provide { std.sys.Host, spaceman.Log.Null } {
+        for seed in SEEDS {
+            let (world, rt) = World.with_per_display(seed, true)
+            let coverage = Coverage.default()
+            for step in 0..STEPS {
+                world.observe(mut rt)
+                let op = world.step(mut rt)
+                if check(rt) is .Err(violation) { std.sys.Stdio.eprintln("seed $seed, step $step ($op): $violation"); assert false }
+                coverage.note(mut rt, world)
+            }
+            assert coverage.complete()
+        }
+    }
+}

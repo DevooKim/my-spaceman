@@ -1,0 +1,437 @@
+/// A switch parks and restores in batches (#628): one `parked-windows.json`
+/// write per side however many windows move, with every outgoing recovery
+/// frame durable before the first window leaves the screen.
+namespace spaceman.app
+
+fn target() -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)) }
+
+pub struct Switch {
+    pub runtime: TestRuntime
+    pub outgoing: Vec<spaceman.PhysicalWindowId>
+    pub incoming: Vec<spaceman.PhysicalWindowId>
+}
+
+/// Workspace 1 shows `outgoing` windows; workspace 2 holds `incoming`
+/// parked ones.
+fn switch_batch_fixture(outgoing: u32, incoming: u32) -> Switch {
+    let outgoing = [window(10 + n) for n in 0..outgoing]
+    let incoming = [window(40 + n) for n in 0..incoming]
+    let backend = FakeBackend.default()
+    let parked: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for n in 0..outgoing.len() { backend.frames.insert(outgoing[n], frame(40 + 20 * n.to_i32())) }
+    for n in 0..incoming.len() {
+        let normal = frame(60 + 20 * n.to_i32())
+        backend.frames.insert(incoming[n], main_parked_frame(normal))
+        parked.push((incoming[n], normal))
+    }
+    let runtime = runtime_with_parked(backend, parked)
+    for window in outgoing {
+        bind(mut runtime, spaceman.WorkspaceId.ONE, window)
+    }
+    for window in incoming {
+        bind(mut runtime, target(), window)
+    }
+    runtime.backend.calls.clear()
+    Switch { runtime, outgoing, incoming }
+}
+
+fn persists(runtime: TestRuntime) -> u64 { runtime.backend.calls.count({ call => call == .Persist }) }
+
+fn switch_batch_moved(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    runtime.backend.calls.any({ item => item is .SetPosition(moved, _) && moved == window })
+}
+
+test "a switch writes parked windows once per side however many windows move" {
+    provide { spaceman.Log.Null } {
+        let items: Vec<u32> = [1, 3, 6]
+        for windows in items {
+            let Switch { runtime, outgoing, incoming } = switch_batch_fixture(windows, windows)
+            let _ = spaceman.unwrap_ok(runtime.switch(target(), outputs(), std.sync.Atomic.new(false)))
+            assert runtime.rt.workspaces.active_for(.Main) == .Some(target())
+            assert outgoing.all({ item => runtime.rt.parked.contains_key(item) })
+            assert incoming.all({ item => !runtime.rt.parked.contains_key(item) })
+            // One write retires every incoming record, one records every outgoing one.
+            assert persists(runtime) == 2
+            let persisted = spaceman.set_of(runtime.backend.persisted.keys_view().to_vec())
+            assert persisted == spaceman.set_of(outgoing.clone())
+        }
+    }
+}
+
+test "every outgoing recovery frame is durable before the first window moves" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, .. } = switch_batch_fixture(3, 0)
+        let normals = [spaceman.at(runtime.backend.frames, window) for window in outgoing]
+        let _ = spaceman.unwrap_ok(runtime.switch(target(), outputs(), std.sync.Atomic.new(false)))
+        let calls = runtime.backend.calls
+        let first_park = spaceman.unwrap(calls.find_index({ item =>
+            item is .SetPosition(window, _) && outgoing.contains(window)
+        }))
+        let persist_positions = [index for index in 0..calls.len() if calls[index] == .Persist]
+        // The only write comes before any park, so it already holds every frame.
+        assert persist_positions.len() == 1
+        assert persist_positions[0] < first_park
+        for index in 0..std.num.min(outgoing.len(), normals.len()) {
+            assert runtime.backend.persisted.get_cloned(outgoing[index]) == .Some(normals[index])
+            assert switch_batch_moved(runtime, outgoing[index])
+        }
+    }
+}
+
+test "an outgoing batch that cannot persist moves nothing and keeps the workspace" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, .. } = switch_batch_fixture(3, 0)
+        let before = [spaceman.at(runtime.backend.frames, window) for window in outgoing]
+        runtime.backend.fail_persist = true
+        let .Err(error) = runtime.switch(target(), outputs(), std.sync.Atomic.new(false)) else { assert false }
+        assert error.contains("could not be parked")
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        for index in 0..std.num.min(outgoing.len(), before.len()) {
+            assert !switch_batch_moved(runtime, outgoing[index])
+            assert !runtime.rt.parked.contains_key(outgoing[index])
+            assert spaceman.at(runtime.backend.frames, outgoing[index]) == before[index]
+        }
+        assert runtime.backend.persisted.is_empty()
+    }
+}
+
+test "a park that fails mid batch brings every outgoing window back and leaves no record" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, .. } = switch_batch_fixture(3, 0)
+        let before = [spaceman.at(runtime.backend.frames, window) for window in outgoing]
+        let _ = runtime.backend.refuses_parking.insert(outgoing[1])
+        let .Err(error) = runtime.switch(target(), outputs(), std.sync.Atomic.new(false)) else { assert false }
+        assert error.contains("could not be parked")
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        for index in 0..std.num.min(outgoing.len(), before.len()) {
+            assert !runtime.rt.parked.contains_key(outgoing[index])
+            assert spaceman.at(runtime.backend.frames, outgoing[index]) == before[index]
+        }
+        // The window after the failure was never moved, and its record is gone
+        // from disk too.
+        assert !switch_batch_moved(runtime, outgoing[2])
+        assert runtime.backend.persisted.is_empty()
+    }
+}
+
+test "a switch cancelled mid park restores the moved and forgets the unmoved" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, .. } = switch_batch_fixture(3, 0)
+        let before = [spaceman.at(runtime.backend.frames, window) for window in outgoing]
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.cancel_on_position = true
+        let .Err(error) = runtime.switch(target(), outputs(), cancelled) else { assert false }
+        assert error == .Cancelled
+        for index in 0..std.num.min(outgoing.len(), before.len()) {
+            assert !runtime.rt.parked.contains_key(outgoing[index])
+            assert spaceman.at(runtime.backend.frames, outgoing[index]) == before[index]
+        }
+        assert !switch_batch_moved(runtime, outgoing[1])
+        assert !switch_batch_moved(runtime, outgoing[2])
+        assert runtime.backend.persisted.is_empty()
+    }
+}
+
+/// A restore whose removal cannot be persisted keeps its recovery record:
+/// metadata leaves only once its removal is durable. The switch rolls back
+/// and the outgoing workspace never moves.
+test "an incoming batch whose removal cannot persist keeps every record" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, incoming } = switch_batch_fixture(2, 3)
+        runtime.backend.fail_persist = true
+        let .Err(error) = runtime.switch(target(), outputs(), std.sync.Atomic.new(false)) else { assert false }
+        assert error.contains("did not finish restoring")
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        for window in incoming {
+            assert runtime.rt.parked.contains_key(window)
+        }
+        for window in outgoing {
+            assert !switch_batch_moved(runtime, window)
+            assert !runtime.rt.parked.contains_key(window)
+        }
+    }
+}
+
+/// The incoming windows are confirmed together: a window the window server
+/// does not show yet stays recorded while the others retire in one write.
+test "incoming windows that have not arrived keep their records until they do" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, incoming, .. } = switch_batch_fixture(1, 3)
+        let lagging = incoming[1]
+        let parked_at = spaceman.at(runtime.backend.frames, lagging)
+        runtime.backend.server_frames.insert(lagging, parked_at)
+        // Only `lagging` has a window-server frame of its own, and it lags.
+        runtime.backend.frozen_server_frames = true
+        let confirmed = [window for window in incoming if window != lagging]
+        let batch = runtime.restore_incoming(incoming, outputs(), std.sync.Atomic.new(false))
+        assert batch.done == incoming
+        assert batch.stopped.is_none()
+        assert runtime.rt.parked.contains_key(lagging)
+        assert confirmed.all({ item => !runtime.rt.parked.contains_key(item) })
+        assert persists(runtime) == 1
+        assert runtime.backend.persisted.contains(lagging)
+    }
+}
+
+/// #844: a parked float that Accessibility reports gone while the window
+/// server still lists it used to roll back every switch to its workspace.
+/// The switch now goes ahead without it, and its recovery frame stays (#328).
+test "an unreachable parked float no longer blocks its workspace" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, incoming } = switch_batch_fixture(1, 1)
+        let stuck = window(70)
+        let normal = frame(200)
+        // Listed by the window server, unreachable through Accessibility.
+        runtime.backend.server_frames.insert(stuck, main_parked_frame(normal))
+        assert runtime.mark_parked(stuck, normal)
+        runtime.rt.workspaces.own_floating(stuck, target())
+        let _ = spaceman.unwrap_ok(runtime.switch(target(), outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(target())
+        assert !runtime.rt.parked.contains_key(incoming[0])
+        assert runtime.rt.parked.contains_key(outgoing[0])
+        assert runtime.rt.parked.get(stuck) == .Some(normal)
+        assert runtime.backend.persisted.get_cloned(stuck) == .Some(normal)
+        assert runtime.rt.workspaces.floating_workspace_of(stuck) == .Some(target())
+        // The attempt is recorded, so cycles retry it at the restore throttle
+        // rather than writing to it every cycle.
+        assert runtime.rt.parked.last_write(stuck).is_some()
+    }
+}
+
+/// #844: leaving that workspace again keeps the unreachable float parked on
+/// it. Forgetting it as closed would leave its recovery entry unowned, and
+/// every cycle would stop at "Recovery pending" until Accessibility found it.
+test "leaving a workspace with an unreachable parked float keeps it there" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let Switch { runtime, .. } = switch_batch_fixture(1, 1)
+        let stuck = window(70)
+        let normal = frame(200)
+        runtime.backend.server_frames.insert(stuck, main_parked_frame(normal))
+        assert runtime.mark_parked(stuck, normal)
+        runtime.rt.workspaces.own_floating(stuck, target())
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(target(), outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(stuck) == .Some(target())
+        assert runtime.rt.parked.get(stuck) == .Some(normal)
+        assert runtime.backend.persisted.get_cloned(stuck) == .Some(normal)
+        // The fake has no observation to offer, so the cycle may stop later, but
+        // never at the unowned-recovery check that runs before observing.
+        if runtime.cycle(outputs(), cancelled) is .Err(error) { assert !error.contains("Recovery pending") }
+    }
+}
+
+/// #844: an unreachable parked *tile* still has to be laid out, so the switch
+/// to its workspace rolls back as before; it keeps its recovery frame and its
+/// workspace, and the workspace that was showing stays.
+test "an unreachable parked tile still rolls its switch back" {
+    provide { spaceman.Log.Null } {
+        let Switch { runtime, outgoing, .. } = switch_batch_fixture(1, 0)
+        let stuck = window(70)
+        let normal = frame(200)
+        runtime.backend.server_frames.insert(stuck, main_parked_frame(normal))
+        assert runtime.mark_parked(stuck, normal)
+        bind(mut runtime, target(), stuck)
+        // Laying out the unreachable tile reports it gone, as Accessibility does.
+        runtime.backend.managed_outcome = .Some(.Gone)
+        assert runtime.switch(target(), outputs(), std.sync.Atomic.new(false)).is_err()
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(outgoing[0])
+        assert runtime.rt.workspaces.workspace_of(stuck) == .Some(target())
+        assert runtime.rt.parked.get(stuck) == .Some(normal)
+        assert runtime.backend.persisted.get_cloned(stuck) == .Some(normal)
+    }
+}
+
+test "parked float from disconnected display restores onto workspaces replacement display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let all = three_outputs()
+        let displays = all.displays()
+        let original = frame(displays[1].frame.x + 100)
+        let floated = window(61)
+        let items: Vec<bool> = [false, true]
+        for same_coords in items {
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(floated, original)]),
+                observation: .Some(observation(floated, original)),
+                focused: .Some(floated),
+                frontmost: .Some(floated.app)
+            }
+            let rt = runtime(backend)
+            let items: Vec<WorkerAction> = [
+                .Retile,
+                .ToggleFloat,
+                .SelectWorkspace(spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)))
+            ]
+            for action in items {
+                rt.backend.frames.insert(floated, original)
+                let .Some(.Status { result, .. }) = rt.execute(
+                    .Action(action.clone(), all.clone()),
+                    std.sync.Atomic.new(false)
+                ) else { assert false }
+                assert spaceman.unwrap_ok(result).failed == 0
+            }
+            assert rt.rt.workspaces.floating_workspace_of(floated) == .Some(spaceman.WorkspaceId.SIX)
+            assert rt.rt.parked.contains_key(floated)
+            // Replace secondary display (displays[1]) with displays[2] (either offset or same coords).
+            let replacement = displays[2].clone()
+            if same_coords { replacement.frame = displays[1].frame }
+            let replacement_frame = replacement.frame
+            let connected = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([displays[0].clone(), replacement]))
+            let .Some(.Status { result, .. }) = rt.execute(
+                .Action(.SelectWorkspace(spaceman.WorkspaceId.SIX), connected),
+                std.sync.Atomic.new(false)
+            ) else { assert false }
+            assert spaceman.unwrap_ok(result).failed == 0
+            assert !rt.rt.parked.contains_key(floated)
+            let restored = spaceman.at(rt.backend.frames, floated)
+            assert replacement_frame.contains_center(restored)
+        }
+    }
+}
+
+test "oversized parked float restores and confirms on narrow replacement secondary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let all = three_outputs()
+        let displays = all.displays()
+        let original = spaceman.Rect { x: displays[1].frame.x + 50, y: 100, width: 1800, height: 600 }
+        let floated = window(62)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(floated, original)]),
+            observation: .Some(observation(floated, original)),
+            focused: .Some(floated),
+            frontmost: .Some(floated.app)
+        }
+        let rt = runtime(backend)
+        let items: Vec<WorkerAction> = [
+            .Retile,
+            .ToggleFloat,
+            .SelectWorkspace(spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)))
+        ]
+        for action in items {
+            rt.backend.frames.insert(floated, original)
+            let .Some(.Status { result, .. }) = rt.execute(
+                .Action(action.clone(), all.clone()),
+                std.sync.Atomic.new(false)
+            ) else { assert false }
+            assert spaceman.unwrap_ok(result).failed == 0
+        }
+        let parked_before = spaceman.unwrap(rt.rt.parked.record(floated).cloned())
+        assert parked_before.original == original
+        assert parked_before.original_display == .Some(displays[1].id.clone())
+        // Replace secondary with an 800px-wide display so the 1800px float's center lies outside it.
+        let narrow = displays[2].clone()
+        narrow.frame = spaceman.Rect { x: displays[0].frame.width, y: 0, width: 800, height: 900 }
+        let expected = spaceman.Rect { x: narrow.frame.x, y: 100, width: 1800, height: 600 }
+        assert !narrow.frame.contains_center(expected)
+        assert !displays[0].frame.contains_center(expected)
+        let connected = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([displays[0].clone(), narrow.clone()]))
+        rt.note_outputs(connected)
+        // While unconfirmed, incoming_recovery_target must NOT mutate parked or write to disk.
+        let parked_pos = spaceman.at(rt.backend.frames, floated)
+        rt.backend.server_frames.insert(floated, parked_pos)
+        rt.backend.frozen_server_frames = true
+        rt.backend.calls.clear()
+        let batch = rt.restore_incoming([floated], connected, std.sync.Atomic.new(false))
+        assert batch.stopped.is_none()
+        assert spaceman.at(rt.backend.frames, floated) == expected
+        assert spaceman.unwrap(rt.rt.parked.record(floated)).original == original
+        assert spaceman.unwrap(rt.rt.parked.record(floated)).original_display == parked_before.original_display
+        assert persists(rt) == 0
+        // Once the window server shows the clamped frame, wait_for_reveal confirms it in one persist.
+        rt.backend.server_frames.insert(floated, expected)
+        assert rt.wait_for_reveal([floated], connected, std.sync.Atomic.new(false))
+        assert !rt.rt.parked.contains_key(floated)
+        assert persists(rt) == 1
+        // Re-parking and switching back while still on the narrow connected secondary keeps it anchored.
+        let _ = rt.rt.parked.insert(floated, expected, .Some(narrow.id.clone()))
+        assert rt.incoming_recovery_target(floated, connected) == .Some(expected)
+    }
+}
+
+test "post restart parked float restores to secondary without mutating parked" {
+    provide { spaceman.Log.Null } {
+        let connected = outputs()
+        let secondary = spaceman.unwrap(connected.secondary()).frame
+        let floated = window(63)
+        // Recorded on a now-disconnected display; loaded from disk so original_display is None.
+        let original = spaceman.Rect { x: 4200, y: 120, width: 400, height: 300 }
+        let parked_pos = main_parked_frame(original)
+        let backend = FakeBackend { frames: spaceman.map_of([(floated, parked_pos)]) }
+        backend.server_frames.insert(floated, parked_pos)
+        backend.frozen_server_frames = true
+        let rt = runtime_with_parked(backend, [(floated, original)])
+        rt.note_outputs(connected)
+        rt.rt.workspaces.own_floating(floated, spaceman.WorkspaceId.SIX)
+        assert spaceman.unwrap(rt.rt.parked.record(floated)).original_display == .None
+        rt.backend.calls.clear()
+        let batch = rt.restore_incoming([floated], connected, std.sync.Atomic.new(false))
+        assert batch.stopped.is_none()
+        let written = spaceman.at(rt.backend.frames, floated)
+        assert secondary.contains_center(written)
+        // Park record and #406 recovery_target stay untouched before confirmation, with zero disk writes.
+        assert spaceman.unwrap(rt.rt.parked.record(floated)).original == original
+        assert spaceman.unwrap(rt.rt.parked.record(floated)).original_display == .None
+        assert persists(rt) == 0
+        assert connected.main().frame.contains_center(spaceman.unwrap(rt.recovery_target(floated)))
+        // Arrival confirms against the same pure target and retires in one persist.
+        rt.backend.server_frames.insert(floated, written)
+        assert rt.wait_for_reveal([floated], connected, std.sync.Atomic.new(false))
+        assert !rt.rt.parked.contains_key(floated)
+        assert persists(rt) == 1
+    }
+}
+
+test "rollback switch preserves original display across same coords replacement" {
+    provide { spaceman.Log.Null } {
+        let all = three_outputs()
+        let displays = all.displays()
+        let main = displays[0].clone()
+        let old_secondary = displays[1].clone()
+        let replacement = displays[2].clone()
+        replacement.frame = old_secondary.frame
+        let connected = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([main.clone(), replacement.clone()]))
+        let original = spaceman.Rect { x: old_secondary.frame.x + 120, y: 120, width: 400, height: 300 }
+        let outgoing = window(64)
+        let floated = window(65)
+        let parked_pos = main_parked_frame(original)
+        let backend = FakeBackend { frames: spaceman.map_of([(outgoing, frame(40)), (floated, parked_pos)]) }
+        let _ = backend.refuses_parking.insert(outgoing)
+        let rt = runtime(backend)
+        rt.note_outputs(all)
+        bind(mut rt, spaceman.WorkspaceId.ONE, outgoing)
+        rt.rt.workspaces.own_floating(floated, target())
+        let _ = rt.rt.parked.insert(floated, original, .Some(old_secondary.id.clone()))
+        spaceman.unwrap_ok(rt.persist_parked())
+        // Unplug old_secondary and plug in replacement at the exact same coordinates.
+        rt.note_outputs(connected)
+        rt.backend.calls.clear()
+        let cancelled = std.sync.Atomic.new(false)
+        let .Err(error) = rt.switch(target(), connected.clone(), cancelled) else { assert false }
+        assert error.contains("could not be parked")
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        // Reveal was confirmed onto main before outgoing park failed and rolled back.
+        assert rt.backend.calls.any({ item =>
+            item is .SetPosition(w, rect) && (w == floated && main.frame.contains_center(rect))
+        })
+        // Reinstated record preserves the disconnected display id and fresh parked phase.
+        let record = spaceman.unwrap(rt.rt.parked.record(floated))
+        assert record.original == original
+        assert record.original_display == .Some(old_secondary.id)
+        assert !rt.rt.parked.is_restoring(floated)
+        assert rt.rt.parked.reparks(floated) == 0
+        assert rt.backend.persisted.get_cloned(floated) == .Some(original)
+        // Pause/quit (#406) and retry switch both target main, not the replacement display.
+        let pause_target = spaceman.unwrap(rt.recovery_target(floated))
+        assert main.frame.contains_center(pause_target)
+        let retry_target = spaceman.unwrap(rt.incoming_recovery_target(floated, connected))
+        assert main.frame.contains_center(retry_target)
+        // Once outgoing can park, retrying the switch places the float on main.
+        let _ = rt.backend.refuses_parking.remove(outgoing)
+        let _ = spaceman.unwrap_ok(rt.switch(target(), connected, cancelled))
+        assert !rt.rt.parked.contains_key(floated)
+        let restored = spaceman.at(rt.backend.frames, floated)
+        assert main.frame.contains_center(restored)
+    }
+}

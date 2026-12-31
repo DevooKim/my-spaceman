@@ -1,0 +1,293 @@
+/// My Spaceman: Scroll columns of their own widths (MY-136) end to end.
+namespace spaceman.app
+
+fn scroll() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = \"scroll\"\n"))
+}
+
+/// The 1280-point main display with another display to its right.
+fn beside_another() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "main-id",
+                name: "Main",
+                frame: support_rect(0, 0, 1280, 800),
+                is_main: true
+            },
+            spaceman.macos.DisplayOutput {
+                id: "right-id",
+                name: "Right",
+                frame: support_rect(1280, 0, 1280, 800),
+                is_main: false
+            }
+        ]
+    ))
+}
+
+/// A runtime showing `count` windows, each opened as a new column with focus.
+fn opened(
+    move config: spaceman.config.Config,
+    count: u32,
+    outputs: spaceman.macos.DisplayOutputs
+) -> (TestRuntime, Vec<spaceman.PhysicalWindowId>) needs { spaceman.Log, std.sys.Clock } {
+    let windows = [window(10 + index) for index in 0..count]
+    let rt = runtime_with_config(FakeBackend.default(), config)
+    for shown in 1..=windows.len() {
+        observe_on(mut rt, outputs.clone(), windows[shown - 1], windows[..shown])
+    }
+    (rt, windows)
+}
+
+fn width(
+    mut rt: TestRuntime,
+    change: spaceman.column_width.ColumnWidthChange
+) -> Result<(), str> needs { spaceman.Log, std.sys.Clock } {
+    match rt.column_width_focused(change, single_display(), std.sync.Atomic.new(false)) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err("$error")
+    }
+}
+
+fn scroll_widths_focus(
+    mut rt: TestRuntime,
+    direction: spaceman.Direction
+) -> spaceman.PhysicalWindowId needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.focus_relative(direction, single_display(), std.sync.Atomic.new(false)))
+    spaceman.unwrap(rt.backend.focused)
+}
+
+test "columns keep their own widths and scroll the least each way" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 3, single_display())
+        // New columns are half the display: the third scrolled the first out of view.
+        let half: fn(i32) -> spaceman.Rect = { x => support_rect(x, 0, 640, 800) }
+        assert scroll_pin_frames(rt, windows) == [half(640), half(0), half(640)]
+        // A third of the display for the last column. The strip never shows empty space past its
+        // end, so it moves back by the width the column gave up, and the first column comes back
+        // into view past the free left edge, its center off the display.
+        spaceman.unwrap_ok(width(mut rt, .Prev))
+        assert scroll_pin_frames(rt, windows) == [support_rect(-426, 0, 639, 800), half(213), support_rect(853, 0, 427, 800)]
+        // Left to the middle column, whole in view: nothing scrolls.
+        assert scroll_widths_focus(mut rt, .Left) == windows[1]
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert scroll_pin_frames(rt, windows)[1..] == [half(213), support_rect(853, 0, 427, 800)]
+        // Left again: the strip moves back to its start; the last column, wholly past the right
+        // edge, waits behind the focused tile.
+        assert scroll_widths_focus(mut rt, .Left) == windows[0]
+        scroll_layout_observe(mut rt, windows[0], windows)
+        assert scroll_pin_frames(rt, windows) == [half(0), half(640), half(0)]
+        // Right twice: the strip moves the least that shows the last column whole.
+        assert scroll_widths_focus(mut rt, .Right) == windows[1]
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert scroll_pin_frames(rt, windows) == [half(0), half(640), half(640)]
+        assert scroll_widths_focus(mut rt, .Right) == windows[2]
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert scroll_pin_frames(rt, windows) == [support_rect(-426, 0, 639, 800), half(213), support_rect(853, 0, 427, 800)]
+    }
+}
+
+test "a column partly in view stays past a free edge and waits at a shared one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<(spaceman.macos.DisplayOutputs, bool)> = [(single_display(), false), (beside_another(), true)]
+        for item in items {
+            let (rt, windows) = opened(scroll(), 2, item.0)
+            let _ = spaceman.unwrap_ok(rt.focus_relative(.Left, item.0.clone(), std.sync.Atomic.new(false)))
+            assert rt.backend.focused == .Some(windows[0])
+            observe_on(mut rt, item.0.clone(), windows[0], windows)
+            // Two thirds for the first column: the second, half the display, runs 213 points
+            // past the right edge with its center still on the display.
+            let _ = spaceman.unwrap_ok(rt.column_width_focused(.Next, item.0.clone(), std.sync.Atomic.new(false)))
+            assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 853, 800)
+            let second = if item.1 { support_rect(0, 0, 853, 800) } else { support_rect(853, 0, 640, 800) }
+            assert spaceman.at(rt.backend.frames, windows[1]) == second
+            // Seen there again, it stays a healthy tile of its workspace: nothing is written.
+            rt.backend.calls.clear()
+            observe_on(mut rt, item.0.clone(), windows[0], windows)
+            assert spaceman.at(rt.backend.frames, windows[1]) == second
+            assert !rt.backend.calls.any({ item => item is .Apply(_, _) | .SetPosition(_, _) })
+            assert rt.rt.workspaces.workspace_of(windows[1]) == .Some(spaceman.WorkspaceId.ONE)
+            assert rt.rt.parked.is_empty()
+            let tiles = rt.navigation_tiles(item.0)
+            assert tiles.any({ item => item.frame == second })
+        }
+    }
+}
+
+test "width commands change the focused column at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 2, single_display())
+        let cancelled = std.sync.Atomic.new(false)
+        // Full width, then back.
+        spaceman.unwrap_ok(width(mut rt, .Full))
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(0, 0, 1280, 800)
+        spaceman.unwrap_ok(width(mut rt, .Full))
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 640, 800)
+        // `resize grow` on a lone tile: its column five points of percentage wider.
+        let _ = spaceman.unwrap_ok(rt.resize_focused(.Grow, single_display(), cancelled))
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(576, 0, 704, 800)
+        let _ = spaceman.unwrap_ok(rt.resize_focused(.Shrink, single_display(), cancelled))
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 640, 800)
+        // `resize width` sets it.
+        let _ = spaceman.unwrap_ok(rt.resize_focused_to(.Horizontal, 400, single_display(), cancelled))
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 400, 800)
+        // Stacked into the first column, `resize grow` changes its height again.
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(0, 400, 1280, 400)
+        let _ = spaceman.unwrap_ok(rt.resize_focused(.Grow, single_display(), cancelled))
+        let grown = spaceman.at(rt.backend.frames, windows[1])
+        assert grown.width == 1280
+        assert grown.height > 400
+        // Equal columns have no widths to change, and say so.
+        let equal = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n"
+        ))
+        let (rt, _) = opened(equal, 2, single_display())
+        let error = spaceman.unwrap_err(width(mut rt, .Next))
+        assert error.contains("scroll_visible_columns")
+    }
+}
+
+fn balance(mut rt: TestRuntime, windows: [spaceman.PhysicalWindowId]) -> Vec<spaceman.Rect> needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.balance_focused(single_display(), std.sync.Atomic.new(false)))
+    [spaceman.at(rt.backend.frames, window) for window in windows]
+}
+
+test "balance evens a stack then the columns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 3, single_display())
+        let cancelled = std.sync.Atomic.new(false)
+        // The third column, alone in it: every column a third of the display, saved.
+        rt.backend.workspace_state = .None
+        rt.backend.slides.clear()
+        let thirds: [spaceman.Rect; 3] = [
+            support_rect(0, 0, 426, 800),
+            support_rect(426, 0, 427, 800),
+            support_rect(853, 0, 427, 800)
+        ]
+        assert balance(mut rt, windows) == thirds
+        assert rt.backend.workspace_state.is_some()
+        assert !rt.backend.slides.is_empty()
+        // Stacked under the second and taller: first their heights, then the two columns.
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+        scroll_layout_observe(mut rt, windows[2], windows)
+        let _ = spaceman.unwrap_ok(rt.resize_focused(.Grow, single_display(), cancelled))
+        assert balance(mut rt, windows) == [thirds[0], support_rect(426, 0, 427, 400), support_rect(426, 400, 427, 400)]
+        let halves: [spaceman.Rect; 3] = [
+            support_rect(0, 0, 640, 800),
+            support_rect(640, 0, 640, 400),
+            support_rect(640, 400, 640, 400)
+        ]
+        assert balance(mut rt, windows) == halves
+        // Even already: nothing is written.
+        rt.backend.calls.clear()
+        assert balance(mut rt, windows) == halves
+        assert rt.backend.calls.is_empty()
+    }
+}
+
+test "balance shares what a window that refuses its width leaves" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 2, single_display())
+        spaceman.unwrap_ok(width(mut rt, .Prev))
+        // Only writing the first column at half the display shows what its window needs.
+        rt.backend.minimum_widths.insert(windows[0], 800)
+        let _ = spaceman.unwrap_ok(rt.balance_focused(single_display(), std.sync.Atomic.new(false)))
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 800, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(800, 0, 480, 800)
+    }
+}
+
+test "widths stay with their columns through stack and expel" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 3, single_display())
+        let cancelled = std.sync.Atomic.new(false)
+        // The middle column a third wide.
+        assert scroll_widths_focus(mut rt, .Left) == windows[1]
+        scroll_layout_observe(mut rt, windows[1], windows)
+        spaceman.unwrap_ok(width(mut rt, .Prev))
+        assert spaceman.at(rt.backend.frames, windows[1]).width == 427
+        // The last column stacks into it and takes its width.
+        assert scroll_widths_focus(mut rt, .Right) == windows[2]
+        scroll_layout_observe(mut rt, windows[2], windows)
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 426, 400)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 400, 426, 400)
+        // Expelled, it opens at the default width; the column it left keeps its third.
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(213, 0, 427, 800)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 0, 640, 800)
+    }
+}
+
+/// Where the second window lands when Spaceman starts from `saved`.
+fn restarted(saved: str, windows: [spaceman.PhysicalWindowId]) -> spaceman.Rect needs { spaceman.Log, std.sys.Clock } {
+    let rt = TestRuntime.with_backend_config_state(
+        .Both,
+        FakeBackend.default(),
+        Map.new(),
+        scroll(),
+        .Some(spaceman.unwrap_ok(spaceman.decode(saved)))
+    )
+    scroll_layout_observe(mut rt, windows[1], windows)
+    spaceman.at(rt.backend.frames, windows[1])
+}
+
+test "widths outlive a restart and older or damaged state still loads" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 2, single_display())
+        spaceman.unwrap_ok(width(mut rt, .Prev))
+        let saved = spaceman.encode(spaceman.unwrap(rt.backend.workspace_state.clone()))
+        assert restarted(saved, windows) == support_rect(640, 0, 426, 800)
+        // Written by upstream or an earlier build: every column at the default width.
+        let state = std.json.Cursor.new(std.bytes.of_str(saved))
+        let columns = std.text.from_utf8(state.field("scroll_columns")?.raw()?.to_vec())?
+        let older = saved.replace(",\"scroll_columns\":$columns", "")
+        assert older != saved
+        assert restarted(older, windows) == support_rect(640, 0, 640, 800)
+        // A width out of range is brought into it, and an entry for no tile here is ignored.
+        let damaged = saved.replace(columns, "[[{\"slots\":[77],\"width\":1200},{\"slots\":[2],\"width\":99999}]]")
+        assert restarted(damaged, windows) == support_rect(0, 0, 1280, 800)
+    }
+}
+
+test "a focus command slides a strip of mixed widths" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll(), 3, single_display())
+        // The first column a third wide, then back to the last.
+        assert scroll_widths_focus(mut rt, .Left) == windows[1]
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert scroll_widths_focus(mut rt, .Left) == windows[0]
+        scroll_layout_observe(mut rt, windows[0], windows)
+        spaceman.unwrap_ok(width(mut rt, .Prev))
+        assert scroll_widths_focus(mut rt, .Right) == windows[1]
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert scroll_widths_focus(mut rt, .Right) == windows[2]
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(0, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 0, 640, 800)
+        // Left to the middle scrolls nothing; left to the first slides the strip 426 points.
+        rt.backend.slides.clear()
+        assert scroll_widths_focus(mut rt, .Left) == windows[1]
+        assert rt.backend.slides.is_empty()
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert scroll_widths_focus(mut rt, .Left) == windows[0]
+        assert last_slid(rt, windows[0]) == .Some((0, 0))
+        assert last_slid(rt, windows[1]) == .Some((426, 0))
+        assert last_slid(rt, windows[2]) == .Some((1066, 0))
+        // The last column, now mostly past the free right edge, stays at its place.
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 426, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(426, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(1066, 0, 640, 800)
+    }
+}
+
+/// The last place a slide gave `window`.
+fn last_slid(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> Option<(i32, i32)> {
+    let last: Option<(i32, i32)> = .None
+    for item in rt.backend.slides { if item.0 == window { last = .Some(item.1) } }
+    last
+}

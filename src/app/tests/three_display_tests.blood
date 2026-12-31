@@ -1,0 +1,462 @@
+namespace spaceman.app
+
+pub const THREE_DISPLAY_LEFT: spaceman.Rect = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 }
+
+pub const THREE_DISPLAY_CENTER: spaceman.Rect = spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 }
+
+pub const THREE_DISPLAY_RIGHT: spaceman.Rect = spaceman.Rect { x: 2560, y: -539, width: 1440, height: 2530 }
+
+fn trio() -> spaceman.macos.DisplayOutputs {
+    let frames = [THREE_DISPLAY_CENTER, THREE_DISPLAY_LEFT, THREE_DISPLAY_RIGHT]
+    let ids: [str; 3] = ["center", "left", "right"]
+    let displays = [spaceman.macos.DisplayOutput {
+        id: ids[at].clone(),
+        name: ids[at].clone(),
+        frame: frames[at],
+        is_main: at == 0
+    } for at in 0..3]
+    let bounds = [spaceman.Rect { y: r.y - 30, height: r.height + 30, ..r } for r in frames]
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.with_bounds(displays, bounds))
+}
+
+fn three_display_win(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: id.to_i32(), launched_at: 1 }, window_id: id }
+}
+
+fn seen(id: u32, frame: spaceman.Rect) -> spaceman.AppObservation {
+    spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: three_display_win(id).app, bundle_id: "com.example.A$id" },
+        focused: .Some(three_display_win(id)),
+        windows: [
+            spaceman.ObservedWindow {
+                id: three_display_win(id),
+                frame,
+                resizable: true,
+                title: .None,
+                document: .None
+            }
+        ]
+    }
+}
+
+fn rig(windows: [(u32, u8, spaceman.Rect)]) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    rig_with(windows, "", "right")
+}
+
+/// [`rig`] with `extra` config before `[settings]` and workspaces 9 and 10 on `nine_on`
+/// (`"left"` leaves the right display with no workspace).
+fn rig_with(
+    windows: [(u32, u8, spaceman.Rect)],
+    extra: str,
+    nine_on: str
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let text = "version = 1\n$extra[settings]\nlayout = 'columns'\n"
+    for number in 6..=10 {
+        let monitor = if number < 9 { "left" } else { nine_on }
+        text.push("[[workspaces]]\nworkspace = $number\nmonitor = '$monitor'\n")
+    }
+    let backend = FakeBackend {
+        focused: .Some(three_display_win(windows[0].0)),
+        frontmost: .Some(three_display_win(windows[0].0).app),
+        frames: spaceman.map_of([(three_display_win(item.0), item.2) for item in windows]),
+        observation: .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [seen(item.0, item.2) for item in windows]
+        })
+    }
+    let rt = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(text)))
+    for item in windows {
+        bind(mut rt, ws(item.1), three_display_win(item.0))
+    }
+    let shown: [u8] = if nine_on == "right" { [6, 9, 1] } else { [6, 1] }
+    for n in shown {
+        let _ = rt.rt.workspaces.switch(ws(n))
+    }
+    three_display_act(mut rt, .Retile)
+    rt
+}
+
+fn three_display_act(
+    mut rt: TestRuntime,
+    move action: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, trio()), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    let _ = spaceman.unwrap_ok(result)
+    rt.rt.focus.age_request(FOCUS_SETTLE)
+}
+
+fn focused(rt: TestRuntime) -> Option<u32> {
+    if rt.backend.focused is .Some(window) { .Some(window.window_id) } else { .None }
+}
+
+/// #355: horizontal focus from an empty workspace always moves in the pressed
+/// direction to the nearest display, whether macOS still reports the parked
+/// window (at the corner or held up by its title bar) or reports no focus.
+test "focus from an empty workspace picks the nearest display in that direction" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let cases: Vec<(str, u32, u8, spaceman.Direction, u32)> = [
+            ("center", 10, 2, .Right, 90),
+            ("center", 10, 2, .Left, 60),
+            ("left", 60, 7, .Right, 10),
+            ("left", 60, 7, .Left, 10),
+            ("right", 90, 10, .Left, 10),
+            ("right", 90, 10, .Right, 10)
+        ]
+        for item in move cases {
+            let windows: Vec<(u32, u8, spaceman.Rect)> = [(10, 1, THREE_DISPLAY_CENTER), (60, 6, THREE_DISPLAY_LEFT), (90, 9, THREE_DISPLAY_RIGHT)]
+            windows.sort_by_key({ window => window.0 != item.1 })
+            let reports: Vec<(i32, bool)> = [(0, true), (32, true), (66, true), (0, false)]
+            for report in reports {
+                let rt = rig(windows)
+                three_display_act(mut rt, .SwitchWorkspace(ws(item.2)))
+                rt.backend.frames.modify(three_display_win(item.1), { mut frame => frame.y -= report.0 })
+                if !report.1 {
+                    rt.backend.focused = .None
+                    rt.backend.frontmost = .None
+                }
+                three_display_act(mut rt, .Focus(item.3))
+                assert focused(rt) == .Some(item.4)
+            }
+        }
+    }
+}
+
+/// #355: a floating window or dialog still rescues focus onto tiles cleanly,
+/// including from near the top of a tall portrait side display.
+test "floating window on tall side display rescues to center not far display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = rig([(10, 1, THREE_DISPLAY_CENTER), (60, 6, THREE_DISPLAY_LEFT), (90, 9, THREE_DISPLAY_RIGHT)])
+        let dialog = three_display_win(77)
+        let dialog_frame = spaceman.Rect { x: -1100, y: -500, width: 500, height: 300 }
+        rt.backend.frames.insert(dialog, dialog_frame)
+        rt.backend.focused = .Some(dialog)
+        rt.backend.frontmost = .Some(dialog.app)
+        three_display_act(mut rt, .Focus(.Right))
+        assert focused(rt) == .Some(10)
+    }
+}
+
+/// #356: pressing Option+L from the top or bottom row of a tall portrait side
+/// display focuses the neighboring center display instead of skipping to right.
+test "focus and reorder from tall side display never skip the middle display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        for count in 3..=6u32 {
+            let items: Vec<(u32, str)> = [(60, "top"), (60 + count - 1, "bottom")]
+            for item in items {
+                let windows: Vec<(u32, u8, spaceman.Rect)> = [(60 + row, 6, THREE_DISPLAY_LEFT) for row in 0..count]
+                spaceman.extend(mut windows, move [(10, 1, THREE_DISPLAY_CENTER), (90, 9, THREE_DISPLAY_RIGHT)])
+                let rt = rig(windows)
+                rt.rt.workspaces.engines[ws(6).index()].toggle_axis()
+                three_display_act(mut rt, .Retile)
+                rt.backend.focused = .Some(three_display_win(item.0))
+                rt.backend.frontmost = .Some(three_display_win(item.0).app)
+                three_display_act(mut rt, .Focus(.Right))
+                assert focused(rt) == .Some(10)
+                // A second Option+L continues onto the right display.
+                three_display_act(mut rt, .Focus(.Right))
+                assert focused(rt) == .Some(90)
+            }
+        }
+        // Symmetrically from the right display's top/bottom rows pressing Left.
+        let windows: Vec<(u32, u8, spaceman.Rect)> = [(90 + row, 9, THREE_DISPLAY_RIGHT) for row in 0..5u32]
+        spaceman.extend(mut windows, move [(10, 1, THREE_DISPLAY_CENTER), (60, 6, THREE_DISPLAY_LEFT)])
+        let rt = rig(windows)
+        rt.rt.workspaces.engines[ws(9).index()].toggle_axis()
+        three_display_act(mut rt, .Retile)
+        let items: Vec<u32> = [90, 94]
+        for id in items {
+            rt.backend.focused = .Some(three_display_win(id))
+            rt.backend.frontmost = .Some(three_display_win(id).app)
+            three_display_act(mut rt, .Focus(.Left))
+            assert focused(rt) == .Some(10)
+        }
+    }
+}
+
+/// #358: dropping a dragged tile over another display's menu bar moves it to
+/// that display's active workspace; dropping in its own display's menu bar
+/// keeps it on its current workspace.
+test "drop over another displays menu bar moves the tile there" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<(str, (i32, i32), u8)> = [
+            ("left menu bar", (-720, -590), 6),
+            ("left tiled area", (-720, -583), 6),
+            ("right menu bar", (3200, -560), 9),
+            ("right tiled area", (3200, -539), 9),
+            ("own center menu bar", (1280, 10), 1)
+        ]
+        for item in items {
+            let rt = rig(
+                [
+                    (10, 1, THREE_DISPLAY_CENTER),
+                    (11, 1, THREE_DISPLAY_CENTER),
+                    (60, 6, THREE_DISPLAY_LEFT),
+                    (90, 9, THREE_DISPLAY_RIGHT)
+                ]
+            )
+            let _ = spaceman.unwrap_ok(rt.drop_window(
+                three_display_win(10),
+                item.1,
+                false,
+                trio(),
+                std.sync.Atomic.new(false)
+            ))
+            assert rt.rt.workspaces.workspace_of(three_display_win(10)) == .Some(ws(item.2))
+        }
+    }
+}
+
+/// #428: macOS fits the size write of a window moved from the center display
+/// onto a taller portrait display to the bottom of the display it left. That
+/// clamp is no refusal by the app, so the next cycle (the periodic retile, or
+/// `ctl retile`) writes the full portrait frame again instead of freezing the
+/// short one, for every way of moving the window there.
+test "tall portrait move reaches full requested height" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<(u8, spaceman.Direction, spaceman.Rect)> = [
+            (6, .Left, THREE_DISPLAY_LEFT),
+            (9, .Right, THREE_DISPLAY_RIGHT)
+        ]
+        for item in items {
+            let items: Vec<WorkerAction> = [
+                .MoveFocused(ws(item.0)),
+                .MoveFocusedFollow(ws(item.0)),
+                .Reorder(item.1)
+            ]
+            for action in items {
+                let rt = rig([(10, 1, THREE_DISPLAY_CENTER)])
+                rt.backend.departed_display_clamp = [THREE_DISPLAY_CENTER, THREE_DISPLAY_LEFT, THREE_DISPLAY_RIGHT]
+                three_display_act(mut rt, action.clone())
+                assert rt.rt.workspaces.workspace_of(three_display_win(10)) == .Some(ws(item.0))
+                let landed = spaceman.at(rt.backend.frames, three_display_win(10))
+                assert (landed.x, landed.y, landed.y + landed.height) == (
+                    item.2.x,
+                    item.2.y,
+                    THREE_DISPLAY_CENTER.y + THREE_DISPLAY_CENTER.height
+                )
+                three_display_act(mut rt, .Retile)
+                assert rt.backend.frames.get_cloned(three_display_win(10)) == .Some(item.2)
+            }
+        }
+    }
+}
+
+/// #428 control: a window that keeps a shorter frame on the display it is
+/// already on (a maximum height) is still frozen after the bounded retries.
+test "a window short of its tile on its own display still freezes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = rig([(10, 1, THREE_DISPLAY_CENTER)])
+        let capped = spaceman.Rect { height: 900, ..THREE_DISPLAY_CENTER }
+        rt.backend.frames.insert(three_display_win(10), capped)
+        rt.backend.departed_display_clamp = [THREE_DISPLAY_CENTER, THREE_DISPLAY_LEFT, THREE_DISPLAY_RIGHT]
+        rt.backend.managed_outcome = .Some(.Constrained)
+        three_display_act(mut rt, .Retile)
+        assert rt.rt.frame_state[ws(1).index()].constrained.get_cloned(three_display_win(10)) == .Some((
+            THREE_DISPLAY_CENTER,
+            capped
+        ))
+    }
+}
+
+/// The float of the #364 tests: window 10, owned by workspace 1 and released at `released`.
+fn float_rig(
+    extra: str,
+    nine_on: str,
+    released: spaceman.Rect
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let rt = rig_with(
+        [(11, 1, THREE_DISPLAY_CENTER), (60, 6, THREE_DISPLAY_LEFT), (90, 9, THREE_DISPLAY_RIGHT)],
+        extra,
+        nine_on
+    )
+    rt.rt.workspaces.float(three_display_win(10), ws(1), .Manual)
+    open_float(mut rt, released)
+    rt
+}
+
+/// Window 10 opens at `frame`, in the backend and its next snapshot.
+fn open_float(mut rt: TestRuntime, frame: spaceman.Rect) {
+    match move rt.backend.observation {
+        .Some(observation) => {
+            observation.applications.push(seen(10, frame))
+            rt.backend.observation = .Some(observation)
+        }
+        .None => rt.backend.observation = .None
+    }
+    rt.backend.frames.insert(three_display_win(10), frame)
+}
+
+/// Releases window 10's drag at `released`, the pointer on its title bar.
+fn release_float(mut rt: TestRuntime, released: spaceman.Rect) needs { spaceman.Log, std.sys.Clock } {
+    rt.backend.frames.insert(three_display_win(10), released)
+    let point = (released.x + 300, released.y + 12)
+    let _ = spaceman.unwrap_ok(rt.drop_window(
+        three_display_win(10),
+        point,
+        false,
+        trio(),
+        std.sync.Atomic.new(false)
+    ))
+}
+
+pub const FLOAT_START: spaceman.Rect = spaceman.Rect { x: 800, y: 300, width: 600, height: 400 }
+
+pub const FLOAT_ON_LEFT: spaceman.Rect = spaceman.Rect { x: -1100, y: 200, width: 600, height: 400 }
+
+pub const FLOAT_ON_CENTER: spaceman.Rect = spaceman.Rect { x: 900, y: 300, width: 600, height: 400 }
+
+pub const FLOAT_ON_RIGHT: spaceman.Rect = spaceman.Rect { x: 3000, y: 300, width: 600, height: 400 }
+
+/// #364: a floating window dragged from the center to the
+/// left display joins workspace 6 there, keeps its frame, and parks and returns with 6 while
+/// switching the center leaves it alone. Dragged back, it rejoins workspace 1.
+test "a float dragged to another display joins its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = float_rig("", "right", FLOAT_START)
+        release_float(mut rt, FLOAT_ON_LEFT)
+        assert rt.rt.workspaces.floating_workspace_of(three_display_win(10)) == .Some(ws(6))
+        assert spaceman.at(rt.backend.frames, three_display_win(10)) == FLOAT_ON_LEFT
+        three_display_act(mut rt, .SwitchWorkspace(ws(2)))
+        assert !rt.rt.parked.contains_key(three_display_win(10))
+        three_display_act(mut rt, .SwitchWorkspace(ws(7)))
+        assert rt.rt.parked.contains_key(three_display_win(10))
+        three_display_act(mut rt, .SwitchWorkspace(ws(6)))
+        assert !rt.rt.parked.contains_key(three_display_win(10))
+        assert spaceman.at(rt.backend.frames, three_display_win(10)) == FLOAT_ON_LEFT
+        three_display_act(mut rt, .SwitchWorkspace(ws(1)))
+        release_float(mut rt, FLOAT_ON_CENTER)
+        assert rt.rt.workspaces.floating_workspace_of(three_display_win(10)) == .Some(ws(1))
+        assert spaceman.at(rt.backend.frames, three_display_win(10)) == FLOAT_ON_CENTER
+    }
+}
+
+/// #364: the drops that keep a float's owner: a drop on its own display, a hand
+/// pin, a summoned Scratchpad window (which stays in the Scratchpad), and a display that shows
+/// no workspace.
+test "a dragged float keeps its workspace where cross display follow does not apply" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let scratchpad = "[labs]\nscratchpad = true\n"
+        let items: Vec<(str, str, str, spaceman.Rect)> = [
+            ("same display", "", "right", FLOAT_ON_CENTER),
+            ("pinned", "", "right", FLOAT_ON_LEFT),
+            ("scratchpad", scratchpad, "right", FLOAT_ON_LEFT),
+            ("no workspace there", "", "left", FLOAT_ON_RIGHT)
+        ]
+        for item in items {
+            let rt = float_rig(item.1, item.2, FLOAT_START)
+            if item.0 == "pinned" { assert rt.rt.workspaces.pin(three_display_win(10)) }
+            if item.0 == "scratchpad" {
+                rt.rt.workspaces.forget_floating(three_display_win(10))
+                assert rt.rt.workspaces.stash(three_display_win(10), .None)
+                rt.rt.workspaces.show_scratchpad(three_display_win(10), ws(1))
+            }
+            release_float(mut rt, item.3)
+            assert rt.rt.workspaces.floating_workspace_of(three_display_win(10)) == .Some(ws(1))
+            match item.0 {
+                "pinned" => assert rt.rt.workspaces.is_pinned_by_hand(three_display_win(10))
+                "scratchpad" => assert rt.rt.workspaces.scratchpad().entries().any({ item =>
+                    item.window == three_display_win(10)
+                })
+                "no workspace there" => ()
+                _ => assert spaceman.at(rt.backend.frames, three_display_win(10)) == item.3
+            }
+        }
+    }
+}
+
+fn floats_on_six(rt: TestRuntime) -> bool {
+    rt.rt.workspaces.workspace_of(three_display_win(10)).is_none()
+        && rt.rt.workspaces.floating_workspace_of(three_display_win(10)) == .Some(ws(6))
+}
+
+/// #364: a window a `float` rule floats follows the drag the same way, and the cycles after it
+/// neither tile it again nor send it back to workspace 1.
+test "a rule floated window dragged to another display stays floating on its new workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let extra = "[[rules]]\nbundle_id = 'com.example.A10'\naction = 'float'\n"
+        let rt = rig_with(
+            [(11, 1, THREE_DISPLAY_CENTER), (60, 6, THREE_DISPLAY_LEFT), (90, 9, THREE_DISPLAY_RIGHT)],
+            extra,
+            "right"
+        )
+        open_float(mut rt, FLOAT_START)
+        three_display_act(mut rt, .Retile)
+        assert rt.rt.workspaces.floating_workspace_of(three_display_win(10)) == .Some(ws(1))
+        assert !rt.rt.workspaces.is_manual_float(three_display_win(10))
+        release_float(mut rt, FLOAT_ON_LEFT)
+        assert floats_on_six(rt)
+        assert spaceman.at(rt.backend.frames, three_display_win(10)) == FLOAT_ON_LEFT
+        three_display_act(mut rt, .Retile)
+        assert floats_on_six(rt)
+        three_display_act(mut rt, .SwitchWorkspace(ws(2)))
+        assert floats_on_six(rt)
+        assert !rt.rt.parked.contains_key(three_display_win(10))
+        three_display_act(mut rt, .SwitchWorkspace(ws(7)))
+        assert floats_on_six(rt)
+        assert rt.rt.parked.contains_key(three_display_win(10))
+        three_display_act(mut rt, .SwitchWorkspace(ws(6)))
+        assert floats_on_six(rt)
+        assert spaceman.at(rt.backend.frames, three_display_win(10)) == FLOAT_ON_LEFT
+    }
+}
+
+/// #556: Scratchpad Toggle summons onto the display the focused window is on, even when a
+/// pinned float there still belongs to another display's workspace; a focused tile still
+/// summons onto its own display.
+test "scratchpad toggle summons onto the display a focused pin was dragged to" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let scratchpad = "[labs]\nscratchpad = true\n"
+        let items: Vec<(str, str, bool, u32, bool)> = [
+            ("pinned float", scratchpad.clone(), true, 10, true),
+            ("left tile", scratchpad, true, 60, false)
+        ]
+        for item in items {
+            let rt = float_rig(item.1, "right", FLOAT_START)
+            rt.backend.focused = .Some(three_display_win(11))
+            three_display_act(mut rt, .Scratchpad(.Mark))
+            assert rt.rt.workspaces.scratchpad().contains(three_display_win(11))
+            assert !item.2 || rt.rt.workspaces.pin(three_display_win(10))
+            release_float(mut rt, FLOAT_ON_RIGHT)
+            assert rt.rt.workspaces.floating_workspace_of(three_display_win(10)) == .Some(ws(1))
+            rt.backend.focused = .Some(three_display_win(item.3))
+            rt.backend.frontmost = .Some(three_display_win(item.3).app)
+            three_display_act(mut rt, .Scratchpad(.Toggle))
+            let display = if item.4 { THREE_DISPLAY_RIGHT } else { THREE_DISPLAY_LEFT }
+            assert display.contains_center(spaceman.at(rt.backend.frames, three_display_win(11)))
+        }
+    }
+}
+
+/// #652 review: a shown Scratchpad window dragged to another display stays with the workspace
+/// it was summoned onto, so focusing it there and toggling hides it rather than re-summoning.
+test "a shown scratchpad window dragged to another display still hides on toggle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = float_rig("[labs]\nscratchpad = true\n", "right", FLOAT_START)
+        rt.backend.focused = .Some(three_display_win(11))
+        three_display_act(mut rt, .Scratchpad(.Mark))
+        rt.backend.focused = .Some(three_display_win(10))
+        rt.backend.frontmost = .Some(three_display_win(10).app)
+        three_display_act(mut rt, .Scratchpad(.Toggle))
+        assert THREE_DISPLAY_CENTER.contains_center(spaceman.at(rt.backend.frames, three_display_win(11)))
+        rt.backend.frames.insert(three_display_win(11), FLOAT_ON_RIGHT)
+        let point = (FLOAT_ON_RIGHT.x + 300, FLOAT_ON_RIGHT.y + 12)
+        let _ = spaceman.unwrap_ok(rt.drop_window(
+            three_display_win(11),
+            point,
+            false,
+            trio(),
+            std.sync.Atomic.new(false)
+        ))
+        assert rt.rt.workspaces.residency(three_display_win(11)) is .Some(
+            .Scratchpad { shown_on: .Some(shown), .. }
+        ) && shown == ws(1)
+        rt.backend.focused = .Some(three_display_win(11))
+        rt.backend.frontmost = .Some(three_display_win(11).app)
+        three_display_act(mut rt, .Scratchpad(.Toggle))
+        assert rt.rt.parked.contains_key(three_display_win(11))
+        assert rt.rt.workspaces.residency(three_display_win(11)) is .Some(.Scratchpad { shown_on: .None, .. })
+    }
+}

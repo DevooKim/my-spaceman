@@ -1,0 +1,584 @@
+namespace spaceman.app
+
+/// Press a workspace shortcut or select a workspace from the menu bar / HUD,
+/// through the worker action path the keyboard and the menu really use.
+fn switch_repeat_press(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let cancelled = std.sync.Atomic.new(false)
+    let .Some(.Status { result, .. }) = runtime.execute(.Action(action, outputs()), cancelled) else { assert false }
+    spaceman.unwrap_ok(result)
+}
+
+fn switch_repeat_focus_calls(runtime: TestRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .Focus(window) => Option.Some(window.window_id)
+            _ => Option<u32>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+fn switch_repeat_warp_calls(runtime: TestRuntime) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .WarpPointer(point) => Option.Some(point)
+            _ => Option<(i32, i32)>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+/// Option+2 on Space 2 again walks the tiles, in tile order, wrapping at the
+/// end: A -> B -> C -> A, in a split layout and in Fullscreen Layout alike.
+test "pressing the active workspace shortcut again cycles its tiles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let items: Vec<bool> = [false, true]
+        for fullscreen in items {
+            let first = window(10)
+            let second = window(20)
+            let third = window(30)
+            let backend = FakeBackend.default()
+            let items = [first, second, third]
+            for index in 0..items.len() {
+                backend.frames.insert(items[index], frame(50 + 450 * index.to_i32()))
+            }
+            let runtime = runtime(backend)
+            let items: Vec<spaceman.PhysicalWindowId> = [first, second, third]
+            for window in items {
+                bind(mut runtime, two, window)
+            }
+            runtime.rt.workspaces.set_deck(two, spaceman.workspace.DeckMode.from_fullscreen(fullscreen))
+            // The first press switches to Space 2 and lands on its first tile.
+            let status = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+            assert runtime.backend.focused == .Some(first)
+            assert status.hud.is_some()
+            // The presses after that walk the tiles and wrap cleanly.
+            let items: Vec<spaceman.PhysicalWindowId> = [second, third, first]
+            for expected in items {
+                let status = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+                assert runtime.backend.focused == .Some(expected)
+                assert runtime.rt.workspaces.preferred_focus(two) == .Some(expected)
+                assert status.hud.is_some()
+            }
+        }
+    }
+}
+
+/// Two quick presses inside the focus settle window: the second must step
+/// from the window the first focused, not from the one Accessibility still
+/// reports.
+test "quick repeat presses step on while accessibility still reports the old window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let first = window(10)
+        let second = window(20)
+        let third = window(30)
+        let runtime = runtime(FakeBackend.default())
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second, third]
+        for window in items {
+            bind(mut runtime, two, window)
+        }
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        runtime.backend.calls.clear()
+        // The target app has not activated yet: Accessibility still reports the
+        // window focus left behind.
+        runtime.backend.focused = .Some(first)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        runtime.backend.focused = .Some(first)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert switch_repeat_focus_calls(runtime) == [second.window_id, third.window_id]
+        // Once the settle window has passed, the reported focus wins again.
+        runtime.backend.focused = .Some(first)
+        runtime.rt.focus.age_request(FOCUS_SETTLE)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert switch_repeat_focus_calls(runtime) == [second.window_id, third.window_id, second.window_id]
+    }
+}
+
+/// A workspace can be up on its display while focus sits on another display's
+/// workspace. The first press brings focus back; only the press after that
+/// cycles.
+test "a repeat press from another display focuses the workspace then cycles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let first = window(10)
+        let second = window(20)
+        let elsewhere = window(30)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        backend.frames.insert(elsewhere, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, two, first)
+        bind(mut runtime, two, second)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, elsewhere)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        // Focus moved to the other display's workspace while Space 2 stayed up.
+        runtime.backend.focused = .Some(elsewhere)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(second)
+    }
+}
+
+/// A menu-bar or HUD click on the workspace already up re-focuses it; clicking
+/// it again never jumps to another window.
+test "selecting the active workspace again keeps its focused tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend.default()
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, two, first)
+        bind(mut runtime, two, second)
+        let status = switch_repeat_press(mut runtime, .SelectWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        assert status.hud.is_some()
+        for item in 0..3 {
+            let status = switch_repeat_press(mut runtime, .SelectWorkspace(two))
+            assert runtime.backend.focused == .Some(first)
+            assert status.hud.is_some()
+        }
+    }
+}
+
+/// A workspace with a single tile has nowhere to cycle to; a repeat press
+/// keeps that window cleanly focused.
+test "a single window workspace stays put on a repeat press" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let only = window(10)
+        let backend = FakeBackend.default()
+        backend.frames.insert(only, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, two, only)
+        for item in 0..3 {
+            let status = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+            assert runtime.backend.focused == .Some(only)
+            assert status.hud.is_some()
+        }
+    }
+}
+
+/// Repeat presses walk the same live ring as Option+backtick: tiles in stable
+/// order, then owned floats, wrapping back to the first tile.
+test "repeat presses cycle through tiles and floats wrapping" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let first = window(10)
+        let second = window(20)
+        let floating = window(30)
+        let backend = FakeBackend.default()
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        backend.frames.insert(floating, frame(600))
+        let runtime = runtime(backend)
+        bind(mut runtime, two, first)
+        bind(mut runtime, two, second)
+        runtime.rt.workspaces.own_floating(floating, two)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(second)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(floating)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+    }
+}
+
+/// With a single tiled window (including under Fullscreen Layout) and a float on
+/// the same workspace, repeat presses toggle back and forth instead of burying
+/// the float behind the tile.
+test "repeat press toggles between lone fullscreen tile and float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let four = spaceman.unwrap_ok(spaceman.WorkspaceId.new(4))
+        let tile = window(10)
+        let floating = window(20)
+        let backend = FakeBackend.default()
+        backend.frames.insert(tile, frame(50))
+        backend.frames.insert(floating, frame(300))
+        let runtime = runtime(backend)
+        bind(mut runtime, four, tile)
+        runtime.rt.workspaces.own_floating(floating, four)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(four))
+        assert runtime.backend.focused == .Some(tile)
+        let _ = switch_repeat_press(mut runtime, .ToggleFullscreenLayout)
+        assert runtime.rt.workspaces.deck(four).is_monocle()
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(four))
+        assert runtime.backend.focused == .Some(floating)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(four))
+        assert runtime.backend.focused == .Some(tile)
+    }
+}
+
+/// Repeat presses skip minimized or hidden (set-aside) windows instead of
+/// bringing them back.
+test "repeat press skips set aside windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let first = window(10)
+        let minimized = window(20)
+        let floating = window(30)
+        let backend = FakeBackend.default()
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(minimized, frame(300))
+        backend.frames.insert(floating, frame(600))
+        let _ = backend.set_aside.insert(minimized)
+        let _ = backend.ordered_out.insert(minimized.window_id)
+        let runtime = runtime(backend)
+        bind(mut runtime, two, first)
+        bind(mut runtime, two, minimized)
+        runtime.rt.workspaces.own_floating(floating, two)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(floating)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+    }
+}
+
+/// Cycling is an explicit keyboard focus move, so it warps the pointer onto the
+/// window it lands on when mouse_follows_focus is on.
+test "cycling warps the pointer onto the next tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { pointer: .Some((-2000, -2000)) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[settings]\nmouse_follows_focus = \"window\"\n"
+            ))
+        )
+        bind(mut runtime, two, first)
+        bind(mut runtime, two, second)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(first)
+        let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+        assert runtime.backend.focused == .Some(second)
+        let warps = switch_repeat_warp_calls(runtime)
+        assert warps.len() == 2
+        let items: Vec<((i32, i32), spaceman.PhysicalWindowId)> = [(warps[0], first), (warps[1], second)]
+        for item in items {
+            let landed = spaceman.at(runtime.backend.frames, item.1)
+            assert landed.contains(item.0.0, item.0.1)
+        }
+    }
+}
+
+test "quick repeat after returning from another display advances during activation lag" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for fullscreen in items {
+            let two = spaceman.WorkspaceId.TWO
+            let first = window(10)
+            let second = window(20)
+            let elsewhere = window(30)
+            elsewhere.app.pid = 2
+            let backend = FakeBackend.default()
+            backend.frames.insert(first, frame(50))
+            backend.frames.insert(second, frame(500))
+            backend.frames.insert(elsewhere, frame(1050))
+            let runtime = runtime(backend)
+            bind(mut runtime, two, first)
+            bind(mut runtime, two, second)
+            bind(mut runtime, spaceman.WorkspaceId.SIX, elsewhere)
+            runtime.rt.workspaces.set_deck(two, spaceman.workspace.DeckMode.from_fullscreen(fullscreen))
+            let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+            runtime.backend.focused = .Some(elsewhere)
+            runtime.backend.frontmost = .Some(elsewhere.app)
+            runtime.backend.calls.clear()
+            // First press returns focus to the entry tile (10), then AX still reports the old app.
+            let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+            assert switch_repeat_focus_calls(runtime) == [10]
+            runtime.backend.focused = .Some(elsewhere)
+            runtime.backend.frontmost = .Some(elsewhere.app)
+            // Second press inside the settle window advances directly to tile 20.
+            let _ = switch_repeat_press(mut runtime, .SwitchWorkspace(two))
+            assert switch_repeat_focus_calls(runtime) == [10, 20]
+            assert runtime.rt.workspaces.preferred_focus(two) == .Some(second)
+        }
+    }
+}
+
+/// Tile 20 focused from tile 10 on workspace 1, the request still settling; 30 waits on workspace 2.
+fn stale_focus_setup(fullscreen: bool) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let first = window(10)
+    let second = window(20)
+    let other = window(30)
+    let backend = FakeBackend {
+        focused: .Some(first),
+        frontmost: .Some(first.app),
+        frames: spaceman.map_of([
+            (first, frame(50)),
+            (second, frame(500)),
+            (other, main_parked_frame(frame(200)))
+        ])
+    }
+    let rt = runtime_with_parked(backend, [(other, frame(200))])
+    bind(mut rt, spaceman.WorkspaceId.ONE, first)
+    bind(mut rt, spaceman.WorkspaceId.ONE, second)
+    bind(mut rt, spaceman.WorkspaceId.TWO, other)
+    if fullscreen { let _ = switch_repeat_press(mut rt, .ToggleFullscreenLayout) }
+    let _ = switch_repeat_press(mut rt, .Focus(.Right))
+    assert rt.backend.focused == .Some(second)
+    assert rt.rt.focus.in_flight(rt.backend.now()).is_some()
+    rt
+}
+
+test "stale focus report does not lose selected tile on switch move or cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 1. Switch away and back during stale focus report (both split and Fullscreen Layout).
+        let items: Vec<bool> = [false, true]
+        for fullscreen in items {
+            let rt = stale_focus_setup(fullscreen)
+            rt.backend.focused = .Some(window(10))
+            let _ = switch_repeat_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+            assert rt.backend.focused == .Some(window(30))
+            let _ = switch_repeat_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+            assert rt.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(window(20))
+            assert rt.backend.focused == .Some(window(20))
+        }
+        // 2. Move workspace to next display during stale focus report.
+        let rt = stale_focus_setup(false)
+        rt.backend.focused = .Some(window(10))
+        let _ = switch_repeat_press(mut rt, .MoveWorkspaceToDisplay(.Next))
+        assert rt.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(window(20))
+        // 3. Observation cycle in Fullscreen Layout during stale focus report.
+        let rt = stale_focus_setup(true)
+        let reported = window(10)
+        rt.backend.focused = .Some(reported)
+        rt.backend.frontmost = .Some(reported.app)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.example.Test",
+            reported,
+            [(window(10), frame(50)), (window(20), frame(500))]
+        ))
+        let _ = switch_repeat_press(mut rt, .Retile)
+        assert rt.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(window(20))
+    }
+}
+
+test "cross display focus then move workspace targets pending workspace during lag" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [true, false]
+        for stale in items {
+            let first = window(10)
+            let second = window(30)
+            second.app.pid = 2
+            let backend = FakeBackend {
+                focused: .Some(first),
+                frontmost: .Some(first.app),
+                frames: spaceman.map_of([(first, frame(50)), (second, frame(1050))])
+            }
+            let rt = runtime(backend)
+            bind(mut rt, spaceman.WorkspaceId.ONE, first)
+            bind(mut rt, spaceman.WorkspaceId.SIX, second)
+            let _ = switch_repeat_press(mut rt, .Focus(.Right))
+            assert rt.backend.focused == .Some(second)
+            assert spaceman.unwrap(rt.rt.focus.in_flight(rt.backend.now())).target == second
+            if stale {
+                rt.backend.focused = .Some(first)
+                rt.backend.frontmost = .Some(first.app)
+            }
+            let _ = switch_repeat_press(mut rt, .MoveWorkspaceToDisplay(.Next))
+            assert (if rt.backend.persisted_monitors.get_view(0) is .Some(entry) {
+                Option.Some(entry.0)
+            } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.SIX)
+            assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.SIX)
+            assert rt.rt.workspaces.active_for(.Secondary) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)))
+            assert !rt.rt.parked.contains_key(second)
+            if stale {
+                assert rt.rt.focus.guarded_window() == .Some(first)
+                assert (if rt.rt.focus.in_flight(rt.backend.now()) is .Some(p) {
+                    Option.Some(p.target)
+                } else { Option<spaceman.PhysicalWindowId>.None }) == .Some(second)
+            }
+        }
+    }
+}
+
+fn distinct_window(n: u32) -> spaceman.PhysicalWindowId {
+    let w = window(n)
+    w.app.pid = n.to_i32()
+    w
+}
+
+fn report_focus(mut rt: TestRuntime, window: spaceman.PhysicalWindowId) {
+    rt.backend.focused = .Some(window)
+    rt.backend.frontmost = .Some(window.app)
+}
+
+fn cross_display_entry_fixture(park_secondary_on_seven: bool) -> TestRuntime {
+    let (w10, w30, w40) = (distinct_window(10), distinct_window(30), distinct_window(40))
+    let backend = FakeBackend {
+        focused: .Some(w10),
+        frontmost: .Some(w10.app),
+        frames: spaceman.map_of([(w10, frame(50)), (w30, frame(1050)), (w40, main_parked_frame(frame(200)))])
+    }
+    let rt = runtime_with_parked(backend, [(w40, frame(200))])
+    bind(mut rt, spaceman.WorkspaceId.ONE, w10)
+    if park_secondary_on_seven {
+        let displays = [item for item in outputs().frames()]
+        let parked = spaceman.geometry.parked_frame(displays[1], displays, frame(1050))
+        rt.backend.frames.insert(w30, parked)
+        let _ = rt.rt.parked.insert(w30, frame(1050), .None)
+        bind(mut rt, spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)), w30)
+    } else {
+        bind(mut rt, spaceman.WorkspaceId.SIX, w30)
+    }
+    bind(mut rt, spaceman.WorkspaceId.TWO, w40)
+    let _ = rt.rt.workspaces.switch(spaceman.WorkspaceId.ONE)
+    rt.rt.workspaces.bring_forward("main-id", .Main)
+    let _ = rt.rt.workspaces.switch(spaceman.WorkspaceId.SIX)
+    rt.rt.workspaces.bring_forward("secondary-id", .Secondary)
+    rt
+}
+
+test "workspace switch keeps superseded cross display focus target stale" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (w10, w30, w40) = (distinct_window(10), distinct_window(30), distinct_window(40))
+        let entries: [WorkerAction; 3] = [
+            WorkerAction.SwitchWorkspace(spaceman.WorkspaceId.TWO),
+            WorkerAction.SelectWorkspace(spaceman.WorkspaceId.TWO),
+            WorkerAction.Swipe(.Left, .Three, (500, 400))
+        ]
+        for entry in entries {
+            let items: Vec<u32> = [10, 30, 40]
+            for reported in items {
+                let rt = cross_display_entry_fixture(false)
+                let _ = switch_repeat_press(mut rt, .Focus(.Right))
+                assert rt.backend.focused == .Some(w30)
+                report_focus(mut rt, w10)
+                let _ = switch_repeat_press(mut rt, entry.clone())
+                assert rt.backend.focused == .Some(w40)
+                let rep = distinct_window(reported)
+                report_focus(mut rt, rep)
+                let _ = switch_repeat_press(mut rt, .ToggleFloat)
+                assert rt.rt.workspaces.floating_workspace_of(w40) == .Some(spaceman.WorkspaceId.TWO)
+                assert rt.rt.workspaces.floating_workspace_of(w30) == .None
+            }
+        }
+    }
+}
+
+test "workspace back and forth keeps superseded focus target stale" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (w10, w30, w40) = (distinct_window(10), distinct_window(30), distinct_window(40))
+        let seven = spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        let items: Vec<u32> = [10, 30, 40]
+        for reported in items {
+            let rt = cross_display_entry_fixture(true)
+            let _ = switch_repeat_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+            assert rt.backend.focused == .Some(w40)
+            report_focus(mut rt, w10)
+            let _ = switch_repeat_press(mut rt, .SwitchWorkspace(seven))
+            assert rt.backend.focused == .Some(w30)
+            report_focus(mut rt, w10)
+            let _ = switch_repeat_press(mut rt, .WorkspaceBackAndForth)
+            assert rt.backend.focused == .Some(w40)
+            let rep = distinct_window(reported)
+            report_focus(mut rt, rep)
+            let _ = switch_repeat_press(mut rt, .ToggleFloat)
+            assert rt.rt.workspaces.floating_workspace_of(w40) == .Some(spaceman.WorkspaceId.TWO)
+            assert rt.rt.workspaces.floating_workspace_of(w30) == .None
+        }
+    }
+}
+
+test "workspace selection keeps raw report departure policy and drops expired stale" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (w10, w20, w30, w40) = (
+            distinct_window(10),
+            distinct_window(20),
+            distinct_window(30),
+            distinct_window(40)
+        )
+        // Raw-report departure policy control: SelectWorkspace remembers reported
+        // focus (10), while SwitchWorkspace remembers pending focus (20).
+        let items: Vec<bool> = [false, true]
+        for keyboard in items {
+            let rt = cross_display_entry_fixture(false)
+            rt.backend.frames.insert(w20, frame(500))
+            bind(mut rt, spaceman.WorkspaceId.ONE, w20)
+            let _ = switch_repeat_press(mut rt, .Focus(.Right))
+            assert rt.backend.focused == .Some(w20)
+            report_focus(mut rt, w10)
+            let _ = switch_repeat_press(
+                mut rt,
+                if keyboard { .SwitchWorkspace(spaceman.WorkspaceId.TWO) } else {
+                    .SelectWorkspace(spaceman.WorkspaceId.TWO)
+                }
+            )
+            assert rt.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(if keyboard { w20 } else {
+                w10
+            })
+        }
+        // An expired prior focus request must not be carried into the new entry request.
+        let rt = cross_display_entry_fixture(false)
+        let _ = switch_repeat_press(mut rt, .Focus(.Right))
+        assert rt.backend.focused == .Some(w30)
+        rt.rt.focus.age_request(FOCUS_SETTLE)
+        report_focus(mut rt, w10)
+        let _ = switch_repeat_press(mut rt, .SelectWorkspace(spaceman.WorkspaceId.TWO))
+        assert rt.backend.focused == .Some(w40)
+        report_focus(mut rt, w30)
+        let _ = switch_repeat_press(mut rt, .ToggleFloat)
+        assert rt.rt.workspaces.floating_workspace_of(w30) == .Some(spaceman.WorkspaceId.SIX)
+        assert rt.rt.workspaces.floating_workspace_of(w40) == .None
+    }
+}
+
+test "switch to hidden workspace focuses survivor when first tile closed while parked" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let distinct: fn(i32, u32) -> spaceman.PhysicalWindowId = { pid: i32, id: u32 =>
+            spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id: id }
+        }
+        let (outgoing, remembered, survivor) = (distinct(1, 10), distinct(2, 20), distinct(3, 30))
+        let two = spaceman.WorkspaceId.TWO
+        let obs = observation_for("com.example.Outgoing", outgoing, frame(50))
+        spaceman.extend_from(mut obs.applications, observation_for("com.example.Remembered", remembered, frame(100)).applications)
+        spaceman.extend_from(mut obs.applications, observation_for("com.example.Survivor", survivor, frame(600)).applications)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(outgoing, frame(50)), (remembered, frame(100)), (survivor, frame(600))]),
+            focused: .Some(outgoing),
+            frontmost: .Some(outgoing.app),
+            observation: .Some(obs),
+            running_apps: .Some(spaceman.set_of([outgoing.app, remembered.app, survivor.app]))
+        }
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, outgoing)
+        bind(mut rt, two, remembered)
+        bind(mut rt, two, survivor)
+        let _ = switch_repeat_press(mut rt, .SwitchWorkspace(two))
+        let _ = switch_repeat_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        // Remembered tile closes while parked while its app keeps running.
+        let _ = rt.backend.frames.remove(remembered)
+        rt.backend.calls.clear()
+        let _ = switch_repeat_press(mut rt, .SwitchWorkspace(two))
+        assert switch_repeat_focus_calls(rt) == [30]
+        assert rt.backend.focused == .Some(survivor)
+        assert rt.rt.workspaces.windows(two).len() == 1
+    }
+}

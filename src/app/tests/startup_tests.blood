@@ -1,0 +1,149 @@
+namespace spaceman.app
+
+test "first run setup tour holds tiling until it finishes" {
+    // A fresh install opens the setup tour before Accessibility is granted.
+    let startup = TilingStartup.new(true, false)
+    // The grant is noticed while the user is still reading the tour: hold, and
+    // keep holding on every later tick, so nothing retiles behind the window.
+    assert startup.accessibility_granted() == .AfterSetup
+    assert startup.accessibility_granted() == .AfterSetup
+    // Finishing the tour with Arrange & start starts tiling, and it stays started.
+    assert startup.setup_finished() == .Now
+    assert startup.accessibility_granted() == .Now
+}
+
+test "skip persists pause across launches until arrange or headless resume" {
+    // First-run tour skipped before arranging: holds tiling now and on subsequent launches.
+    let startup = TilingStartup.new(true, false)
+    startup.mark_skipped()
+    assert !startup.held()
+    assert startup.paused_after_skip()
+    assert startup.prevents_startup()
+    assert startup.accessibility_granted() == .PausedAfterSkip
+    // Next launch loads `paused_after_skip = true` with no window open: still prevents auto-start.
+    let relaunched = TilingStartup.new(false, true)
+    assert !relaunched.held()
+    assert relaunched.paused_after_skip()
+    assert relaunched.prevents_startup()
+    assert relaunched.accessibility_granted() == .PausedAfterSkip
+    // Manual UI/menu resume opens the Arrange preview and holds tiling until Arrange & start.
+    relaunched.open_arrange_preview()
+    assert relaunched.held()
+    assert relaunched.paused_after_skip()
+    assert relaunched.accessibility_granted() == .AfterSetup
+    // Skipping again from the preview returns to the quiet post-skip pause.
+    relaunched.mark_skipped()
+    assert !relaunched.held()
+    assert relaunched.paused_after_skip()
+    // Confirming Arrange & start (or headless `ctl resume`) clears both holds cleanly.
+    assert relaunched.setup_finished() == .Now
+    assert !relaunched.held()
+    assert !relaunched.paused_after_skip()
+    assert !relaunched.prevents_startup()
+    assert relaunched.accessibility_granted() == .Now
+}
+
+test "manual tour reopen does not hold tiling" {
+    // Re-running the tour from Settings never pauses a running install.
+    let startup = TilingStartup.new(false, false)
+    assert !startup.prevents_startup()
+    assert startup.accessibility_granted() == .Now
+    assert startup.setup_finished() == .Now
+}
+
+test "mouse gesture requires position change without resize" {
+    let start = spaceman.Rect { x: 100, y: 100, width: 800, height: 600 }
+    assert !is_window_drag(start, start)
+    assert is_window_drag(start, spaceman.Rect { x: 120, y: 110, ..start })
+    assert !is_window_drag(start, spaceman.Rect { x: 120, width: 780, ..start })
+    assert is_window_resize(start, spaceman.Rect { width: 760, ..start })
+}
+
+test "management scope rejects unknown values" {
+    assert ManagementScope.parse("secondary").is_ok()
+    assert ManagementScope.parse("typo").is_err()
+}
+
+test "activation settling defers refresh without an ax event" {
+    assert !refresh_due(false, false, true, false)
+    assert refresh_due(false, false, true, true)
+}
+
+test "fallback retile backs off once idle" {
+    assert fallback_refresh_interval(0u64) == FALLBACK_REFRESH_INTERVAL
+    assert fallback_refresh_interval(RECENT_ACTIVITY - spaceman.millis(1)) == FALLBACK_REFRESH_INTERVAL
+    assert fallback_refresh_interval(RECENT_ACTIVITY) == IDLE_FALLBACK_REFRESH_INTERVAL
+}
+
+test "opening rechecks expire and ignore results from a previous frontmost app" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let app = window(1).app
+        let other = spaceman.AppInstanceId { pid: app.pid, launched_at: app.launched_at + 1 }
+        let until = Option.Some(now + WINDOW_OPENING_SETTLE)
+        assert opening_recheck(now, until, .Some(app), .Some(other)).is_none()
+        assert opening_recheck(now, .None, .Some(app), .Some(app)).is_none()
+        assert opening_recheck(now + WINDOW_OPENING_SETTLE, until, .Some(app), .Some(app)).is_none()
+    }
+}
+
+test "window creation bypasses activation settling" {
+    assert refresh_due(true, true, false, false)
+    assert !refresh_due(false, true, false, false)
+}
+
+test "invalid startup metadata falls back so parked recovery can start" {
+    provide { spaceman.Log.Null } {
+        let (config, workspace_state) = recover_startup_metadata(.Err("bad config"), .Err("bad state"))
+        assert config.rules.is_empty()
+        assert workspace_state.is_none()
+        let valid_state = spaceman.Workspaces.default().state()
+        let (_, workspace_state) = recover_startup_metadata(.Err("bad config"), .Ok(.Some(valid_state.clone())))
+        assert workspace_state == .Some(valid_state)
+    }
+}
+
+test "parked state round trips and rejects malformed data" {
+    let window = window(10)
+    let parked: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+    parked.insert(window, frame(50))
+    let encoded = spaceman.encode(ParkedWindows { raw: parked.clone() })
+    assert spaceman.unwrap_ok(spaceman.decode<ParkedWindows>(encoded)).raw == parked
+    assert spaceman.decode<ParkedWindows>("not json").is_err()
+    let duplicate: Vec<spaceman.Pair<spaceman.PhysicalWindowId, spaceman.Rect>> = [
+        spaceman.Pair { first: window, second: frame(50) },
+        spaceman.Pair { first: window, second: frame(100) }
+    ]
+    assert spaceman.decode<ParkedWindows>(spaceman.encode(duplicate)).is_err()
+}
+
+test "a cancelled cycle rechecks at the opening cadence until its window closes" {
+    provide { std.sys.Clock.Live } {
+        // A follow cancelled by the activation it answers can meet stale
+        // Accessibility focus on the next cycle; nothing else retiles until the
+        // one-second fallback, so a Cmd+Tab to a hidden workspace looked ignored.
+        let now = std.sys.Clock.now()
+        let until = Option.Some(now + CANCELLED_CYCLE_RETRY)
+        assert cancelled_cycle_recheck(now, until) == .Some(now + WINDOW_OPENING_RECHECK)
+        assert cancelled_cycle_recheck(now, .None).is_none()
+        assert cancelled_cycle_recheck(now + CANCELLED_CYCLE_RETRY, until).is_none()
+        assert WINDOW_OPENING_RECHECK < FALLBACK_REFRESH_INTERVAL
+    }
+}
+
+test "setup requests keeps pending manual start and arrangement until consumed" {
+    let req = SetupRequests.default()
+    assert !req.take_pending_manual_start()
+    req.note_pending_manual_start(false)
+    assert !req.take_pending_manual_start()
+    req.note_pending_manual_start(true)
+    // A subsequent non-manual note does not clear an already-sticky manual resume intent.
+    req.note_pending_manual_start(false)
+    assert req.consume_manual_start(true)
+    // Must NOT short-circuit when `manual == true`: sticky flag must now be cleared.
+    assert !req.take_pending_manual_start()
+    // Deferred `arrange()` / `FinishSetup` reading `manual == false` still consumes sticky intent.
+    req.note_pending_manual_start(true)
+    assert req.consume_manual_start(false)
+    assert !req.take_pending_manual_start()
+}

@@ -1,0 +1,176 @@
+/// My Spaceman: a column pinned to a side of the display (`column pin`, MY-147) end to end.
+namespace spaceman.app
+
+// Halves of the display, 4 points around and between them.
+pub const SCROLL_PIN_LEFT: spaceman.Rect = support_rect(4, 4, 634, 792)
+
+pub const SCROLL_PIN_RIGHT: spaceman.Rect = support_rect(642, 4, 634, 792)
+
+fn scroll_pin_config() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = \"scroll\"\n[settings.gaps]\ninner = 4\ntop = 4\nbottom = 4\nleft = 4\nright = 4"
+    ))
+}
+
+fn pin(mut rt: TestRuntime) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.column_command(.Pin, single_display(), std.sync.Atomic.new(false)))
+}
+
+/// Four half-display columns, the first focused and pinned to the left. The last one, focused
+/// before it, shows beside it.
+fn first_pinned() -> (TestRuntime, Vec<spaceman.PhysicalWindowId>) needs { spaceman.Log, std.sys.Clock } {
+    let (rt, windows) = opened(scroll_pin_config(), 4, single_display())
+    scroll_layout_observe(mut rt, windows[0], windows)
+    pin(mut rt)
+    (rt, windows)
+}
+
+/// Moves focus with a directional key, a cycle seeing it, and returns the window focused. The
+/// key leaves every window where it belongs, nothing for the cycle to put right.
+fn scroll_pin_step(
+    mut rt: TestRuntime,
+    direction: spaceman.Direction,
+    windows: [spaceman.PhysicalWindowId]
+) -> spaceman.PhysicalWindowId needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.focus_relative(direction, single_display(), std.sync.Atomic.new(false)))
+    let focused = spaceman.unwrap(rt.backend.focused)
+    let placed = scroll_pin_frames(rt, windows)
+    scroll_layout_observe(mut rt, focused, windows)
+    assert placed == scroll_pin_frames(rt, windows)
+    focused
+}
+
+fn scroll_pin_frames(rt: TestRuntime, windows: [spaceman.PhysicalWindowId]) -> Vec<spaceman.Rect> {
+    [spaceman.at(rt.backend.frames, window) for window in windows]
+}
+
+test "keys walk the strip beside the pinned column and reach it past the end" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = first_pinned()
+        assert rt.rt.pin_notice == .Some("Column pinned to the left")
+        // The columns out of view wait behind the focused window, here the pinned one.
+        assert scroll_pin_frames(rt, windows) == [SCROLL_PIN_LEFT, SCROLL_PIN_LEFT, SCROLL_PIN_LEFT, SCROLL_PIN_RIGHT]
+        // From the pinned column to the one in view beside it, then back through the strip.
+        rt.backend.slides.clear()
+        assert scroll_pin_step(mut rt, .Right, windows) == windows[3]
+        assert scroll_pin_step(mut rt, .Left, windows) == windows[2]
+        assert scroll_pin_frames(rt, windows) == [
+            SCROLL_PIN_LEFT,
+            SCROLL_PIN_RIGHT,
+            SCROLL_PIN_RIGHT,
+            SCROLL_PIN_RIGHT
+        ]
+        assert scroll_pin_step(mut rt, .Left, windows) == windows[1]
+        assert !rt.backend.slides.is_empty()
+        for item in rt.backend.slides {
+            let place: (i32, i32) = if item.0 == windows[0] { (4, 4) } else { (642, 1279) }
+            assert item.1.0 >= place.0 && item.1.0 <= place.1
+        }
+        assert scroll_pin_step(mut rt, .Left, windows) == windows[0]
+        assert scroll_pin_frames(rt, windows) == [SCROLL_PIN_LEFT, SCROLL_PIN_RIGHT, SCROLL_PIN_LEFT, SCROLL_PIN_LEFT]
+    }
+}
+
+test "a strip beside a right pin slides up to it both ways" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll_pin_config(), 4, single_display())
+        pin(mut rt)
+        assert rt.rt.pin_notice == .Some("Column pinned to the right")
+        rt.backend.slides.clear()
+        rt.backend.slide_tops.clear()
+        assert scroll_pin_step(mut rt, .Left, windows) == windows[2]
+        assert scroll_pin_step(mut rt, .Left, windows) == windows[1]
+        assert scroll_pin_step(mut rt, .Right, windows) == windows[2]
+        assert scroll_pin_frames(rt, windows) == [SCROLL_PIN_LEFT, SCROLL_PIN_LEFT, SCROLL_PIN_LEFT, SCROLL_PIN_RIGHT]
+        // The column from the free edge slides in over the one before it. The one from the pinned
+        // side is in its place already, so the one before it slides off it, still on top.
+        let top = Option.Some(windows[1])
+        assert rt.backend.slide_tops == [top, top]
+        for item in rt.backend.slides {
+            let place: (i32, i32) = if item.0 == windows[3] { (642, 642) } else { (-633, 4) }
+            assert item.1.0 >= place.0 && item.1.0 <= place.1
+        }
+    }
+}
+
+test "no window trades places with the pinned one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = first_pinned()
+        let cancelled = std.sync.Atomic.new(false)
+        let order: fn(TestRuntime) -> Vec<spaceman.PhysicalWindowId> = { rt: TestRuntime =>
+            rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows()
+        }
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Right, single_display(), cancelled))
+        assert order(rt) == windows
+        // Nor does one stacked in the column beside it.
+        scroll_layout_observe(mut rt, windows[2], windows)
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+        let engine = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+        assert engine.column_windows(windows[2]) == windows[1..3]
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Left, single_display(), cancelled))
+        assert order(rt) == windows
+        assert spaceman.at(rt.backend.frames, windows[0]) == SCROLL_PIN_LEFT
+        let half: fn(i32) -> spaceman.Rect = { y => support_rect(642, y, 634, 394) }
+        assert spaceman.at(rt.backend.frames, windows[1]) == half(4)
+        assert spaceman.at(rt.backend.frames, windows[2]) == half(402)
+    }
+}
+
+test "a pin lets go and gives way to another" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = first_pinned()
+        pin(mut rt)
+        assert rt.rt.pin_notice == .Some("Column unpinned")
+        // It scrolls out of view like any other.
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert scroll_pin_frames(rt, windows) == [
+            SCROLL_PIN_RIGHT,
+            SCROLL_PIN_LEFT,
+            SCROLL_PIN_RIGHT,
+            SCROLL_PIN_RIGHT
+        ]
+        let (rt, windows) = first_pinned()
+        assert scroll_pin_step(mut rt, .Right, windows) == windows[3]
+        pin(mut rt)
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert scroll_pin_frames(rt, windows) == [SCROLL_PIN_LEFT, SCROLL_PIN_LEFT, SCROLL_PIN_LEFT, SCROLL_PIN_RIGHT]
+    }
+}
+
+test "a window opened from the pinned column lands beside the column in view" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = first_pinned()
+        scroll_layout_observe(mut rt, windows[2], windows)
+        scroll_layout_observe(mut rt, windows[0], windows)
+        let new = window(20)
+        windows.push(new)
+        scroll_layout_observe(mut rt, new, windows)
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [windows[0], windows[1], windows[2], windows[4], windows[3]]
+        assert spaceman.at(rt.backend.frames, windows[0]) == SCROLL_PIN_LEFT
+        assert spaceman.at(rt.backend.frames, new) == SCROLL_PIN_RIGHT
+    }
+}
+
+test "a pin outlives a restart" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = first_pinned()
+        let saved = spaceman.encode(spaceman.unwrap(rt.backend.workspace_state.clone()))
+        let rt = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            scroll_pin_config(),
+            .Some(spaceman.unwrap_ok(spaceman.decode(saved)))
+        )
+        // As after a click or `Command+Tab`, which only a cycle sees.
+        for index in [2u64, 1, 3] {
+            scroll_layout_observe(mut rt, windows[index], windows)
+            assert scroll_pin_frames(rt, windows) == [
+                SCROLL_PIN_LEFT,
+                SCROLL_PIN_RIGHT,
+                SCROLL_PIN_RIGHT,
+                SCROLL_PIN_RIGHT
+            ]
+        }
+    }
+}

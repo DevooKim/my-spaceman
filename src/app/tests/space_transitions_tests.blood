@@ -1,0 +1,543 @@
+/// macOS Space slides: a parked window on another desktop keeps its recovery
+/// frame (#328), Cmd+Tab out of a native fullscreen app lands on the target
+/// workspace (#329), the outgoing desktop's tile keeps its size while the
+/// slide runs (#334), a swipe never tiles both desktops' windows
+/// together once its slide settles (#431), fingers on the trackpad hold
+/// layout before macOS reports the change (#513), and that hold outlasts
+/// macOS's late Space-change report after a swipe (#572).
+namespace spaceman.app
+
+fn space_transitions_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+/// One complete application per window; `focused` is its app's focus.
+fn space_transitions_observe_apps(
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [spaceman.AppObservation.Complete { app: spaceman.ObservedApplication { id: item.0.app, bundle_id: "com.example.App${item.0.app.pid}" }, focused: if (focused == .Some(item.0)) { .Some(item.0) } else { .None }, windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None }] } for item in windows]
+    }
+}
+
+/// A Space change long enough ago that its slide has settled.
+fn settled_space_change() -> Option<u64> needs { std.sys.Clock } {
+    (try std.sys.Clock.now().checked_sub(spaceman.seconds(30))).ok()
+}
+
+fn space_transitions_main_workspace(runtime: TestRuntime) -> Option<spaceman.WorkspaceId> {
+    runtime.rt.workspaces.active_for(.Main)
+}
+
+fn space_transitions_applied_to(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    runtime.backend.calls.any({ item => (item is .Apply(target, _) | .SetPosition(target, _) && target == window) })
+}
+
+/// #328: Accessibility cannot reach a parked window on another macOS desktop
+/// while the window server still lists it. Pause and quit keep its recovery
+/// entry however long that lasts, and restore it once its desktop is shown;
+/// a window that really closed still lets them finish.
+test "restore keeps recovery for a parked window on another desktop" {
+    provide { spaceman.Log.Null } {
+        let elsewhere = window(10)
+        let closed = window(11)
+        let normal = frame(50)
+        let parked_at = main_parked_frame(normal)
+        let backend = FakeBackend.default()
+        // Listed by the window server, unreachable through Accessibility.
+        backend.server_frames.insert(elsewhere, parked_at)
+        let runtime = runtime_with_parked(backend, [(elsewhere, normal), (closed, frame(100))])
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, two, elsewhere)
+        bind(mut runtime, two, closed)
+        assert runtime.restore_all() == 1
+        assert runtime.rt.parked.get(elsewhere) == .Some(normal)
+        assert !runtime.rt.parked.contains_key(closed)
+        // Long past the Accessibility grace that retires unparked slots.
+        if runtime.rt.inaccessible_since.index_of_opt(elsewhere) is .Some(at) {
+            let slots = runtime.rt.inaccessible_since.values_view_mut()
+            slots[at] -= INACCESSIBLE_GRACE * 2
+        }
+        assert runtime.restore_all() == 1
+        assert runtime.rt.parked.get(elsewhere) == .Some(normal)
+        assert runtime.backend.persisted.get_cloned(elsewhere) == .Some(normal)
+        // The user shows that desktop: Accessibility reaches the window again.
+        runtime.backend.frames.insert(elsewhere, parked_at)
+        assert runtime.restore_all() == 0
+        assert runtime.rt.parked.is_empty()
+        assert spaceman.at(runtime.backend.frames, elsewhere).x == normal.x
+        assert !runtime.rt.inaccessible_since.contains(elsewhere)
+    }
+}
+
+/// #334: activating a window on another desktop slides it in while the
+/// outgoing desktop's tile is still on screen. Accessibility already reports
+/// the arriving window, but laying both out together would shrink the
+/// outgoing tile mid-slide. Layout waits for the slide to settle.
+test "a space slide holds layout until it settles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let outgoing = space_transitions_app_window(1, 10)
+        let arriving = space_transitions_app_window(2, 20)
+        let backend = FakeBackend {
+            focused: .Some(outgoing),
+            frontmost: .Some(outgoing.app),
+            observation: .Some(space_transitions_observe_apps(.Some(outgoing), [(outgoing, frame(50))]))
+        }
+        backend.frames.insert(outgoing, frame(50))
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(outgoing) == .Some(spaceman.WorkspaceId.ONE)
+        let tiled = spaceman.at(runtime.backend.frames, outgoing)
+        // The slide begins: the arriving window is reported alongside it.
+        runtime.backend.space_changed_at = .Some(std.sys.Clock.now())
+        runtime.backend.focused = .Some(arriving)
+        runtime.backend.frontmost = .Some(arriving.app)
+        runtime.backend.observation = .Some(space_transitions_observe_apps(
+            .Some(arriving),
+            [(outgoing, tiled), (arriving, frame(300))]
+        ))
+        runtime.backend.frames.insert(arriving, frame(300))
+        runtime.backend.calls.clear()
+        let held = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert held.close_recheck.is_some()
+        assert !space_transitions_applied_to(runtime, outgoing)
+        assert spaceman.at(runtime.backend.frames, outgoing) == tiled
+        assert runtime.rt.workspaces.workspace_of(arriving) == .None
+        // Once it settles, the arriving window is adopted and tiled as before.
+        runtime.backend.space_changed_at = settled_space_change()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.ONE)
+        assert space_transitions_applied_to(runtime, arriving)
+    }
+}
+
+/// A tiled Terminal on workspace 1 and TextEdit hidden on workspace 2.
+fn fullscreen_cmd_tab_runtime() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let terminal = space_transitions_app_window(1, 10)
+    let text_edit = space_transitions_app_window(2, 20)
+    let normal = frame(100)
+    let backend = FakeBackend {
+        focused: .Some(terminal),
+        frontmost: .Some(terminal.app),
+        observation: .Some(space_transitions_observe_apps(
+            .Some(terminal),
+            [(terminal, frame(50)), (text_edit, normal)]
+        ))
+    }
+    backend.frames.insert(terminal, frame(50))
+    backend.frames.insert(text_edit, main_parked_frame(normal))
+    let runtime = runtime_with_parked(backend, [(text_edit, normal)])
+    bind(mut runtime, spaceman.WorkspaceId.ONE, terminal)
+    bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), text_edit)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    (runtime, terminal, text_edit)
+}
+
+/// #329: Cmd+Tab from a native fullscreen app to a window on a hidden
+/// workspace slides macOS back to the desktop. Following focus mid-slide
+/// could not lay the workspace out, rolled back, and heal then re-homed the
+/// window onto the workspace on screen. Focus follow now waits for the slide.
+test "cmd tab out of native fullscreen lands on the target workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, text_edit) = fullscreen_cmd_tab_runtime()
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.space_changed_at = .Some(std.sys.Clock.now())
+        // Mid-slide, writes to the incoming desktop's windows fail.
+        runtime.backend.position_outcome = .Some(.Unavailable)
+        runtime.backend.focused = .Some(text_edit)
+        runtime.backend.frontmost = .Some(text_edit.app)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert space_transitions_main_workspace(runtime) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(text_edit) == .Some(two)
+        assert runtime.rt.parked.contains_key(text_edit)
+        runtime.backend.space_changed_at = settled_space_change()
+        runtime.backend.position_outcome = .None
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert space_transitions_main_workspace(runtime) == .Some(two)
+        assert runtime.rt.workspaces.workspace_of(text_edit) == .Some(two)
+        assert !runtime.rt.parked.contains_key(text_edit)
+    }
+}
+
+/// #329: when the slide's notification arrives only while the follow is
+/// already restoring the window, the failed follow is retried once the slide
+/// settles instead of staying suppressed (which left the window to heal).
+test "a focus follow a space slide interrupts is retried" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, text_edit) = fullscreen_cmd_tab_runtime()
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.space_change_on_position = true
+        runtime.backend.position_outcome = .Some(.Unavailable)
+        runtime.backend.focused = .Some(text_edit)
+        runtime.backend.frontmost = .Some(text_edit.app)
+        let held = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert held.close_recheck.is_some()
+        assert runtime.rt.workspaces.workspace_of(text_edit) == .Some(two)
+        assert runtime.rt.parked.contains_key(text_edit)
+        assert runtime.rt.focus.guarded_window() == .None
+        runtime.backend.space_changed_at = settled_space_change()
+        runtime.backend.position_outcome = .None
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert space_transitions_main_workspace(runtime) == .Some(two)
+        assert runtime.rt.workspaces.workspace_of(text_edit) == .Some(two)
+    }
+}
+
+/// Control for #329: with no Space change, a follow that fails keeps focus
+/// suppressed, so it cannot loop.
+test "a failed focus follow without a space change stays suppressed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, text_edit) = fullscreen_cmd_tab_runtime()
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.position_outcome = .Some(.Unavailable)
+        runtime.backend.focused = .Some(text_edit)
+        runtime.backend.frontmost = .Some(text_edit.app)
+        assert runtime.cycle(outputs(), cancelled).is_err()
+        assert runtime.rt.focus.guarded_window() == .Some(text_edit)
+    }
+}
+
+/// #431: swiping between two macOS desktops with one tile each. The arriving
+/// window was retired when its desktop was left, so after the slide it is not
+/// a tile yet; the outgoing window's app has no window on this desktop and the
+/// window server lists that window off screen. It still kept its slot until
+/// the arriving window had been adopted beside it, so both were tiled at half
+/// width for about a second.
+test "a desktop swipe does not tile both desktops windows together" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let outgoing = space_transitions_app_window(1, 10)
+        let arriving = space_transitions_app_window(2, 20)
+        let backend = FakeBackend {
+            focused: .Some(outgoing),
+            frontmost: .Some(outgoing.app),
+            observation: .Some(space_transitions_observe_apps(.Some(outgoing), [(outgoing, frame(50))]))
+        }
+        backend.frames.insert(outgoing, frame(50))
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let full = spaceman.at(runtime.backend.frames, outgoing)
+        // The slide has settled on the other desktop: only its window is
+        // reported, and the outgoing one is ordered out but still listed.
+        runtime.backend.space_changed_at = settled_space_change()
+        runtime.backend.focused = .Some(arriving)
+        runtime.backend.frontmost = .Some(arriving.app)
+        runtime.backend.observation = .Some(space_transitions_observe_apps(.Some(arriving), [(arriving, full)]))
+        runtime.backend.frames.insert(arriving, full)
+        let _ = runtime.backend.ordered_out.insert(outgoing.window_id)
+        let _ = runtime.backend.apps_confirming_no_windows.insert(outgoing.app)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(outgoing) == .None
+        assert runtime.rt.workspaces.workspace_of(arriving) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, arriving).width == full.width
+        assert spaceman.at(runtime.backend.frames, outgoing) == full
+    }
+}
+
+/// Two macOS desktops with one full-width window each (#431): `left` is tiled
+/// on workspace 1 and `other` waits on the second desktop, at the frame it
+/// had there.
+fn two_desktops() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let left = space_transitions_app_window(1, 10)
+    let other = space_transitions_app_window(2, 20)
+    let backend = FakeBackend {
+        focused: .Some(left),
+        frontmost: .Some(left.app),
+        observation: .Some(space_transitions_observe_apps(.Some(left), [(left, frame(50))]))
+    }
+    backend.frames.insert(left, frame(50))
+    let runtime = runtime(backend)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    let full = spaceman.at(runtime.backend.frames, left)
+    // The other desktop's window was laid out full width when it was last shown.
+    runtime.backend.frames.insert(other, full)
+    let _ = runtime.backend.ordered_out.insert(other.window_id)
+    (runtime, left, other)
+}
+
+/// A trackpad swipe from the desktop showing `leaving` to the one showing
+/// `arriving`, past the slide's hold: macOS orders `leaving` out (the window
+/// server still lists it) and Accessibility lists only the arriving desktop.
+fn swipe(mut runtime: TestRuntime, leaving: spaceman.PhysicalWindowId, arriving: spaceman.PhysicalWindowId) {
+    runtime.backend.space_changed_at = .Some(runtime.backend.now())
+    let _ = runtime.backend.ordered_out.insert(leaving.window_id)
+    let _ = runtime.backend.ordered_out.remove(arriving.window_id)
+    let at = spaceman.at(runtime.backend.frames, arriving)
+    runtime.backend.observation = .Some(space_transitions_observe_apps(.Some(arriving), [(arriving, at)]))
+    runtime.backend.focused = .Some(arriving)
+    runtime.backend.frontmost = .Some(arriving.app)
+    runtime.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(5))
+    runtime.backend.calls.clear()
+}
+
+/// Every frame Spaceman wrote to `window`.
+fn writes_to(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> Vec<spaceman.Rect> {
+    let out: Vec<spaceman.Rect> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .Apply(target, frame) if target == window => Option.Some(frame)
+            _ => Option<spaceman.Rect>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+/// #431: right after a swipe settles, the desktop the slide left keeps no
+/// slot beside the windows that arrived, so neither window is laid out at
+/// half width, in either direction.
+test "swiping between desktops never tiles both desktops together" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        let full = spaceman.at(runtime.backend.frames, left)
+        let cancelled = std.sync.Atomic.new(false)
+        let items: Vec<(spaceman.PhysicalWindowId, spaceman.PhysicalWindowId)> = [
+            (left, other),
+            (other, left),
+            (left, other)
+        ]
+        for item in items {
+            swipe(mut runtime, item.0, item.1)
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert runtime.rt.workspaces.workspace_of(item.0) == .None
+            assert runtime.rt.workspaces.workspace_of(item.1) == .Some(spaceman.WorkspaceId.ONE)
+            assert spaceman.at(runtime.backend.frames, item.1) == full
+            assert writes_to(runtime, item.1).all({ item => item == full })
+            assert writes_to(runtime, item.0).is_empty()
+        }
+    }
+}
+
+/// #431 control: an app whose Accessibility snapshot timed out during the
+/// swipe keeps its slot, as any unavailable app does.
+test "a swipe keeps the slot of an app whose snapshot timed out" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        swipe(mut runtime, left, other)
+        let observation = spaceman.unwrap(std.mem.take(mut runtime.backend.observation))
+        observation.applications.push(.Unavailable { app: left.app, error: "AXWindows timed out" })
+        runtime.backend.observation = .Some(observation)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #431 control: with no Space change, a bound window the window server lists
+/// but orders out (a window its app closed and keeps alive) still settles
+/// before its slot is given up.
+test "an ordered out window without a swipe still settles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        swipe(mut runtime, left, other)
+        runtime.backend.space_changed_at = .None
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #431 control: once the slide is long past, the old settle applies again.
+test "a long settled swipe no longer releases ordered out windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        swipe(mut runtime, left, other)
+        runtime.backend.space_changed_at = settled_space_change()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(left) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #431, the order recorded on dev-132: both desktops' windows were reported
+/// mid-swipe, before macOS posted the Space change, and tiled together. The
+/// first cycle after the slide's hold releases the desktop it left at once
+/// instead of after the omission settles.
+test "the first cycle after a swipe releases a window adopted mid swipe" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        let full = spaceman.at(runtime.backend.frames, left)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = runtime.backend.ordered_out.remove(other.window_id)
+        runtime.backend.observation = .Some(space_transitions_observe_apps(
+            .Some(left),
+            [(left, full), (other, full)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, other).width < full.width
+        swipe(mut runtime, left, other)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(left) == .None
+        assert spaceman.at(runtime.backend.frames, other) == full
+    }
+}
+
+/// #513: while fingers swipe between desktops, macOS reports the arriving
+/// desktop's window before it posts any Space change, and a swipe reversed
+/// partway posts none. Layout holds while the fingers are down and until the
+/// slide settles after they lift, so the outgoing tile is never resized and
+/// the arriving window is never adopted beside it.
+test "fingers swiping between desktops hold layout before any space change" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        let full = spaceman.at(runtime.backend.frames, left)
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.advance(spaceman.seconds(5))
+        runtime.backend.calls.clear()
+        // Fingers down and moving: both desktops' windows are on screen.
+        runtime.backend.space_gesture_at = .Some(runtime.backend.now())
+        let _ = runtime.backend.ordered_out.remove(other.window_id)
+        runtime.backend.observation = .Some(space_transitions_observe_apps(
+            .Some(left),
+            [(left, full), (other, full)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        runtime.backend.advance(SPACE_TRANSITION_SETTLE / 2)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(other) == .None
+        assert writes_to(runtime, left).is_empty()
+        // The swipe is reversed: the other desktop slides away again.
+        let _ = runtime.backend.ordered_out.insert(other.window_id)
+        runtime.backend.observation = .Some(space_transitions_observe_apps(.Some(left), [(left, full)]))
+        runtime.backend.advance(SPACE_GESTURE_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(other) == .None
+        assert spaceman.at(runtime.backend.frames, left) == full
+        assert writes_to(runtime, left).all({ item => item == full })
+    }
+}
+
+/// #572: macOS reports the Space change a swipe makes about a second after
+/// the fingers lift, with both desktops' windows on screen until then. Layout
+/// holds through that gap, so the arriving window is never tiled beside the
+/// outgoing one and the outgoing tile is never resized.
+test "a space change reported a second after the fingers lift is still held" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, left, other) = two_desktops()
+        let full = spaceman.at(runtime.backend.frames, left)
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.advance(spaceman.seconds(5))
+        runtime.backend.calls.clear()
+        // The fingers' last frame: both desktops' windows are on screen.
+        runtime.backend.space_gesture_at = .Some(runtime.backend.now())
+        let _ = runtime.backend.ordered_out.remove(other.window_id)
+        runtime.backend.observation = .Some(space_transitions_observe_apps(
+            .Some(left),
+            [(left, full), (other, full)]
+        ))
+        for item in 0..20 {
+            runtime.backend.advance(spaceman.millis(50))
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        }
+        assert runtime.rt.workspaces.workspace_of(other) == .None
+        assert writes_to(runtime, left).is_empty()
+        assert writes_to(runtime, other).is_empty()
+        // macOS reports the change; only the arriving desktop is on screen.
+        swipe(mut runtime, left, other)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(left) == .None
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, other) == full
+        assert spaceman.at(runtime.backend.frames, left) == full
+        assert writes_to(runtime, left).is_empty()
+    }
+}
+
+/// A browser with `shown` tiled and focused on workspace 1 and `other`
+/// parked on workspace 2. Leaving a video's native fullscreen in `shown`
+/// slides back to the desktop, and macOS moves `other` back to its last
+/// on-screen frame, which is its recovery frame (#489).
+fn fullscreen_exit_runtime(after_slide: bool) -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) {
+    let shown = window(10)
+    let other = window(11)
+    let normal = frame(400)
+    let backend = FakeBackend {
+        observation: .Some(observation_for_windows(
+            "com.example.Browser",
+            shown,
+            [(shown, frame(50)), (other, normal)]
+        )),
+        focused: .Some(shown),
+        frontmost: .Some(shown.app)
+    }
+    backend.frames.insert(shown, frame(50))
+    backend.frames.insert(other, normal)
+    backend.server_frames.insert(other, normal)
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, shown)
+    bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), other)
+    let _ = runtime.rt.parked.insert(other, normal, .None)
+    if after_slide {
+        // The slide's hold ended moments ago.
+        runtime.backend.space_changed_at = .Some(runtime.backend.now())
+        runtime.backend.advance(SPACE_TRANSITION_SETTLE + spaceman.millis(800))
+    }
+    (runtime, shown, other)
+}
+
+/// #489: the other browser window stays on its workspace, keeps its recovery
+/// frame, and is parked again instead of joining the workspace on screen.
+test "leaving native fullscreen re parks the apps windows from other workspaces" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, other) = fullscreen_exit_runtime(true)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+        assert runtime.rt.parked.get(other) == .Some(frame(400))
+        assert !outputs().union().contains_center(spaceman.at(runtime.backend.frames, other))
+    }
+}
+
+/// #489 control: with no Space change, a parked window that actually takes
+/// focus back on screen (while focus follow is held back) is still re-homed.
+test "a frontmost apps window back on screen without a slide is still re homed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, other) = fullscreen_exit_runtime(false)
+        runtime.backend.focused = .Some(other)
+        runtime.guard_departure(.Some(other), .Some(other.app))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(other)
+    }
+}
+
+/// #795: a browser whose focused window is in native fullscreen (on another
+/// display, with no Space slide) moves its parked windows back on screen when
+/// it is activated. The user is in the fullscreen window, so they are re-parked
+/// on their own workspace with their recovery frames kept.
+test "an app focused in native fullscreen re parks its other windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, shown, other) = fullscreen_exit_runtime(false)
+        let _ = runtime.backend.native_fullscreen.insert(shown)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+        // The recovery frame is kept and the window was written back off screen in
+        // this same cycle, with no heal counted toward a parking exemption.
+        assert runtime.rt.parked.get(other) == .Some(frame(400))
+        assert runtime.backend.parked_writes.contains(other)
+        assert !outputs().union().contains_center(spaceman.at(runtime.backend.frames, other))
+        assert !runtime.rt.parked.is_exempt(other)
+    }
+}
+
+test "space slide just settled honors space gesture timestamp" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, other) = fullscreen_exit_runtime(false)
+        // A horizontal Space swipe gesture settled moments ago without an
+        // active_space_changed_at notification yet: macOS putting a parked window
+        // back on screen is still recognized as a Space-slide return.
+        runtime.backend.space_gesture_at = .Some(runtime.backend.now())
+        runtime.backend.advance(SPACE_GESTURE_SETTLE + spaceman.millis(500))
+        assert runtime.space_slide_just_settled()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+        assert runtime.rt.parked.get(other) == .Some(frame(400))
+        // Once the arrival window after the gesture passes, it is no longer treated
+        // as just settled.
+        runtime.backend.advance(spaceman.seconds(3))
+        assert !runtime.space_slide_just_settled()
+    }
+}
