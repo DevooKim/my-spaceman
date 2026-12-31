@@ -2,11 +2,6 @@
 /// them with Carbon.
 namespace spaceman.hotkeys
 
-/// `keyb`.
-pub const EVENT_CLASS_KEYBOARD: u32 = 0x6B657962
-
-pub const EVENT_HOTKEY_PRESSED: u32 = 5
-
 pub const COMMAND_KEY: u32 = 1 << 8
 
 pub const SHIFT_KEY: u32 = 1 << 9
@@ -21,54 +16,6 @@ pub fn pauses_under_secure_input(modifiers: u32) -> bool { modifiers & (COMMAND_
 
 /// `SPMN`.
 pub const SIGNATURE: u32 = 0x53504D4E
-
-/// Carbon's `eventNotHandledErr`: the next handler on the target gets the event.
-pub const EVENT_NOT_HANDLED: i32 = -9874
-
-@derive(Copy)
-pub struct EventTypeSpec {
-    pub event_class: u32
-    pub event_kind: u32
-}
-
-@derive(Copy)
-pub struct EventHotKeyId {
-    pub signature: u32
-    pub id: u32
-}
-
-/// A plan's hotkeys, registered with Carbon until [[Hotkeys.release]].
-pub struct Hotkeys {
-    pub registrations: Vec<u64>
-    pub handler: u64
-}
-
-/// Read by the Carbon handler.
-pub struct HandlerContext {
-    /// The hotkeys it answers for.
-    pub signature: u32
-    pub sender: std.sync.Sink<spaceman.app.Action>
-    /// Signals the main run loop to drain queued hotkey actions immediately instead of waiting for
-    /// the periodic `NSTimer` tick.
-    pub wake: fn() -> ()
-}
-
-/// What the Carbon handler does with a pressed hotkey, and the `OSStatus` it returns.
-pub fn HandlerContext.handle(me: HandlerContext, pressed: EventHotKeyId) -> i32 {
-    // Another registration's (the ⌘Tab switcher's, or Spaceman's other hotkeys): its own handler
-    // takes it.
-    if pressed.signature != me.signature { return EVENT_NOT_HANDLED }
-    let action = if pressed.signature == COMMAND_TAB_SIGNATURE {
-        spaceman.app.Action.CommandTab { backward: pressed.id == BACKWARD }
-    } else { spaceman.app.Action.Hotkey(pressed.id) }
-    queue(me.sender, move action, { => (me.wake)() })
-    0
-}
-
-/// Queues `action` for the main thread and wakes it, unless nothing listens any more.
-pub fn queue(sender: std.sync.Sink<spaceman.app.Action>, move action: spaceman.app.Action, wake: () -> ()) {
-    if sender.try_send(move action).is_ok() { wake() }
-}
 
 @derive(Show)
 pub struct HotkeyPlan {
@@ -90,7 +37,7 @@ pub struct Registration {
 pub fn HotkeyPlan.current(
     enabled: [spaceman.WorkspaceId],
     shortcuts: spaceman.shortcuts.Shortcuts
-) -> Result<HotkeyPlan, str> {
+) -> Result<HotkeyPlan, str> needs { spaceman.macos.Native } {
     let layout = match spaceman.keyboard_layout.LayoutSnapshot.current() {
         .Ok(layout) => layout
         .Err(error) => return .Err("$error")
@@ -240,7 +187,7 @@ pub fn worker_action(command: spaceman.shortcuts.Command) -> spaceman.app.Worker
 
 /// The virtual key and Carbon modifiers `chord` is pressed as on the active keyboard layout: the
 /// key a shortcut with nothing else on it registers. `None` when the layout has no key for it.
-pub fn key_press(chord: spaceman.shortcuts.Chord) -> Option<(u32, u32)> {
+pub fn key_press(chord: spaceman.shortcuts.Chord) -> Option<(u32, u32)> needs { spaceman.macos.Native } {
     let .Ok(layout) = spaceman.keyboard_layout.LayoutSnapshot.current() else { return .None }
     key_press_on(layout, chord)
 }
@@ -411,68 +358,57 @@ pub fn PlanBuilder.chord_label(me: PlanBuilder, chord: (u32, u32)) -> str {
     label
 }
 
-/// Registers `plan`'s hotkeys; `sender` gets each press as [[spaceman.app.Action.Hotkey]] with its
-/// place in the returned table.
-pub fn Hotkeys.install(
-    move sender: std.sync.Sink<spaceman.app.Action>,
-    wake: fn() -> (),
-    move plan: HotkeyPlan
-) -> Result<(Hotkeys, HotkeyTable), str> {
-    let handler = match install_handler(HandlerContext { signature: SIGNATURE, sender: move sender, wake }) {
-        .Ok(handler) => handler
-        .Err(status) => return .Err("failed to install hotkey handler ($status)")
-    }
+/// The hotkeys of the plan in use. Carbon knows them, and their presses, for the whole process.
+pub struct Hotkeys {}
+
+/// Which of Carbon's two sets of hotkeys: [[Hotkeys]], or [[CommandTabKeys]].
+const PLAN_SET: u32 = 0
+const COMMAND_TAB_SET: u32 = 1
+
+/// Registers `plan`'s hotkeys, on the main thread, until [[Hotkeys.release]]. Each press comes out of
+/// [[take_pressed]] with its place in the returned table as its ID.
+pub fn Hotkeys.install(move plan: HotkeyPlan) -> Result<HotkeyTable, str> needs { spaceman.macos.Native } {
+    let status = spaceman.macos.Carbon.hotkeys_open(PLAN_SET)
+    if status != 0 { return .Err("failed to install hotkey handler ($status)") }
     let HotkeyPlan { registrations, layout_fingerprint, warnings } = move plan
-    let hotkeys = Hotkeys { registrations: Vec.with_capacity(registrations.len()), handler }
     let table = HotkeyTable.new(move layout_fingerprint)
     // Shortcuts the layout already skipped are the first reasons a plan can be thin.
     let failures = warnings
     for registration in move registrations {
         // A chord another app already owns (or macOS refuses) costs only that shortcut.
-        let id = EventHotKeyId { signature: SIGNATURE, id: table.len().to_u32() }
-        match register_hotkey(registration.key_code, registration.modifiers, id) {
-            .Ok(registered) => {
-                hotkeys.registrations.push(registered)
-                table.push(move registration)
-            }
-            .Err(status) => failures.push("skipped ${registration.description}: hotkey is unavailable ($status)")
-        }
+        let status = spaceman.macos.Carbon.hotkeys_register(
+            PLAN_SET, registration.key_code, registration.modifiers, table.len().to_u32()
+        )
+        if status == 0 {
+            table.push(move registration)
+        } else { failures.push("skipped ${registration.description}: hotkey is unavailable ($status)") }
     }
     if table.is_empty() {
-        hotkeys.release()
+        Hotkeys.release()
         return .Err(if failures.is_empty() { "no shortcut could be registered" } else { failures[0].clone() })
     }
     table.set_skipped(move failures)
-    .Ok((hotkeys, table))
+    .Ok(table)
 }
 
-/// Unregisters every hotkey, then its handler.
-pub fn Hotkeys.release(mut me: Hotkeys) { release_keys(mut me.registrations, me.handler) }
+/// Unregisters every hotkey, then their handler.
+pub fn Hotkeys.release() needs { spaceman.macos.Native } { spaceman.macos.Carbon.hotkeys_close(PLAN_SET) }
 
-priv fn release_keys(mut registrations: Vec<u64>, handler: u64) {
-    for registration in registrations { unregister_hotkey(registration) }
-    registrations.clear()
-    remove_handler(handler)
+/// The hotkeys pressed since the last call, oldest first: the plan's and the `⌘Tab` pair. Carbon's
+/// handler wakes the main loop for each, so it need not wait for the next tick.
+pub fn take_pressed() -> Vec<spaceman.macos.EventHotKeyId> needs { spaceman.macos.Native } {
+    let pressed: Vec<spaceman.macos.EventHotKeyId> = []
+    let buffer = [spaceman.macos.EventHotKeyId {}; 16]
+    loop {
+        let taken = spaceman.macos.Carbon.hotkeys_take(mut buffer)
+        if taken == 0 { return pressed }
+        spaceman.extend_from(mut pressed, buffer[..taken])
+    }
 }
 
-// macOS: `InstallEventHandler(GetEventDispatcherTarget(), handler, 1, &{EVENT_CLASS_KEYBOARD,
-// EVENT_HOTKEY_PRESSED}, context, &reference)` (Carbon, main thread). `context` must stay at one
-// address until [[remove_handler]]. The C handler reads the `EventHotKeyID` with
-// `GetEventParameter(event, '----', 'hkid', …)` and returns [[HandlerContext.handle]]'s status, or
-// `EVENT_NOT_HANDLED` when it cannot. A status other than 0 releases `context` and is the `Err`.
-fn install_handler(move context: HandlerContext) -> Result<u64, i32> {
-    let HandlerContext { sender, .. } = move context
-    std.sync.Sink.release(move sender)
-    spaceman.todo()
+/// What a pressed hotkey asks for.
+pub fn pressed_action(pressed: spaceman.macos.EventHotKeyId) -> spaceman.app.Action {
+    if pressed.signature == COMMAND_TAB_SIGNATURE {
+        spaceman.app.Action.CommandTab { backward: pressed.id == BACKWARD }
+    } else { .Hotkey(pressed.id) }
 }
-
-// macOS: `RemoveEventHandler`, then releases the context; leaks it when the removal fails, as the
-// handler may still run.
-fn remove_handler(handler: u64) { spaceman.unwritten() }
-
-// macOS: `RegisterEventHotKey(key_code, modifiers, id, GetEventDispatcherTarget(), 0, &reference)`;
-// `Err` is a status other than 0.
-fn register_hotkey(key_code: u32, modifiers: u32, id: EventHotKeyId) -> Result<u64, i32> { spaceman.todo() }
-
-// macOS: `UnregisterEventHotKey`.
-fn unregister_hotkey(registration: u64) { spaceman.unwritten() }

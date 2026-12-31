@@ -666,30 +666,42 @@ test "french option shift l is left for typing pipes" {
     assert french.option_only_character(42, false).is_none()
 }
 
-test "a delivered hotkey is queued and wakes the main loop at once" {
-    let actions: std.sync.Channel<spaceman.app.Action> = std.sync.Channel.new(0)
-    let sender = actions.sink()
-    let wakes: u32 = 0
-    queue(sender, .Hotkey(7), { => wakes += 1 })
-    assert wakes == 1
-    assert actions.try_recv() is .Ok(.Hotkey(7))
-    std.sync.Channel.close(actions)
-    // Nothing listens any more: no wake.
-    queue(sender, .Hotkey(8), { => wakes += 1 })
-    assert wakes == 1
-    std.sync.Sink.release(move sender)
-    std.sync.Channel.release(move actions)
+/// Carbon events that go nowhere: built here and handed to the handler by the test.
+extern service CarbonEvents {
+    fn new(allocator: u64, class: u32, kind: u32, at: f64, attributes: u32, mut event: u64) -> i32 = "CreateEvent"
+    fn set_id(event: u64, name: u32, kind: u32, size: u64, id: spaceman.macos.EventHotKeyId) -> i32 = "SetEventParameter"
+    fn release(event: u64) = "ReleaseEvent"
+    fn hotkey_set(index: u32) -> u64 = "sp_hotkey_set"
+    fn pressed(next: u64, event: u64, set: u64) -> i32 = "sp_hotkey_pressed"
 }
 
-fn no_wake() {}
+/// The status Carbon's handler of hotkey set `set` answers to a press of `id`.
+fn press(set: u32, id: spaceman.macos.EventHotKeyId) -> i32 needs { CarbonEvents } {
+    let event: u64 = 0
+    assert CarbonEvents.new(0, 0x6B657962, 5, 0.0, 0, mut event) == 0 // `keyb`, `kEventHotKeyPressed`
+    assert CarbonEvents.set_id(event, 0x2D2D2D2D, 0x686B6964, 8, id) == 0 // `----`, `hkid`
+    let status = CarbonEvents.pressed(0, event, CarbonEvents.hotkey_set(set))
+    CarbonEvents.release(event)
+    status
+}
 
-test "a handler answers only for its own hotkeys" {
-    let actions: std.sync.Channel<spaceman.app.Action> = std.sync.Channel.new(0)
-    let context = HandlerContext { signature: COMMAND_TAB_SIGNATURE, sender: actions.sink(), wake: no_wake }
-    assert context.handle(EventHotKeyId { signature: SIGNATURE, id: BACKWARD }) == EVENT_NOT_HANDLED
-    assert context.handle(EventHotKeyId { signature: COMMAND_TAB_SIGNATURE, id: BACKWARD }) == 0
-    assert actions.try_recv() is .Ok(.CommandTab { backward: true })
-    let HandlerContext { sender, .. } = move context
-    std.sync.Sink.release(move sender)
-    std.sync.Channel.release(move actions)
+test "a handler answers only for its own hotkeys and queues their presses in order" {
+    provide { spaceman.macos.Native, CarbonEvents } {
+        let backward = spaceman.macos.EventHotKeyId { signature: COMMAND_TAB_SIGNATURE, id: BACKWARD }
+        let plan = spaceman.macos.EventHotKeyId { signature: SIGNATURE, id: 7 }
+        // `eventNotHandledErr`: the next handler on the target gets it.
+        assert press(PLAN_SET, backward) == -9874 && press(COMMAND_TAB_SET, plan) == -9874
+        assert take_pressed().is_empty()
+        assert press(COMMAND_TAB_SET, backward) == 0
+        for id in 0..40u32 { assert press(PLAN_SET, spaceman.macos.EventHotKeyId { signature: SIGNATURE, id }) == 0 }
+        let pressed = take_pressed()
+        assert pressed.len() == 41 && pressed[0] == backward && pressed[1].id == 0 && pressed[40].id == 39
+        assert take_pressed().is_empty()
+    }
+}
+
+test "a pressed hotkey is the switcher s or a place in the plan" {
+    assert pressed_action(spaceman.macos.EventHotKeyId { signature: COMMAND_TAB_SIGNATURE, id: BACKWARD }) is .CommandTab { backward: true }
+    assert pressed_action(spaceman.macos.EventHotKeyId { signature: COMMAND_TAB_SIGNATURE, id: FORWARD }) is .CommandTab { backward: false }
+    assert pressed_action(spaceman.macos.EventHotKeyId { signature: SIGNATURE, id: 7 }) is .Hotkey(7)
 }

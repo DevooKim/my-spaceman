@@ -112,9 +112,9 @@ pub fn quoted_character(character: u32) -> str {
     }
 }
 
-pub fn LayoutSnapshot.current() -> Result<LayoutSnapshot, ResolveError> { snapshot() }
+pub fn LayoutSnapshot.current() -> Result<LayoutSnapshot, ResolveError> needs { spaceman.macos.Native } { snapshot() }
 
-pub fn LayoutSnapshot.current_fingerprint() -> Result<LayoutFingerprint, ResolveError> { fingerprint() }
+pub fn LayoutSnapshot.current_fingerprint() -> Result<LayoutFingerprint, ResolveError> needs { spaceman.macos.Native } { fingerprint() }
 
 pub fn LayoutSnapshot.fingerprint(me: LayoutSnapshot) -> view LayoutFingerprint { me.fingerprint }
 
@@ -268,33 +268,97 @@ pub const SHIFT_STATE: u32 = 2
 pub const OPTION_STATE: u32 = 8
 
 /// The input sources a shortcut depends on.
-@derive(Copy, Eq, Show)
-pub enum SourceRole {
+pub linear struct Sources {
     /// The one the user picked, possibly an IME.
-    Selected
+    selected: spaceman.macos.Owned<spaceman.macos.InputSource>
     /// The keyboard layout beneath it.
-    Layout
+    layout: spaceman.macos.Owned<spaceman.macos.InputSource>
     /// The layout macOS falls back to for ASCII.
-    Ascii
+    ascii: spaceman.macos.Owned<spaceman.macos.InputSource>
 }
 
-/// A retained `TISInputSourceRef`, 0 for none. [[Sources.release]] lets it go.
-@derive(Copy, Eq, Show)
-pub struct OwnedInputSource {
-    pub raw: u64
-}
-
-pub fn OwnedInputSource.id(me: OwnedInputSource) -> Result<str, ResolveError> {
-    match me.identifier() {
-        .Some(id) => .Ok(id)
-        .None => .Err(.System("keyboard input source has no valid identifier"))
+/// The current sources, to [[Sources.release]] after use.
+pub fn Sources.current() -> Result<Sources, ResolveError> needs { spaceman.macos.Native } {
+    let .Some(selected) = spaceman.macos.Carbon.selected_source() else { return .Err(missing("selected keyboard input source")) }
+    let .Some(layout) = spaceman.macos.Carbon.layout_source() else {
+        spaceman.macos.release(move selected)
+        return .Err(missing("keyboard layout input source"))
     }
+    let .Some(ascii) = spaceman.macos.Carbon.ascii_source() else {
+        spaceman.macos.release(move layout)
+        spaceman.macos.release(move selected)
+        return .Err(missing("ASCII-capable keyboard layout input source"))
+    }
+    .Ok(Sources { selected, layout, ascii })
+}
+
+priv fn missing(source: str) -> ResolveError { .System("macOS returned no $source") }
+
+pub fn Sources.release(move me: Sources) needs { spaceman.macos.Native } {
+    let Sources { selected, layout, ascii } = me
+    spaceman.macos.release(move selected)
+    spaceman.macos.release(move layout)
+    spaceman.macos.release(move ascii)
+}
+
+pub fn Sources.fingerprint(me: Sources) -> Result<LayoutFingerprint, ResolveError> needs { spaceman.macos.Native } {
+    let selected_source = source_id(me.selected.borrow())?
+    let layout_source = source_id(me.layout.borrow())?
+    let ascii_source = source_id(me.ascii.borrow())?
+    let selected_hash = layout_hash(me.selected.borrow())?
+    .Ok(LayoutFingerprint {
+        selected_source,
+        layout_source,
+        ascii_source,
+        primary_layout_hash: if selected_hash == 0 { layout_hash(me.layout.borrow())? } else { selected_hash },
+        ascii_layout_hash: layout_hash(me.ascii.borrow())?
+    })
+}
+
+pub fn Sources.snapshot(me: Sources) -> Result<LayoutSnapshot, ResolveError> needs { spaceman.macos.Native } {
+    let fingerprint = me.fingerprint()?
+    // IMEs commonly expose no UCKeyboardLayout. In that case, macOS's current
+    // keyboard-layout source is the authoritative layout beneath the IME.
+    let typing = if layout_data(me.selected.borrow())?.is_some() { me.selected.borrow() } else { me.layout.borrow() }
+    let .Some(primary) = typed_keys(typing, 0)? else {
+        return .Err(.System("current input sources expose no Unicode layout data"))
+    }
+    let option = typed_keys(typing, OPTION_STATE)? ?? []
+    let .Some(ascii_fallback) = typed_keys(me.ascii.borrow(), 0)? else {
+        return .Err(.System("ASCII-capable input source exposes no Unicode layout data"))
+    }
+    .Ok(LayoutSnapshot { fingerprint, primary, ascii_fallback, option })
+}
+
+priv fn source_id(
+    source: spaceman.macos.Ref<spaceman.macos.InputSource>
+) -> Result<str, ResolveError> needs { spaceman.macos.Native } {
+    if spaceman.macos.Carbon.source_id(source) is .Some(id) && spaceman.macos.cast<spaceman.macos.CFString>(id) is .Some(id) {
+        return .Ok(spaceman.macos.cf_text(id))
+    }
+    .Err(.System("keyboard input source has no valid identifier"))
+}
+
+/// The source's `UCKeyboardLayout`, good while the source is retained. None when it has no Unicode
+/// layout.
+priv fn layout_data(
+    source: spaceman.macos.Ref<spaceman.macos.InputSource>
+) -> Result<Option<spaceman.macos.Ref<spaceman.macos.CFData>>, ResolveError> needs { spaceman.macos.Native } {
+    let .Some(data) = spaceman.macos.Carbon.source_layout(source) else { return .Ok(.None) }
+    if spaceman.macos.Carbon.data_len(data) <= 0 || spaceman.macos.Carbon.data_pointer(data) == 0 {
+        return .Err(.System("keyboard input source contains empty Unicode layout data"))
+    }
+    .Ok(.Some(data))
 }
 
 /// What each key types with `held` (none, or Option) and then with Shift added. None without a
 /// Unicode layout.
-pub fn OwnedInputSource.outputs(me: OwnedInputSource, held: u32) -> Result<Option<Vec<KeyOutput>>, ResolveError> {
-    let .Some((layout, _)) = me.layout_data()? else { return .Ok(.None) }
+priv fn typed_keys(
+    source: spaceman.macos.Ref<spaceman.macos.InputSource>,
+    held: u32
+) -> Result<Option<Vec<KeyOutput>>, ResolveError> needs { spaceman.macos.Native } {
+    let .Some(data) = layout_data(source)? else { return .Ok(.None) }
+    let layout = spaceman.macos.Carbon.data_pointer(data)
     let outputs: Vec<KeyOutput> = Vec.with_capacity(256)
     for key_code in 0..VIRTUAL_KEY_COUNT {
         if translate(layout, key_code, held, false)? is .Some(output) { outputs.push(output) }
@@ -303,80 +367,34 @@ pub fn OwnedInputSource.outputs(me: OwnedInputSource, held: u32) -> Result<Optio
     .Ok(.Some(outputs))
 }
 
-pub fn OwnedInputSource.layout_hash(me: OwnedInputSource) -> Result<u64, ResolveError> {
-    .Ok(match me.layout_data()? {
-        .Some((bytes, length)) => with_bytes(bytes, length, { layout => fnv1a(layout) })
-        .None => 0
-    })
-}
-
-/// The FNV-1a hash of `bytes`.
-pub fn fnv1a(bytes: [u8]) -> u64 {
+/// The FNV-1a hash of the source's layout, 0 when it has none.
+priv fn layout_hash(
+    source: spaceman.macos.Ref<spaceman.macos.InputSource>
+) -> Result<u64, ResolveError> needs { spaceman.macos.Native } {
+    let .Some(data) = layout_data(source)? else { return .Ok(0) }
+    let len = spaceman.macos.Carbon.data_len(data)
     let hash: u64 = 0xcbf2_9ce4_8422_2325
-    for byte in bytes { hash = (hash ^ byte.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
-    hash
-}
-
-@derive(Copy)
-pub struct Sources {
-    pub selected: OwnedInputSource
-    pub layout: OwnedInputSource
-    pub ascii: OwnedInputSource
-}
-
-/// The current sources, to [[Sources.release]] after use.
-pub fn Sources.current() -> Result<Sources, ResolveError> {
-    let sources = Sources { selected: copy_source(.Selected), layout: copy_source(.Layout), ascii: copy_source(.Ascii) }
-    let missing = if sources.selected.raw == 0 { "selected keyboard input source" }
-        else if sources.layout.raw == 0 { "keyboard layout input source" }
-        else if sources.ascii.raw == 0 { "ASCII-capable keyboard layout input source" }
-        else { return .Ok(sources) }
-    sources.release()
-    .Err(.System("macOS returned no $missing"))
-}
-
-pub fn Sources.release(me: Sources) {
-    for source in [me.selected, me.layout, me.ascii] { if source.raw != 0 { release_source(source) } }
-}
-
-pub fn Sources.fingerprint(me: Sources) -> Result<LayoutFingerprint, ResolveError> {
-    let selected_hash = me.selected.layout_hash()?
-    .Ok(LayoutFingerprint {
-        selected_source: me.selected.id()?,
-        layout_source: me.layout.id()?,
-        ascii_source: me.ascii.id()?,
-        primary_layout_hash: if selected_hash == 0 { me.layout.layout_hash()? } else { selected_hash },
-        ascii_layout_hash: me.ascii.layout_hash()?
-    })
-}
-
-pub fn Sources.snapshot(me: Sources) -> Result<LayoutSnapshot, ResolveError> {
-    let fingerprint = me.fingerprint()?
-    // IMEs commonly expose no UCKeyboardLayout. In that case, macOS's current
-    // keyboard-layout source is the authoritative layout beneath the IME.
-    let typing = if me.selected.layout_data()?.is_some() { me.selected } else { me.layout }
-    let .Some(primary) = typing.outputs(0)? else {
-        return .Err(.System("current input sources expose no Unicode layout data"))
+    let buffer = [0u8; 4096]
+    let at: i64 = 0
+    while at < len {
+        let length = std.num.min(len - at, 4096)
+        spaceman.macos.Carbon.data_bytes(data, move spaceman.macos.CFRange { location: at, length }, mut buffer)
+        for byte in buffer[..length.to_u64()] { hash = (hash ^ byte.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+        at += length
     }
-    let option = typing.outputs(OPTION_STATE)? ?? []
-    let .Some(ascii_fallback) = me.ascii.outputs(0)? else {
-        return .Err(.System("ASCII-capable input source exposes no Unicode layout data"))
-    }
-    .Ok(LayoutSnapshot { fingerprint, primary, ascii_fallback, option })
+    .Ok(hash)
 }
 
-pub fn fingerprint() -> Result<LayoutFingerprint, ResolveError> {
+pub fn fingerprint() -> Result<LayoutFingerprint, ResolveError> needs { spaceman.macos.Native } {
     let sources = Sources.current()?
-    let found = sources.fingerprint()
-    sources.release()
-    found
+    defer sources.release()
+    sources.fingerprint()
 }
 
-pub fn snapshot() -> Result<LayoutSnapshot, ResolveError> {
+pub fn snapshot() -> Result<LayoutSnapshot, ResolveError> needs { spaceman.macos.Native } {
     let sources = Sources.current()?
-    let found = sources.snapshot()
-    sources.release()
-    found
+    defer sources.release()
+    sources.snapshot()
 }
 
 pub fn translate(
@@ -384,7 +402,7 @@ pub fn translate(
     key_code: u16,
     modifier_state: u32,
     shift: bool
-) -> Result<Option<KeyOutput>, ResolveError> {
+) -> Result<Option<KeyOutput>, ResolveError> needs { spaceman.macos.Native } {
     let no_dead_key = translate_raw(layout, key_code, modifier_state, NO_DEAD_KEYS_MASK)?
     let .Some(character) = no_dead_key.text else { return .Ok(.None) }
     let normal = translate_raw(layout, key_code, modifier_state, 0)?
@@ -402,15 +420,18 @@ pub fn translate_raw(
     key_code: u16,
     modifier_state: u32,
     options: u32
-) -> Result<Translation, ResolveError> {
+) -> Result<Translation, ResolveError> needs { spaceman.macos.Native } {
     let units: [u16; 16] = [0u16; 16]
-    let length: u32 = 0
+    let length: u64 = 0
     let dead_key_state: u32 = 0
-    let status = key_translate(layout, key_code, modifier_state, options, mut dead_key_state, mut length, mut units)
+    let status = spaceman.macos.Carbon.key_translate(
+        layout, key_code, KEY_ACTION_DOWN, modifier_state, spaceman.macos.Carbon.keyboard_type().to_u32(), options,
+        mut dead_key_state, units.len(), mut length, mut units
+    )
     if status != 0 { return .Err(.System("UCKeyTranslate failed for virtual key ${hex(key_code)} ($status)")) }
     if length > 16 { return .Err(.System("UCKeyTranslate returned invalid length")) }
     if length == 0 { return .Ok(Translation { text: .None, dead_key_state }) }
-    let text = std.sys.utf16_slice_to_utf8(units[..length.to_u64()]) catch {
+    let text = std.sys.utf16_slice_to_utf8(units[..length]) catch {
         _ => return .Err(.System("UCKeyTranslate returned invalid UTF-16 for virtual key ${hex(key_code)}"))
     }
     .Ok(Translation { text: one_scalar(text), dead_key_state })
@@ -425,40 +446,3 @@ pub fn one_scalar(text: str) -> Option<u32> {
     let first = std.text.decode_char(text, 0)
     if first.len == text.len() { .Some(first.c) } else { .None }
 }
-
-// macOS: `TISCopyCurrentKeyboardInputSource`, `TISCopyCurrentKeyboardLayoutInputSource` or
-// `TISCopyCurrentASCIICapableKeyboardLayoutInputSource` (Carbon), as `role` says. The source comes
-// retained; raw 0 when null.
-fn copy_source(role: SourceRole) -> OwnedInputSource { spaceman.todo() }
-
-// macOS: `CFRelease`.
-fn release_source(source: OwnedInputSource) { spaceman.unwritten() }
-
-/// The source's `kTISPropertyInputSourceID`.
-// macOS: `TISGetInputSourceProperty(source, kTISPropertyInputSourceID)`, a borrowed `CFString`; None
-// when it is null or no string.
-pub fn OwnedInputSource.identifier(me: OwnedInputSource) -> Option<str> { spaceman.todo() }
-
-/// Where the source's `UCKeyboardLayout` starts and its length in bytes, good while the source is
-/// retained. None when it has no Unicode layout.
-// macOS: `TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)`, a borrowed `CFData`
-// (None when null), then `CFDataGetBytePtr` and `CFDataGetLength`. A null pointer or a length of 0
-// or less is `.Err(.System("keyboard input source contains empty Unicode layout data"))`.
-pub fn OwnedInputSource.layout_data(me: OwnedInputSource) -> Result<Option<(u64, u64)>, ResolveError> { spaceman.todo() }
-
-/// Lends the `length` bytes at `pointer` to `use`.
-// macOS: a `[u8]` over C memory, through `std.ffi.Ptr` with `std.Unsafe`.
-fn with_bytes(pointer: u64, length: u64, use: [u8] -> u64) -> u64 { spaceman.todo() }
-
-/// Fills `units` with the UTF-16 `key_code` types; returns the `OSStatus`.
-// macOS: `UCKeyTranslate(layout, key_code, KEY_ACTION_DOWN, modifier_state, LMGetKbdType(), options,
-// &dead_key_state, 16, &length, units)`.
-fn key_translate(
-    layout: u64,
-    key_code: u16,
-    modifier_state: u32,
-    options: u32,
-    mut dead_key_state: u32,
-    mut length: u32,
-    mut units: [u16; 16]
-) -> i32 { spaceman.todo() }
