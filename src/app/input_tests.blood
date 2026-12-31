@@ -1,0 +1,417 @@
+namespace spaceman.app
+
+/// `candidates` are front to back, each with its frame at mouse-down.
+fn GestureTracker.begin(mut me: GestureTracker, move candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>) {
+    me.begin_at(move candidates, .None)
+}
+
+/// `candidates` are front to back, each with its frame at mouse-down, and
+/// `start_point` is the pointer location at mouse-down when known.
+fn GestureTracker.begin_at(
+    mut me: GestureTracker,
+    move candidates: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)>,
+    start_point: Option<(i32, i32)>
+) { me.begin_pressed(move candidates, start_point, .None) }
+
+/// Record a pointer sample while the gesture is active, even when the
+/// worker is too busy to accept a preview tick.
+fn GestureTracker.observe_point(mut me: GestureTracker, point: (i32, i32)) needs { std.sys.Clock } {
+    me.observe_point_at(point, std.sys.Clock.now())
+}
+
+fn tests_window() -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 1, launched_at: 1 }, window_id: 10 }
+}
+
+fn start() -> spaceman.Rect { spaceman.Rect { x: 50, y: 20, width: 400, height: 300 } }
+
+fn neighbor() -> spaceman.PhysicalWindowId { spaceman.PhysicalWindowId { window_id: 20, ..tests_window() } }
+
+/// The window to the right of `start()`, across an 8-point gap.
+fn neighbor_start() -> spaceman.Rect { spaceman.Rect { x: 458, ..start() } }
+
+/// Where `window` is, with the gesture's window at `left` and its neighbor at `right`.
+fn placed(window: spaceman.PhysicalWindowId, left: spaceman.Rect, right: spaceman.Rect) -> Option<spaceman.Rect> {
+    .Some(if window == tests_window() { left } else { right })
+}
+
+test "should sample frames skips stationary and subthreshold holds" {
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let tracker = GestureTracker.default()
+        assert !tracker.should_sample_frames(.Some((100, 100)), t0)
+        tracker.begin_at([(tests_window(), spaceman.Rect { x: 0, y: 0, width: 400, height: 400 })], .Some((100, 100)))
+        // Stationary at mouse-down point: skip CG snapshot.
+        assert !tracker.should_sample_frames(.Some((100, 100)), t0)
+        // 1 px micro-jitter before any drag starts: skip CG snapshot.
+        assert !tracker.should_sample_frames(.Some((101, 100)), t0)
+        // Moving >= 2 px samples; while unclassified, keeps sampling during the
+        // settle window for async app frame commits, then stops once settled.
+        let t1 = t0 + spaceman.millis(25)
+        tracker.observe_point_at((110, 100), t1)
+        assert tracker.should_sample_frames(.Some((110, 100)), t1)
+        tracker.note_frames_sampled(.Some((110, 100)))
+        assert tracker.should_sample_frames(.Some((110, 100)), t1 + spaceman.millis(50))
+        assert !tracker.should_sample_frames(.Some((110, 100)), t1 + FRAME_SETTLE_WINDOW + spaceman.millis(1))
+        // Once classified as a Drop, stationary pointer skips immediately.
+        let _ = tracker.preview(
+            { _ => Option.Some(spaceman.Rect { x: 10, y: 0, width: 400, height: 400 }) },
+            .Some((110, 100))
+        )
+        assert !tracker.should_sample_frames(.Some((110, 100)), t1 + spaceman.millis(25))
+        // Moving again resumes sampling.
+        tracker.observe_point_at((120, 100), t1 + spaceman.millis(50))
+        assert tracker.should_sample_frames(.Some((120, 100)), t1 + spaceman.millis(50))
+    }
+}
+
+test "edge grabbed from outside the window resizes it not the window in front" {
+    // The pointer is in the gap or over the neighbor, which sorts first.
+    let tracker = GestureTracker.default()
+    tracker.begin([(neighbor(), neighbor_start()), (tests_window(), start())])
+    let wider = spaceman.Rect { width: 450, ..start() }
+    assert tracker.preview({ window => placed(window, wider, neighbor_start()) }, .Some((500, 100))) == .Some(.Resize(
+        tests_window(),
+        wider
+    ))
+    let end = spaceman.Rect { width: 520, ..start() }
+    assert tracker.finish({ window => placed(window, end, neighbor_start()) }, .Some((570, 100))) == .Some(.Resize(tests_window(), end))
+}
+
+test "neighbors resized by the preview do not take over the gesture" {
+    let tracker = GestureTracker.default()
+    tracker.begin([(neighbor(), neighbor_start()), (tests_window(), start())])
+    let wider = spaceman.Rect { width: 450, ..start() }
+    assert tracker.preview({ window => placed(window, wider, neighbor_start()) }, .None).is_some()
+    // The preview narrowed the neighbor to make room; the user then
+    // dragged the edge back to where it started.
+    let narrowed = spaceman.Rect { x: 508, width: 350, ..neighbor_start() }
+    assert tracker.finish({ window => placed(window, start(), narrowed) }, .None) == .Some(.Resize(tests_window(), start()))
+}
+
+test "edge drag seen only at mouse up still finds its window" {
+    let tracker = GestureTracker.default()
+    tracker.begin([(neighbor(), neighbor_start()), (tests_window(), start())])
+    let narrower = spaceman.Rect { x: 500, width: 308, ..neighbor_start() }
+    assert tracker.finish({ window => placed(window, start(), narrower) }, .None) == .Some(.Resize(neighbor(), narrower))
+}
+
+/// #899: presses queued behind a switch that failed on an unanswering
+/// app are not replayed one stall after another; other input stays.
+test "a failed switch drops only queued switches to its workspace" {
+    let one = spaceman.unwrap_ok(spaceman.WorkspaceId.new(1))
+    let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+    let queue = InputQueue.default()
+    let items: Vec<WorkerAction> = [
+        .SwitchWorkspace(one),
+        .ToggleLayout,
+        .SelectWorkspace(one),
+        .SwitchWorkspace(two),
+        .SwitchWorkspace(one)
+    ]
+    for action in items {
+        spaceman.unwrap_ok(queue.push(.Action(action.clone())))
+    }
+    assert queue.drop_switches_to(one) == 3
+    assert queue.pop() == .Some(.Action(.ToggleLayout))
+    assert queue.pop() == .Some(.Action(.SwitchWorkspace(two)))
+    assert queue.is_empty()
+}
+
+test "busy input preserves relative commands and mixed order" {
+    let inputs: Vec<QueuedInput> = [
+        .Action(.Resize(.Grow)),
+        .Action(.Resize(.Grow)),
+        .Action(.Resize(.Grow)),
+        .Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO)),
+        .Action(.SwitchWorkspace(spaceman.WorkspaceId.THREE)),
+        .Action(.ToggleLayout),
+        .Action(.ToggleLayout),
+        .Action(.Focus(.Right)),
+        .Action(.CycleFocus)
+    ]
+    let queue = InputQueue.default()
+    for input in inputs { spaceman.unwrap_ok(queue.push(input.clone())) }
+    for input in move inputs { assert queue.pop() == .Some(input) }
+    assert queue.is_empty()
+}
+
+test "queue overflow is explicit and never overwrites accepted input" {
+    let queue = InputQueue.default()
+    for _ in 0..MAX_PENDING_INPUTS {
+        spaceman.unwrap_ok(queue.push(.Action(.CycleFocus)))
+    }
+    assert queue.push(.Action(.ToggleLayout)).is_err()
+    for _ in 0..MAX_PENDING_INPUTS {
+        assert queue.pop() == .Some(.Action(.CycleFocus))
+    }
+    assert queue.is_empty()
+}
+
+/// A move or focus command just after macOS reports a Space change waits
+/// out the layout hold instead of acting on the desktop just left (#770).
+test "focused commands wait out a reported space change" {
+    provide { std.sys.Clock.Live } {
+        let changed = std.sys.Clock.now()
+        let settled = changed + SPACE_TRANSITION_SETTLE
+        let early = changed + spaceman.millis(60)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        let items: Vec<WorkerAction> = [.MoveFocused(workspace), .CycleFocus, .Focus(.Right)]
+        for action in items {
+            let input = QueuedInput.Action(action.clone())
+            assert held_by_space_change(input, .Some(changed), .None, .None, early) == .Some(settled)
+            assert held_by_space_change(input, .Some(changed), .None, .None, settled) == .None
+            assert held_by_space_change(input, .None, .None, .None, early) == .None
+        }
+        let items: Vec<WorkerAction> = [.SwitchWorkspace(workspace), .Swipe(.Left, .Three, (0, 0)), .Retile]
+        for action in items {
+            let input = QueuedInput.Action(action.clone())
+            assert held_by_space_change(input, .Some(changed), .None, .None, early) == .None
+        }
+    }
+}
+
+/// A move or focus command pressed after a trackpad swipe between desktops,
+/// before macOS reports the change, waits out the touch's layout hold
+/// instead of acting on the desktop just left (#777).
+test "focused commands wait out a desktop swipe before its report" {
+    provide { std.sys.Clock.Live } {
+        let touched = std.sys.Clock.now()
+        let held = touched + SPACE_GESTURE_SETTLE
+        let early = touched + spaceman.millis(400)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        let input = QueuedInput.Action(.MoveFocused(workspace))
+        assert held_by_space_change(input, .None, .Some(touched), .None, early) == .Some(held)
+        assert held_by_space_change(input, .None, .Some(touched), .None, held) == .None
+        // The report then extends the wait past the touch hold.
+        let reported = touched + spaceman.millis(1000)
+        assert held_by_space_change(
+            input,
+            .Some(reported),
+            .Some(touched),
+            .None,
+            held
+        ) == .Some(reported + SPACE_TRANSITION_SETTLE)
+        let switch = QueuedInput.Action(.SwitchWorkspace(workspace))
+        assert held_by_space_change(switch, .None, .Some(touched), .None, early) == .None
+    }
+}
+
+/// Focused commands also wait out an activation-started Space-slide hold
+/// before macOS reports the Space change (#745, #770).
+test "focused commands wait out an activation space hold before its report" {
+    provide { std.sys.Clock.Live } {
+        let activated = std.sys.Clock.now()
+        let held = activated + SPACE_TRANSITION_SETTLE
+        let early = activated + spaceman.millis(150)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        let input = QueuedInput.Action(.MoveFocused(workspace))
+        assert held_by_space_change(input, .None, .None, .Some(held), early) == .Some(held)
+        assert held_by_space_change(input, .None, .None, .Some(held), held) == .None
+        let reported = activated + spaceman.millis(320)
+        assert held_by_space_change(
+            input,
+            .Some(reported),
+            .None,
+            .Some(held),
+            held
+        ) == .Some(reported + SPACE_TRANSITION_SETTLE)
+        let switch = QueuedInput.Action(.SwitchWorkspace(workspace))
+        assert held_by_space_change(switch, .None, .None, .Some(held), early) == .None
+    }
+}
+
+test "failed dispatch retains the head until it can be sent" {
+    let queue = InputQueue.default()
+    let first = QueuedInput.Action(.CycleFocus)
+    spaceman.unwrap_ok(queue.push(first.clone()))
+    // No displays or an unavailable worker must not consume the intent.
+    assert queue.front() is .Some(front) && front == first
+    spaceman.unwrap_ok(queue.push(.Action(.Balance)))
+    assert queue.front() is .Some(front) && front == first
+    assert queue.pop() == .Some(first)
+    assert queue.pop() == .Some(.Action(.Balance))
+}
+
+test "entire gesture during busy work survives without a preview tick" {
+    let items: Vec<spaceman.Rect> = [spaceman.Rect { x: 1500, ..start() }, spaceman.Rect { width: 550, ..start() }]
+    for end in items {
+        let tracker = GestureTracker.default()
+        let queue = InputQueue.default()
+        spaceman.unwrap_ok(queue.push(.Action(.CycleFocus)))
+        tracker.begin([(tests_window(), start())])
+        // Worker stays busy from mouse-down through mouse-up: no preview.
+        let completed = spaceman.unwrap(tracker.finish({ _ => Option.Some(end) }, .Some((1700, 100))))
+        let expected = if end.width != start().width { FinalGesture.Resize(tests_window(), end) } else {
+            FinalGesture.drop(tests_window(), (1700, 100))
+        }
+        assert completed == expected
+        spaceman.unwrap_ok(queue.push(.Gesture(move completed)))
+        spaceman.unwrap_ok(queue.push(.Action(.Balance)))
+        assert queue.pop() == .Some(.Action(.CycleFocus))
+        assert queue.pop() == .Some(.Gesture(expected))
+        assert queue.pop() == .Some(.Action(.Balance))
+        assert !tracker.is_active()
+    }
+}
+
+test "busy preview worker queues final cross display drop" {
+    let tracker = GestureTracker.default()
+    tracker.begin([(tests_window(), start())])
+    assert tracker.preview({ _ => Option.Some(spaceman.Rect { x: 500, ..start() }) }, .Some((700, 400))).is_some()
+    let drop = spaceman.unwrap(tracker.finish({ _ => Option.Some(spaceman.Rect { x: 1500, ..start() }) }, .Some((1700, 400))))
+    let queue = InputQueue.default()
+    spaceman.unwrap_ok(queue.push(.Gesture(drop)))
+    assert queue.pop() == .Some(.Gesture(FinalGesture.drop(tests_window(), (1700, 400))))
+}
+
+test "mouse up uses final resize even when preview was already sent" {
+    let tracker = GestureTracker.default()
+    tracker.begin([(tests_window(), start())])
+    let preview = spaceman.Rect { width: 450, ..start() }
+    assert tracker.preview({ _ => Option.Some(preview) }, .None).is_some()
+    assert tracker.preview({ _ => Option.Some(preview) }, .None).is_none()
+    let end = spaceman.Rect { width: 600, ..start() }
+    assert tracker.finish({ _ => Option.Some(end) }, .None) == .Some(.Resize(tests_window(), end))
+}
+
+test "clicks missing readback and pause do not replay gestures" {
+    let tracker = GestureTracker.default()
+    tracker.begin([(tests_window(), start())])
+    assert tracker.finish({ _ => Option.Some(start()) }, .Some((60, 40))) == .None
+    tracker.begin([(tests_window(), start())])
+    assert tracker.preview({ _ => Option.Some(spaceman.Rect { width: 600, ..start() }) }, .None).is_some()
+    assert tracker.finish({ _ => Option.None }, .None) == .None
+    tracker.begin([(tests_window(), start())])
+    tracker.clear()
+    assert tracker.finish({ _ => Option.Some(spaceman.Rect { x: 1500, ..start() }) }, .Some((1700, 100))) == .None
+    let queue = InputQueue.default()
+    spaceman.unwrap_ok(queue.push(.Action(.CycleFocus)))
+    queue.clear()
+    assert queue.pop() == .None
+}
+
+test "three finger swipes are ignored while a pointer button or drag is active" {
+    let tracker = GestureTracker.default()
+    // Normal three-finger swipe: no mouse button down, no active gesture.
+    assert !should_ignore_swipe(false, false, tracker.is_active())
+    // Left button pressed (e.g. macOS Three Finger Drag starts dragging a window).
+    assert should_ignore_swipe(true, false, tracker.is_active())
+    // Active window drag tracked in GestureTracker suppresses swipes even
+    // on the boundary tick where mouse_down just transitioned.
+    tracker.begin([(tests_window(), start())])
+    assert should_ignore_swipe(true, true, tracker.is_active())
+    assert should_ignore_swipe(false, true, tracker.is_active())
+    assert should_ignore_swipe(false, false, tracker.is_active())
+    // Finishing the drag clears GestureTracker so subsequent normal
+    // three-finger swipes are accepted again.
+    let moved = spaceman.Rect { x: 200, ..start() }
+    assert tracker.finish({ _ => Option.Some(moved) }, .Some((260, 40))) == .Some(FinalGesture.drop(tests_window(), (260, 40)))
+    assert !should_ignore_swipe(false, false, tracker.is_active())
+}
+
+test "suppressed swipes never enter the input queue while normal swipes do" {
+    let queue = InputQueue.default()
+    let swipe = WorkerAction.Swipe(.Right, .Three, (200, 100))
+    // While dragging with three fingers (mouse_down = true), a swipe is dropped.
+    if !should_ignore_swipe(true, true, true) { spaceman.unwrap_ok(queue.push(.Action(swipe.clone()))) }
+    assert queue.is_empty()
+    // Ordinary three-finger swipe with no drag in progress is queued normally.
+    if !should_ignore_swipe(false, false, false) { spaceman.unwrap_ok(queue.push(.Action(swipe.clone()))) }
+    assert queue.pop() == .Some(.Action(swipe))
+}
+
+test "only swipes with the configured finger count are admitted" {
+    let three = WorkerAction.Swipe(.Left, .Three, (200, 100))
+    let four = WorkerAction.Swipe(.Left, .Four, (200, 100))
+    // With 3-finger swipes configured, macOS's four-finger swipe never reaches
+    // the queue (and never reads the pointer); three fingers do.
+    assert !admits_action(four, .Three, never)
+    assert admits_action(three, .Three, { => (false, false, false) })
+    // With it on, the other way round.
+    assert !admits_action(three, .Four, never)
+    assert admits_action(four, .Four, { => (false, false, false) })
+    // A pointer drag still drops the configured swipe.
+    assert !admits_action(four, .Four, { => (true, false, false) })
+    // Other actions are untouched.
+    let switch = WorkerAction.SwitchWorkspace(spaceman.WorkspaceId.TWO)
+    assert admits_action(switch, .Four, never)
+}
+
+priv fn never() -> (bool, bool, bool) {
+    spaceman.unreachable()
+}
+
+test "gesture tracker records pointer bounds even when worker is busy" {
+    provide { std.sys.Clock.Live } {
+        let band = spaceman.Rect { x: 0, y: 0, width: 64, height: 800 }
+        let moved = spaceman.Rect { x: 60, ..start() }
+        // Grabbed inside the band and nudged inside it -> bounds stay inside the band.
+        let tracker = GestureTracker.default()
+        tracker.begin_at([(tests_window(), start())], .Some((10, 40)))
+        tracker.observe_point((18, 40))
+        let .Some(.Drop { bounds: .Some(nudge_bounds), .. }) = tracker.finish(
+            { _ => Option.Some(moved) },
+            .Some((20, 40))
+        ) else { assert false }
+        assert nudge_bounds.entirely_inside(band)
+        // Grabbed inside the band, dragged outside while worker was busy (no preview),
+        // then returned inside -> bounds extend outside the band.
+        let tracker = GestureTracker.default()
+        tracker.begin_at([(tests_window(), start())], .Some((10, 40)))
+        tracker.observe_point((300, 40))
+        tracker.observe_point((15, 40))
+        let .Some(.Drop { bounds: .Some(armed_bounds), .. }) = tracker.finish(
+            { _ => Option.Some(moved) },
+            .Some((15, 40))
+        ) else { assert false }
+        assert !armed_bounds.entirely_inside(band)
+    }
+}
+
+// #429: reproduction contributed by @coygeek. A title-bar drag whose
+// window changes width at mouse-up is still a drop.
+test "portrait drag release classification" {
+    let start = spaceman.Rect { x: 1707, y: 30, width: 853, height: 1410 }
+    let before_release = spaceman.Rect { x: -1304, y: 565, ..start }
+    let after_release = spaceman.Rect { x: -1118, width: 480, ..before_release }
+    let pointer: (i32, i32) = (-720, 550)
+    let items: Vec<spaceman.Rect> = [before_release, after_release]
+    for final_frame in items {
+        let id = tests_window()
+        let tracker = GestureTracker.default()
+        tracker.begin_at([(id, start)], .Some((2133, 44)))
+        assert tracker.preview({ _ => Option.Some(before_release) }, .Some(pointer)) is .Some(.Drop { .. })
+        let final_gesture = tracker.finish({ _ => Option.Some(final_frame) }, .Some(pointer))
+        assert final_gesture is .Some(.Drop { .. })
+        // Without a preview tick in between, the release alone still reads as a drop.
+        tracker.begin_at([(id, start)], .Some((2133, 44)))
+        let final_gesture = tracker.finish({ _ => Option.Some(final_frame) }, .Some(pointer))
+        assert final_gesture is .Some(.Drop { .. })
+    }
+}
+
+test "has drop preview tracks active drop and clears on resize finish or clear" {
+    let tracker = GestureTracker.default()
+    assert !tracker.has_drop_preview()
+    let start = start()
+    let moved = spaceman.Rect { x: start.x + 80, y: start.y + 40, ..start }
+    tracker.begin_at([(tests_window(), start)], .Some((10, 40)))
+    assert !tracker.has_drop_preview()
+    assert tracker.preview({ _ => Option.Some(moved) }, .Some((90, 80))) is .Some(.Drop { .. })
+    assert tracker.has_drop_preview()
+    // Mouse-up (`finish`) immediately clears `has_drop_preview`.
+    let _ = tracker.finish({ _ => Option.Some(moved) }, .Some((90, 80)))
+    assert !tracker.has_drop_preview()
+    // Mission Control (`clear`) immediately clears `has_drop_preview`.
+    tracker.begin_at([(tests_window(), start)], .Some((10, 40)))
+    let _ = tracker.preview({ _ => Option.Some(moved) }, .Some((90, 80)))
+    assert tracker.has_drop_preview()
+    tracker.clear()
+    assert !tracker.has_drop_preview()
+    // Border resize never sets `has_drop_preview`.
+    let resized = spaceman.Rect { width: start.width + 80, ..start }
+    tracker.begin_at([(tests_window(), start)], .Some((start.width, 40)))
+    assert tracker.preview({ _ => Option.Some(resized) }, .Some((start.width + 80, 40))) is .Some(.Resize(_, _))
+    assert !tracker.has_drop_preview()
+}

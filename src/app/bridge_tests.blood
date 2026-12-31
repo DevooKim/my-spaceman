@@ -1,0 +1,135 @@
+namespace spaceman.app
+
+/// Counts the wakes the bridge asks for.
+layer MainWake.Counting(wakes: std.sync.Shared<std.sync.Atomic<u64>>): MainWake {
+    fn wake() { let _ = std.sync.Shared.with(wakes, { count => count.fetch_add(1, std.sync.Ordering.SeqCst) }) }
+}
+
+fn woken(wakes: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(wakes, { count => count.load(std.sync.Ordering.SeqCst) })
+}
+
+test "switcher cache clears when both labs off and rejects stale in flight results" {
+    let actions: std.sync.Channel<Action> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move actions)
+    let bridge = UiBridge.new(actions.sink())
+    defer UiBridge.release(move bridge)
+    // Lab enabled: publishes snapshot.
+    assert bridge.sync_switcher_result(true, .Some(UiSwitcherSnapshot { focused_visible_workspace: .Some(spaceman.WorkspaceId.ONE) }))
+    assert bridge.switcher() is .Some(shown) && shown.focused_visible_workspace == .Some(spaceman.WorkspaceId.ONE)
+    // Drag preview (None) while Lab still enabled keeps the cached snapshot intact.
+    assert !bridge.sync_switcher_result(true, .None)
+    assert bridge.switcher() is .Some(shown) && shown.focused_visible_workspace == .Some(spaceman.WorkspaceId.ONE)
+    // Both Labs turn off: clear_switcher drops the cache, and a late in-flight
+    // WorkerResult::Status carrying Some(old_snapshot) must NOT repopulate it.
+    bridge.clear_switcher()
+    assert bridge.switcher().is_none()
+    assert !bridge.sync_switcher_result(false, .Some(UiSwitcherSnapshot { focused_visible_workspace: .Some(spaceman.WorkspaceId.TWO) }))
+    assert bridge.switcher().is_none()
+}
+
+test "deduplicates identical snapshots and wakes late subscriber" {
+    let receiver: std.sync.Channel<Action> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move receiver)
+    let bridge = UiBridge.new(receiver.sink())
+    defer UiBridge.release(move bridge)
+    let wakes: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new(0))
+    defer std.sync.Shared.release(move wakes)
+    provide { MainWake.Counting(wakes) } {
+        let initial = UiAgentSnapshot {
+            accessibility: true,
+            automatic: true,
+            hud: true,
+            launch_at_login: .On,
+            update: .Idle,
+            active_workspaces: [spaceman.WorkspaceId.ONE],
+            last_error: .None,
+            secure_input: .None,
+            running_shortcuts: .None,
+            shortcut_workspaces: .None,
+            undo_ack: 0
+        }
+        bridge.publish(initial.clone(), false)
+        assert woken(wakes) == 1
+        assert bridge.take_news() == UiNews { snapshot: .Some(initial.clone()) }
+        // Identical snapshot without config change does not wake again.
+        bridge.publish(initial.clone(), false)
+        assert woken(wakes) == 1
+        // Config change wakes even when snapshot is unchanged.
+        bridge.publish(initial, true)
+        assert woken(wakes) == 2
+        assert bridge.take_news() == UiNews { config_changed: true }
+        let hud_event = UiHudEvent { workspace: spaceman.WorkspaceId.ONE, kind: .Workspace, displays: [] }
+        bridge.publish_hud(hud_event.clone())
+        assert woken(wakes) == 3
+        assert bridge.take_news() == UiNews { hud: .Some(hud_event) }
+        let toast = UiHudToast.paused("Tiling paused — built-in display")
+        bridge.publish_toast(toast.clone())
+        assert woken(wakes) == 4
+        assert bridge.take_news() == UiNews { toast: .Some(toast) }
+        bridge.send(.ToggleAutomatic)
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.ToggleAutomatic))
+        bridge.send(.SetLaunchAtLogin(true))
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.SetLaunchAtLogin(true)))
+        bridge.send(.OpenSettings)
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.OpenSettings))
+        bridge.send(.SwitchWorkspace(spaceman.WorkspaceId.THREE))
+        assert receiver.try_recv().ok() == .Some(Action.Worker(.SelectWorkspace(spaceman.WorkspaceId.THREE)))
+        bridge.send(.Retile)
+        assert receiver.try_recv().ok() == .Some(Action.Worker(.Retile))
+        // The setup tour's plan crosses as its own actions, and its inventory comes back.
+        bridge.send(.PlanSetup)
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.PlanSetup))
+        bridge.send(.SkipSetup)
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.SkipSetup))
+        bridge.send(.Arrange(spaceman.onboarding_plan.Arrangement.default()))
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.Arrange(spaceman.onboarding_plan.Arrangement.default())))
+        bridge.send(.UndoArrangement)
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.UndoArrangement))
+        bridge.send(.Quit)
+        assert receiver.try_recv().ok() == .Some(Action.Ui(.Quit))
+        bridge.publish_inventory(spaceman.onboarding_plan.Inventory.default())
+        assert woken(wakes) == 5
+        assert bridge.take_news().inventory == .Some(spaceman.onboarding_plan.Inventory.default())
+        assert bridge.take_news().inventory == .None
+        // The window overlay's buttons reach the worker, and its news comes back once.
+        let command = WindowOverlayCommand.Snapshot
+        bridge.send(.WindowOverlay(command))
+        assert receiver.try_recv().ok() == .Some(Action.Worker(.WindowOverlay(command)))
+        bridge.publish_window_overlay(.Hide)
+        assert woken(wakes) == 6
+        assert bridge.take_news().window_overlay == .Some(.Hide)
+        assert bridge.take_news().window_overlay == .None
+        let outline = UiDragOutline {
+            display_id: "main",
+            screen: spaceman.Rect { x: 0, y: 0, width: 2560, height: 1440 },
+            frame: spaceman.Rect { x: 1280, y: 30, width: 1280, height: 1410 }
+        }
+        bridge.publish_drag_outline(.Some(outline.clone()))
+        assert woken(wakes) == 7
+        assert bridge.take_news().drag_outline == .Some(.Some(outline))
+        assert bridge.take_news().drag_outline == .None
+        bridge.publish_drag_outline(.None)
+        assert woken(wakes) == 8
+        assert bridge.take_news().drag_outline == .Some(.None)
+        assert bridge.take_news().drag_outline == .None
+    }
+}
+
+test "encodes snapshot as control settings json" {
+    let snapshot = UiAgentSnapshot {
+        accessibility: true,
+        automatic: false,
+        hud: false,
+        launch_at_login: .NeedsApproval,
+        update: .Checking,
+        active_workspaces: [spaceman.WorkspaceId.THREE, spaceman.unwrap_ok(spaceman.WorkspaceId.named('M'))],
+        last_error: .Some("Hotkeys unavailable"),
+        secure_input: .None,
+        running_shortcuts: .None,
+        shortcut_workspaces: .None,
+        undo_ack: 0
+    }
+    let value = snapshot.to_settings_json()
+    assert value == "{\"accessibility\":true,\"active_workspaces\":[3,\"M\"],\"automatic\":false,\"hud\":false,\"last_error\":\"Hotkeys unavailable\",\"launch_at_login\":\"requires-approval\",\"update\":\"checking\",\"update_version\":null,\"version\":\"${spaceman.updater.build_version()}\"}"
+}
