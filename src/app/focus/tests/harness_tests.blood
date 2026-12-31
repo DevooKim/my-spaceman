@@ -1,0 +1,120 @@
+namespace spaceman.app
+
+fn win(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId {
+        app: spaceman.AppInstanceId { pid: spaceman.unwrap(spaceman.fits_i32(id.to_i64())), launched_at: 1 },
+        window_id: id
+    }
+}
+
+test "a request stands in for lagging and missing reports until it settles" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.request(now, win(2), [.Some(win(1))])
+        assert focus.effective(now, .Some(win(1))) == .Some(win(2))
+        // No report at all is no evidence against the request (#398).
+        assert focus.effective(now, .None) == .Some(win(2))
+        // A window the request never left is a real focus change.
+        assert focus.effective(now, .Some(win(3))) == .Some(win(3))
+        // Past the settle window the report wins.
+        let later = now + FOCUS_SETTLE
+        assert focus.effective(later, .Some(win(1))) == .Some(win(1))
+    }
+}
+
+test "resolving ends the request on its target or an unexplained report" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.request(now, win(2), [.Some(win(1))])
+        assert focus.resolve(now, .Some(win(1))) == .Some(win(2))
+        assert focus.in_flight(now).is_some()
+        assert focus.resolve(now, .Some(win(2))) == .Some(win(2))
+        assert focus.phase() is .Synced
+    }
+}
+
+test "a superseding request inherits the stale reports and the old target" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.request(now, win(2), [.Some(win(1))])
+        focus.request(now, win(3), [.Some(win(2))])
+        let request = spaceman.unwrap(focus.in_flight(now))
+        assert request.stale == [.Some(win(1)), .Some(win(2))]
+        // Re-targeting a window that was stale drops it from the list (#391).
+        focus.request(now, win(1), [])
+        let request = spaceman.unwrap(focus.in_flight(now))
+        assert request.stale == [.Some(win(2)), .Some(win(3))]
+        // An expired request is not inherited.
+        focus.request(now + FOCUS_SETTLE, win(4), [.None])
+        assert spaceman.unwrap(focus.in_flight(now + FOCUS_SETTLE)).stale == [.None]
+    }
+}
+
+test "a departure guard survives a request and its settling" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.guard_departure(DepartureGuard { window: .Some(win(1)), app: .Some(win(1).app) })
+        focus.request(now, win(2), [])
+        assert focus.guarded_window() == .Some(win(1))
+        let _ = focus.resolve(now, .Some(win(2)))
+        assert focus.phase() is .GuardedDeparture { .. }
+        assert focus.holds_back(now, .Some(win(1)), .Some(win(1).app), true)
+        assert !focus.holds_back(now, .Some(win(3)), .Some(win(3).app), true)
+        focus.clear_guard()
+        assert focus.phase() is .Synced
+    }
+}
+
+test "a report the request explains is held back from focus follow" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.request(now, win(2), [.Some(win(1))])
+        assert focus.holds_back(now, .Some(win(1)), .Some(win(1).app), true)
+        assert !focus.holds_back(now, .Some(win(3)), .Some(win(3).app), true)
+    }
+}
+
+test "a failed follow keeps the guard and is forgotten on its own" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.guard_departure(DepartureGuard { window: .Some(win(1)), app: .None })
+        focus.follow_failed(now)
+        assert focus.failed_follow_at() == .Some(now)
+        assert focus.guarded_window() == .Some(win(1))
+        focus.forget_failed_follow()
+        assert focus.failed_follow_at() == .None
+        assert focus.guarded_window() == .Some(win(1))
+    }
+}
+
+test "history seeds once then tracks the last two workspaces" {
+    let focus = FocusTracker.default()
+    focus.record_workspace(spaceman.WorkspaceId.ONE, { => Option.Some(spaceman.WorkspaceId.SIX) })
+    assert focus.history().previous == .Some(spaceman.WorkspaceId.SIX)
+    focus.record_workspace(spaceman.WorkspaceId.TWO, { => spaceman.unreachable() })
+    focus.record_workspace(spaceman.WorkspaceId.TWO, { => spaceman.unreachable() })
+    let history = focus.history()
+    assert (history.current, history.previous) == (.Some(spaceman.WorkspaceId.TWO), .Some(spaceman.WorkspaceId.ONE))
+}
+
+test "modal rescue pending survives inflight request and reclaim late" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let focus = FocusTracker.default()
+        focus.guard_departure(DepartureGuard { window: .Some(win(1)), app: .Some(win(1).app) })
+        focus.mark_modal_rescue_pending()
+        assert focus.modal_rescue_pending()
+        focus.request(now, win(2), [])
+        focus.reclaim_late(now, win(3))
+        focus.end_request()
+        assert focus.modal_rescue_pending()
+        focus.clear_modal_rescue_pending()
+        assert !focus.modal_rescue_pending()
+    }
+}
