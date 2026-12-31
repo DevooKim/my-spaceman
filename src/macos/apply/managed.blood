@@ -22,6 +22,9 @@ priv struct Job {
     dragged: Option<spaceman.PhysicalWindowId>
     /// Each running app with the positions of its windows in `wanted`.
     apps: Vec<(spaceman.AppInstanceId, Vec<u64>)>
+    /// Which of `apps` the worker knows to have no enhanced UI: a lane's memory starts empty, and
+    /// asking them on every layout is a wasted round trip (#797).
+    without_enhanced_ui: Vec<bool>
 }
 
 /// What writing one app's windows produced.
@@ -31,6 +34,8 @@ priv struct AppApplied {
     results: Vec<(u64, ApplyResult)> = []
     /// The app is gone: drop its windows' cached handles on the worker.
     evict: bool = false
+    /// The app has no enhanced UI, for the worker to remember.
+    without_enhanced_ui: bool = false
 }
 
 /// Runs the lanes. The worker's backend is a layer with state, and no lane may be started from
@@ -57,7 +62,7 @@ priv linear struct Crew {
 /// [`apply_managed`] is given.
 pub fn ApplyCrew.start(
     move cancelled: std.sync.Shared<std.sync.Atomic<bool>>
-) -> ApplyCrew needs { Sys, spaceman.Log, std.sys.Threads, std.tasks.Tasks } {
+) -> ApplyCrew needs { Sys, spaceman.Log, std.sys.Threads } {
     let jobs = std.sync.Channel.new<Job>(1)
     let done = std.sync.Channel.new<(Job, Vec<AppApplied>)>(1)
     let sink = jobs.sink()
@@ -94,15 +99,70 @@ priv fn Crew.close(move me: Crew) {
     cancelled.release_atomic()
 }
 
-priv fn serve_jobs(move crew: Crew) needs { Sys, spaceman.Log, std.tasks.Tasks } {
-    provide { Memory } {
-        loop {
-            let job = crew.jobs.recv() catch { std.sync.ChannelClosed {} => break }
-            let applied = crew.cancelled.with({ cancelled => job.run_lanes(cancelled) })
-            let _ = crew.done.try_send((job, applied))
-        }
+priv fn serve_jobs(move crew: Crew) needs { Sys, spaceman.Log, std.sys.Threads } {
+    loop {
+        let job = crew.jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let _ = crew.done.try_send(run_lanes(move job, crew.cancelled))
     }
     crew.close()
+}
+
+/// One lane's apps, by their positions in the job every lane reads.
+priv linear struct LaneJob {
+    job: std.sync.Shared<Job>
+    apps: Vec<u64>
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Writes the job's apps at once, each on one lane; the first lane is the calling thread.
+priv fn run_lanes(
+    move job: Job,
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+) -> (Job, Vec<AppApplied>) needs { Sys, spaceman.Log, std.sys.Threads } {
+    let count = job.apps.len()
+    let job = std.sync.Shared.new(job)
+    let inline: Vec<LaneJob> = Vec.new_linear()
+    let spawned: Vec<std.sys.Thread<Vec<AppApplied>>> = Vec.new_linear()
+    for apps in move lane_assignment(count, MAX_APPLY_LANES) {
+        let lane = LaneJob { job: job.share(), apps, cancelled: cancelled.share() }
+        if inline.is_empty() {
+            inline.push_linear(lane)
+            continue
+        }
+        match move std.sys.Thread.spawn(lane, std.sys.Thread.Options { name: .Some("spaceman-apply-lane") }, run_lane_job) {
+            .Ok(thread) => spawned.push_linear(thread)
+            // A lane that cannot start runs here instead.
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = refused
+                inline.push_linear(arg)
+            }
+        }
+    }
+    let applied: Vec<AppApplied> = Vec.with_capacity(count)
+    inline.drain_with({ move lane => applied.append_move(run_lane_job(move lane)) })
+    spawned.drain_with({ move thread => applied.append_move(thread.join()) })
+    match move std.sync.Shared.try_unwrap(move job) {
+        .Ok(job) => (job, applied)
+        .Err(shared) => {
+            shared.release()
+            spaceman.unreachable()
+        }
+    }
+}
+
+priv fn run_lane_job(move lane: LaneJob) -> Vec<AppApplied> needs { Sys, spaceman.Log } {
+    let LaneJob { job, apps, cancelled } = lane
+    let applied = provide { Memory } {
+        let pool = open_pool()
+        defer close_pool(move pool)
+        job.with({ job =>
+            for at in apps { if job.without_enhanced_ui[at] { WithoutEnhancedUi.insert(job.apps[at].0) } }
+            cancelled.with({ cancelled => [job.apply_app(at, false, cancelled) for at in apps] })
+        })
+    }
+    cancelled.release_atomic()
+    job.release()
+    applied
 }
 
 /// Apply `placements`, the windows of `first_app` (the app the user is
@@ -136,8 +196,10 @@ pub fn apply_managed(
             for index in group.1 { results[index] = .Some(untouched(wanted[index].0, wanted[index].1, .Gone)) }
         }
     }
-    let (job, applied) = write_job(crew, Job { wanted, settings, dragged, apps: live }, cancelled)
+    let without_enhanced_ui = [WithoutEnhancedUi.contains(app.0) for app in live]
+    let (job, applied) = write_job(crew, Job { wanted, settings, dragged, apps: live, without_enhanced_ui }, cancelled)
     for app in applied {
+        if app.without_enhanced_ui { WithoutEnhancedUi.insert(job.apps[app.app].0) }
         if app.evict { evict_placed_windows(job.wanted, job.apps[app.app].1) }
         for item in app.results { results[item.0] = .Some(item.1) }
     }
@@ -181,22 +243,6 @@ pub fn lane_assignment(count: u64, lanes: u64) -> Vec<Vec<u64>> {
     [[lane + turn * lanes for turn in 0..(count - lane + lanes - 1) / lanes] for lane in 0..lanes]
 }
 
-/// Writes the apps at once, each on one lane; the first lane is the calling thread.
-priv fn Job.run_lanes(
-    me: Job,
-    cancelled: std.sync.Atomic<bool>
-) -> Vec<AppApplied> needs { Native, spaceman.Log, std.tasks.Tasks } {
-    let lanes = lane_assignment(me.apps.len(), MAX_APPLY_LANES)
-    let written = std.tasks.run_workers<Vec<AppApplied>>(lanes.len(), { lane =>
-        let pool = open_pool()
-        defer close_pool(move pool)
-        [me.apply_app(at, false, cancelled) for at in lanes[lane]]
-    })
-    let applied: Vec<AppApplied> = Vec.with_capacity(me.apps.len())
-    for lane in move written { applied.append_move(move lane) }
-    applied
-}
-
 /// Write one app's windows in its `AXWindows` order. `cache` keeps the
 /// handles in the worker's cache, which no lane may touch.
 priv fn Job.apply_app(
@@ -221,6 +267,7 @@ priv fn Job.apply_app(
     defer release(move windows)
     let animations = WindowAnimationGuard.new(app_id, app.borrow())
     defer animations.drop()
+    applied.without_enhanced_ui = WithoutEnhancedUi.contains(app_id)
     let pending = me.apps[at].1.clone()
     let lookup_failed = false
     for window in cf_array_items<AXUIElement>(windows.borrow()) {
