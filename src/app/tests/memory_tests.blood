@@ -1,0 +1,741 @@
+namespace spaceman.app
+
+pub const MEMORY_BUNDLE: str = "com.example.Test"
+
+fn relaunched(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 2, launched_at: 2 }, window_id: id }
+}
+
+fn memory_workspace(value: u8) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(value)) }
+
+fn memory(placements: [(u8, spaceman.Rect)]) -> spaceman.window_memory.WindowMemory {
+    let memory = spaceman.window_memory.WindowMemory.default()
+    let _ = memory.record(
+        MEMORY_BUNDLE,
+        [spaceman.window_memory.RememberedWindow { workspace: memory_workspace(item.0), frame: item.1, floating: false, tile: .None, document: .None, title: .None } for item in placements],
+        1
+    )
+    memory
+}
+
+fn backend_with(windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]) -> FakeBackend {
+    FakeBackend {
+        frames: spaceman.map_of(windows.to_vec()),
+        observation: .Some(observation_for_windows(MEMORY_BUNDLE, windows[0].0, windows))
+    }
+}
+
+/// Makes every pending arrangement as old as one that settled.
+priv fn age_pending(mut runtime: TestRuntime) {
+    let slots = runtime.rt.memory.pending.values_view_mut()
+    for item in mut slots { item.1 -= MEMORY_SETTLE }
+}
+
+fn recalls(runtime: TestRuntime) -> Vec<(u32, spaceman.WorkspaceId)> {
+    let out: Vec<(u32, spaceman.WorkspaceId)> = []
+    for event in runtime.backend.journal {
+        let .Some(found) = (match event {
+            .Recall { window, workspace, .. } => Option.Some((window, workspace))
+            _ => Option<(u32, spaceman.WorkspaceId)>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+test "relaunched windows return to their remembered workspaces" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Recreated in the opposite order: frames, not window IDs, decide.
+        let first = relaunched(10)
+        let second = relaunched(11)
+        let runtime = runtime(backend_with([(first, frame(500)), (second, frame(50))]))
+        runtime.restore_window_memory(memory([(3, frame(50)), (1, frame(500))]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(memory_workspace(3))
+        assert runtime.rt.parked.contains_key(second)
+        assert !runtime.rt.parked.contains_key(first)
+        assert recalls(runtime) == [(10, spaceman.WorkspaceId.ONE), (11, memory_workspace(3))]
+    }
+}
+
+test "an instance that already owns windows never recalls" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let owned = window(10)
+        let opened = window(11)
+        let runtime = runtime(backend_with([(owned, frame(50)), (opened, frame(500))]))
+        runtime.restore_window_memory(memory([(3, frame(50)), (4, frame(500))]))
+        bind(mut runtime, spaceman.WorkspaceId.ONE, owned)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(owned) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(opened) == .Some(spaceman.WorkspaceId.ONE)
+        assert recalls(runtime).is_empty()
+    }
+}
+
+test "route rules take precedence over memory" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = relaunched(10)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$MEMORY_BUNDLE'\naction = 'route'\nworkspace = 2"
+        ))
+        let runtime = runtime_with_config(backend_with([(window, frame(50))]), config)
+        runtime.restore_window_memory(memory([(3, frame(50))]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(memory_workspace(2))
+        assert recalls(runtime).is_empty()
+    }
+}
+
+test "windows opened after the recall closes are adopted normally" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let restored = relaunched(10)
+        let later = relaunched(11)
+        let runtime = runtime(backend_with([(restored, frame(50))]))
+        runtime.restore_window_memory(memory([(3, frame(50)), (4, frame(500))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(restored) == .Some(memory_workspace(3))
+        // The recall window lapses with workspace 4's placement unclaimed.
+        assert runtime.rt.memory.recalls.modify(restored.app, { mut recall => recall.opened -= RECALL_WINDOW })
+        runtime.backend.frames.insert(later, frame(500))
+        runtime.backend.observation = .Some(observation_for_windows(
+            MEMORY_BUNDLE,
+            later,
+            [(restored, frame(50)), (later, frame(500))]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(later) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.memory.recalls.contains(restored.app)
+        assert runtime.backend.journal.any({ item => item is .RecallExpired { unclaimed: 1, .. } })
+    }
+}
+
+test "a recall closes when its app quits and recording resumes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let restored = relaunched(10)
+        let runtime = runtime(backend_with([(restored, frame(50))]))
+        runtime.restore_window_memory(memory([(3, frame(50)), (4, frame(500))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.memory.recalls.contains(restored.app)
+        // The relaunched instance quits inside its recall window and is never
+        // observed again; another instance of the bundle keeps running.
+        let survivor = window(20)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, survivor)
+        let _ = runtime.backend.frames.remove(restored)
+        runtime.backend.frames.insert(survivor, frame(700))
+        runtime.backend.running_apps = .Some(spaceman.set_of([survivor.app]))
+        runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, survivor, frame(700)))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.memory.recalls.is_empty()
+        assert runtime.backend.journal.any({ item => item is .RecallExpired { unclaimed: 1, .. } })
+        // Let the survivor's tiled frame settle before aging the pending arrangement.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        age_pending(mut runtime)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE)).windows.any({ item =>
+            item.workspace == spaceman.WorkspaceId.ONE
+        })
+    }
+}
+
+test "reordered but unchanged placements keep settling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // A newer native tab taking an older window's slot moves that placement
+        // later in the creation-ordered list; nothing moved, so the arrangement
+        // must still settle on its original schedule (#630).
+        let first = window(10)
+        let second = window(11)
+        let runtime = runtime(backend_with([(first, frame(50)), (second, frame(500))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.memory.memory.is_empty()
+        let before = spaceman.at_view(runtime.rt.memory.pending, MEMORY_BUNDLE).0.clone()
+        assert runtime.rt.memory.pending.modify(MEMORY_BUNDLE, { mut pending =>
+            pending.0.reverse()
+            assert !spaceman.window_memory.same_placement_list(pending.0, before)
+            pending.1 -= MEMORY_SETTLE
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let remembered = spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert spaceman.window_memory.same_placement_list(remembered.windows, before)
+        assert runtime.rt.memory.pending.is_empty()
+    }
+}
+
+test "memory records only arrangements that settle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(11)
+        let runtime = runtime(backend_with([(first, frame(50)), (second, frame(500))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.memory.memory.is_empty()
+        age_pending(mut runtime)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let remembered = spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert remembered.windows.len() == 2
+        assert remembered.windows.all({ item => item.workspace == spaceman.WorkspaceId.ONE })
+        assert runtime.backend.window_memory == .Some(runtime.rt.memory.memory.clone())
+        // Quitting closes windows one at a time: the shrinking intermediate
+        // arrangement must not replace the memory before the process exits.
+        let _ = runtime.backend.frames.remove(second)
+        runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, first, frame(50)))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = runtime.backend.frames.remove(first)
+        runtime.backend.running_apps = .Some(Set.new())
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [spaceman.AppObservation.Terminated { app: first.app }]
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE)).windows.len() == 2
+    }
+}
+
+test "apps launched after the startup recall window open on the active workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = relaunched(10)
+        let runtime = runtime(backend_with([(window, frame(50))]))
+        runtime.restore_window_memory(memory([(3, frame(50))]))
+        runtime.rt.memory.started_at = .Some(runtime.backend.now() - RECALL_WINDOW)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(window)
+        assert recalls(runtime).is_empty()
+    }
+}
+
+fn second_instance(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: 3, launched_at: 3 }, window_id: id }
+}
+
+/// A runtime past its startup recall window whose app instance `first`
+/// lives on workspace 3, as remembered.
+fn settled_on_three(first: spaceman.PhysicalWindowId) -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let runtime = runtime(backend_with([(first, frame(50))]))
+    runtime.restore_window_memory(memory([(3, frame(50))]))
+    runtime.rt.memory.started_at = .Some(runtime.backend.now() - RECALL_WINDOW)
+    bind(mut runtime, memory_workspace(3), first)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.workspaces.workspace_of(first) == .Some(memory_workspace(3))
+    runtime
+}
+
+fn terminated(app: spaceman.AppInstanceId) -> spaceman.AppObservation { spaceman.AppObservation.Terminated { app } }
+
+test "an app relaunched right after quitting returns to its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // An update quits the app and opens the new build while workspace 1 is
+        // active: the old process's exit and the new window arrive together.
+        let first = relaunched(10)
+        let second = second_instance(20)
+        let runtime = settled_on_three(first)
+        let _ = runtime.backend.frames.remove(first)
+        runtime.backend.frames.insert(second, frame(50))
+        runtime.backend.running_apps = .Some(spaceman.set_of([second.app]))
+        let observation = observation_for(MEMORY_BUNDLE, second, frame(50))
+        observation.applications.push(terminated(first.app))
+        runtime.backend.observation = .Some(observation)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(memory_workspace(3))
+        assert runtime.rt.parked.contains_key(second)
+        assert recalls(runtime) == [(20, memory_workspace(3))]
+    }
+}
+
+test "a new instance started before the old one quits takes its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // scripts that swap builds start the new process first.
+        let first = relaunched(10)
+        let second = second_instance(20)
+        let runtime = settled_on_three(first)
+        runtime.backend.frames.insert(second, frame(50))
+        let observation = observation_for(MEMORY_BUNDLE, first, frame(50))
+        let added = observation_for(MEMORY_BUNDLE, second, frame(50))
+        spaceman.extend(mut observation.applications, added.applications)
+        runtime.backend.observation = .Some(observation)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(memory_workspace(3))
+        assert recalls(runtime) == [(20, memory_workspace(3))]
+    }
+}
+
+test "an app reopened long after quitting opens on the active workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = relaunched(10)
+        let second = second_instance(20)
+        let runtime = settled_on_three(first)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = runtime.backend.frames.remove(first)
+        runtime.backend.running_apps = .Some(Set.new())
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [terminated(first.app)]
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let slots = runtime.rt.memory.departed.values_view_mut()
+        for quit in mut slots {
+            quit -= RELAUNCH_WINDOW
+        }
+        runtime.backend.frames.insert(second, frame(50))
+        runtime.backend.running_apps = .Some(spaceman.set_of([second.app]))
+        runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, second, frame(50)))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(second)
+        assert recalls(runtime).is_empty()
+    }
+}
+
+test "app with no manageable windows does not open or expire a recall" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let helper = relaunched(10)
+        let backend = FakeBackend { observation: .Some(observation_for_windows(MEMORY_BUNDLE, helper, [])) }
+        let runtime = runtime(backend)
+        runtime.restore_window_memory(memory([(3, frame(50))]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.memory.recalls.is_empty()
+        assert recalls(runtime).is_empty()
+    }
+}
+
+test "an app relaunched from a visible workspace returns to it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // The native snapshot never lists a quit app: its instance is simply
+        // absent and no longer running. Kit was looking at it on workspace 3,
+        // so its exit is seen there, while the new build's window opens after
+        // focus has moved to workspace 1.
+        let first = relaunched(10)
+        let second = second_instance(20)
+        let runtime = settled_on_three(first)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(memory_workspace(3), outputs(), cancelled))
+        let _ = runtime.backend.frames.remove(first)
+        runtime.backend.running_apps = .Some(Set.new())
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        runtime.backend.frames.insert(second, frame(50))
+        runtime.backend.running_apps = .Some(spaceman.set_of([second.app]))
+        runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, second, frame(50)))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(memory_workspace(3))
+        assert recalls(runtime) == [(20, memory_workspace(3))]
+    }
+}
+
+fn wrong_placements(
+    runtime: TestRuntime
+) -> Vec<(u32, spaceman.journal.PlacementSource, spaceman.WorkspaceId, spaceman.WorkspaceId)> {
+    let out: Vec<(u32, spaceman.journal.PlacementSource, spaceman.WorkspaceId, spaceman.WorkspaceId)> = []
+    for event in runtime.backend.journal {
+        let .Some(found) = (match event {
+            .WrongPlacement { window, source, placed, moved_to, .. } => Option.Some((
+                window,
+                source,
+                placed,
+                moved_to
+            ))
+            _ => Option<(u32, spaceman.journal.PlacementSource, spaceman.WorkspaceId, spaceman.WorkspaceId)>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+/// `first` quit long ago; `next` opens now on the active workspace 1.
+fn reopened_long_after(
+    first: spaceman.PhysicalWindowId,
+    next: spaceman.PhysicalWindowId
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let runtime = settled_on_three(first)
+    let cancelled = std.sync.Atomic.new(false)
+    let _ = runtime.backend.frames.remove(first)
+    runtime.backend.running_apps = .Some(Set.new())
+    runtime.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+    runtime.rt.memory.departed.clear()
+    runtime.backend.frames.insert(next, frame(50))
+    runtime.backend.running_apps = .Some(spaceman.set_of([next.app]))
+    runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, next, frame(50)))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+    assert runtime.rt.workspaces.workspace_of(next) == .Some(spaceman.WorkspaceId.ONE)
+    runtime
+}
+
+test "moving a window back right after it opened is a wrong placement and its app returns next time" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = relaunched(10)
+        let second = second_instance(20)
+        let runtime = reopened_long_after(first, second)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.move_window(second, memory_workspace(3), outputs(), cancelled))
+        assert wrong_placements(runtime) == [(20, .Active, spaceman.WorkspaceId.ONE, memory_workspace(3))]
+        assert runtime.rt.memory.memory.returns(MEMORY_BUNDLE)
+        assert runtime.backend.window_memory is .Some(memory) && memory.returns(MEMORY_BUNDLE)
+        // Hours later the app opens again: it returns to workspace 3 even though
+        // this is no relaunch.
+        let third = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 4, launched_at: 4 },
+            window_id: 30
+        }
+        let _ = runtime.backend.frames.remove(second)
+        runtime.backend.running_apps = .Some(Set.new())
+        runtime.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: []
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        runtime.rt.memory.departed.clear()
+        runtime.backend.frames.insert(third, frame(50))
+        runtime.backend.running_apps = .Some(spaceman.set_of([third.app]))
+        runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, third, frame(50)))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(third) == .Some(memory_workspace(3))
+        assert recalls(runtime) == [(30, memory_workspace(3))]
+    }
+}
+
+test "a window moved long after it was placed is not a wrong placement" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = relaunched(10)
+        let second = second_instance(20)
+        let runtime = reopened_long_after(first, second)
+        let slots = runtime.rt.memory.placements.values_view_mut()
+        for placement in mut slots {
+            placement.at -= spaceman.journal.CORRECTION_WINDOW
+        }
+        let _ = spaceman.unwrap_ok(runtime.move_window(
+            second,
+            memory_workspace(3),
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        assert wrong_placements(runtime).is_empty()
+        assert !runtime.rt.memory.memory.returns(MEMORY_BUNDLE)
+    }
+}
+
+test "moving a recalled window journals a wrong recall without marking the app" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = relaunched(10)
+        let runtime = runtime(backend_with([(window, frame(50))]))
+        runtime.restore_window_memory(memory([(3, frame(50))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(memory_workspace(3))
+        let _ = spaceman.unwrap_ok(runtime.move_window(window, memory_workspace(4), outputs(), cancelled))
+        assert wrong_placements(runtime) == [(10, .Recall, memory_workspace(3), memory_workspace(4))]
+        assert !runtime.rt.memory.memory.returns(MEMORY_BUNDLE)
+    }
+}
+
+/// #122: a window that claims a floating placement floats again on its
+/// remembered workspace, keeps its frame across cycles, and tiles on toggle.
+test "a recalled floating placement keeps the window floating" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let window = relaunched(10)
+        let original = frame(50)
+        let remembered = spaceman.window_memory.WindowMemory.default()
+        assert remembered.record(
+            MEMORY_BUNDLE,
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: spaceman.WorkspaceId.ONE,
+                    frame: original,
+                    floating: true,
+                    tile: .None,
+                    document: .None,
+                    title: .None
+                }
+            ],
+            1
+        )
+        let runtime = runtime(backend_with([(window, original)]))
+        runtime.restore_window_memory(remembered)
+        let cancelled = std.sync.Atomic.new(false)
+        for item in 0..2 {
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert recalls(runtime) == [(10, spaceman.WorkspaceId.ONE)]
+            assert runtime.rt.workspaces.workspace_of(window) == .None
+            assert runtime.rt.workspaces.floating_workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+            assert spaceman.at(runtime.backend.frames, window) == original
+        }
+        runtime.backend.focused = .Some(window)
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "bare executables without bundle ids do not share placement memory" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let make: fn(i32, u32) -> spaceman.PhysicalWindowId = { pid, window_id =>
+            spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: pid.to_u64() }, window_id }
+        }
+        let a = make(2, 10)
+        let b = make(3, 20)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(a, frame(50))]),
+            observation: .Some(observation_for("unknown", a, frame(50)))
+        }
+        let rt = runtime(backend)
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+        let cancel = std.sync.Atomic.new(false)
+        let three = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        let _ = spaceman.unwrap_ok(rt.switch(three, outputs(), cancel))
+        for item in 0..3 {
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancel))
+        }
+        age_pending(mut rt)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancel))
+        assert rt.rt.workspaces.workspace_of(a) == .Some(three)
+        assert (if rt.backend.window_memory is .Some(memory) {
+            memory.get("unknown")
+        } else { Option<view spaceman.window_memory.RememberedApp>.None }).is_none()
+        let _ = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.ONE, outputs(), cancel))
+        assert rt.rt.parked.contains_key(a)
+        rt.backend.frames.insert(b, frame(120))
+        let observation = observation_for("unknown", a, frame(50))
+        let added = observation_for("unknown", b, frame(120))
+        spaceman.extend(mut observation.applications, added.applications)
+        rt.backend.observation = .Some(observation)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancel))
+        assert rt.rt.workspaces.workspace_of(b) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.parked.contains_key(b)
+    }
+}
+
+test "memory records document and title across parking and ignores case only title churn" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(11)
+        let observed = observation_for_windows(MEMORY_BUNDLE, first, [(first, frame(50)), (second, frame(500))])
+        edit_windows(mut observed, 0, { mut windows =>
+            windows[0].document = .Some("file:///Users/example/code/spaceman")
+            windows[0].title = .Some("spaceman — Cargo.toml")
+            windows[1].title = .Some("Inbox (3) - Gmail")
+        })
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(first, frame(50)), (second, frame(500))]),
+                observation: .Some(observed)
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // Move first to workspace 2 so it gets parked off-screen and omitted from observations.
+        let _ = spaceman.unwrap_ok(runtime.move_window(first, memory_workspace(2), outputs(), cancelled))
+        let only_second = observation_for(MEMORY_BUNDLE, second, frame(500))
+        edit_windows(mut only_second, 0, { mut windows => windows[0].title = .Some("Inbox (3) - Gmail") })
+        runtime.backend.observation = .Some(only_second)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // Case/whitespace-only title differences must not reset MEMORY_SETTLE.
+        age_pending(mut runtime)
+        let same_normalized = observation_for(MEMORY_BUNDLE, second, frame(500))
+        edit_windows(mut same_normalized, 0, { mut windows =>
+            windows[0].title = .Some("  inbox (3) - gmail  ")
+        })
+        runtime.backend.observation = .Some(same_normalized)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let remembered = spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert remembered.windows.len() == 2
+        // Parked window kept its observed document and title!
+        assert remembered.windows[0].workspace == memory_workspace(2)
+        assert remembered.windows[0].document == .Some("file:///Users/example/code/spaceman")
+        assert remembered.windows[0].title == .Some("spaceman — Cargo.toml")
+        assert remembered.windows[1].workspace == spaceman.WorkspaceId.ONE
+        assert remembered.windows[1].document == .None
+        assert remembered.windows[1].title == .Some("inbox (3) - gmail")
+        // A subsequent cycle with only a case difference must not mark memory dirty.
+        runtime.backend.window_memory = .None
+        let upper = observation_for(MEMORY_BUNDLE, second, frame(500))
+        edit_windows(mut upper, 0, { mut windows => windows[0].title = .Some("INBOX (3) - GMAIL") })
+        runtime.backend.observation = .Some(upper)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.memory.pending.is_empty()
+        assert runtime.backend.window_memory.is_none()
+    }
+}
+
+test "continuous title churn still settles and unread counter ticks do not rewrite memory" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Two windows: the first churns its title, the second keeps one. Only a
+        // multi-window app stores titles, and this is about their identity check.
+        let first = window(10)
+        let second = window(11)
+        let rt = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(first, frame(50)), (second, frame(500))]),
+                observation: .Some(with_title("Slack (1)", first, second))
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        // First cycle tiles the window; second cycle seeds pending at the tiled frame.
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.memory.memory.is_empty()
+        assert rt.rt.memory.pending.contains(MEMORY_BUNDLE)
+        // Title churns on every single cycle (unread counter and arbitrary tab titles) across
+        // MEMORY_SETTLE: the original pending timestamp must survive and settle with the latest title.
+        let step = MEMORY_SETTLE / 5
+        let titles: [str; 5] = [
+            "Slack (2)",
+            "Slack — #general (3)",
+            "Slack — #dev (4)",
+            "Slack — #random (5)",
+            "Slack (6)"
+        ]
+        for title in titles {
+            rt.backend.advance(step)
+            rt.backend.observation = .Some(with_title(title, first, second))
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        }
+        let remembered = spaceman.unwrap(rt.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert remembered.windows.len() == 2
+        assert remembered.windows[0].title == .Some("Slack (6)")
+        assert rt.backend.window_memory.is_some()
+        let remembered_events: fn(TestRuntime) -> u64 = { rt: TestRuntime =>
+            rt.backend.journal.count({ event => event is .Remembered { .. } })
+        }
+        assert remembered_events(rt) == 1
+        // Subsequent unread-badge ticks must not re-dirty memory, queue pending, or rewrite disk.
+        rt.backend.window_memory = .None
+        let items: Vec<str> = ["Slack (7)", "Slack (8)", "Slack (99+)"]
+        for badge in items {
+            rt.backend.advance(MEMORY_SETTLE)
+            rt.backend.observation = .Some(with_title(badge, first, second))
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.rt.memory.pending.is_empty()
+            assert rt.backend.window_memory.is_none()
+        }
+        assert remembered_events(rt) == 1
+    }
+}
+
+priv fn with_title(
+    title: str,
+    first: spaceman.PhysicalWindowId,
+    second: spaceman.PhysicalWindowId
+) -> spaceman.NativeObservation {
+    let obs = observation_for_windows(MEMORY_BUNDLE, first, [(first, frame(50)), (second, frame(500))])
+    edit_windows(mut obs, 0, { mut windows =>
+        windows[0].title = .Some(title.clone())
+        windows[1].title = .Some("Slack — #dev")
+    })
+    obs
+}
+
+/// Run cycles until an arrangement persists: one cycle seeds the pending
+/// arrangement, [`crate::app::memory::MEMORY_SETTLE`] passes, and the next one
+/// records it. The two calls also let a lost window drop out of the layout.
+fn record_settled(mut runtime: TestRuntime) needs { spaceman.Log, std.sys.Clock } {
+    let cancelled = std.sync.Atomic.new(false)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+    runtime.backend.advance(MEMORY_SETTLE)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+}
+
+test "a lone window stores no title or document beyond its placement" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let lone = window(10)
+        let observed = observation_for(MEMORY_BUNDLE, lone, frame(50))
+        edit_windows(mut observed, 0, { mut windows =>
+            windows[0].document = .Some("file:///Users/example/private/notes.md")
+            windows[0].title = .Some("Private document — Notes")
+        })
+        let runtime = runtime(
+            FakeBackend { frames: spaceman.map_of([(lone, frame(50))]), observation: .Some(observed) }
+        )
+        record_settled(mut runtime)
+        let remembered = spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert remembered.windows.len() == 1
+        assert remembered.windows[0].title == .None
+        assert remembered.windows[0].document == .None
+        // Nothing that renders the memory carries the local title or path: not the
+        // file, not its debug output, and not the snapshot serialization.
+        let persisted = spaceman.unwrap(runtime.backend.window_memory)
+        let items: Vec<str> = ["${runtime.rt.memory.memory}", spaceman.encode(persisted)]
+        for rendered in items {
+            assert !rendered.contains("Private document")
+            assert !rendered.contains("private/notes.md")
+        }
+    }
+}
+
+test "a multi window app keeps titles to disambiguate its windows and drops them at one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(11)
+        let observed = observation_for_windows(MEMORY_BUNDLE, first, [(first, frame(50)), (second, frame(500))])
+        edit_windows(mut observed, 0, { mut windows =>
+            windows[0].document = .Some("file:///Users/example/code/first.rs")
+            windows[0].title = .Some("first.rs — Editor")
+            windows[1].title = .Some("second.rs — Editor")
+        })
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(first, frame(50)), (second, frame(500))]),
+                observation: .Some(observed)
+            }
+        )
+        record_settled(mut runtime)
+        let remembered = spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert remembered.windows.len() == 2
+        assert remembered.windows[0].document == .Some("file:///Users/example/code/first.rs")
+        assert remembered.windows[0].title == .Some("first.rs — Editor")
+        assert remembered.windows[1].title == .Some("second.rs — Editor")
+        // Once it is the app's only window, the title and document are no longer
+        // needed and leave the stored placement too.
+        let _ = runtime.backend.frames.remove(second)
+        runtime.backend.observation = .Some(observation_for(MEMORY_BUNDLE, first, frame(50)))
+        record_settled(mut runtime)
+        let remembered = spaceman.unwrap(runtime.rt.memory.memory.get(MEMORY_BUNDLE))
+        assert remembered.windows.len() == 1
+        assert remembered.windows[0].title == .None
+        assert remembered.windows[0].document == .None
+        let serialized = spaceman.encode(spaceman.unwrap(runtime.backend.window_memory))
+        assert !serialized.contains("first.rs — Editor")
+        assert !serialized.contains("second.rs — Editor")
+    }
+}
+
+test "missing window server snapshot does not overwrite settled memory" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(11)
+        let rt = runtime(backend_with([(first, frame(50)), (second, frame(500))]))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(rt.move_window(first, memory_workspace(2), outputs(), cancelled))
+        rt.backend.observation = .Some(observation_for(MEMORY_BUNDLE, second, frame(500)))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        rt.backend.advance(MEMORY_SETTLE)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert spaceman.unwrap(rt.rt.memory.memory.get(MEMORY_BUNDLE)).windows.len() == 2
+        // If CGWindowList is temporarily unavailable (empty server_frames while apps were observed),
+        // record_window_memory must skip rather than persisting only the parked window.
+        rt.backend.window_memory = .None
+        rt.backend.server_snapshot_unavailable = true
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        rt.backend.advance(MEMORY_SETTLE)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert spaceman.unwrap(rt.rt.memory.memory.get(MEMORY_BUNDLE)).windows.len() == 2
+        assert rt.backend.window_memory.is_none()
+    }
+}

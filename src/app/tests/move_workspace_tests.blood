@@ -1,0 +1,509 @@
+namespace spaceman.app
+
+test "move workspace to occupied display promotes source previous and parks displaced" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let w1 = window(10)
+        let w3 = window(20)
+        let w6 = window(30)
+        let w3_normal = frame(100)
+        let backend = FakeBackend { focused: .Some(w1) }
+        backend.frames.insert(w1, frame(50))
+        backend.frames.insert(w3, main_parked_frame(w3_normal))
+        backend.frames.insert(w6, frame(1050))
+        let runtime = runtime_with_parked(backend, [(w3, w3_normal)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w1)
+        bind(mut runtime, spaceman.WorkspaceId.THREE, w3)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, w6)
+        // Record workspace 3 as Main's previous workspace while workspace 1 stays active.
+        let _ = runtime.rt.workspaces.switch(spaceman.WorkspaceId.THREE)
+        let _ = runtime.rt.workspaces.switch(spaceman.WorkspaceId.ONE)
+        let cancelled = std.sync.Atomic.new(false)
+        let status = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Secondary
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.previous_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.THREE)
+        assert runtime.backend.focused == .Some(w1)
+        assert spaceman.at(runtime.backend.frames, w1) == spaceman.unwrap(outputs().secondary()).frame
+        assert spaceman.at(runtime.backend.frames, w3) == outputs().main().frame
+        assert runtime.rt.parked.contains_key(w6)
+        assert !runtime.rt.parked.contains_key(w3)
+        assert runtime.backend.persisted_monitors == [(spaceman.WorkspaceId.ONE, .Secondary)]
+        // Reveal-before-park ordering across both displays.
+        let calls = runtime.backend.calls
+        let reveal_source = pos({ c => c is .SetPosition(w, f) && (w == w3 && f == w3_normal) }, calls)
+        let layout_source = pos({ c => c is .Apply(w, _) && w == w3 }, calls)
+        let layout_moved = pos({ c => c is .Apply(w, _) && w == w1 }, calls)
+        let park_displaced = pos({ c => c is .SetPosition(w, _) && w == w6 }, calls)
+        assert reveal_source < layout_source && layout_source < layout_moved && layout_moved < park_displaced
+        // HUD reflects both displays, with Secondary sliding from displaced workspace 6.
+        let hud = spaceman.unwrap(status.hud)
+        assert hud.workspace == spaceman.WorkspaceId.ONE
+        assert hud.displays.len() == 2
+        assert hud.displays[0].visible == .Some(spaceman.WorkspaceId.THREE)
+        assert hud.displays[1].visible == .Some(spaceman.WorkspaceId.ONE)
+        assert hud.displays[1].from == .Some(spaceman.WorkspaceId.SIX)
+        // Option+Tab focuses the workspace focused before workspace 1 (workspace 3
+        // on Main) instead of hiding the moved workspace behind displaced 6.
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(w3)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.THREE)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.contains_key(w6)
+        assert !runtime.rt.parked.contains_key(w1)
+        // A second press bounces back to the moved workspace on Secondary.
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(w1)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(w1)
+    }
+}
+
+priv fn pos(p: (BackendCall) -> bool, calls: Vec<BackendCall>) -> u64 {
+    spaceman.unwrap(calls.find_index({ item => p(item) }))
+}
+
+/// Issue #76: Option+Tab right after Option+Shift+Tab must focus the workspace
+/// focused before the one that moved, not the empty workspace the move
+/// displaced (which would hide the workspace just moved).
+test "option tab after moving the focused workspace never reveals the displaced one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let b = window(10)
+        let c = window(20)
+        let c_normal = frame(100)
+        let backend = FakeBackend { focused: .Some(b) }
+        backend.frames.insert(b, frame(50))
+        backend.frames.insert(c, main_parked_frame(c_normal))
+        let runtime = runtime_with_parked(backend, [(c, c_normal)])
+        bind(mut runtime, spaceman.WorkspaceId.TWO, b)
+        bind(mut runtime, spaceman.WorkspaceId.THREE, c)
+        let nine = spaceman.unwrap_ok(spaceman.WorkspaceId.new(9))
+        let cancelled = std.sync.Atomic.new(false)
+        // Main shows workspace 2 (B); Secondary shows empty workspace 9.
+        let _ = spaceman.unwrap_ok(runtime.switch(nine, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(b)
+        // Main moves B -> C.
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.THREE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(c)
+        // Option+Shift+Tab moves C to Secondary. C keeps focus, so the focus
+        // history still says B came before it.
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.THREE)
+        assert runtime.backend.focused == .Some(c)
+        assert runtime.rt.focus.history().previous == .Some(spaceman.WorkspaceId.TWO)
+        // Option+Tab focuses B on Main and leaves C on screen: empty workspace 9
+        // never appears and nothing is parked.
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(b)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.THREE)
+        assert !runtime.rt.parked.contains_key(c)
+        assert spaceman.unwrap(outputs().secondary()).frame.contains_center(spaceman.at(runtime.backend.frames, c))
+        assert runtime.rt.workspaces.previous_for(.Secondary) == .Some(nine)
+        // A second Option+Tab bounces straight back to C.
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(c)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.THREE)
+        assert !runtime.rt.parked.contains_key(b)
+    }
+}
+
+test "move workspace to empty display and three display wrap around" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let w1 = window(10)
+        let backend = FakeBackend { focused: .Some(w1) }
+        backend.frames.insert(w1, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w1)
+        let cancelled = std.sync.Atomic.new(false)
+        let three = three_outputs()
+        // Main -> Secondary (empty workspace 6 displaced).
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, three.clone(), cancelled))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Secondary
+        assert spaceman.at(runtime.backend.frames, w1) == three.displays()[1].frame
+        // Secondary -> Third (no workspace homed there yet; UUID selector).
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, three.clone(), cancelled))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Preferred("third-id")
+        assert spaceman.at(runtime.backend.frames, w1) == three.displays()[2].frame
+        // Third -> wraps around to Main.
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, three.clone(), cancelled))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Main
+        assert spaceman.at(runtime.backend.frames, w1) == three.displays()[0].frame
+        // Prev wraps Main -> Third; explicit selector moves Third -> Secondary; same display is no-op.
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Prev, three.clone(), cancelled))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Preferred("third-id")
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Selector(.Secondary), three.clone(), cancelled))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Secondary
+        let count_before = runtime.backend.persisted_monitors.len()
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Selector(.Secondary), three, cancelled))
+        assert runtime.backend.persisted_monitors.len() == count_before
+    }
+}
+
+test "move workspace single display is a noop" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let w1 = window(10)
+        let backend = FakeBackend { focused: .Some(w1) }
+        backend.frames.insert(w1, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w1)
+        let single = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+        let error = spaceman.unwrap(runtime.move_workspace_to_display(
+            .Next,
+            single,
+            std.sync.Atomic.new(false)
+        ).err())
+        assert error == .Message("Only one display is connected")
+        assert runtime.backend.persisted_monitors.is_empty()
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Main
+    }
+}
+
+test "move workspace preserves fullscreen layout and focused tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(second) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        runtime.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), std.sync.Atomic.new(false)))
+        let secondary_frame = spaceman.unwrap(outputs().secondary()).frame
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert spaceman.at(runtime.backend.frames, first) == secondary_frame
+        assert spaceman.at(runtime.backend.frames, second) == secondary_frame
+        assert runtime.backend.focused == .Some(second)
+    }
+}
+
+test "move workspace persisted assignment survives config reload" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.path.join(std.sys.temp_dir(), "spaceman-move-ws-test-${std.sys.Process.pid()}-${spaceman.config.now()}")
+        let config_path = std.path.join(dir, "config.toml")
+        let w1 = window(10)
+        let backend = FakeBackend { focused: .Some(w1) }
+        backend.frames.insert(w1, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w1)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        save_last_monitor(runtime, config_path)
+        runtime.replace_config(spaceman.unwrap_ok(spaceman.config.load_path(config_path)))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Secondary
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.ONE)
+        // Moving back to Main clears the override and survives reload cleanly.
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        save_last_monitor(runtime, config_path)
+        runtime.replace_config(spaceman.unwrap_ok(spaceman.config.load_path(config_path)))
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Main
+        assert !spaceman.unwrap_ok(spaceman.files.read_text(config_path)).contains("[[workspaces]]")
+        let _ = spaceman.files.remove_tree(dir)
+    }
+}
+
+/// Writes the monitor the runtime persisted last to the config file, as the real backend does.
+priv fn save_last_monitor(runtime: TestRuntime, config_path: str) needs { std.sys.Fs, std.sys.Process } {
+    let (workspace, selector) = runtime.backend.persisted_monitors[runtime.backend.persisted_monitors.len() - 1]
+    assert spaceman.config.save_workspace_monitor_at(config_path, workspace, selector).is_ok()
+}
+
+test "move workspace replaces unplugged assignment and rolls back on error" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Part 1: unplugged preferred display showing on main moves to secondary cleanly.
+        let w1 = window(10)
+        let w9 = window(20)
+        let w1_normal = frame(50)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 9\nmonitor = \"unplugged-id\"\n"
+        ))
+        let backend = FakeBackend { focused: .Some(w9) }
+        backend.frames.insert(w1, main_parked_frame(w1_normal))
+        backend.frames.insert(w9, frame(100))
+        let parked = Map.new()
+        parked.insert(w1, w1_normal)
+        let runtime = TestRuntime.with_backend_and_config(.Both, backend, parked, config)
+        let nine = spaceman.unwrap_ok(spaceman.WorkspaceId.new(9))
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w1)
+        bind(mut runtime, nine, w9)
+        runtime.rt.workspaces.bring_forward("main-id", .Preferred("unplugged-id"))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert runtime.rt.workspaces.assignment(nine) == .Secondary
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(nine)
+        assert spaceman.at(runtime.backend.frames, w1) == outputs().main().frame
+        // Part 2: config save failure rolls back both displays completely.
+        let w6 = window(30)
+        let w2 = window(40)
+        let w2_normal = frame(80)
+        let backend = FakeBackend { focused: .Some(w1), fail_persist_config: true }
+        backend.frames.insert(w1, outputs().main().frame)
+        backend.frames.insert(w2, main_parked_frame(w2_normal))
+        backend.frames.insert(w6, spaceman.unwrap(outputs().secondary()).frame)
+        let runtime = runtime_with_parked(backend, [(w2, w2_normal)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, w1)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, w2)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, w6)
+        assert runtime.move_workspace_to_display(.Next, outputs(), cancelled).is_err()
+        assert runtime.rt.workspaces.assignment(spaceman.WorkspaceId.ONE) == .Main
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+        assert spaceman.at(runtime.backend.frames, w1) == outputs().main().frame
+        assert spaceman.at(runtime.backend.frames, w6) == spaceman.unwrap(outputs().secondary()).frame
+        assert !runtime.rt.parked.contains_key(w6)
+        assert runtime.rt.parked.get(w2) == .Some(w2_normal)
+    }
+}
+
+test "cycle records a click on another display for option tab" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let clicked = window(11)
+        let secondary = window(20)
+        let backend = FakeBackend {
+            focused: .Some(first),
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, frame(50)), (clicked, frame(500)), (secondary, frame(1050))]
+            ))
+        }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(clicked, frame(500))
+        backend.frames.insert(secondary, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, clicked)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, secondary)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        // Click workspace 1's other window on Main, after the switch's focus request has settled:
+        // while one is in flight a sibling taking focus is the app's doing and is reclaimed (#591).
+        runtime.backend.advance(spaceman.millis(300))
+        runtime.backend.focused = .Some(clicked)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.focus.history().previous == .Some(spaceman.WorkspaceId.SIX)
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(secondary)
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.backend.focused == .Some(clicked)
+    }
+}
+
+test "workspace back and forth switches a hidden workspace on another display" {
+    provide { spaceman.Log.Null } {
+        let main = window(10)
+        let six = window(20)
+        let backend = FakeBackend { focused: .Some(main) }
+        backend.frames.insert(main, frame(50))
+        backend.frames.insert(six, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, six)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        // Secondary leaves workspace 6 without focus moving (a display change or a
+        // lane change recorded elsewhere); workspace 6 is now hidden.
+        runtime.rt.workspaces.move_to_display(spaceman.WorkspaceId.THREE, .Secondary, .None)
+        assert runtime.rt.focus.history().previous == .Some(spaceman.WorkspaceId.SIX)
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        assert runtime.rt.workspaces.active_for(.Secondary) == .Some(spaceman.WorkspaceId.SIX)
+        assert runtime.backend.focused == .Some(six)
+    }
+}
+
+test "move workspace leaves a replacement tile minimized while away alone" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moved = window(10)
+        let minimized = window(20)
+        let kept = window(21)
+        let (minimized_normal, kept_normal) = (frame(100), frame(600))
+        let backend = FakeBackend { focused: .Some(moved) }
+        backend.frames.insert(moved, frame(50))
+        backend.frames.insert(minimized, main_parked_frame(minimized_normal))
+        backend.frames.insert(kept, main_parked_frame(kept_normal))
+        let runtime = runtime_with_parked(backend, [(minimized, minimized_normal), (kept, kept_normal)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moved)
+        bind(mut runtime, spaceman.WorkspaceId.THREE, minimized)
+        bind(mut runtime, spaceman.WorkspaceId.THREE, kept)
+        runtime.rt.workspaces.set_deck(spaceman.WorkspaceId.THREE, .Monocle)
+        runtime.rt.workspaces.remember_focus(spaceman.WorkspaceId.THREE, minimized)
+        let _ = runtime.rt.workspaces.switch(spaceman.WorkspaceId.THREE)
+        let _ = runtime.rt.workspaces.switch(spaceman.WorkspaceId.ONE)
+        // Minimized from the Dock while workspace 3 is away.
+        let _ = runtime.backend.set_aside.insert(minimized)
+        let _ = runtime.backend.ordered_out.insert(minimized.window_id)
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.THREE)
+        assert !runtime.rt.parked.contains_key(minimized)
+        assert runtime.rt.workspaces.workspace_of(minimized) == .None
+        assert runtime.rt.workspaces.workspace_of(kept) == .Some(spaceman.WorkspaceId.THREE)
+        assert spaceman.at(runtime.backend.frames, kept) == outputs().main().frame
+        assert runtime.backend.calls.all({ item =>
+            !(item is .Focus(window) | .Raise(window) | .Apply(window, _) && window == minimized)
+        })
+    }
+}
+
+test "minimized window is not refocused or raised by reclaim fullscreen restore or move workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let app = spaceman.AppInstanceId { pid: 42, launched_at: 1 }
+        let target = spaceman.PhysicalWindowId { app, window_id: 401 }
+        let sibling_ws2 = spaceman.PhysicalWindowId { app, window_id: 402 }
+        let cancelled = std.sync.Atomic.new(false)
+        // Case 1: `reclaim_from_sibling` must NOT refocus a just-minimized/set-aside target when
+        // macOS hands focus to a sibling window on another workspace within `FOCUS_SETTLE`.
+        let backend = FakeBackend {
+            focused: .Some(sibling_ws2),
+            frontmost: .Some(app),
+            observation: .Some(spaceman.NativeObservation { cycle: 1, mouse_down: false, applications: [] })
+        }
+        backend.frames.insert(target, frame(1))
+        backend.frames.insert(sibling_ws2, frame(2))
+        let _ = backend.set_aside.insert(target)
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, target)
+        bind(mut rt, spaceman.WorkspaceId.TWO, sibling_ws2)
+        let now = rt.backend.now()
+        rt.rt.focus.request(now, target, [])
+        let visible = rt.visible_workspaces(outputs())
+        rt.reclaim_from_sibling(sibling_ws2, visible)
+        assert !rt.backend.calls.any({ item => item is .Focus(w) && w == target })
+        // Case 2: `restores_fullscreen` in `run_cycle` must NOT focus or raise a minimized/set-aside
+        // `preferred_focus` tile on a Fullscreen Layout workspace, and must still settle the restore.
+        let backend_fs = FakeBackend {
+            observation: .Some(spaceman.NativeObservation {
+                cycle: 1,
+                mouse_down: false,
+                applications: [spaceman.AppObservation.Unavailable { app, error: "busy" }]
+            })
+        }
+        backend_fs.frames.insert(target, frame(1))
+        let _ = backend_fs.set_aside.insert(target)
+        let rt_fs = runtime(backend_fs)
+        bind(mut rt_fs, spaceman.WorkspaceId.ONE, target)
+        rt_fs.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        rt_fs.rt.workspaces.remember_focus(spaceman.WorkspaceId.ONE, target)
+        rt_fs.rt.focus.restore_fullscreen_on(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(rt_fs.cycle(outputs(), cancelled))
+        assert !rt_fs.backend.calls.any({ item => item is .Focus(w) | .Raise(w) && w == target })
+        assert rt_fs.rt.workspaces.windows(spaceman.WorkspaceId.ONE).contains(target)
+            && rt_fs.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert !rt_fs.rt.focus.restores_fullscreen(spaceman.WorkspaceId.ONE)
+        // Case 3: `move_workspace_to_display` revealing a replacement Fullscreen Layout workspace must
+        // NOT raise a minimized/set-aside `preferred_focus` tile.
+        let moved = window(50)
+        let backend_mw = FakeBackend { focused: .Some(moved), frontmost: .Some(moved.app) }
+        backend_mw.frames.insert(moved, frame(10))
+        backend_mw.frames.insert(target, frame(1))
+        let _ = backend_mw.set_aside.insert(target)
+        let rt_mw = runtime(backend_mw)
+        bind(mut rt_mw, spaceman.WorkspaceId.ONE, moved)
+        bind(mut rt_mw, spaceman.WorkspaceId.TWO, target)
+        rt_mw.rt.workspaces.set_deck(spaceman.WorkspaceId.TWO, .Monocle)
+        rt_mw.rt.workspaces.remember_focus(spaceman.WorkspaceId.TWO, target)
+        let _ = spaceman.unwrap_ok(rt_mw.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert !rt_mw.backend.calls.any({ item => item is .Focus(w) | .Raise(w) && w == target })
+    }
+}
+
+test "minimized float is skipped by move workspace entry move window active and cycle focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let app = spaceman.AppInstanceId { pid: 43, launched_at: 1 }
+        let visible_tile = window(60)
+        let min_float = spaceman.PhysicalWindowId { app, window_id: 431 }
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. `move_workspace_to_display`: minimized float is sole window on `moved_ws` -> must NOT
+        //    be focused when moved to Secondary.
+        let backend_mw = FakeBackend.default()
+        backend_mw.frames.insert(min_float, frame(1))
+        let _ = backend_mw.set_aside.insert(min_float)
+        let _ = backend_mw.ordered_out.insert(min_float.window_id)
+        let rt_mw = runtime(backend_mw)
+        rt_mw.rt.workspaces.float(min_float, spaceman.WorkspaceId.ONE, .Manual)
+        let _ = spaceman.unwrap_ok(rt_mw.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert !rt_mw.backend.calls.any({ item => item is .Focus(w) && w == min_float })
+        // 2. `move_window` to an active workspace: minimized float must NOT be focused.
+        let backend_mv = FakeBackend.default()
+        backend_mv.frames.insert(min_float, frame(1))
+        let _ = backend_mv.set_aside.insert(min_float)
+        let rt_mv = runtime(backend_mv)
+        rt_mv.rt.workspaces.float(min_float, spaceman.WorkspaceId.ONE, .Manual)
+        let _ = spaceman.unwrap_ok(rt_mv.move_window(min_float, spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        assert !rt_mv.backend.calls.any({ item => item is .Focus(w) && w == min_float })
+        // 3. `cycle_focus` (Option+Backtick): skips minimized float on the same workspace.
+        let backend_cy = FakeBackend { focused: .Some(visible_tile), frontmost: .Some(visible_tile.app) }
+        backend_cy.frames.insert(visible_tile, frame(10))
+        backend_cy.frames.insert(min_float, frame(1))
+        let _ = backend_cy.set_aside.insert(min_float)
+        let _ = backend_cy.ordered_out.insert(min_float.window_id)
+        let rt_cy = runtime(backend_cy)
+        bind(mut rt_cy, spaceman.WorkspaceId.ONE, visible_tile)
+        rt_cy.rt.workspaces.float(min_float, spaceman.WorkspaceId.ONE, .Manual)
+        let _ = spaceman.unwrap_ok(rt_cy.cycle_focus(outputs(), cancelled))
+        assert !rt_cy.backend.calls.any({ item => item is .Focus(w) && w == min_float })
+    }
+}
+
+test "rollback move workspace preserves original display across same coords replacement" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let all = three_outputs()
+        let displays = all.displays()
+        let main = displays[0].clone()
+        let old_secondary = displays[1].clone()
+        let replacement = displays[2].clone()
+        replacement.frame = old_secondary.frame
+        let connected = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([main.clone(), replacement.clone()]))
+        let original = spaceman.Rect { x: old_secondary.frame.x + 120, y: 120, width: 400, height: 300 }
+        let moved = window(70)
+        let floated = window(71)
+        let displaced = window(72)
+        let displaced_frame = spaceman.Rect { x: replacement.frame.x + 40, y: 40, width: 500, height: 400 }
+        let backend = FakeBackend {
+            frames: spaceman.map_of([
+                (moved, frame(40)),
+                (floated, main_parked_frame(original)),
+                (displaced, displaced_frame)
+            ]),
+            focused: .Some(moved),
+            frontmost: .Some(moved.app)
+        }
+        let _ = backend.refuses_parking.insert(displaced)
+        let rt = runtime(backend)
+        rt.note_outputs(all)
+        bind(mut rt, spaceman.WorkspaceId.ONE, moved)
+        rt.rt.workspaces.own_floating(floated, spaceman.WorkspaceId.TWO)
+        bind(mut rt, spaceman.WorkspaceId.SIX, displaced)
+        let _ = rt.rt.parked.insert(floated, original, .Some(old_secondary.id.clone()))
+        spaceman.unwrap_ok(rt.persist_parked())
+        // Unplug old_secondary and plug in replacement at identical coordinates.
+        rt.note_outputs(connected)
+        rt.backend.calls.clear()
+        let cancelled = std.sync.Atomic.new(false)
+        let .Err(error) = rt.move_workspace_to_display(.Next, connected.clone(), cancelled) else { assert false }
+        assert error.contains("could not be parked")
+        let record = spaceman.unwrap(rt.rt.parked.record(floated))
+        assert record.original == original
+        assert record.original_display == .Some(old_secondary.id)
+        assert !rt.rt.parked.is_restoring(floated)
+        assert rt.rt.parked.reparks(floated) == 0
+        assert rt.backend.persisted.get_cloned(floated) == .Some(original)
+        // Pause/quit (#406) and retry both target main, not the replacement display.
+        assert main.frame.contains_center(spaceman.unwrap(rt.recovery_target(floated)))
+        assert main.frame.contains_center(spaceman.unwrap(rt.incoming_recovery_target(floated, connected)))
+        let _ = rt.backend.refuses_parking.remove(displaced)
+        let _ = spaceman.unwrap_ok(rt.move_workspace_to_display(.Next, connected, cancelled))
+        assert !rt.rt.parked.contains_key(floated)
+        let restored = spaceman.at(rt.backend.frames, floated)
+        assert main.frame.contains_center(restored)
+    }
+}

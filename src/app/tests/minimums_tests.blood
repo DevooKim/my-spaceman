@@ -1,0 +1,205 @@
+namespace spaceman.app
+
+fn tiled(windows: [(spaceman.PhysicalWindowId, i32)]) -> TestRuntime {
+    let backend = FakeBackend.default()
+    for item in windows {
+        backend.frames.insert(item.0, frame(0))
+        if item.1 > 0 { backend.minimum_widths.insert(item.0, item.1) }
+    }
+    let runtime = runtime(backend)
+    for item in windows {
+        bind(mut runtime, spaceman.WorkspaceId.ONE, item.0)
+    }
+    runtime
+}
+
+fn tile_frames(runtime: TestRuntime) -> Vec<spaceman.Rect> {
+    [placement.frame for placement in runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(spaceman.Settings.for_output(outputs().main().frame))]
+}
+
+test "a window that refuses its tile width gets a wider tile from its neighbor" {
+    provide { spaceman.Log.Null } {
+        let (left, middle, right) = (window(10), window(11), window(12))
+        let runtime = tiled([(left, 0), (middle, 400), (right, 0)])
+        let output = outputs().main().frame
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, std.sync.Atomic.new(false))
+        let frames = tile_frames(runtime)
+        assert frames[1].width == 400
+        assert frames[0].width >= 299 && frames[0].width <= 301
+        assert frames[1].x == frames[0].x + frames[0].width
+        assert frames[2].x == frames[1].x + frames[1].width
+        assert frames[2].x + frames[2].width == output.width
+        assert spaceman.at(runtime.backend.frames, middle) == frames[1]
+        assert !runtime.rt.frame_state[spaceman.WorkspaceId.ONE.index()].constrained.contains(middle)
+    }
+}
+
+test "an observation cycle fits a minimum width in the same pass" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (left, right) = (window(10), window(11))
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                left,
+                [(left, frame(0)), (right, frame(500))]
+            ))
+        }
+        backend.frames.insert(left, frame(0))
+        backend.frames.insert(right, frame(500))
+        backend.minimum_widths.insert(left, 640)
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let frames = tile_frames(runtime)
+        assert frames[0].width == 640
+        assert spaceman.at(runtime.backend.frames, right) == frames[1]
+        assert frames[1].x == 640
+    }
+}
+
+test "the last tile grows toward its leading neighbor" {
+    provide { spaceman.Log.Null } {
+        let (left, right) = (window(10), window(11))
+        let runtime = tiled([(left, 0), (right, 700)])
+        let output = outputs().main().frame
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, std.sync.Atomic.new(false))
+        let frames = tile_frames(runtime)
+        assert frames[0].width == 300
+        assert frames[1].x == 300
+        assert frames[1].width == 700
+        assert spaceman.at(runtime.backend.frames, right) == frames[1]
+    }
+}
+
+test "wide neighbors stack temporarily then return to the requested row" {
+    provide { spaceman.Log.Null } {
+        let (left, right) = (window(10), window(11))
+        let runtime = tiled([(left, 600), (right, 600)])
+        let output = outputs().main().frame
+        let cancelled = std.sync.Atomic.new(false)
+        let before = runtime.rt.workspaces.state()
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, cancelled)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, cancelled)
+        let a = spaceman.at(runtime.backend.frames, left)
+        let b = spaceman.at(runtime.backend.frames, right)
+        assert (a.width, b.width, b.y) == (output.width, output.width, a.y + a.height)
+        assert runtime.rt.workspaces.state() == before
+        let larger = spaceman.Rect { width: 1400, ..output }
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, larger, cancelled)
+        assert spaceman.at(runtime.backend.frames, left).width == 700
+        assert spaceman.at(runtime.backend.frames, right).x == larger.x + 700
+    }
+}
+
+test "several minimums are fitted together from the tiles with room to spare" {
+    provide { spaceman.Log.Null } {
+        let (first, second, third) = (window(10), window(11), window(12))
+        let runtime = tiled([(first, 450), (second, 400), (third, 0)])
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        let widths = [frame.width for frame in tile_frames(runtime)]
+        assert widths == [450, 400, 150]
+        assert runtime.rt.frame_state[spaceman.WorkspaceId.ONE.index()].constrained.is_empty()
+    }
+}
+
+test "a sibling minimum revealed by refitting is fitted too" {
+    provide { spaceman.Log.Null } {
+        let (first, second, third) = (window(10), window(11), window(12))
+        let runtime = tiled([(first, 500), (second, 400), (third, 0)])
+        let output = spaceman.Settings.for_output(outputs().main().frame)
+        // Start from [350, 450, 200]: only the first window refuses its tile.
+        let frames = tile_frames(runtime)
+        let one = spaceman.WorkspaceId.ONE.index()
+        let narrower = spaceman.Rect { width: 350, ..frames[0] }
+        let _ = runtime.rt.workspaces.engines[one].resize_window(first, narrower, output, Map.new())
+        let shifted = spaceman.Rect { x: 350, width: 450, ..frames[1] }
+        let _ = runtime.rt.workspaces.engines[one].resize_window(second, shifted, output, Map.new())
+        assert [frame.width for frame in tile_frames(runtime)] == [350, 450, 200]
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output.output, std.sync.Atomic.new(false))
+        let widths = [frame.width for frame in tile_frames(runtime)]
+        // Recompute from the requested [350, 450, 200] split with both
+        // minimums known. The two donors contribute in proportion to their slack.
+        assert widths == [500, 412, 88]
+        assert runtime.rt.frame_state[spaceman.WorkspaceId.ONE.index()].constrained.is_empty()
+    }
+}
+
+test "a minimum clamped to the display is capped to the layout canvas" {
+    provide { spaceman.Log.Null } {
+        let lone = window(10)
+        let backend = FakeBackend.default()
+        backend.frames.insert(lone, frame(0))
+        // The app refuses anything narrower than the whole 1000-point display, as an
+        // app clamped by macOS reports, and no tile inside it can be that wide.
+        backend.minimum_widths.insert(lone, 1000)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings.gaps]\ninner = 10\nouter = 20\n"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, lone)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        // 1000 less 20 of padding each side is 960 usable; capping at usable (not canvas = 970)
+        // ensures slot_minimums (+ inner_gap = 970 <= canvas) actually fits on every pass.
+        assert spaceman.at(runtime.rt.minimum_sizes, lone) == (960, 0)
+    }
+}
+
+test "a display change forgets learned minimums" {
+    provide { spaceman.Log.Null } {
+        let lone = window(10)
+        let runtime = tiled([(lone, 0)])
+        runtime.rt.minimum_sizes.insert(lone, (900, 700))
+        // The same displays keep what the last layout learned.
+        runtime.note_outputs(outputs())
+        assert spaceman.at(runtime.rt.minimum_sizes, lone) == (900, 700)
+        // A new arrangement may give every window less room, so a minimum measured
+        // against the old canvas must not pin a tile above what it can now have.
+        runtime.note_outputs(three_outputs())
+        assert runtime.rt.minimum_sizes.is_empty()
+    }
+}
+
+test "fullscreen layout ignores minimum widths" {
+    provide { spaceman.Log.Null } {
+        let (left, right) = (window(10), window(11))
+        let runtime = tiled([(left, 0), (right, 600)])
+        runtime.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        let before = tile_frames(runtime)
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, outputs().main().frame, std.sync.Atomic.new(false))
+        assert tile_frames(runtime) == before
+    }
+}
+
+test "three chat windows fit the laptop without changing the saved split" {
+    provide { spaceman.Log.Null } {
+        let ids: [spaceman.PhysicalWindowId; 3] = [window(10), window(11), window(12)]
+        let runtime = tiled([(ids[0], 660), (ids[1], 300), (ids[2], 800)])
+        let output = spaceman.Rect { x: 0, y: 32, width: 1728, height: 1085 }
+        let before = runtime.rt.workspaces.state()
+        let _ = runtime.layout_workspace(spaceman.WorkspaceId.ONE, output, std.sync.Atomic.new(false))
+        let a = spaceman.at(runtime.backend.frames, ids[0])
+        let b = spaceman.at(runtime.backend.frames, ids[1])
+        let c = spaceman.at(runtime.backend.frames, ids[2])
+        assert (a.x, a.y, a.height) == (0, 32, 1085)
+        assert (b.x, c.x) == (a.width, a.width)
+        assert (b.y + b.height, c.y + c.height) == (c.y, 1117)
+        assert (b.x + b.width, c.x + c.width) == (1728, 1728)
+        assert a.width >= 660 && b.width >= 300 && c.width >= 800
+        assert before == runtime.rt.workspaces.state()
+    }
+}
+
+test "full width minimum with inner gap caps at usable width" {
+    provide { spaceman.Log.Null } {
+        let w = window(10)
+        let output = spaceman.Rect { x: 0, y: 30, width: 1440, height: 870 }
+        let backend = FakeBackend.default()
+        backend.frames.insert(w, output)
+        backend.minimum_widths.insert(w, 1500)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings.gaps]\ninner = 12\n"))
+        let rt = runtime_with_config(backend, config)
+        bind(mut rt, spaceman.WorkspaceId.ONE, w)
+        let _ = rt.layout_workspace(spaceman.WorkspaceId.ONE, output, std.sync.Atomic.new(false))
+        let usable = rt.layout_settings(spaceman.WorkspaceId.ONE, output).usable()
+        assert !(rt.rt.minimum_sizes.get_cloned(w) is .Some((mw, mh)) && !(mw <= usable.width && mh <= usable.height))
+    }
+}

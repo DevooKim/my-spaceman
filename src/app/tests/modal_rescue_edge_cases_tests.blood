@@ -1,0 +1,590 @@
+/// #894 edge-case tests: re-park pruning across `park_inactive` / Scratchpad, retry TTL refresh
+/// on focused modals, pinned/unmanaged-scope filtering, and Monocle fullscreen settle.
+namespace spaceman.app
+
+fn main_workspace(runtime: TestRuntime) -> Option<spaceman.WorkspaceId> { runtime.rt.workspaces.active_for(.Main) }
+
+fn modal_rescue_edge_cases_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn modal_rescue_edge_cases_act(
+    mut runtime: TestRuntime,
+    move outputs: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let cancelled = std.sync.Atomic.new(false)
+    let .Status { result, .. } = spaceman.unwrap(runtime.execute(.Action(action, outputs), cancelled)) else {
+        assert false
+    }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+test "park inactive hide scratchpad and sync scratchpad prune recently restored apps" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_frame = support_rect(50, 20, 900, 700)
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. park_inactive: parked app window restored on ws 1, then ws 2 becomes active while
+        //    app_win sits on inactive ws 1 and gets parked by park_inactive.
+        let app_win = modal_rescue_edge_cases_app_window(2, 20)
+        let other = window(10)
+        let backend = FakeBackend {
+            focused: .Some(other),
+            frontmost: .Some(other.app),
+            observation: .Some(observation_for_windows("com.example.Other", other, [(other, frame(50))]))
+        }
+        backend.frames.insert(other, frame(50))
+        backend.frames.insert(app_win, main_frame)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, app_win)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, other)
+        runtime.rt.workspaces.switch_on("main-id", spaceman.WorkspaceId.TWO, .Some(spaceman.WorkspaceId.ONE))
+        runtime.note_restored_app(app_win.app, outputs().main().frame)
+        assert runtime.rt.recently_restored_apps.contains(app_win.app)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(app_win)
+        assert !runtime.rt.recently_restored_apps.contains(app_win.app)
+        // 2. hide_scratchpad (Toggle on shown Scratchpad window) prunes recently_restored_apps.
+        let sp_win = modal_rescue_edge_cases_app_window(3, 30)
+        let sp_frame = support_rect(100, 100, 700, 500)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        let backend2 = FakeBackend {
+            focused: .Some(sp_win),
+            frontmost: .Some(sp_win.app),
+            observation: .Some(observation_for_windows("com.example.App", sp_win, [(sp_win, sp_frame)]))
+        }
+        backend2.frames.insert(sp_win, sp_frame)
+        let runtime2 = runtime_with_config(backend2, config)
+        bind(mut runtime2, spaceman.WorkspaceId.ONE, sp_win)
+        modal_rescue_edge_cases_act(mut runtime2, outputs(), .Scratchpad(.Mark))
+        modal_rescue_edge_cases_act(mut runtime2, outputs(), .Scratchpad(.Toggle))
+        assert runtime2.rt.recently_restored_apps.contains(sp_win.app)
+        modal_rescue_edge_cases_act(mut runtime2, outputs(), .Scratchpad(.Toggle))
+        assert !runtime2.rt.recently_restored_apps.contains(sp_win.app)
+        // 3. sync_scratchpad (switching away from workspace with shown Scratchpad window) prunes it.
+        modal_rescue_edge_cases_act(mut runtime2, outputs(), .Scratchpad(.Toggle))
+        assert runtime2.rt.recently_restored_apps.contains(sp_win.app)
+        modal_rescue_edge_cases_act(mut runtime2, outputs(), .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert !runtime2.rt.recently_restored_apps.contains(sp_win.app)
+    }
+}
+
+test "rescue focused modal attempts once per cycle and refreshes ttl past five seconds" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let app_main = modal_rescue_edge_cases_app_window(2, 20)
+        let modal = modal_rescue_edge_cases_app_window(2, 21)
+        let main_frame = support_rect(50, 20, 900, 700)
+        let offscreen = support_rect(2999, 2039, 420, 180)
+        let backend = FakeBackend {
+            focused: .Some(modal),
+            frontmost: .Some(app_main.app),
+            observation: .Some(observation_for_windows("com.jetbrains.intellij", app_main, [(app_main, main_frame)]))
+        }
+        backend.frames.insert(app_main, main_frame)
+        backend.frames.insert(modal, offscreen)
+        backend.refuses_position = .Some(.WidthOf(420))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, app_main)
+        runtime.note_restored_app(app_main.app, outputs().main().frame)
+        let cancelled = std.sync.Atomic.new(false)
+        // Run 3 failing cycles spaced 2s apart (6s total > 5s RECENT_RESTORE_WINDOW).
+        for item in 0..3 {
+            runtime.backend.calls.clear()
+            let status = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+            assert status.failed == 1
+            let moves = runtime.backend.calls.count({ call => (call is .SetPosition(w, _) && w == modal) })
+            assert moves == 1
+            runtime.backend.advance(spaceman.seconds(2))
+        }
+        // At t=6s, modal becomes responsive -> TTL was refreshed so it rescues cleanly.
+        runtime.backend.refuses_position = .None
+        let status = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert status.failed == 0
+        assert outputs().main().frame.contains_center(spaceman.at(runtime.backend.frames, modal))
+    }
+}
+
+test "nearest parked workspace skips pinned and unmanaged scope windows including fallback" {
+    let pinned_win = modal_rescue_edge_cases_app_window(2, 20)
+    let secondary_win = modal_rescue_edge_cases_app_window(2, 21)
+    let modal = modal_rescue_edge_cases_app_window(2, 22)
+    let offscreen = support_rect(2999, 2039, 420, 180)
+    let backend = FakeBackend.default()
+    backend.frames.insert(pinned_win, main_parked_frame(frame(50)))
+    backend.frames.insert(secondary_win, support_rect(2999, 2039, 800, 600))
+    backend.frames.insert(modal, offscreen)
+    let runtime = runtime_with_parked(
+        backend,
+        [(pinned_win, frame(50)), (secondary_win, support_rect(1100, 50, 800, 600))]
+    )
+    // Scope manages Main ONLY (Secondary / Workspace 6 is outside scope).
+    runtime.rt.scope = .Main
+    runtime.rt.workspaces.float(pinned_win, spaceman.WorkspaceId.ONE, .Automatic)
+    runtime.rt.workspaces.set_rule_pinned(pinned_win, true)
+    bind(mut runtime, spaceman.WorkspaceId.SIX, secondary_win)
+    // Pinned parked window on ws 1 AND unmanaged-scope parked window on ws 6 must both be skipped.
+    let snapshot = runtime.backend.window_server_frames()
+    assert runtime.nearest_parked_workspace_for_modal(pinned_win.app, offscreen, spaceman.borrowed(snapshot)) == .None
+    // Even when secondary_win is unparked (fallback path via workspace_for_live_app), unmanaged
+    // scope must still return None rather than trying to switch an unmanaged workspace.
+    let _ = runtime.rt.parked.remove(secondary_win)
+    let _ = runtime.rt.parked.remove(pinned_win)
+    assert runtime.nearest_parked_workspace_for_modal(pinned_win.app, offscreen, spaceman.borrowed(snapshot)) == .None
+}
+
+test "preserved rescued dialog settles fullscreen so monocle cycle does not steal focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let other = window(10)
+        let intellij_main = modal_rescue_edge_cases_app_window(2, 20)
+        let intellij_modal = modal_rescue_edge_cases_app_window(2, 21)
+        let two = spaceman.WorkspaceId.TWO
+        let main_frame = support_rect(50, 20, 900, 700)
+        let offscreen_modal_frame = support_rect(2999, 2039, 420, 180)
+        let backend = FakeBackend {
+            focused: .Some(intellij_main),
+            frontmost: .Some(intellij_main.app),
+            observation: .Some(observation_for_windows("com.example.Other", other, [(other, frame(50))]))
+        }
+        backend.frames.insert(other, frame(50))
+        backend.frames.insert(intellij_main, main_frame)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, intellij_main)
+        bind(mut runtime, two, other)
+        let cancelled = std.sync.Atomic.new(false)
+        // Put Workspace 1 in Fullscreen Layout (Monocle), switch away, and arm fullscreen_restore
+        // (as startup from saved workspace-state.json does).
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        runtime.rt.focus.restore_fullscreen_on(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.focus.restores_fullscreen(spaceman.WorkspaceId.ONE)
+        runtime.backend.frames.insert(intellij_modal, offscreen_modal_frame)
+        runtime.backend.focused = .Some(intellij_modal)
+        runtime.backend.frontmost = .Some(intellij_main.app)
+        runtime.backend.calls.clear()
+        // Cycle 1: follows to Monocle Workspace 1, rescues modal, preserves focus, and settles fullscreen.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert main_workspace(runtime) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.backend.focused == .Some(intellij_modal)
+        assert !runtime.rt.focus.restores_fullscreen(spaceman.WorkspaceId.ONE)
+        // Cycle 2: Monocle fullscreen_restore must NOT raise or focus intellij_main over the modal.
+        runtime.backend.calls.clear()
+        runtime.backend.observation = .Some(observation_for_windows(
+            "com.jetbrains.intellij",
+            intellij_main,
+            [(intellij_main, main_frame)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert !runtime.backend.calls.any({ item => item is .Focus(win) | .Raise(win) && win == intellij_main })
+    }
+}
+
+test "partial repark retargets display and inactive minimized float does not block pruning" {
+    provide { spaceman.Log.Null } {
+        let app_ws1 = modal_rescue_edge_cases_app_window(2, 20)
+        let app_ws6 = modal_rescue_edge_cases_app_window(2, 21)
+        let app_hidden_min = modal_rescue_edge_cases_app_window(2, 22)
+        let other_ws7 = window(30)
+        let other_ws2 = window(31)
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend.default()
+        backend.frames.insert(app_ws1, frame(50))
+        backend.frames.insert(app_ws6, support_rect(1050, 20, 400, 300))
+        backend.frames.insert(app_hidden_min, frame(80))
+        let _ = backend.set_aside.insert(app_hidden_min)
+        backend.frames.insert(other_ws7, support_rect(1100, 40, 400, 300))
+        backend.frames.insert(other_ws2, frame(90))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, app_ws1)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, app_ws6)
+        // Minimized unparked float sitting on inactive Workspace 3.
+        runtime.rt.workspaces.float(app_hidden_min, spaceman.WorkspaceId.THREE, .Manual)
+        let seven = spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        bind(mut runtime, seven, other_ws7)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, other_ws2)
+        // Pretend app was recently restored onto Secondary (ws 6), while app_ws1 stays visible on Main.
+        let secondary_rect = spaceman.unwrap(outputs().secondary()).frame
+        let main_rect = outputs().main().frame
+        runtime.note_restored_app(app_ws1.app, secondary_rect)
+        // Switch Secondary to ws 7 (parks app_ws6): app_ws1 is still visible on Main, so
+        // recently_restored_apps must retarget from Secondary to Main.
+        let _ = spaceman.unwrap_ok(runtime.switch(seven, outputs(), cancelled))
+        assert (if runtime.rt.recently_restored_apps.get_cloned(app_ws1.app) is .Some((r, _)) {
+            Option.Some(r)
+        } else { Option<spaceman.Rect>.None }) == .Some(main_rect)
+        // Switch Main to ws 2 (parks app_ws1): only minimized float on inactive ws 3 remains
+        // unparked, so recently_restored_apps MUST be pruned completely.
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert !runtime.rt.recently_restored_apps.contains(app_ws1.app)
+    }
+}
+
+test "recover unowned parked and modal blocked visible parent still rescue offscreen modal" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let orphan = modal_rescue_edge_cases_app_window(2, 20)
+        let orphan_modal = modal_rescue_edge_cases_app_window(2, 21)
+        let main_frame = support_rect(50, 20, 900, 700)
+        let offscreen = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        // Case A: recover_unowned_parked unparks orphan at top of run_cycle -> modal rescued in same cycle.
+        let backend = FakeBackend {
+            observation: .Some(spaceman.NativeObservation { cycle: 1, mouse_down: false, applications: [] })
+        }
+        backend.frames.insert(orphan, main_parked_frame(main_frame))
+        backend.frames.insert(orphan_modal, offscreen)
+        let runtime = runtime_with_parked(backend, [(orphan, main_frame)])
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(orphan)
+        assert outputs().main().frame.contains_center(spaceman.at(runtime.backend.frames, orphan_modal))
+        // Case B: visible parked parent fails restore with Unavailable (blocked by unfocused modal) ->
+        // restore_visible must still rescue the modal in the same cycle.
+        let parent = modal_rescue_edge_cases_app_window(3, 30)
+        let blocking_modal = modal_rescue_edge_cases_app_window(3, 31)
+        let backend2 = FakeBackend {
+            observation: .Some(spaceman.NativeObservation { cycle: 1, mouse_down: false, applications: [] })
+        }
+        backend2.frames.insert(parent, main_parked_frame(main_frame))
+        backend2.frames.insert(blocking_modal, offscreen)
+        // Parent (width 900) refuses position while modal (width 420) accepts it.
+        backend2.refuses_position = .Some(.WidthOf(900))
+        let runtime2 = runtime_with_parked(backend2, [(parent, main_frame)])
+        bind(mut runtime2, spaceman.WorkspaceId.ONE, parent)
+        let _ = spaceman.unwrap_ok(runtime2.cycle(outputs(), cancelled))
+        assert outputs().main().frame.contains_center(spaceman.at(runtime2.backend.frames, blocking_modal))
+    }
+}
+
+test "modal blocked hidden parent and unowned orphan still rescue blocking modal" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let other = window(10)
+        let intellij_main = modal_rescue_edge_cases_app_window(2, 20)
+        let intellij_modal = modal_rescue_edge_cases_app_window(2, 21)
+        let two = spaceman.WorkspaceId.TWO
+        let main_frame = support_rect(50, 20, 900, 700)
+        let offscreen_modal = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        // Case A: intellij_main parked on hidden ws 1 refuses set_restore_frame (modal-blocked) ->
+        // switch_for_offscreen_modal rolls back, but intellij_modal MUST still be rescued onto screen.
+        let backend = FakeBackend {
+            focused: .Some(other),
+            frontmost: .Some(other.app),
+            observation: .Some(observation_for_windows("com.example.Other", other, [(other, frame(50))]))
+        }
+        backend.frames.insert(other, frame(50))
+        backend.frames.insert(intellij_main, main_frame)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, intellij_main)
+        bind(mut runtime, two, other)
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(intellij_main)
+        runtime.backend.frames.insert(intellij_modal, offscreen_modal)
+        runtime.backend.focused = .Some(intellij_modal)
+        runtime.backend.frontmost = .Some(intellij_main.app)
+        // Parent (width 900) refuses restore while modal (width 420) accepts rescue.
+        runtime.backend.refuses_position = .Some(.WidthOf(900))
+        runtime.backend.calls.clear()
+        assert runtime.cycle(outputs(), cancelled).is_err()
+        assert outputs().main().frame.contains_center(spaceman.at(runtime.backend.frames, intellij_modal))
+        let modal_moves = runtime.backend.calls.count({ call => (call is .SetPosition(w, _) && w == intellij_modal) })
+        assert modal_moves == 1
+        // Case B: unowned parked orphan refuses restore (modal-blocked) -> recover_unowned_parked
+        // must rescue its blocking off-screen modal before returning Recovery pending.
+        let orphan = modal_rescue_edge_cases_app_window(3, 30)
+        let orphan_modal = modal_rescue_edge_cases_app_window(3, 31)
+        let backend2 = FakeBackend {
+            observation: .Some(spaceman.NativeObservation { cycle: 1, mouse_down: false, applications: [] })
+        }
+        backend2.frames.insert(orphan, main_parked_frame(main_frame))
+        backend2.frames.insert(orphan_modal, offscreen_modal)
+        backend2.refuses_position = .Some(.WidthOf(900))
+        let runtime2 = runtime_with_parked(backend2, [(orphan, main_frame)])
+        assert runtime2.cycle(outputs(), cancelled).is_err()
+        assert outputs().main().frame.contains_center(spaceman.at(runtime2.backend.frames, orphan_modal))
+    }
+}
+
+test "async restoring window keeps recently restored alive when inactive sibling parks" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let win_vis = modal_rescue_edge_cases_app_window(2, 20)
+        let win_inact = modal_rescue_edge_cases_app_window(2, 21)
+        let delayed_modal = modal_rescue_edge_cases_app_window(2, 22)
+        let main_frame = support_rect(50, 20, 900, 700)
+        let offscreen = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend {
+            observation: .Some(spaceman.NativeObservation { cycle: 1, mouse_down: false, applications: [] })
+        }
+        backend.frames.insert(win_vis, main_parked_frame(main_frame))
+        backend.frames.insert(win_inact, frame(60))
+        let runtime = runtime_with_parked(backend, [(win_vis, main_frame)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, win_vis)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, win_inact)
+        // Simulate win_vis in ParkPhase::Restoring (async restore not yet confirmed by CG).
+        let now = runtime.backend.now()
+        runtime.note_restored_app(win_vis.app, outputs().main().frame)
+        runtime.rt.parked.restore_written(win_vis, now)
+        assert runtime.rt.parked.is_restoring(win_vis)
+        // Cycle 1: park_inactive parks win_inact on inactive ws 2 -> must NOT prune win_vis.app
+        // because win_vis is actively Restoring on visible ws 1!
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(win_inact)
+        assert runtime.rt.recently_restored_apps.contains(win_vis.app)
+        // 50ms later, delayed unfocused modal spawns off-screen -> Cycle 2 rescues it cleanly.
+        runtime.backend.advance(spaceman.millis(50))
+        runtime.backend.frames.insert(delayed_modal, offscreen)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert outputs().main().frame.contains_center(spaceman.at(runtime.backend.frames, delayed_modal))
+    }
+}
+
+test "move workspace to display and move window to active workspace rescue and retarget modals" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let app_ws1 = modal_rescue_edge_cases_app_window(2, 20)
+        let app_ws2 = modal_rescue_edge_cases_app_window(2, 21)
+        let app_modal = modal_rescue_edge_cases_app_window(2, 22)
+        let main_frame = support_rect(50, 20, 700, 500)
+        let offscreen = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        // Case A: move_window_outcome unparks a parked window onto active ws 1 -> rescues modal.
+        let backend = FakeBackend {
+            focused: .Some(app_ws1),
+            frontmost: .Some(app_ws1.app),
+            observation: .Some(observation_for_windows("com.example.App", app_ws1, [(app_ws1, main_frame)]))
+        }
+        backend.frames.insert(app_ws1, main_frame)
+        backend.frames.insert(app_ws2, main_parked_frame(main_frame))
+        backend.frames.insert(app_modal, offscreen)
+        let runtime = runtime_with_parked(backend, [(app_ws2, main_frame)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, app_ws1)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, app_ws2)
+        // Move parked app_ws2 onto active Workspace 1 (same mechanism as move-app / SwitcherPlace).
+        let outcome = runtime.move_window(app_ws2, spaceman.WorkspaceId.ONE, outputs(), cancelled)
+        assert outcome.is_ok()
+        assert outputs().main().frame.contains_center(spaceman.at(runtime.backend.frames, app_modal))
+        // Case B: move_workspace_to_display moves ws 1 (with recently_restored app) from Main to
+        // Secondary -> retargets recently_restored_apps from Main to Secondary.
+        let main_rect = outputs().main().frame
+        let secondary_rect = spaceman.unwrap(outputs().secondary()).frame
+        runtime.note_restored_app(app_ws1.app, main_rect)
+        let moved_res = runtime.move_workspace_to_display(.Next, outputs(), cancelled)
+        assert moved_res.is_ok()
+        assert (if runtime.rt.recently_restored_apps.get_cloned(app_ws1.app) is .Some((r, _)) {
+            Option.Some(r)
+        } else { Option<spaceman.Rect>.None }) == .Some(secondary_rect)
+    }
+}
+
+test "direct switch rollback wait for reveal and observed orphan rescue blocking modals" {
+    provide { spaceman.Log.Null } {
+        let other = window(10)
+        let main_frame = support_rect(50, 20, 900, 700)
+        let offscreen_modal = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        // Case A: Direct switch (offscreen_modal == None) hits BatchStop::Window(Unavailable) ->
+        // rescues unfocused blocking modal onto Main display.
+        let parent_a = modal_rescue_edge_cases_app_window(2, 20)
+        let modal_a = modal_rescue_edge_cases_app_window(2, 21)
+        let backend_a = FakeBackend.default()
+        backend_a.frames.insert(other, frame(50))
+        backend_a.frames.insert(parent_a, main_frame)
+        let rt_a = runtime(backend_a)
+        bind(mut rt_a, spaceman.WorkspaceId.ONE, parent_a)
+        bind(mut rt_a, spaceman.WorkspaceId.TWO, other)
+        let _ = spaceman.unwrap_ok(rt_a.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        rt_a.backend.frames.insert(modal_a, offscreen_modal)
+        rt_a.backend.refuses_position = .Some(.WidthOf(900))
+        assert rt_a.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled).is_err()
+        assert outputs().main().frame.contains_center(spaceman.at(rt_a.backend.frames, modal_a))
+        // Case B: wait_for_reveal timeout rollback (parent accepts AX write but CG frame stays
+        // off-screen) -> rescues unfocused blocking modal onto Main display.
+        let parent_b = modal_rescue_edge_cases_app_window(3, 30)
+        let modal_b = modal_rescue_edge_cases_app_window(3, 31)
+        let backend_b = FakeBackend.default()
+        backend_b.frames.insert(other, frame(50))
+        backend_b.frames.insert(parent_b, main_frame)
+        let rt_b = runtime(backend_b)
+        bind(mut rt_b, spaceman.WorkspaceId.ONE, parent_b)
+        bind(mut rt_b, spaceman.WorkspaceId.TWO, other)
+        let _ = spaceman.unwrap_ok(rt_b.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        let parked_b = spaceman.at(rt_b.backend.frames, parent_b)
+        // Freeze parent_b's window_server_frame at its parked location so wait_for_reveal times out.
+        rt_b.backend.server_frames.insert(parent_b, parked_b)
+        rt_b.backend.frozen_server_frames = true
+        rt_b.backend.frames.insert(modal_b, offscreen_modal)
+        let .Err(err) = rt_b.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled) else { assert false }
+        assert err.contains("did not finish restoring")
+        assert outputs().main().frame.contains_center(spaceman.at(rt_b.backend.frames, modal_b))
+        // Case C: recover_observed_unowned_parked rescues blocking modal before returning error.
+        let orphan = modal_rescue_edge_cases_app_window(4, 40)
+        let orphan_modal = modal_rescue_edge_cases_app_window(4, 41)
+        let backend_c = FakeBackend.default()
+        backend_c.frames.insert(orphan, main_parked_frame(main_frame))
+        backend_c.frames.insert(orphan_modal, offscreen_modal)
+        backend_c.refuses_position = .Some(.WidthOf(900))
+        let rt_c = runtime_with_parked(backend_c, [(orphan, main_frame)])
+        rt_c.note_outputs(outputs())
+        let obs = observation_for_windows("com.jetbrains.intellij", orphan, [(orphan, main_frame)])
+        let rescued_c = Set.new()
+        let failed_c: u64 = 0
+        assert rt_c.recover_observed_unowned_parked(obs, mut rescued_c, mut failed_c).is_err()
+        assert outputs().main().frame.contains_center(spaceman.at(rt_c.backend.frames, orphan_modal))
+    }
+}
+
+test "move workspace to display reconciles restored moved and displaced apps without clobbering" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_rect = outputs().main().frame
+        let secondary_rect = spaceman.unwrap(outputs().secondary()).frame
+        let main_frame = support_rect(50, 20, 700, 500)
+        let offscreen = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        // App 2 has a visible tile on ws 1 (moved_ws) AND a parked tile on ws 2 (source_replacement)
+        // plus an off-screen modal. App 3 has a never-parked float on ws 1 + an off-screen window
+        // (must NOT be touched). App 4 has a tile on displaced ws 6 that gets parked (must be pruned).
+        let app2_moved = modal_rescue_edge_cases_app_window(2, 20)
+        let app2_repl = modal_rescue_edge_cases_app_window(2, 21)
+        let app2_modal = modal_rescue_edge_cases_app_window(2, 22)
+        let app3_unparked_float = modal_rescue_edge_cases_app_window(3, 30)
+        let app3_offscreen = modal_rescue_edge_cases_app_window(3, 31)
+        let app4_displaced = modal_rescue_edge_cases_app_window(4, 40)
+        let backend = FakeBackend { focused: .Some(app2_moved), frontmost: .Some(app2_moved.app) }
+        backend.frames.insert(app2_moved, main_frame)
+        backend.frames.insert(app2_repl, main_parked_frame(main_frame))
+        backend.frames.insert(app2_modal, offscreen)
+        backend.frames.insert(app3_unparked_float, frame(70))
+        backend.frames.insert(app3_offscreen, offscreen)
+        backend.frames.insert(app4_displaced, support_rect(1050, 20, 600, 400))
+        let runtime = runtime_with_parked(backend, [(app2_repl, main_frame)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, app2_moved)
+        runtime.rt.workspaces.float(app3_unparked_float, spaceman.WorkspaceId.ONE, .Manual)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, app2_repl)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, app4_displaced)
+        runtime.note_restored_app(app4_displaced.app, secondary_rect)
+        // Move ws 1 from Main -> Secondary: ws 2 becomes source_replacement on Main, ws 6 displaced.
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        // 1. App 2's restored source_replacement window rescued app2_modal onto Main AND kept
+        //    recently_restored_apps[app2] on Main (not clobbered to Secondary by app2_moved).
+        assert main_rect.contains_center(spaceman.at(runtime.backend.frames, app2_modal))
+        assert (if runtime.rt.recently_restored_apps.get_cloned(app2_moved.app) is .Some((r, _)) {
+            Option.Some(r)
+        } else { Option<spaceman.Rect>.None }) == .Some(main_rect)
+        // 2. App 3's never-parked float on moved_ws must NOT be added to recently_restored_apps or
+        //    have its off-screen window yanked.
+        assert !runtime.rt.recently_restored_apps.contains(app3_unparked_float.app)
+        assert spaceman.at(runtime.backend.frames, app3_offscreen) == offscreen
+        // 3. App 4 on displaced ws 6 was parked, so its recently_restored_apps entry must be pruned.
+        assert !runtime.rt.recently_restored_apps.contains(app4_displaced.app)
+        // 4. Cross-display move_window of an unparked window (source_output != target_output)
+        //    retargets recently_restored_apps to the new display.
+        let unparked = modal_rescue_edge_cases_app_window(5, 50)
+        runtime.backend.frames.insert(unparked, main_frame)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, unparked)
+        runtime.note_restored_app(unparked.app, main_rect)
+        let _ = spaceman.unwrap_ok(runtime.move_window(unparked, spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert (if runtime.rt.recently_restored_apps.get_cloned(unparked.app) is .Some((r, _)) {
+            Option.Some(r)
+        } else { Option<spaceman.Rect>.None }) == .Some(secondary_rect)
+    }
+}
+
+test "cross space inaccessible restoring window does not keep recently restored alive" {
+    provide { spaceman.Log.Null } {
+        let win_main = modal_rescue_edge_cases_app_window(2, 20)
+        let win_cross_space = modal_rescue_edge_cases_app_window(2, 21)
+        let other = window(10)
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend.default()
+        backend.frames.insert(win_main, frame(50))
+        backend.frames.insert(win_cross_space, main_parked_frame(support_rect(1050, 20, 600, 400)))
+        backend.frames.insert(other, frame(90))
+        let runtime = runtime_with_parked(backend, [(win_cross_space, support_rect(1050, 20, 600, 400))])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, win_main)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, win_cross_space)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, other)
+        let now = runtime.backend.now()
+        runtime.rt.parked.restore_written(win_cross_space, now)
+        runtime.rt.inaccessible_since.insert(win_cross_space, now)
+        runtime.note_restored_app(win_main.app, outputs().main().frame)
+        // Switching ws 1 -> ws 2 parks win_main; win_cross_space on ws 6 is Restoring BUT in
+        // inaccessible_since (another Space), so recently_restored_apps must be pruned.
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert !runtime.rt.recently_restored_apps.contains(win_main.app)
+    }
+}
+
+test "returning app prunes inflight stale and clears guard in restore visible and sync scratchpad" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_rect = outputs().main().frame
+        let main_frame = support_rect(50, 20, 900, 700)
+        let dialog_frame = support_rect(150, 150, 420, 180)
+        let offscreen = support_rect(2999, 2039, 420, 180)
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. Non-empty workspace round-trip within FOCUS_SETTLE (250 ms): `dialog_1` is in
+        //    `FocusPhase::InFlight.request.stale` AND `departure`. Returning immediately to ws 1 must
+        //    prune `dialog_1` from `request.stale` so `rescue_switch_modals` rescues it instead of
+        //    skipping it under `guards_departing_window`!
+        let win_1 = modal_rescue_edge_cases_app_window(2, 20)
+        let dialog_1 = modal_rescue_edge_cases_app_window(2, 21)
+        let win_2 = modal_rescue_edge_cases_app_window(5, 50)
+        let backend_a = FakeBackend { focused: .Some(dialog_1), frontmost: .Some(win_1.app) }
+        backend_a.frames.insert(win_1, main_frame)
+        backend_a.frames.insert(dialog_1, dialog_frame)
+        backend_a.frames.insert(win_2, main_parked_frame(main_frame))
+        backend_a.coupled_position.insert(win_1, (dialog_1, offscreen))
+        let rt_a = runtime_with_parked(backend_a, [(win_2, main_frame)])
+        bind(mut rt_a, spaceman.WorkspaceId.ONE, win_1)
+        bind(mut rt_a, spaceman.WorkspaceId.TWO, win_2)
+        let _ = spaceman.unwrap_ok(rt_a.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        // Simulate AX lagging on `dialog_1` within 250 ms (`InFlight.request.stale` contains `dialog_1`).
+        rt_a.backend.focused = .Some(dialog_1)
+        rt_a.backend.frontmost = .Some(win_1.app)
+        assert rt_a.rt.focus.guards_departing_window(rt_a.backend.now(), dialog_1)
+        let _ = spaceman.unwrap_ok(rt_a.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert main_rect.contains_center(spaceman.at(rt_a.backend.frames, dialog_1))
+        // 2. `summon_scratchpad` when `sp_win` refuses focus must NOT wipe an unrelated DepartureGuard
+        //    holding `win_ws1` on departed ws 1.
+        let win_ws1 = modal_rescue_edge_cases_app_window(6, 60)
+        let sp_win = modal_rescue_edge_cases_app_window(7, 70)
+        let backend_b = FakeBackend { focused: .Some(win_ws1), frontmost: .Some(win_ws1.app) }
+        backend_b.frames.insert(win_ws1, main_frame)
+        backend_b.frames.insert(sp_win, main_parked_frame(main_frame))
+        let rt_b = runtime_with_parked(backend_b, [(sp_win, main_frame)])
+        rt_b.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+        bind(mut rt_b, spaceman.WorkspaceId.ONE, win_ws1)
+        let _ = rt_b.rt.workspaces.stash(sp_win, .Some((500, 400)))
+        let _ = spaceman.unwrap_ok(rt_b.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert rt_b.rt.focus.guarded_window() == .Some(win_ws1)
+        rt_b.backend.focus_outcome = .Some(false)
+        let _ = spaceman.unwrap_ok(rt_b.scratchpad_command(.Toggle, outputs(), cancelled))
+        assert rt_b.rt.focus.guarded_window() == .Some(win_ws1)
+        // 3. `sync_scratchpad` (Lab turned off) & `restore_visible` (pinned parked window) clear stale
+        //    DepartureGuard for the newly restored app's child dialog and rescue it.
+        let sp_c = modal_rescue_edge_cases_app_window(8, 80)
+        let dlg_c = modal_rescue_edge_cases_app_window(8, 81)
+        let backend_c = FakeBackend { focused: .Some(dlg_c), frontmost: .Some(sp_c.app) }
+        backend_c.frames.insert(sp_c, main_parked_frame(main_frame))
+        backend_c.frames.insert(dlg_c, offscreen)
+        let rt_c = runtime_with_parked(backend_c, [(sp_c, main_frame)])
+        let _ = rt_c.rt.workspaces.stash(sp_c, .Some((500, 400)))
+        rt_c.rt.parked_app_dialogs.insert(dlg_c.window_id, sp_c)
+        rt_c.guard_departure(.Some(dlg_c), .Some(dlg_c.app))
+        rt_c.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = false\n"))
+        let _ = rt_c.sync_scratchpad(outputs())
+        assert main_rect.contains_center(spaceman.at(rt_c.backend.frames, dlg_c))
+        // 4. `restore_visible` restoring a newly pinned parked window clears stale DepartureGuard.
+        let pin_d = modal_rescue_edge_cases_app_window(9, 90)
+        let dlg_d = modal_rescue_edge_cases_app_window(9, 91)
+        let backend_d = FakeBackend { focused: .Some(dlg_d), frontmost: .Some(pin_d.app) }
+        backend_d.frames.insert(pin_d, main_parked_frame(main_frame))
+        backend_d.frames.insert(dlg_d, offscreen)
+        let rt_d = runtime_with_parked(backend_d, [(pin_d, main_frame)])
+        rt_d.rt.workspaces.float(pin_d, spaceman.WorkspaceId.TWO, .Manual)
+        rt_d.rt.workspaces.set_rule_pinned(pin_d, true)
+        rt_d.rt.parked_app_dialogs.insert(dlg_d.window_id, pin_d)
+        rt_d.guard_departure(.Some(dlg_d), .Some(dlg_d.app))
+        let vis = rt_d.visible_workspaces(outputs())
+        let already = Set.new()
+        let failed: u64 = 0
+        rt_d.restore_visible(vis, outputs(), mut already, cancelled, mut failed)
+        assert main_rect.contains_center(spaceman.at(rt_d.backend.frames, dlg_d))
+    }
+}

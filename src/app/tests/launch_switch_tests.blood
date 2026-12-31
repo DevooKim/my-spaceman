@@ -1,0 +1,605 @@
+namespace spaceman.app
+
+fn launch_switch_press(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let cancelled = std.sync.Atomic.new(false)
+    let .Some(.Status { result, .. }) = runtime.execute(.Action(action, outputs()), cancelled) else { assert false }
+    spaceman.unwrap_ok(result)
+}
+
+fn launch_switch_observe_cycle(mut runtime: TestRuntime) -> CycleStatus needs { spaceman.Log, std.sys.Clock } {
+    let cancelled = std.sync.Atomic.new(false)
+    spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+}
+
+fn launch_calls(runtime: TestRuntime) -> Vec<str> {
+    let out: Vec<str> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .LaunchApplication(bundle_id) => Option.Some(bundle_id.clone())
+            _ => Option<str>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+fn launch_switch_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: pid.to_u64() }, window_id }
+}
+
+test "switch launches closed app debounces repeats and routes arriving window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let two = spaceman.WorkspaceId.TWO
+        // First press switches to workspace 2 immediately and launches Slack once.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(two))
+        assert rt.rt.workspaces.active_for(.Main) == .Some(two)
+        assert launch_calls(rt) == ["com.tinyspeck.slackmacgap"]
+        // Rapid repeat presses within LAUNCH_DEBOUNCE do not re-spawn open(1).
+        rt.backend.advance(spaceman.millis(400))
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(two))
+        assert launch_calls(rt) == ["com.tinyspeck.slackmacgap"]
+        // Even if the user switches back to workspace 1 before Slack finishes starting,
+        // the arriving initial window routes onto workspace 2 without a [[rules]] entry.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        let slack = launch_switch_app_window(42, 200)
+        let slack_frame = frame(80)
+        rt.backend.frames.insert(slack, slack_frame)
+        rt.backend.server_frames.insert(slack, slack_frame)
+        rt.backend.observation = .Some(observation_for("com.tinyspeck.slackmacgap", slack, slack_frame))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of(slack) == .Some(two)
+        assert rt.rt.parked.contains_key(slack)
+        // A second Slack window opened later adopts on the active workspace (1), not 2.
+        let slack_second = launch_switch_app_window(42, 201)
+        let second_frame = frame(240)
+        rt.backend.frames.insert(slack_second, second_frame)
+        rt.backend.server_frames.insert(slack_second, second_frame)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.tinyspeck.slackmacgap",
+            slack_second,
+            [(slack_second, second_frame)]
+        ))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of(slack_second) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "switch focuses live app on target workspace without launching and still cycles on repeat" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let editor_on_one = launch_switch_app_window(10, 10)
+        let notes_on_two = launch_switch_app_window(20, 20)
+        let slack_on_two = launch_switch_app_window(30, 30)
+        let backend = FakeBackend { focused: .Some(editor_on_one), frontmost: .Some(editor_on_one.app) }
+        let items = [editor_on_one, notes_on_two, slack_on_two]
+        for index in 0..items.len() {
+            let rect = frame(40 + index.to_i32() * 250)
+            backend.frames.insert(items[index], rect)
+            backend.server_frames.insert(items[index], rect)
+        }
+        let rt = runtime_with_config(backend, config)
+        rt.rt.memory.bundles.insert(editor_on_one.app, "com.apple.dt.Xcode")
+        rt.rt.memory.bundles.insert(notes_on_two.app, "com.apple.Notes")
+        rt.rt.memory.bundles.insert(slack_on_two.app, "com.tinyspeck.slackmacgap")
+        bind(mut rt, spaceman.WorkspaceId.ONE, editor_on_one)
+        bind(mut rt, spaceman.WorkspaceId.TWO, notes_on_two)
+        bind(mut rt, spaceman.WorkspaceId.TWO, slack_on_two)
+        // Even though Notes was remembered last on workspace 2, switching to 2
+        // focuses workspace 2's configured launch app (Slack) without launching.
+        rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.TWO, notes_on_two)
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(rt).is_empty()
+        assert rt.backend.focused == .Some(slack_on_two)
+        // Pressing Option+2 again while already focused on workspace 2 still cycles tiles.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(rt).is_empty()
+        assert rt.backend.focused == .Some(notes_on_two)
+    }
+}
+
+test "switch does not launch or steal when app is already open on another workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let slack_on_three = launch_switch_app_window(30, 30)
+        let backend = FakeBackend.default()
+        backend.frames.insert(slack_on_three, frame(60))
+        backend.server_frames.insert(slack_on_three, frame(60))
+        let rt = runtime_with_config(backend, config)
+        rt.rt.memory.bundles.insert(slack_on_three.app, "com.tinyspeck.slackmacgap")
+        bind(mut rt, spaceman.WorkspaceId.THREE, slack_on_three)
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert launch_calls(rt).is_empty()
+        assert rt.rt.workspaces.workspace_of(slack_on_three) == .Some(spaceman.WorkspaceId.THREE)
+    }
+}
+
+test "named workspace enabled solely by launch switches relaunches after debounce and beats recall" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let m = spaceman.unwrap_ok(spaceman.WorkspaceId.named('M'))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = \"M\"\nlaunch = \"com.apple.Music\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        assert rt.rt.workspaces.is_enabled(m)
+        // Seed window memory on workspace 3 during the startup recall window to ensure
+        // a workspace-triggered launch routes to M rather than recalling workspace 3.
+        let memory = spaceman.window_memory.WindowMemory.default()
+        let _ = memory.record(
+            "com.apple.Music",
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: spaceman.WorkspaceId.THREE,
+                    frame: frame(100),
+                    floating: false,
+                    tile: .None,
+                    title: .None,
+                    document: .None
+                }
+            ],
+            1
+        )
+        rt.rt.memory.memory = memory
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(m))
+        assert launch_calls(rt) == ["com.apple.Music"]
+        // After LAUNCH_DEBOUNCE elapses while still closed, pressing again retries.
+        rt.backend.advance(LAUNCH_DEBOUNCE)
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(m))
+        assert launch_calls(rt) == ["com.apple.Music", "com.apple.Music"]
+        // Switch back to 1; Music opens within LAUNCH_ROUTE_TIMEOUT and lands on M, not 3.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        let music = launch_switch_app_window(77, 700)
+        let music_frame = frame(100)
+        rt.backend.frames.insert(music, music_frame)
+        rt.backend.server_frames.insert(music, music_frame)
+        rt.backend.observation = .Some(observation_for("com.apple.Music", music, music_frame))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of(music) == .Some(m)
+        // Past LAUNCH_ROUTE_TIMEOUT, stale pending entries expire cleanly.
+        rt.backend.advance(LAUNCH_ROUTE_TIMEOUT)
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.pending_launch_workspace("com.apple.Music").is_none()
+    }
+}
+
+test "hidden scratchpad window prevents duplicate launch until closed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let slack = launch_switch_app_window(45, 450)
+        let rect = frame(80)
+        let backend = FakeBackend { focused: .Some(slack), frontmost: .Some(slack.app) }
+        backend.frames.insert(slack, rect)
+        backend.server_frames.insert(slack, rect)
+        let rt = runtime_with_config(backend, config)
+        rt.rt.memory.bundles.insert(slack.app, "com.tinyspeck.slackmacgap")
+        bind(mut rt, spaceman.WorkspaceId.ONE, slack)
+        // Hide Slack into the Scratchpad (shown_on = None, parked off-screen).
+        let _ = launch_switch_press(mut rt, .Scratchpad(.Mark))
+        assert rt.rt.workspaces.scratchpad().contains(slack)
+        assert spaceman.unwrap(rt.rt.workspaces.scratchpad().entry(slack)).shown_on == .None
+        // Measure baseline window_server_frames calls on a non-launch switch, then verify
+        // activate_or_launch_for_workspace adds at most 1 call across live + scratchpad checks.
+        rt.backend.server_frames_calls = 0
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.THREE))
+        let baseline_calls = rt.backend.server_frames_calls
+        // Switching to workspace 2 sees the live hidden Scratchpad window and does not launch.
+        rt.backend.server_frames_calls = 0
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(rt).is_empty()
+        assert rt.backend.server_frames_calls == baseline_calls + 1
+        // Once that hidden Scratchpad window closes, switching launches Slack cleanly.
+        let _ = rt.backend.frames.remove(slack)
+        let _ = rt.backend.server_frames.remove(slack)
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(rt) == ["com.tinyspeck.slackmacgap"]
+    }
+}
+
+test "splash screen keeps pending route alive while rule float and tile settle accurately" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 1. Non-resizable startup splash must not consume pending launch route, even across
+        //    a repeat switch while the splash is visible on the target workspace.
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let two = spaceman.WorkspaceId.TWO
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.FOUR))
+        rt.backend.server_frames_calls = 0
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.THREE))
+        let baseline_empty_switch = rt.backend.server_frames_calls
+        rt.backend.server_frames_calls = 0
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(two))
+        assert rt.backend.server_frames_calls == baseline_empty_switch
+        let splash = launch_switch_app_window(50, 500)
+        let splash_rect = spaceman.Rect { x: 200, y: 200, width: 300, height: 200 }
+        rt.backend.frames.insert(splash, splash_rect)
+        rt.backend.server_frames.insert(splash, splash_rect)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: splash.app, bundle_id: "com.tinyspeck.slackmacgap" },
+                    focused: .Some(splash),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: splash,
+                            frame: splash_rect,
+                            resizable: false,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.floating_workspace_of(splash) == .Some(two)
+        assert rt.pending_launch_workspace("com.tinyspeck.slackmacgap") == .Some(two)
+        // Repeat switch while splash is on workspace 2 still leaves pending route armed.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(two))
+        assert rt.pending_launch_workspace("com.tinyspeck.slackmacgap") == .Some(two)
+        // User switches back to workspace 1; Slack's main resizable window arrives and routes to 2.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        let main_win = launch_switch_app_window(50, 501)
+        let main_rect = frame(100)
+        let _ = rt.backend.frames.remove(splash)
+        let _ = rt.backend.server_frames.remove(splash)
+        rt.backend.frames.insert(main_win, main_rect)
+        rt.backend.server_frames.insert(main_win, main_rect)
+        rt.backend.observation = .Some(observation_for("com.tinyspeck.slackmacgap", main_win, main_rect))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(two)
+        assert rt.pending_launch_workspace("com.tinyspeck.slackmacgap") == .None
+        // 2. Explicit `action = "float"` rule on a normal app marks pending launch satisfied.
+        let float_cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[rules]]\nbundle_id = \"com.tinyspeck.slackmacgap\"\naction = \"float\"\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let float_rt = runtime_with_config(FakeBackend.default(), float_cfg)
+        let _ = launch_switch_press(mut float_rt, .SwitchWorkspace(two))
+        let _ = launch_switch_press(mut float_rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        let floated = launch_switch_app_window(60, 600)
+        let floated_rect = frame(120)
+        float_rt.backend.frames.insert(floated, floated_rect)
+        float_rt.backend.server_frames.insert(floated, floated_rect)
+        float_rt.backend.observation = .Some(observation_for("com.tinyspeck.slackmacgap", floated, floated_rect))
+        let _ = launch_switch_observe_cycle(mut float_rt)
+        assert float_rt.rt.workspaces.floating_workspace_of(floated) == .Some(two)
+        assert float_rt.pending_launch_workspace("com.tinyspeck.slackmacgap") == .None
+        // 3. Built-in float (`com.apple.Stickies`) with `action = "tile"` tiles onto 2 and settles.
+        let tile_cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[rules]]\nbundle_id = \"com.apple.Stickies\"\naction = \"tile\"\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.apple.Stickies\"\n"
+        ))
+        let tile_rt = runtime_with_config(FakeBackend.default(), tile_cfg)
+        let _ = launch_switch_press(mut tile_rt, .SwitchWorkspace(two))
+        let _ = launch_switch_press(mut tile_rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        let stickies = launch_switch_app_window(61, 610)
+        let stickies_rect = frame(140)
+        tile_rt.backend.frames.insert(stickies, stickies_rect)
+        tile_rt.backend.server_frames.insert(stickies, stickies_rect)
+        tile_rt.backend.observation = .Some(observation_for("com.apple.Stickies", stickies, stickies_rect))
+        let _ = launch_switch_observe_cycle(mut tile_rt)
+        assert tile_rt.rt.workspaces.workspace_of(stickies) == .Some(two)
+        assert tile_rt.pending_launch_workspace("com.apple.Stickies") == .None
+    }
+}
+
+test "already open recall does not beat active pending launch route" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let m = spaceman.unwrap_ok(spaceman.WorkspaceId.named('M'))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = \"M\"\nlaunch = \"com.apple.Music\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        // Seed two remembered floating placements on workspace 3.
+        let memory = spaceman.window_memory.WindowMemory.default()
+        let _ = memory.record(
+            "com.apple.Music",
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: spaceman.WorkspaceId.THREE,
+                    frame: frame(80),
+                    floating: true,
+                    tile: .None,
+                    title: .None,
+                    document: .None
+                },
+                spaceman.window_memory.RememberedWindow {
+                    workspace: spaceman.WorkspaceId.THREE,
+                    frame: frame(300),
+                    floating: true,
+                    tile: .None,
+                    title: .None,
+                    document: .None
+                }
+            ],
+            1
+        )
+        let _ = memory.mark_returning("com.apple.Music")
+        rt.rt.memory.memory = memory
+        // Music (pid 88) opens one window during startup, opening a 60s Recall with 1 entry left.
+        let first = launch_switch_app_window(88, 801)
+        let first_rect = frame(80)
+        rt.backend.frames.insert(first, first_rect)
+        rt.backend.server_frames.insert(first, first_rect)
+        rt.backend.observation = .Some(observation_for("com.apple.Music", first, first_rect))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.THREE)
+        // Music closes that window while pid 88 stays running (Recall remains open for pid 88).
+        let _ = rt.backend.frames.remove(first)
+        let _ = rt.backend.server_frames.remove(first)
+        let _ = rt.backend.apps_confirming_no_windows.insert(first.app)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: first.app, bundle_id: "com.apple.Music" },
+                    focused: .None,
+                    windows: []
+                }
+            ]
+        })
+        let _ = launch_switch_observe_cycle(mut rt)
+        rt.backend.apps_confirming_no_windows.clear()
+        assert rt.rt.memory.recalls.contains(first.app)
+        // Press Option+M: 0 live windows -> launches Music and arms pending route to M.
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(m))
+        assert launch_calls(rt) == ["com.apple.Music"]
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        // Same running process (pid 88) opens a non-resizable floating window: it must
+        // route to M, not get claimed by the still-open Recall for workspace 3.
+        let reopened = launch_switch_app_window(88, 802)
+        let reopened_rect = frame(300)
+        rt.backend.frames.insert(reopened, reopened_rect)
+        rt.backend.server_frames.insert(reopened, reopened_rect)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 2,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: reopened.app, bundle_id: "com.apple.Music" },
+                    focused: .Some(reopened),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: reopened,
+                            frame: reopened_rect,
+                            resizable: false,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.floating_workspace_of(reopened) == .Some(m)
+    }
+}
+
+test "remembered non matching float does not flicker before focusing launch tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let editor_on_one = launch_switch_app_window(10, 10)
+        let slack_tile = launch_switch_app_window(30, 30)
+        let notes_float = launch_switch_app_window(20, 20)
+        let backend = FakeBackend { focused: .Some(editor_on_one), frontmost: .Some(editor_on_one.app) }
+        let items = [editor_on_one, slack_tile, notes_float]
+        for index in 0..items.len() {
+            let rect = frame(40 + index.to_i32() * 220)
+            backend.frames.insert(items[index], rect)
+            backend.server_frames.insert(items[index], rect)
+        }
+        let rt = runtime_with_config(backend, config)
+        rt.rt.memory.bundles.insert(editor_on_one.app, "com.apple.dt.Xcode")
+        rt.rt.memory.bundles.insert(slack_tile.app, "com.tinyspeck.slackmacgap")
+        rt.rt.memory.bundles.insert(notes_float.app, "com.apple.Notes")
+        bind(mut rt, spaceman.WorkspaceId.ONE, editor_on_one)
+        bind(mut rt, spaceman.WorkspaceId.TWO, slack_tile)
+        rt.rt.workspaces.float(notes_float, spaceman.WorkspaceId.TWO, .Manual)
+        // Workspace 2 remembers Slack as its tile AND Notes as its last-focused float.
+        rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.TWO, slack_tile)
+        rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.TWO, notes_float)
+        assert rt.rt.workspaces.preferred_float_focus(spaceman.WorkspaceId.TWO) == .Some(notes_float)
+        assert rt.rt.workspaces.preferred_focus(spaceman.WorkspaceId.TWO) == .Some(slack_tile)
+        rt.backend.calls.clear()
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        let focused_ids: Vec<u32> = {
+            let out: Vec<u32> = []
+            for call in rt.backend.calls {
+                let .Some(found) = (match call {
+                    .Focus(win) => Option.Some(win.window_id)
+                    _ => Option<u32>.None
+                }) else { continue }
+                out.push(found)
+            }
+            out
+        }
+        assert focused_ids == [slack_tile.window_id]
+    }
+}
+
+test "set aside float and unreachable parked float do not focus or relaunch on switch" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[labs]\nscratchpad = true\n[[rules]]\nbundle_id = \"com.tinyspeck.slackmacgap\"\naction = \"float\"\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        // 1. #496: minimized set-aside float on workspace 2 (parked while workspace 2 was away)
+        //    must neither be focused nor unminimized via open(1) when switching to workspace 2.
+        let editor = launch_switch_app_window(10, 10)
+        let notes = launch_switch_app_window(20, 20)
+        let minimized_slack = launch_switch_app_window(30, 30)
+        let backend = FakeBackend { focused: .Some(editor), frontmost: .Some(editor.app) }
+        let items = [editor, notes, minimized_slack]
+        for index in 0..items.len() {
+            let rect = frame(50 + index.to_i32() * 220)
+            backend.frames.insert(items[index], rect)
+            backend.server_frames.insert(items[index], rect)
+        }
+        let _ = backend.set_aside.insert(minimized_slack)
+        let _ = backend.ordered_out.insert(minimized_slack.window_id)
+        let rt = runtime_with_config(backend, cfg.clone())
+        rt.rt.memory.bundles.insert(editor.app, "com.apple.dt.Xcode")
+        rt.rt.memory.bundles.insert(notes.app, "com.apple.Notes")
+        rt.rt.memory.bundles.insert(minimized_slack.app, "com.tinyspeck.slackmacgap")
+        bind(mut rt, spaceman.WorkspaceId.ONE, editor)
+        bind(mut rt, spaceman.WorkspaceId.TWO, notes)
+        rt.rt.workspaces.own_floating(minimized_slack, spaceman.WorkspaceId.TWO)
+        assert rt.mark_parked(minimized_slack, frame(490))
+        rt.backend.calls.clear()
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(rt).is_empty()
+        assert !rt.backend.calls.contains(.Focus(minimized_slack))
+        assert rt.rt.workspaces.preferred_float_focus(spaceman.WorkspaceId.TWO) == .None
+        assert rt.backend.focused == .Some(notes)
+        // Shown Scratchpad window that was minimized on workspace 2 also suppresses open -b.
+        let sp_rt = runtime_with_config(FakeBackend.default(), cfg.clone())
+        let sp_slack = launch_switch_app_window(35, 350)
+        sp_rt.backend.frames.insert(sp_slack, frame(120))
+        sp_rt.backend.server_frames.insert(sp_slack, frame(120))
+        sp_rt.rt.memory.bundles.insert(sp_slack.app, "com.tinyspeck.slackmacgap")
+        sp_rt.rt.workspaces.own_floating(sp_slack, spaceman.WorkspaceId.TWO)
+        let _ = launch_switch_press(mut sp_rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        sp_rt.backend.focused = .Some(sp_slack)
+        let _ = launch_switch_press(mut sp_rt, .Scratchpad(.Mark))
+        let _ = launch_switch_press(mut sp_rt, .Scratchpad(.Toggle))
+        assert spaceman.unwrap(sp_rt.rt.workspaces.scratchpad().entry(
+            sp_slack
+        )).shown_on == .Some(spaceman.WorkspaceId.TWO)
+        let _ = sp_rt.backend.set_aside.insert(sp_slack)
+        let _ = sp_rt.backend.ordered_out.insert(sp_slack.window_id)
+        sp_rt.backend.focused = .None
+        sp_rt.backend.calls.clear()
+        let _ = launch_switch_press(mut sp_rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(sp_rt).is_empty()
+        assert !sp_rt.backend.calls.contains(.Focus(sp_slack))
+        // 2. #846: unreachable parked float (listed in server_frames, Gone in AX) is skipped
+        //    without being focused, remembered as focused, or relaunched.
+        let stuck_slack = launch_switch_app_window(40, 400)
+        let normal = frame(260)
+        let stuck_backend = FakeBackend { focused: .Some(editor), frontmost: .Some(editor.app) }
+        let items = [editor, notes]
+        for index in 0..items.len() {
+            let rect = frame(50 + index.to_i32() * 220)
+            stuck_backend.frames.insert(items[index], rect)
+            stuck_backend.server_frames.insert(items[index], rect)
+        }
+        stuck_backend.server_frames.insert(stuck_slack, main_parked_frame(normal))
+        let stuck_rt = runtime_with_config(stuck_backend, cfg)
+        stuck_rt.rt.memory.bundles.insert(editor.app, "com.apple.dt.Xcode")
+        stuck_rt.rt.memory.bundles.insert(notes.app, "com.apple.Notes")
+        stuck_rt.rt.memory.bundles.insert(stuck_slack.app, "com.tinyspeck.slackmacgap")
+        bind(mut stuck_rt, spaceman.WorkspaceId.ONE, editor)
+        bind(mut stuck_rt, spaceman.WorkspaceId.TWO, notes)
+        stuck_rt.rt.workspaces.own_floating(stuck_slack, spaceman.WorkspaceId.TWO)
+        stuck_rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.TWO, stuck_slack)
+        assert stuck_rt.mark_parked(stuck_slack, normal)
+        stuck_rt.backend.calls.clear()
+        let _ = launch_switch_press(mut stuck_rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert stuck_rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert stuck_rt.rt.parked.contains_key(stuck_slack)
+        assert launch_calls(stuck_rt).is_empty()
+        assert !stuck_rt.backend.calls.contains(.Focus(stuck_slack))
+        assert stuck_rt.backend.focused == .Some(notes)
+        // Pressing ⌥2 again while workspace 2 is already visible and focus is unmanaged still
+        // avoids focusing the unreachable parked float.
+        stuck_rt.backend.focused = .None
+        stuck_rt.backend.calls.clear()
+        let _ = launch_switch_press(mut stuck_rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert launch_calls(stuck_rt).is_empty()
+        assert !stuck_rt.backend.calls.contains(.Focus(stuck_slack))
+        assert stuck_rt.backend.focused == .Some(notes)
+    }
+}
+
+test "active launch wins over bundle route while preserving management and ignore" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // 1. Tiled app with bundle-level `route = 3` (`windows = "all"`) + title `ignore` rule:
+        //    launching from workspace 2 sends the initial non-ignored window to workspace 2,
+        //    keeps ignored popups ignored, and lets subsequent windows follow `route = 3`.
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[rules]]\nbundle_id = \"com.tinyspeck.slackmacgap\"\ntitle = \"Auth Helper\"\naction = \"ignore\"\n[[rules]]\nbundle_id = \"com.tinyspeck.slackmacgap\"\naction = \"route\"\nworkspace = 3\nwindows = \"all\"\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        let _ = launch_switch_press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        assert launch_calls(rt) == ["com.tinyspeck.slackmacgap"]
+        let ignored = launch_switch_app_window(70, 700)
+        let ignored_rect = frame(80)
+        rt.backend.frames.insert(ignored, ignored_rect)
+        rt.backend.server_frames.insert(ignored, ignored_rect)
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: ignored.app, bundle_id: "com.tinyspeck.slackmacgap" },
+                    focused: .Some(ignored),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: ignored,
+                            frame: ignored_rect,
+                            resizable: true,
+                            title: .Some("Auth Helper"),
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of_any(ignored) == .None
+        assert rt.pending_launch_workspace("com.tinyspeck.slackmacgap") == .Some(spaceman.WorkspaceId.TWO)
+        let main_win = launch_switch_app_window(70, 701)
+        let main_rect = frame(140)
+        rt.backend.frames.insert(main_win, main_rect)
+        rt.backend.server_frames.insert(main_win, main_rect)
+        rt.backend.observation = .Some(observation_for("com.tinyspeck.slackmacgap", main_win, main_rect))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.pending_launch_workspace("com.tinyspeck.slackmacgap") == .None
+        let second_win = launch_switch_app_window(70, 702)
+        let second_rect = frame(220)
+        rt.backend.frames.insert(second_win, second_rect)
+        rt.backend.server_frames.insert(second_win, second_rect)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.tinyspeck.slackmacgap",
+            second_win,
+            [(second_win, second_rect)]
+        ))
+        let _ = launch_switch_observe_cycle(mut rt)
+        assert rt.rt.workspaces.workspace_of(second_win) == .Some(spaceman.WorkspaceId.THREE)
+        // 2. Built-in float (`com.apple.Stickies`) with bundle-level `route = 3` keeps Float
+        //    management while routing its launched initial window to workspace 2.
+        let stickies_cfg = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[rules]]\nbundle_id = \"com.apple.Stickies\"\naction = \"route\"\nworkspace = 3\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.apple.Stickies\"\n"
+        ))
+        let stickies_rt = runtime_with_config(FakeBackend.default(), stickies_cfg)
+        let _ = launch_switch_press(mut stickies_rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        let _ = launch_switch_press(mut stickies_rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        let stickies = launch_switch_app_window(71, 710)
+        let stickies_rect = frame(160)
+        stickies_rt.backend.frames.insert(stickies, stickies_rect)
+        stickies_rt.backend.server_frames.insert(stickies, stickies_rect)
+        stickies_rt.backend.observation = .Some(observation_for("com.apple.Stickies", stickies, stickies_rect))
+        let _ = launch_switch_observe_cycle(mut stickies_rt)
+        assert stickies_rt.rt.workspaces.floating_workspace_of(stickies) == .Some(spaceman.WorkspaceId.TWO)
+        assert stickies_rt.pending_launch_workspace("com.apple.Stickies") == .None
+    }
+}

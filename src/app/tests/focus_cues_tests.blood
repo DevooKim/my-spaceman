@@ -1,0 +1,302 @@
+/// #886: `[labs] focus_border` and `[labs] dim_inactive_displays` visual focus cues.
+namespace spaceman.app
+
+fn display(id: str, name: str, frame: spaceman.Rect, is_main: bool) -> spaceman.macos.DisplayOutput {
+    spaceman.macos.DisplayOutput { id: id.clone(), name: name.clone(), frame, is_main }
+}
+
+fn two_display_outputs() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.with_bounds(
+        [
+            display("main-id", "Main", support_rect(0, 30, 2560, 1410), true),
+            display("sec-id", "Secondary", support_rect(2560, 30, 2560, 1410), false)
+        ],
+        [support_rect(0, 0, 2560, 1440), support_rect(2560, 0, 2560, 1440)]
+    ))
+}
+
+fn single_display_outputs() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.with_bounds(
+        [display("main-id", "Main", support_rect(0, 30, 2560, 1410), true)],
+        [support_rect(0, 0, 2560, 1440)]
+    ))
+}
+
+fn runtime_with_labs(toml: str, move backend: FakeBackend) -> TestRuntime {
+    runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(toml)))
+}
+
+test "disabled labs emit empty cues" {
+    provide { std.sys.SystemProcess } {
+        let w = window(10)
+        let tile = support_rect(0, 30, 1280, 1410)
+        let backend = FakeBackend { focused: .Some(w) }
+        backend.frames.insert(w, tile)
+        let rt = runtime_with_labs("version = 1\n", backend)
+        assert rt.focus_cues(two_display_outputs(), .Some(w), .Some(w)) == UiFocusCues.default()
+    }
+}
+
+test "focus border and dim inactive displays track focused window across monitors" {
+    provide { std.sys.SystemProcess } {
+        let w1 = window(10)
+        let w2 = window(20)
+        let left = support_rect(0, 30, 1280, 1410)
+        let right = support_rect(2560, 30, 2560, 1410)
+        let backend = FakeBackend.default()
+        backend.frames.insert(w1, left)
+        backend.frames.insert(w2, right)
+        let rt = runtime_with_labs(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+            backend
+        )
+        let outs = two_display_outputs()
+        // Focused on Main -> border on Main, Secondary dimmed.
+        let cues = rt.focus_cues(outs, .Some(w1), .Some(w1))
+        assert cues.border == .Some(UiFocusBorder {
+            display_id: "main-id",
+            screen: support_rect(0, 0, 2560, 1440),
+            frame: left
+        })
+        assert cues.dimmed_displays == ["sec-id"]
+        // Focused on Secondary -> border on Secondary, Main dimmed.
+        let cues = rt.focus_cues(outs, .Some(w2), .Some(w2))
+        assert cues.border == .Some(UiFocusBorder {
+            display_id: "sec-id",
+            screen: support_rect(2560, 0, 2560, 1440),
+            frame: right
+        })
+        assert cues.dimmed_displays == ["main-id"]
+    }
+}
+
+test "single display never dims and native fullscreen skips border even with notch" {
+    provide { std.sys.SystemProcess } {
+        let w = window(10)
+        let outs = single_display_outputs()
+        let screen = outs.screens()[0]
+        // Notched MacBook native fullscreen sits below the camera housing (`frame != screen`).
+        let notched_fullscreen = support_rect(0, 38, 2560, 1402)
+        let backend = FakeBackend.default()
+        backend.frames.insert(w, notched_fullscreen)
+        let _ = backend.native_fullscreen.insert(w)
+        let rt = runtime_with_labs(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+            backend
+        )
+        let cues = rt.focus_cues(outs, .Some(w), .Some(w))
+        assert cues.border == .None
+        assert cues.dimmed_displays.is_empty()
+        // Non-native-fullscreen window (e.g. hidden menu bar, 0 gap) still gets a border.
+        let _ = rt.backend.native_fullscreen.remove(w)
+        rt.backend.frames.insert(w, screen)
+        let cues = rt.focus_cues(outs, .Some(w), .Some(w))
+        assert (if cues.border is .Some(b) {
+            Option.Some(b.frame)
+        } else { Option<spaceman.Rect>.None }) == .Some(screen)
+        assert cues.dimmed_displays.is_empty()
+    }
+}
+
+test "mission control and offscreen focus clear border" {
+    provide { std.sys.SystemProcess } {
+        let w = window(10)
+        let left = support_rect(0, 30, 1280, 1410)
+        let backend = FakeBackend.default()
+        backend.frames.insert(w, left)
+        backend.mission_control_active = true
+        let rt = runtime_with_labs(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+            backend
+        )
+        assert rt.focus_cues(two_display_outputs(), .Some(w), .Some(w)) == UiFocusCues.default()
+        // Off-screen (ordered out) focused window with no workspace history clears cues.
+        rt.backend.mission_control_active = false
+        let _ = rt.backend.ordered_out.insert(w.window_id)
+        assert rt.focus_cues(two_display_outputs(), .Some(w), .Some(w)) == UiFocusCues.default()
+    }
+}
+
+test "choosing empty workspace or emptying active display keeps other display dimmed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let w1 = window(10)
+        let left = support_rect(0, 30, 1280, 1410)
+        let outs = two_display_outputs()
+        let backend = FakeBackend { focused: .Some(w1), frontmost: .Some(w1.app) }
+        backend.frames.insert(w1, left)
+        let rt = runtime_with_labs(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+            backend
+        )
+        bind(mut rt, spaceman.WorkspaceId.ONE, w1)
+        // 1. Switch to empty Workspace 2 on Main (`⌥2`): Main stays active, Secondary stays dimmed.
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.SelectWorkspace(spaceman.WorkspaceId.TWO), outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert focus_cues.border == .None
+        assert focus_cues.dimmed_displays == ["sec-id"]
+        // 2. Switch to empty Workspace 6 on Secondary (`⌥6`): Secondary becomes active, Main dims.
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.SelectWorkspace(spaceman.WorkspaceId.SIX), outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert focus_cues.border == .None
+        assert focus_cues.dimmed_displays == ["main-id"]
+    }
+}
+
+test "empty desktop click undims clicked display without clobbering menu switches or passive hover" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let outs = two_display_outputs()
+        let backend = FakeBackend { pointer: .Some((500, 500)) }
+        let rt = runtime_with_labs(
+            "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n",
+            backend
+        )
+        rt.record_focused_workspace(spaceman.WorkspaceId.ONE)
+        // 1. Clicking menu bar / HUD on Main to select empty Workspace 6 on Secondary must NOT be
+        // clobbered by `mouse_down <= key_down` with the pointer still sitting on Main.
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 10.0,
+            mouse_down: 0.05,
+            modifiers_changed: 10.0,
+            command_held: false
+        })
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.SelectWorkspace(spaceman.WorkspaceId.SIX), outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert focus_cues.border == .None
+        assert focus_cues.dimmed_displays == ["main-id"]
+        assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.SIX)
+        // 2. Passive cursor motion onto Main 2s later (no new click since the switch: mouse_down 2.05s
+        // ago vs 2.0s elapsed) keeps Secondary active and Main dimmed.
+        rt.backend.advance(spaceman.seconds(2))
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 12.0,
+            mouse_down: 2.05,
+            modifiers_changed: 12.0,
+            command_held: false
+        })
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.Retile, outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert focus_cues.dimmed_displays == ["main-id"]
+        assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.SIX)
+        // 3. Actually clicking empty desktop on Main (click 0.05s ago < 2s elapsed) moves focus cues
+        // and workspace history to Main, dimming Secondary — and subsequent desktop keystrokes keep
+        // Main bright.
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 12.0,
+            mouse_down: 0.05,
+            modifiers_changed: 12.0,
+            command_held: false
+        })
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.Retile, outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert focus_cues.border == .None
+        assert focus_cues.dimmed_displays == ["sec-id"]
+        assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+        // 4. Subsequent desktop keystroke while pointer moves to Secondary keeps Main active.
+        rt.backend.advance(spaceman.seconds(1))
+        rt.backend.pointer = .Some((3200, 500))
+        rt.backend.recent_input = .Some(spaceman.macos.RecentInput {
+            key_down: 0.05,
+            mouse_down: 1.05,
+            modifiers_changed: 1.05,
+            command_held: false
+        })
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.Retile, outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert focus_cues.dimmed_displays == ["sec-id"]
+        assert rt.rt.focus.history().current == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "management scope excludes unmanaged displays from border and dim" {
+    provide { spaceman.Log.Null, std.sys.SystemProcess } {
+        let w_main = window(10)
+        let w_sec = window(20)
+        let left = support_rect(0, 30, 1280, 1410)
+        let right = support_rect(2560, 30, 1280, 1410)
+        let outs = two_display_outputs()
+        let backend = FakeBackend.default()
+        backend.frames.insert(w_main, left)
+        backend.frames.insert(w_sec, right)
+        let rt = TestRuntime.with_backend(spaceman.unwrap_ok(ManagementScope.parse("main")), backend, Map.new())
+        rt.replace_config(
+            spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "version = 1\n[labs]\nfocus_border = true\ndim_inactive_displays = true\n"
+            ))
+        )
+        // Managed Main gets border; unmanaged Secondary is never dimmed.
+        let cues = rt.focus_cues(outs, .Some(w_main), .Some(w_main))
+        assert (if cues.border is .Some(b) {
+            Option.Some(b.display_id.clone())
+        } else { Option<str>.None }) == .Some("main-id")
+        assert cues.dimmed_displays.is_empty()
+        // Unmanaged Secondary gets neither border nor dim.
+        let cues = rt.focus_cues(outs, .Some(w_sec), .Some(w_sec))
+        assert cues.border == .None
+        assert cues.dimmed_displays.is_empty()
+    }
+}
+
+test "explicit command and exact spacing retile never reuse stale cycle cues cache" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let w1 = window(10)
+        let w2 = window(20)
+        let outs = two_display_outputs()
+        let main_frame = outs.main().frame
+        let half_w = main_frame.width / 2
+        let left = support_rect(main_frame.x, main_frame.y, half_w, main_frame.height)
+        let right = support_rect(main_frame.x + half_w, main_frame.y, main_frame.width - half_w, main_frame.height)
+        let backend = FakeBackend {
+            focused: .Some(w1),
+            frontmost: .Some(w1.app),
+            observation: .Some(observation_for_windows("com.example.App", w1, [(w1, left), (w2, right)]))
+        }
+        backend.frames.insert(w1, left)
+        backend.frames.insert(w2, right)
+        let rt = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nfocus_border = true\n"))
+        )
+        // Initial Retile binds both windows at exact frames.
+        let _ = rt.execute(.Action(.Retile, outs.clone()), std.sync.Atomic.new(false))
+        // 1. Explicit Focus(Right) calls cycle() internally (which sees zero layout writes) and then
+        //    moves focus to w2: published focus_cues must reflect w2's frame, not pre-command w1.
+        let .Some(.Status { focus_cues, .. }) = rt.execute(
+            .Action(.Focus(.Right), outs.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert (if focus_cues.border is .Some(b) {
+            Option.Some(b.frame)
+        } else { Option<spaceman.Rect>.None }) == .Some(right)
+        // 2. Exact-spacing retile: w2 is at right - 3px (within tolerance, so cycle() does zero writes
+        //    and populates cache with the slightly off frame), then exact_spacing_workspaces lays out
+        //    w2 to exact `right`. focus_cues must observe the post-layout exact frame.
+        let slightly_off = support_rect(right.x, right.y, right.width - 3, right.height)
+        rt.backend.frames.insert(w2, slightly_off)
+        rt.backend.observation = .Some(observation_for_windows(
+            "com.example.App",
+            w2,
+            [(w1, left), (w2, slightly_off)]
+        ))
+        let _ = rt.rt.exact_spacing_workspaces.insert(spaceman.WorkspaceId.ONE)
+        let .Some(.Status { focus_cues, .. }) = rt.execute(.Action(.Retile, outs), std.sync.Atomic.new(false)) else {
+            assert false
+        }
+        assert (if focus_cues.border is .Some(b) {
+            Option.Some(b.frame)
+        } else { Option<spaceman.Rect>.None }) == .Some(right)
+    }
+}

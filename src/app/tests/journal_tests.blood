@@ -1,0 +1,307 @@
+namespace spaceman.app
+
+fn anomaly_kinds(mut runtime: TestRuntime) -> Vec<(spaceman.journal.AnomalyKind, u32)> {
+    let outputs = outputs()
+    let visible = runtime.visible_workspaces(outputs)
+    let server = spaceman.unwrap(runtime.backend.window_server_frames())
+    let windows = runtime.arranged_windows(server)
+    let kinds = [(anomaly.kind, anomaly.window) for anomaly in move runtime.anomalies(outputs, visible, windows, server)]
+    kinds.sort()
+    kinds
+}
+
+test "a hidden workspace window left on screen is a leak" {
+    provide { spaceman.Log.Null } {
+        let leaked = window(10)
+        let backend = FakeBackend { observation: .Some(observation(leaked, frame(50))) }
+        backend.frames.insert(leaked, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), leaked)
+        assert anomaly_kinds(mut runtime) == [(.Leaked, 10)]
+        // Once parked off screen, the model and the screen agree again.
+        let _ = spaceman.unwrap_ok(runtime.switch(
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)),
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.parked.contains_key(leaked)
+        assert anomaly_kinds(mut runtime) == []
+    }
+}
+
+test "owned windows the window server lost and unadopted windows are reported" {
+    let ghost = window(10)
+    let stray = window(11)
+    let backend = FakeBackend { observation: .Some(observation(stray, frame(500))) }
+    backend.frames.insert(stray, frame(500))
+    let runtime = runtime(backend)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, ghost)
+    // The stray window has been observed but not reconciled yet.
+    runtime.rt.journal.observation = runtime.backend.observation.clone()
+    assert anomaly_kinds(mut runtime) == [(.Unadopted, 11), (.Missing, 10)]
+}
+
+test "journal writes a snapshot then only diffs" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let backend = FakeBackend { observation: .Some(observation(tiled, frame(50))) }
+        backend.frames.insert(tiled, frame(50))
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        runtime.check_arrangement(outputs())
+        let .Some(.Snapshot { arrangement }) = spaceman.last_view(runtime.backend.journal) else { assert false }
+        assert arrangement.active == [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX]
+        assert arrangement.windows.len() == 1
+        assert arrangement.windows[0].owner == .Some(spaceman.WorkspaceId.ONE)
+        assert arrangement.windows[0].role == .Tiled
+        assert arrangement.windows[0].bundle_id == "com.example.Test"
+        // Unchanged arrangements write nothing, even after the throttle.
+        let written = runtime.backend.journal.len()
+        runtime.rt.journal.last_check = .None
+        runtime.check_arrangement(outputs())
+        assert runtime.backend.journal.len() == written
+        let _ = spaceman.unwrap_ok(runtime.switch(
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)),
+            outputs(),
+            cancelled
+        ))
+        runtime.rt.journal.last_check = .None
+        runtime.check_arrangement(outputs())
+        let .Some(.Diff { active, changes, .. }) = spaceman.last_view(runtime.backend.journal) else { assert false }
+        assert active == .Some([spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), spaceman.WorkspaceId.SIX])
+        assert changes.len() == 1
+        assert changes[0].after is .Some(after) && after.parked
+    }
+}
+
+test "a wrong mark snapshots the screen it was accepted on not the settled one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let backend = FakeBackend { observation: .Some(observation(tiled, frame(50))) }
+        backend.frames.insert(tiled, frame(50))
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        runtime.check_arrangement(outputs())
+        // The user marks while a busy switch still shows workspace 2 at the old frame…
+        let moment = WrongMoment {
+            t: 1_000,
+            active: [spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), spaceman.WorkspaceId.SIX],
+            frames: spaceman.map_of([(10, frame(50))])
+        }
+        // …and the worker reaches the mark only after the window has settled.
+        runtime.backend.frames.insert(tiled, frame(60))
+        let written = runtime.backend.journal.len()
+        runtime.mark_wrong(.Some(moment), outputs())
+        runtime.check_arrangement(outputs())
+        let events = runtime.backend.journal[written..]
+        assert events[0] is .MarkedWrong
+        let .Snapshot { arrangement } = events[1] else { assert false }
+        assert arrangement.active == [spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), spaceman.WorkspaceId.SIX]
+        assert arrangement.windows[0].frame == .Some(frame(50))
+        // The settled arrangement still follows, as a diff from the marked one.
+        let .Diff { active, changes, .. } = events[2] else { assert false }
+        assert active == .Some([spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX])
+        assert changes[0].after is .Some(after) && after.frame == .Some(frame(60))
+    }
+}
+
+test "journal lines never contain window titles or documents" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tiled = window(10)
+        let observed = observation(tiled, frame(50))
+        edit_windows(mut observed, 0, { mut windows =>
+            windows[0].title = .Some("Private document")
+            windows[0].document = .Some("file:///Users/example/private/secret.rs")
+        })
+        let backend = FakeBackend { observation: .Some(observed) }
+        backend.frames.insert(tiled, frame(50))
+        let runtime = runtime(backend)
+        runtime.journal_start(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        runtime.check_arrangement(outputs())
+        let lines: Vec<spaceman.journal.JournalLine> = []
+        for event in runtime.backend.journal {
+            let json = spaceman.encode(event)
+            assert !json.contains("Private document")
+            assert !json.contains("title")
+            assert !json.contains("secret.rs")
+            assert !json.contains("document")
+            lines.push(spaceman.journal.JournalLine { t: 1_000, event: event.clone() })
+        }
+        let doctor = spaceman.journal.summarize(lines, 0, 2_000, 0)
+        assert !doctor.contains("Private document")
+        assert !doctor.contains("secret.rs")
+    }
+}
+
+test "constrained tile only reports overlap with a visible tiled neighbor" {
+    let first = window(10)
+    let second = window(11)
+    let runtime = runtime(FakeBackend.default())
+    let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+    for id in items {
+        bind(mut runtime, spaceman.WorkspaceId.ONE, id)
+    }
+    let left = spaceman.Rect { width: 530, height: 800 }
+    runtime.backend.frames.insert(first, left)
+    let right = spaceman.Rect { x: 500, width: 500, ..left }
+    runtime.backend.frames.insert(second, right)
+    runtime.rt.frame_state[spaceman.WorkspaceId.ONE.index()].constrained.insert(first, (
+        spaceman.Rect { width: 500, ..left },
+        left
+    ))
+    assert anomaly_kinds(mut runtime).contains((.ConstrainedOverlap, first.window_id))
+    runtime.backend.frames.insert(first, spaceman.Rect { width: 490, ..left })
+    assert !anomaly_kinds(mut runtime).any({ item => item.0 == .ConstrainedOverlap })
+}
+
+test "visible overflowing window whose center falls in display gap is not stranded" {
+    let wide = window(10)
+    let runtime = runtime(FakeBackend.default())
+    bind(mut runtime, spaceman.WorkspaceId.ONE, wide)
+    let staggered = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "main",
+                name: "Main",
+                frame: spaceman.Rect { x: 0, y: 0, width: 1000, height: 800 },
+                is_main: true
+            },
+            spaceman.macos.DisplayOutput {
+                id: "secondary",
+                name: "Secondary",
+                frame: spaceman.Rect { x: 1000, y: 900, width: 1000, height: 800 },
+                is_main: false
+            }
+        ]
+    ))
+    runtime.backend.frames.insert(wide, spaceman.Rect { x: 0, y: 0, width: 2200, height: 800 })
+    let visible = runtime.visible_workspaces(staggered)
+    let server = spaceman.unwrap(runtime.backend.window_server_frames())
+    let windows = runtime.arranged_windows(server)
+    let anomalies = runtime.anomalies(staggered, visible, windows, server)
+    assert !anomalies.any({ item => item.kind == .Stranded && item.window == wide.window_id })
+}
+
+test "check arrangement skips anomalies while locked or asleep and clears pending" {
+    provide { std.sys.Clock.Live } {
+        let parked = window(20)
+        let outputs = outputs()
+        let main = outputs.main().frame
+        let drifted = spaceman.Rect {
+            x: main.x - main.width + 6,
+            y: main.y + main.height - 32,
+            width: main.width,
+            height: main.height
+        }
+        let backend = FakeBackend.default()
+        backend.frames.insert(parked, drifted)
+        let runtime = runtime_with_parked(backend, [(parked, main)])
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), parked)
+        // 1. Brief transient starts while awake (still under ANOMALY_SETTLE).
+        runtime.check_arrangement(outputs)
+        runtime.backend.advance(spaceman.seconds(1))
+        // 2. Screen locks for two hours: check_arrangement clears pending and records no anomaly.
+        runtime.backend.screen_locked = true
+        runtime.check_arrangement(outputs)
+        runtime.backend.advance(spaceman.seconds(2 * 3600))
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 3. Same while displays are asleep.
+        runtime.backend.screen_locked = false
+        runtime.backend.displays_asleep = true
+        runtime.backend.advance(spaceman.seconds(60))
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 4. Immediately after unlock, the earlier pre-lock pending timer was cleared so a
+        // single check does not fire an anomaly spanning the lock period.
+        runtime.backend.displays_asleep = false
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 5. Even with zero cycles during an unchecked gap (e.g. sleep/lock where fallback
+        // refreshes were skipped), a pre-gap pending transient must not fire on the first wake check.
+        runtime.backend.advance(spaceman.seconds(600))
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 6. If the window remains visibly parked across awake checks past ANOMALY_SETTLE, it still reports.
+        for item in 0..3 {
+            runtime.backend.advance(spaceman.seconds(2))
+            runtime.check_arrangement(outputs)
+        }
+        assert runtime.backend.journal.any({ item =>
+            item is .Anomaly { anomaly, .. } && (anomaly.kind == .ParkedVisible && anomaly.window == parked.window_id)
+        })
+    }
+}
+
+test "check arrangement skips anomalies during mission control and space transitions" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let parked = window(20)
+        let outputs = outputs()
+        let main = outputs.main().frame
+        let thumb_tiled = spaceman.Rect { x: 200, y: 120, width: 300, height: 180 }
+        let thumb_parked = spaceman.Rect { x: 600, y: 120, width: 86, height: 48 }
+        let backend = FakeBackend { observation: .Some(observation(tiled, main)) }
+        backend.frames.insert(tiled, main)
+        backend.frames.insert(parked, main_parked_frame(main))
+        let runtime = runtime_with_parked(backend, [(parked, main)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), parked)
+        let cancelled = std.sync.Atomic.new(false)
+        // Establish settled state on screen.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.check_arrangement(outputs)
+        // 1. Short Mission Control glance (< ANOMALY_SETTLE total gap) clears a pre-MC
+        // pending timer so it cannot bridge MC and fire immediately after MC closes.
+        runtime.backend.server_frames.insert(tiled, thumb_tiled)
+        runtime.backend.server_frames.insert(parked, thumb_parked)
+        runtime.backend.advance(spaceman.seconds(1))
+        runtime.check_arrangement(outputs)
+        runtime.rt.cycle_cues_cache = .None
+        runtime.backend.mission_control_active = true
+        runtime.backend.advance(spaceman.seconds(1))
+        runtime.check_arrangement(outputs)
+        runtime.backend.mission_control_active = false
+        runtime.backend.advance(spaceman.seconds(2))
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 2. Sustained Mission Control (5s): WindowServer reports scaled thumbnails for both
+        // visible tiles and parked windows; neither cycle() nor check_arrangement() may log anomalies.
+        runtime.backend.mission_control_active = true
+        for item in 0..5 {
+            runtime.backend.advance(spaceman.seconds(1))
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+            runtime.check_arrangement(outputs)
+        }
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 3. Mission Control closes: exit zoom settle still holds off anomaly checks.
+        runtime.backend.mission_control_active = false
+        runtime.backend.advance(spaceman.millis(100))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 4. After Mission Control exit settle expires, a Space slide hold independently
+        // skips anomaly checks and clears any pending timer within ANOMALY_SETTLE.
+        runtime.backend.advance(spaceman.seconds(1))
+        runtime.check_arrangement(outputs)
+        runtime.backend.advance(spaceman.seconds(1))
+        runtime.backend.space_changed_at = .Some(runtime.backend.now())
+        runtime.check_arrangement(outputs)
+        runtime.backend.advance(spaceman.seconds(2))
+        runtime.check_arrangement(outputs)
+        assert !runtime.backend.journal.any({ item => item is .Anomaly { .. } })
+        // 5. After holds expire, a persistent visible parked window still reports ParkedVisible.
+        runtime.backend.server_frames.insert(tiled, main)
+        for item in 0..3 {
+            runtime.backend.advance(spaceman.seconds(2))
+            runtime.check_arrangement(outputs)
+        }
+        assert runtime.backend.journal.any({ item =>
+            item is .Anomaly { anomaly, .. } && (anomaly.kind == .ParkedVisible && anomaly.window == parked.window_id)
+        })
+    }
+}

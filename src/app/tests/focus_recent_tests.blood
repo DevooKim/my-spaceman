@@ -1,0 +1,336 @@
+/// `focus recent` (#926): toggling focus between the two most recently focused
+/// windows on the focused workspace, tiled or floating.
+namespace spaceman.app
+
+pub const BUNDLE: str = "com.example.Test"
+
+/// The editor (10), browser (30) and floating terminal (20) on the main display, editor
+/// focused, as Accessibility reports them.
+fn backend() -> FakeBackend {
+    let frames: [(spaceman.PhysicalWindowId, spaceman.Rect); 3] = [
+        (window(10), frame(50)),
+        (window(20), frame(300)),
+        (window(30), frame(550))
+    ]
+    FakeBackend {
+        frames: spaceman.map_of(frames.to_vec()),
+        focused: .Some(window(10)),
+        frontmost: .Some(window(10).app),
+        observation: .Some(observation_for_windows(BUNDLE, window(10), frames))
+    }
+}
+
+/// Workspace 1: editor and browser tiled, terminal floating.
+fn seed(mut runtime: TestRuntime) {
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(30))
+    runtime.rt.workspaces.own_floating(window(20), spaceman.WorkspaceId.ONE)
+}
+
+fn workspace() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) {
+    let runtime = runtime(backend())
+    seed(mut runtime)
+    (runtime, window(10), window(20), window(30))
+}
+
+fn focus_recent_act(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> Result<(), WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    match runtime.execute(.Action(action, outputs()), std.sync.Atomic.new(false)) {
+        .Some(.Status { result, .. }) => match result { .Ok(_) => .Ok(()), .Err(error) => .Err(error), }
+        _ => assert false
+    }
+}
+
+fn toggle(mut runtime: TestRuntime) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    spaceman.unwrap_ok(focus_recent_act(mut runtime, .FocusRecent))
+}
+
+/// A click: Accessibility reports the window focused, and a retile accepts it into the
+/// workspace-local history.
+fn click(
+    mut runtime: TestRuntime,
+    target: spaceman.PhysicalWindowId
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    runtime.backend.focused = .Some(target)
+    runtime.backend.frontmost = .Some(target.app)
+    spaceman.unwrap_ok(focus_recent_act(mut runtime, .Retile))
+}
+
+fn focus_recent_focus_calls(runtime: TestRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .Focus(window) => Option.Some(window.window_id)
+            _ => Option<u32>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+fn history(runtime: TestRuntime) -> Vec<u32> {
+    [entry.window.window_id for entry in runtime.rt.focus.mru().entries()]
+}
+
+test "toggling returns to the editor then back to the terminal" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, editor, terminal, _) = workspace()
+        click(mut runtime, editor)
+        click(mut runtime, terminal)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(editor)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(terminal)
+    }
+}
+
+test "two windows of the same app toggle between each other" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, editor, _, browser) = workspace()
+        assert editor.app == browser.app
+        click(mut runtime, editor)
+        click(mut runtime, browser)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(editor)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(browser)
+    }
+}
+
+test "clicking a third window makes the terminal the previous one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, editor, terminal, browser) = workspace()
+        click(mut runtime, editor)
+        click(mut runtime, terminal)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(editor)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(terminal)
+        click(mut runtime, browser)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(terminal)
+    }
+}
+
+test "a closed previous window falls back to the next live one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, editor, terminal, browser) = workspace()
+        click(mut runtime, browser)
+        click(mut runtime, editor)
+        click(mut runtime, terminal)
+        assert history(runtime) == [20, 10, 30]
+        runtime.forget_window(spaceman.WorkspaceId.ONE, editor)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(browser)
+    }
+}
+
+test "a single window workspace is a clean no op" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let editor = window(10)
+        let frames: [(spaceman.PhysicalWindowId, spaceman.Rect); 1] = [(editor, frame(50))]
+        let backend = FakeBackend {
+            frames: spaceman.map_of(frames.to_vec()),
+            focused: .Some(editor),
+            frontmost: .Some(editor.app),
+            observation: .Some(observation_for_windows(BUNDLE, editor, frames))
+        }
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, editor)
+        runtime.backend.calls.clear()
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(editor)
+        assert focus_recent_focus_calls(runtime).is_empty()
+    }
+}
+
+test "an empty workspace is a clean no op" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = runtime(FakeBackend.default())
+        toggle(mut runtime)
+        assert focus_recent_focus_calls(runtime).is_empty()
+    }
+}
+
+test "windows of other workspaces are never jumped to" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let editor = window(10)
+        let terminal = window(20)
+        let hidden = window(40)
+        // A parked window on the hidden workspace 2 stays live there across retiles.
+        let parked = main_parked_frame(frame(100))
+        let backend = backend()
+        backend.frames.insert(hidden, parked)
+        let runtime = runtime_with_parked(backend, [(hidden, parked)])
+        seed(mut runtime)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), hidden)
+        click(mut runtime, editor)
+        click(mut runtime, terminal)
+        // The hidden workspace's window sits ahead of both editor and terminal in global MRU.
+        runtime.note_mru_focus(hidden)
+        assert history(runtime) == [40, 20, 10]
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(editor)
+        assert !focus_recent_focus_calls(runtime).contains(40)
+    }
+}
+
+test "toggling right after an unobserved click still bounces back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, editor, terminal, browser) = workspace()
+        click(mut runtime, browser)
+        click(mut runtime, editor)
+        // User clicks terminal and presses `focus recent` before a cycle touches terminal into MRU.
+        runtime.backend.focused = .Some(terminal)
+        runtime.backend.frontmost = .Some(terminal.app)
+        assert history(runtime) == [10, 30]
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(editor)
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(terminal)
+    }
+}
+
+test "a more recent window on another visible display is skipped" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let other = window(40)
+        let backend = backend()
+        backend.frames.insert(other, frame(1100))
+        let runtime = runtime(backend)
+        seed(mut runtime)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(6)), other)
+        click(mut runtime, window(10))
+        runtime.note_mru_focus(other)
+        click(mut runtime, window(20))
+        assert history(runtime) == [20, 40, 10]
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(window(10))
+        assert !focus_recent_focus_calls(runtime).contains(40)
+    }
+}
+
+test "pinned window with hidden home can be toggled without recording hidden home" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let pin = window(40)
+        let ws2 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let ws3 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        let backend = backend()
+        backend.frames.insert(pin, frame(400))
+        let runtime = runtime(backend)
+        seed(mut runtime)
+        runtime.rt.workspaces.own_floating(pin, ws2)
+        assert runtime.rt.workspaces.pin(pin)
+        runtime.record_focused_workspace(ws3)
+        runtime.record_focused_workspace(spaceman.WorkspaceId.ONE)
+        click(mut runtime, window(10))
+        runtime.note_mru_focus(pin)
+        runtime.note_mru_focus(window(10))
+        assert history(runtime) == [10, 40]
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(pin)
+        assert runtime.rt.focus.shown_focus() == .Some((pin, spaceman.WorkspaceId.ONE))
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(window(10))
+        // Focusing the pin must not have poisoned back-and-forth with its hidden home (workspace 2).
+        spaceman.unwrap_ok(focus_recent_act(mut runtime, .WorkspaceBackAndForth))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(ws3)
+    }
+}
+
+test "home pin dragged to another display and set aside foreign pin are skipped" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dragged_pin = window(40)
+        let hidden_pin = window(50)
+        let backend = backend()
+        backend.frames.insert(dragged_pin, frame(1100))
+        backend.frames.insert(hidden_pin, frame(450))
+        let _ = backend.set_aside.insert(hidden_pin)
+        let _ = backend.ordered_out.insert(hidden_pin.window_id)
+        let runtime = runtime(backend)
+        seed(mut runtime)
+        runtime.rt.workspaces.own_floating(dragged_pin, spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.pin(dragged_pin)
+        runtime.rt.workspaces.own_floating(hidden_pin, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+        assert runtime.rt.workspaces.pin(hidden_pin)
+        click(mut runtime, window(10))
+        runtime.note_mru_focus(dragged_pin)
+        runtime.note_mru_focus(hidden_pin)
+        click(mut runtime, window(20))
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(window(10))
+    }
+}
+
+test "cancelled focus recent propagates cancellation" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let runtime = runtime(FakeBackend { focused: .Some(window(99)), frontmost: .Some(window(99).app) })
+        let cancelled = std.sync.Atomic.new(true)
+        assert runtime.focus_recent(outputs(), cancelled) is .Err(.Cancelled)
+    }
+}
+
+test "unfocusable top candidate falls through to next mru window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let editor = window(10)
+        let terminal = window(20)
+        let browser = window(30)
+        let rt = runtime(backend())
+        let _ = rt.backend.refuses_focus.insert(editor)
+        let items: Vec<spaceman.PhysicalWindowId> = [editor, browser]
+        for win in items {
+            rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+                spaceman.Slot { id: spaceman.SlotId { raw: win.window_id.to_u64() }, binding: .Bound(win) }
+            )
+        }
+        rt.rt.workspaces.own_floating(terminal, spaceman.WorkspaceId.ONE)
+        rt.note_mru_focus(browser)
+        rt.note_mru_focus(editor)
+        rt.backend.focused = .Some(terminal)
+        rt.backend.frontmost = .Some(terminal.app)
+        let _ = spaceman.unwrap_ok(rt.focus_recent(outputs(), std.sync.Atomic.new(false)))
+        assert rt.backend.focused == .Some(browser)
+        let mru: Vec<u32> = [entry.window.window_id for entry in rt.rt.focus.mru().entries()]
+        assert mru == [30, 20, 10]
+    }
+}
+
+test "all unfocusable candidates roll back mru" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (runtime, editor, terminal, browser) = workspace()
+        click(mut runtime, browser)
+        click(mut runtime, editor)
+        // Unobserved click on terminal before focus_recent runs; every focus attempt fails.
+        runtime.backend.focused = .Some(terminal)
+        runtime.backend.frontmost = .Some(terminal.app)
+        runtime.backend.focus_outcome = .Some(false)
+        assert history(runtime) == [10, 30]
+        let result = focus_recent_act(mut runtime, .FocusRecent)
+        assert result.is_err()
+        assert history(runtime) == [10, 30]
+    }
+}
+
+test "home pin with unreadable frame is skipped and onscreen is fetched once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let unreadable_pin = window(40)
+        let foreign_pin = window(50)
+        let backend = backend()
+        backend.frames.insert(foreign_pin, frame(450))
+        let runtime = runtime(backend)
+        seed(mut runtime)
+        runtime.rt.workspaces.own_floating(unreadable_pin, spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.pin(unreadable_pin)
+        runtime.rt.workspaces.own_floating(foreign_pin, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+        assert runtime.rt.workspaces.pin(foreign_pin)
+        click(mut runtime, window(10))
+        runtime.note_mru_focus(foreign_pin)
+        runtime.note_mru_focus(unreadable_pin)
+        click(mut runtime, window(20))
+        runtime.backend.server_frames_calls = 0
+        toggle(mut runtime)
+        assert runtime.backend.focused == .Some(foreign_pin)
+        assert runtime.backend.server_frames_calls == 1
+    }
+}

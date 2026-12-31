@@ -1,0 +1,298 @@
+namespace spaceman.app
+
+test "mouse deferred layout does not roll back a switch" {
+    provide { spaceman.Log.Null } {
+        let outgoing = window(10)
+        let incoming = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation(outgoing, frame(50))),
+            managed_outcome: .Some(.Deferred)
+        }
+        backend.frames.insert(outgoing, frame(50))
+        backend.frames.insert(incoming, frame(60))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, outgoing)
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, target, incoming)
+        let result = runtime.switch(target, outputs(), std.sync.Atomic.new(false))
+        assert result.is_ok()
+        // The outgoing window stays parked; layout converges on a later cycle.
+        assert runtime.rt.parked.contains_key(outgoing)
+    }
+}
+
+test "dragging to a tile edge previews a nested insertion" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moving = window(10)
+        let target = window(20)
+        let third = window(30)
+        let backend = FakeBackend { focused: .Some(moving) }
+        backend.frames.insert(moving, frame(50))
+        backend.frames.insert(target, frame(400))
+        backend.frames.insert(third, frame(750))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moving)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, target)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, third)
+        let before = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().to_owned()
+        let _ = spaceman.unwrap_ok(runtime.drop_window(
+            moving,
+            (500, 10),
+            true,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        // Preview moves the siblings on screen without mutating the committed layout (#340).
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout() == before
+        assert spaceman.at(runtime.backend.frames, target) == spaceman.Rect { x: 0, y: 400, width: 500, height: 400 }
+        assert spaceman.at(runtime.backend.frames, third) == spaceman.Rect { x: 500, y: 0, width: 500, height: 800 }
+        assert !runtime.backend.calls.any({ item => item is .Apply(window, _) && window == moving })
+        // Mouse-up at the same point commits the nested insertion.
+        let _ = spaceman.unwrap_ok(runtime.drop_window(
+            moving,
+            (500, 10),
+            false,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        let placements = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(
+            spaceman.Settings.for_output(outputs().main().frame)
+        )
+        assert placements[0].frame == spaceman.Rect { x: 0, y: 0, width: 500, height: 400 }
+        assert placements[1].frame == spaceman.Rect { x: 0, y: 400, width: 500, height: 400 }
+        assert placements[2].frame == spaceman.Rect { x: 500, y: 0, width: 500, height: 800 }
+    }
+}
+
+test "dragging a tiled window over its sibling live previews the swap" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.drop_window(
+            first,
+            (750, 400),
+            true,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        // Preview slides the sibling into the first slot without mutating the committed order (#340).
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [first, second]
+        assert runtime.backend.calls.contains(.Apply(second, spaceman.Rect { x: 0, y: 0, width: 500, height: 800 }))
+        assert !runtime.backend.calls.any({ item => item is .Apply(window, _) && window == first })
+        // Releasing over the sibling commits the swap.
+        let _ = spaceman.unwrap_ok(runtime.drop_window(
+            first,
+            (750, 400),
+            false,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [second, first]
+    }
+}
+
+test "dropping a tiled window on another display moves it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moving = window(10)
+        let target = window(20)
+        let backend = FakeBackend { focused: .Some(moving) }
+        backend.frames.insert(moving, frame(50))
+        backend.frames.insert(target, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moving)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, target)
+        let _ = spaceman.unwrap_ok(runtime.drop_window(
+            moving,
+            (1500, 400),
+            false,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        assert runtime.rt.workspaces.workspace_of(moving) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "releasing resize or drop after workspace switch keeps outgoing workspace parked" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_only = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+        let left = spaceman.Rect { width: 500, height: 800 }
+        let right = spaceman.Rect { x: 500, ..left }
+        // 1. Resize released after switching away must leave outgoing workspace parked and intact.
+        let rt = one_shown_two_parked(left, right)
+        let queue = InputQueue.default()
+        let tracker = GestureTracker.default()
+        tracker.begin([(window(20), right)])
+        rt.backend.mouse_down = true
+        rt.backend.frames.insert(window(20), spaceman.Rect { x: 550, width: 450, ..right })
+        spaceman.unwrap_ok(queue.push(.Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO))))
+        rt.backend.managed_outcome = .Some(.Deferred)
+        let status = dispatch_2(mut rt, spaceman.unwrap(queue.pop()), main_only)
+        rt.backend.managed_outcome = .None
+        assert status.active == [spaceman.WorkspaceId.TWO]
+        let parked_left = spaceman.unwrap(rt.backend.window_server_frame(window(10)))
+        let parked_right = spaceman.unwrap(rt.backend.window_server_frame(window(20)))
+        let saved_before = spaceman.unwrap(rt.backend.workspace_state.clone())
+        rt.backend.mouse_down = false
+        let release = spaceman.unwrap(tracker.finish({ _ => Option.Some(parked_right) }, .None))
+        assert release == .Resize(window(20), parked_right)
+        let before_calls = rt.backend.calls.len()
+        let status = dispatch_2(mut rt, .Gesture(release), main_only)
+        assert status.active == [spaceman.WorkspaceId.TWO]
+        assert rt.backend.calls[before_calls..].all({ item =>
+            !(item is .Apply(w, _) && (w == window(10) || w == window(20)))
+        })
+        assert rt.backend.window_server_frame(window(10)) == .Some(parked_left)
+        assert rt.backend.window_server_frame(window(20)) == .Some(parked_right)
+        assert rt.rt.parked.contains_key(window(10))
+        assert rt.rt.parked.contains_key(window(20))
+        assert rt.backend.persisted.contains(window(10))
+        assert rt.backend.persisted.contains(window(20))
+        assert widths(rt, spaceman.WorkspaceId.ONE, main_only) == [500, 500]
+        assert rt.backend.workspace_state == .Some(saved_before)
+        // 2. Drop released after switching away is also ignored without disturbing hidden workspace.
+        let before_drop = rt.backend.calls.len()
+        let _ = dispatch_2(mut rt, .Gesture(FinalGesture.drop(window(20), (250, 400))), main_only)
+        assert rt.backend.calls[before_drop..].all({ item =>
+            !(item is .Apply(w, _) && (w == window(10) || w == window(20)))
+        })
+        assert rt.rt.workspaces.workspace_of(window(20)) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.parked.contains_key(window(10))
+        assert rt.rt.parked.contains_key(window(20))
+        // 3. Control: resizing on the visible workspace still updates the split normally.
+        let rt = one_shown_two_parked(left, right)
+        let resized = spaceman.Rect { x: 550, width: 450, ..right }
+        let _ = dispatch_2(mut rt, .Gesture(.Resize(window(20), resized)), main_only)
+        assert widths(rt, spaceman.WorkspaceId.ONE, main_only) == [550, 450]
+    }
+}
+
+/// Workspace 1's windows 10 and 20 at `left` and `right`, workspace 2's 30 and 40 parked from there.
+priv fn one_shown_two_parked(left: spaceman.Rect, right: spaceman.Rect) -> TestRuntime {
+    let incoming: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [(window(30), left), (window(40), right)]
+    let backend = FakeBackend {
+        frames: spaceman.map_of(
+            [
+                (window(10), left),
+                (window(20), right),
+                (window(30), spaceman.Rect { x: 999, ..left }),
+                (window(40), spaceman.Rect { x: 999, ..right })
+            ]
+        ),
+        focused: .Some(window(20)),
+        persisted: spaceman.map_of(incoming.clone())
+    }
+    let rt = runtime_with_parked(backend, incoming)
+    bind(mut rt, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut rt, spaceman.WorkspaceId.ONE, window(20))
+    bind(mut rt, spaceman.WorkspaceId.TWO, window(30))
+    bind(mut rt, spaceman.WorkspaceId.TWO, window(40))
+    rt
+}
+
+priv fn widths(rt: TestRuntime, ws: spaceman.WorkspaceId, main_only: spaceman.macos.DisplayOutputs) -> Vec<i32> {
+    [placement.frame.width for placement in rt.rt.workspaces.engine(ws).placements(spaceman.Settings.for_output(main_only.main().frame))]
+}
+
+priv fn dispatch_2(
+    mut rt: TestRuntime,
+    move input: QueuedInput,
+    main_only: spaceman.macos.DisplayOutputs
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let command = match input {
+        .Action(action) => WorkerCommand.Action(action, main_only.clone())
+        .Gesture(gesture) => WorkerCommand.Gesture(gesture, false, main_only.clone())
+    }
+    let .Some(.Status { result, .. }) = rt.execute(command, std.sync.Atomic.new(false)) else { assert false }
+    spaceman.unwrap_ok(result)
+}
+
+test "releasing a previewed swap keeps a layout toggle made while held" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first), mouse_down: true }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.drop_window(first, (750, 400), true, outputs(), cancelled))
+        // Option+/ arrives with the button still held and turns the columns into rows.
+        let _ = spaceman.unwrap_ok(runtime.toggle_layout(outputs(), cancelled))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).root_axis() == .Vertical
+        // Releasing where the swap preview was shown must not bring the columns back (#524).
+        runtime.backend.mouse_down = false
+        let _ = spaceman.unwrap_ok(runtime.drop_window(first, (750, 400), false, outputs(), cancelled))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).root_axis() == .Vertical
+        let bound = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows()
+        bound.sort()
+        assert bound == [first, second]
+        assert runtime.rt.gesture.is_none()
+    }
+}
+
+/// #550: the display under a held cross-display drag switches workspaces;
+/// releasing where the preview was shown drops onto the one shown now.
+test "a held cross display drop follows a destination switch" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let dragged = window(10)
+        let sibling = window(11)
+        let shown = window(20)
+        let backend = FakeBackend { focused: .Some(dragged) }
+        backend.frames.insert(dragged, frame(50))
+        backend.frames.insert(sibling, frame(500))
+        backend.frames.insert(shown, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, dragged)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, sibling)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, shown)
+        let cancelled = std.sync.Atomic.new(false)
+        let point: (i32, i32) = (1500, 400)
+        let _ = spaceman.unwrap_ok(runtime.drop_window(dragged, point, true, outputs(), cancelled))
+        let seven = spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        let _ = spaceman.unwrap_ok(runtime.switch(seven, outputs(), cancelled))
+        assert runtime.is_visible(seven, outputs())
+        assert !runtime.is_visible(spaceman.WorkspaceId.SIX, outputs())
+        let _ = spaceman.unwrap_ok(runtime.drop_window(dragged, point, false, outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(dragged) == .Some(seven)
+        assert !runtime.rt.parked.contains_key(dragged)
+    }
+}
+
+/// #605: the workspace under a held cross-display drag moves to another
+/// display; releasing where the preview was shown drops onto the workspace
+/// shown under the pointer now, not the one that moved away.
+test "a held cross display drop stays under the pointer when its workspace moves" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let dragged = window(10)
+        let sibling = window(11)
+        let shown = window(20)
+        let backend = FakeBackend { focused: .Some(dragged) }
+        backend.frames.insert(dragged, frame(50))
+        backend.frames.insert(sibling, frame(500))
+        backend.frames.insert(shown, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, dragged)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, sibling)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, shown)
+        let cancelled = std.sync.Atomic.new(false)
+        let point: (i32, i32) = (1500, 400)
+        let _ = spaceman.unwrap_ok(runtime.drop_window(dragged, point, true, three_outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, three_outputs(), cancelled))
+        runtime.backend.focused = .Some(shown)
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, three_outputs(), cancelled))
+        let now_under = runtime.shown_at(point, three_outputs())
+        assert runtime.is_visible(spaceman.WorkspaceId.SIX, three_outputs())
+        assert now_under is .Some(workspace) && workspace != spaceman.WorkspaceId.SIX
+        let _ = spaceman.unwrap_ok(runtime.drop_window(dragged, point, false, three_outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(dragged) == now_under
+        assert runtime.rt.workspaces.workspace_of(shown) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}

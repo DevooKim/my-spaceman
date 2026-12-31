@@ -1,0 +1,436 @@
+/// Mission Control, App Exposé, and Show Desktop: holding background cycles,
+/// pointer gestures, hover focus, and focused-window shortcuts while an overview
+/// (or its exit zoom animation) is on screen, without falsely claiming a Space
+/// slide on same-desktop dismissal or fighting small thumbnails and edge-pushed
+/// frames.
+namespace spaceman.app
+
+fn mission_control_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn observe_apps(
+    focused: Option<spaceman.PhysicalWindowId>,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [spaceman.AppObservation.Complete { app: spaceman.ObservedApplication { id: item.0.app, bundle_id: "com.example.App${item.0.app.pid}" }, focused: if (focused == .Some(item.0)) { .Some(item.0) } else { .None }, windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None }] } for item in windows]
+    }
+}
+
+test "mission control holds cycles preserves settled offscreen and settles without space slide" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let left = mission_control_app_window(1, 10)
+        let right = mission_control_app_window(2, 20)
+        let hidden = mission_control_app_window(3, 30)
+        let other_space = mission_control_app_window(4, 40)
+        let outputs = outputs()
+        let parked_hidden = main_parked_frame(frame(100))
+        let backend = FakeBackend {
+            tracks_all_window_ids: true,
+            focused: .Some(left),
+            frontmost: .Some(left.app),
+            observation: .Some(observe_apps(.Some(left), [(left, frame(20)), (right, frame(520))]))
+        }
+        backend.frames.insert(left, frame(20))
+        backend.frames.insert(right, frame(520))
+        backend.frames.insert(hidden, parked_hidden)
+        backend.server_frames.insert(other_space, frame(80))
+        let _ = backend.ordered_out.insert(other_space.window_id)
+        let runtime = runtime_with_parked(backend, [(hidden, frame(100))])
+        bind(mut runtime, spaceman.WorkspaceId.TWO, hidden)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let left_tiled = spaceman.at(runtime.backend.frames, left)
+        let right_tiled = spaceman.at(runtime.backend.frames, right)
+        assert runtime.settled_offscreen(other_space.window_id)
+        // Mission Control opens: WindowServer shows scaled thumbnails on screen
+        // (including hidden workspace and other-Space previews).
+        runtime.backend.mission_control_active = true
+        runtime.backend.server_frames.insert(left, spaceman.Rect { x: 80, y: 80, width: 320, height: 220 })
+        runtime.backend.server_frames.insert(right, spaceman.Rect { x: 440, y: 80, width: 320, height: 220 })
+        runtime.backend.server_frames.insert(hidden, spaceman.Rect { x: 700, y: 500, width: 360, height: 260 })
+        let _ = runtime.backend.ordered_out.remove(other_space.window_id)
+        let snapshots_before = runtime.backend.snapshot_count
+        runtime.backend.calls.clear()
+        // Hold Mission Control open for 4 s across 250 ms rechecks (> OMISSION_SETTLE
+        // and > REPARK_ATTEMPT_LIMIT).
+        for item in 0..16 {
+            let status = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+            assert status.close_recheck.is_some()
+            assert status.space_hold_until.is_some()
+            runtime.backend.advance(MISSION_CONTROL_RECHECK)
+        }
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.backend.snapshot_count == snapshots_before
+        assert runtime.backend.calls.is_empty()
+        assert runtime.rt.parked.reparks(hidden) == 0
+        assert runtime.rt.workspaces.workspace_of(hidden) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.settled_offscreen(other_space.window_id)
+        // Mission Control closes, but thumbnails are still zooming back for 350 ms.
+        runtime.backend.mission_control_active = false
+        let now = runtime.backend.now()
+        let exiting = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let hold_until = spaceman.unwrap(exiting.space_hold_until)
+        assert hold_until == now + MISSION_CONTROL_SETTLE
+        assert runtime.backend.snapshot_count == snapshots_before
+        // Focused-window commands wait out the exit settle; explicit workspace switches do not.
+        assert held_by_space_change(
+            .Action(.Focus(.Right)),
+            .None,
+            .None,
+            .Some(hold_until),
+            now + spaceman.millis(100)
+        ) == .Some(hold_until)
+        assert held_by_space_change(
+            .Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO)),
+            .None,
+            .None,
+            .Some(hold_until),
+            now + spaceman.millis(100)
+        ) == .None
+        // Real frames return once the exit zoom finishes; same-desktop dismissal is not a Space slide.
+        let _ = runtime.backend.server_frames.remove(left)
+        let _ = runtime.backend.server_frames.remove(right)
+        let _ = runtime.backend.server_frames.remove(hidden)
+        let _ = runtime.backend.ordered_out.insert(other_space.window_id)
+        runtime.backend.observation = .Some(observe_apps(.Some(left), [(left, left_tiled), (right, right_tiled)]))
+        runtime.backend.advance(MISSION_CONTROL_SETTLE)
+        assert !runtime.space_slide_just_settled()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs, cancelled))
+        assert runtime.backend.snapshot_count == snapshots_before + 1
+        assert spaceman.at(runtime.backend.frames, left) == left_tiled
+        assert spaceman.at(runtime.backend.frames, right) == right_tiled
+        assert runtime.rt.workspaces.workspace_of(hidden) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+test "clicking or dragging thumbnails during mission control or exit settle is ignored" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let left = mission_control_app_window(1, 10)
+        let right = mission_control_app_window(2, 20)
+        let outputs = outputs()
+        let backend = FakeBackend {
+            focused: .Some(left),
+            frontmost: .Some(left.app),
+            observation: .Some(observe_apps(.Some(left), [(left, frame(20)), (right, frame(520))]))
+        }
+        backend.frames.insert(left, frame(20))
+        backend.frames.insert(right, frame(520))
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let left_before = spaceman.at(runtime.backend.frames, left)
+        let right_before = spaceman.at(runtime.backend.frames, right)
+        // Mission Control active: thumbnail click zoomed width (Resize) and drag to top Spaces bar (Drop).
+        runtime.backend.mission_control_active = true
+        runtime.backend.calls.clear()
+        let thumbnail_zoom = spaceman.Rect { x: 120, y: 120, width: 310, height: 240 }
+        let _ = runtime.execute(.Gesture(.Resize(left, thumbnail_zoom), false, outputs.clone()), cancelled)
+        let _ = runtime.execute(
+            .Gesture(
+                FinalGesture.Drop {
+                    window: left,
+                    point: (500, 8),
+                    bounds: .Some(PointerBounds { min_x: 200, max_x: 500, min_y: 8, max_y: 300 }),
+                    pressed_at: .Some(runtime.backend.now())
+                },
+                false,
+                outputs.clone()
+            ),
+            cancelled
+        )
+        assert runtime.backend.calls.is_empty()
+        // Mission Control dismissed 100 ms ago: a mouse-up landing mid-zoom is still ignored.
+        runtime.backend.mission_control_active = false
+        runtime.backend.advance(spaceman.millis(100))
+        let _ = runtime.execute(.Gesture(.Resize(left, thumbnail_zoom), false, outputs.clone()), cancelled)
+        assert runtime.backend.calls.is_empty()
+        // After exit settle, split weights and horizontal columns are untouched.
+        runtime.backend.observation = .Some(observe_apps(.Some(left), [(left, left_before), (right, right_before)]))
+        runtime.backend.advance(MISSION_CONTROL_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let placements = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(
+            runtime.layout_settings(spaceman.WorkspaceId.ONE, outputs.main().frame)
+        )
+        assert placements[0].frame == left_before
+        assert placements[1].frame == right_before
+    }
+}
+
+test "selecting a parked window in mission control switches cleanly once settled" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let one_tile = mission_control_app_window(1, 10)
+        let two_tile = mission_control_app_window(2, 20)
+        let outputs = outputs()
+        let normal = spaceman.Rect { x: 50, y: 50, width: 400, height: 300 }
+        let parked = main_parked_frame(normal)
+        let backend = FakeBackend {
+            focused: .Some(one_tile),
+            frontmost: .Some(one_tile.app),
+            observation: .Some(observe_apps(.Some(one_tile), [(one_tile, frame(50))]))
+        }
+        backend.frames.insert(one_tile, frame(50))
+        backend.frames.insert(two_tile, parked)
+        let runtime = runtime_with_parked(backend, [(two_tile, normal)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, one_tile)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, two_tile)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        // User clicks `two_tile`'s thumbnail on the main thread (`mission_control_at` recorded),
+        // and Mission Control starts dismissing before the worker's activation cycle runs.
+        runtime.backend.mission_control_at = .Some(runtime.backend.now())
+        runtime.backend.advance(spaceman.millis(50))
+        runtime.backend.focused = .Some(two_tile)
+        runtime.backend.frontmost = .Some(two_tile.app)
+        // While still zooming out, writes could fail or see thumbnail bounds on screen.
+        runtime.backend.position_outcome = .Some(.Unavailable)
+        let held = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert held.space_hold_until.is_some()
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.contains_key(two_tile)
+        // Once the 350 ms exit settle finishes, focus-follow switches cleanly to Workspace 2.
+        runtime.backend.position_outcome = .None
+        runtime.backend.advance(MISSION_CONTROL_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs, cancelled))
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.workspace_of(two_tile) == .Some(spaceman.WorkspaceId.TWO)
+        assert !runtime.rt.parked.contains_key(two_tile)
+        assert runtime.rt.parked.contains_key(one_tile)
+    }
+}
+
+test "focus follows mouse holds during mission control and resumes after settle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let left = mission_control_app_window(1, 10)
+        let right = mission_control_app_window(2, 20)
+        let outputs = outputs()
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[labs]\nfocus_follows_mouse = true\n"
+        ))
+        let backend = FakeBackend {
+            focused: .Some(left),
+            frontmost: .Some(left.app),
+            observation: .Some(observe_apps(.Some(left), [(left, frame(20)), (right, frame(520))]))
+        }
+        backend.frames.insert(left, frame(20))
+        backend.frames.insert(right, frame(520))
+        let runtime = runtime_with_config(backend, config)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let hover_point: (i32, i32) = (750, 300)
+        runtime.backend.pointer = .Some(hover_point)
+        // Active Mission Control suppresses hover focus.
+        runtime.backend.mission_control_active = true
+        runtime.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(runtime.focus_hovered(right.window_id, hover_point, outputs.clone()))
+        assert runtime.backend.focused == .Some(left)
+        assert runtime.backend.calls.is_empty()
+        // Still suppressed 100 ms into exit settle.
+        runtime.backend.mission_control_active = false
+        runtime.backend.advance(spaceman.millis(100))
+        let _ = spaceman.unwrap_ok(runtime.focus_hovered(right.window_id, hover_point, outputs.clone()))
+        assert runtime.backend.focused == .Some(left)
+        // Resumes cleanly once settled.
+        runtime.backend.advance(MISSION_CONTROL_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.focus_hovered(right.window_id, hover_point, outputs))
+        assert runtime.backend.focused == .Some(right)
+    }
+}
+
+test "small scaled thumbnails and transient edge pushed tiles are not fought" {
+    provide { spaceman.Log.Null } {
+        let tiled = mission_control_app_window(1, 10)
+        let small_parked = mission_control_app_window(2, 20)
+        let outputs = outputs()
+        let small_original = spaceman.Rect { x: 100, y: 100, width: 400, height: 300 }
+        let parked_pos = main_parked_frame(small_original)
+        // Scaled by < 64 px (360x270 vs 400x300): still a scaled Exposé thumbnail while AX is parked.
+        let lightly_scaled_thumbnail = spaceman.Rect { x: 250, y: 250, width: 360, height: 270 }
+        let backend = FakeBackend {
+            observation: .Some(observe_apps(.Some(tiled), [(tiled, frame(20))])),
+            frontmost: .Some(tiled.app),
+            focused: .Some(tiled)
+        }
+        backend.frames.insert(tiled, outputs.main().frame)
+        backend.frames.insert(small_parked, parked_pos)
+        backend.server_frames.insert(small_parked, lightly_scaled_thumbnail)
+        // Show Desktop / Genie pushes `tiled`'s WindowServer bounds off the bottom of every display
+        // while AX stays centered on Main.
+        backend.server_frames.insert(tiled, spaceman.Rect { x: 20, y: 760, width: 1000, height: 800 })
+        let runtime = runtime_with_parked(backend, [(small_parked, small_original)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, small_parked)
+        for item in 0..=REPARK_ATTEMPT_LIMIT {
+            let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+            let visible = runtime.visible_workspaces(outputs)
+            let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+            runtime.recover_stranded_visible(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+            runtime.backend.advance(spaceman.seconds(3))
+        }
+        assert runtime.rt.parked.reparks(small_parked) == 0
+        assert runtime.rt.workspaces.workspace_of(small_parked) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.backend.calls.is_empty()
+    }
+}
+
+test "switching macos desktops through mission control preserves and restores departed layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let left = mission_control_app_window(1, 10)
+        let right = mission_control_app_window(2, 20)
+        let other_desktop = mission_control_app_window(3, 30)
+        let outputs = outputs()
+        let backend = FakeBackend {
+            tracks_all_window_ids: true,
+            focused: .Some(left),
+            frontmost: .Some(left.app),
+            observation: .Some(observe_apps(.Some(left), [(left, frame(20)), (right, frame(520))]))
+        }
+        backend.frames.insert(left, frame(20))
+        backend.frames.insert(right, frame(520))
+        backend.server_frames.insert(other_desktop, frame(80))
+        let _ = backend.ordered_out.insert(other_desktop.window_id)
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        // Give Desktop 1 a custom 70/30 split so a fresh adoption would lose it.
+        let widened = spaceman.Rect { x: 0, y: 0, width: 700, height: 800 }
+        runtime.backend.frames.insert(left, widened)
+        let _ = spaceman.unwrap_ok(runtime.resize_window(left, widened, false, outputs.clone(), cancelled))
+        let custom_left = spaceman.at(runtime.backend.frames, left)
+        let custom_right = spaceman.at(runtime.backend.frames, right)
+        assert custom_left.width == 700
+        // Open Mission Control: thumbnails move on screen, then user clicks Desktop 2.
+        runtime.backend.mission_control_active = true
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.backend.mission_control_active = false
+        runtime.backend.space_changed_at = .Some(runtime.backend.now())
+        runtime.backend.focused = .Some(other_desktop)
+        runtime.backend.frontmost = .Some(other_desktop.app)
+        let _ = runtime.backend.ordered_out.insert(left.window_id)
+        let _ = runtime.backend.ordered_out.insert(right.window_id)
+        let _ = runtime.backend.ordered_out.remove(other_desktop.window_id)
+        runtime.backend.server_frames.insert(left, custom_left)
+        runtime.backend.server_frames.insert(right, custom_right)
+        runtime.backend.frames.insert(other_desktop, frame(80))
+        runtime.backend.observation = .Some(observe_apps(.Some(other_desktop), [(other_desktop, frame(80))]))
+        // Held through both Mission Control exit and Space slide settle.
+        let held = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert held.space_hold_until.is_some()
+        runtime.backend.advance(SPACE_TRANSITION_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(other_desktop) == .Some(spaceman.WorkspaceId.ONE)
+        // Return to Desktop 1 via Mission Control (observing in reverse order):
+        // the saved 70/30 left | right layout is restored intact.
+        runtime.backend.mission_control_active = true
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        runtime.backend.mission_control_active = false
+        runtime.backend.space_changed_at = .Some(runtime.backend.now())
+        runtime.backend.focused = .Some(right)
+        runtime.backend.frontmost = .Some(right.app)
+        let _ = runtime.backend.ordered_out.insert(other_desktop.window_id)
+        let _ = runtime.backend.ordered_out.remove(left.window_id)
+        let _ = runtime.backend.ordered_out.remove(right.window_id)
+        runtime.backend.observation = .Some(observe_apps(.Some(right), [(right, custom_right), (left, custom_left)]))
+        runtime.backend.advance(SPACE_TRANSITION_SETTLE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let placements = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(
+            runtime.layout_settings(spaceman.WorkspaceId.ONE, outputs.main().frame)
+        )
+        assert placements[0].window == .Some(left)
+        assert placements[0].frame.width == 700
+        assert placements[1].window == .Some(right)
+    }
+}
+
+test "dragging a tile into mission control does not abandon and layout until mission control closes" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let left = mission_control_app_window(1, 10)
+        let right = mission_control_app_window(2, 20)
+        let outputs = outputs()
+        let backend = FakeBackend {
+            focused: .Some(left),
+            frontmost: .Some(left.app),
+            observation: .Some(observe_apps(.Some(left), [(left, frame(20)), (right, frame(520))]))
+        }
+        backend.frames.insert(left, frame(20))
+        backend.frames.insert(right, frame(520))
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        let left_before = spaceman.at(runtime.backend.frames, left)
+        let right_before = spaceman.at(runtime.backend.frames, right)
+        // Begin a real title-bar drag on the desktop (`preview: true` sets `runtime.gesture`).
+        runtime.backend.mouse_down = true
+        let _ = runtime.execute(
+            .Gesture(
+                FinalGesture.Drop {
+                    window: left,
+                    point: (750, 300),
+                    bounds: .Some(PointerBounds { min_x: 250, max_x: 750, min_y: 250, max_y: 300 }),
+                    pressed_at: .Some(runtime.backend.now())
+                },
+                true,
+                outputs.clone()
+            ),
+            cancelled
+        )
+        assert runtime.rt.gesture.is_some()
+        // User carries the drag to the top screen edge, opening Mission Control, and releases.
+        runtime.backend.mission_control_active = true
+        runtime.backend.mouse_down = false
+        runtime.backend.calls.clear()
+        // Neither `Retile` nor `FocusHovered` may run `abandon_gesture` / `layout_workspace` while MC is open.
+        let _ = runtime.execute(.Action(.Retile, outputs.clone()), cancelled)
+        let _ = runtime.execute(
+            .Action(WorkerAction.FocusHovered { window_id: right.window_id, point: (750, 300) }, outputs.clone()),
+            cancelled
+        )
+        assert runtime.backend.calls.is_empty()
+        assert runtime.rt.gesture.is_some()
+        // Once Mission Control closes and exit settle finishes, the next Retile abandons the
+        // previewed drag and restores the saved layout cleanly.
+        runtime.backend.mission_control_active = false
+        runtime.backend.advance(MISSION_CONTROL_RECHECK + MISSION_CONTROL_SETTLE)
+        runtime.backend.observation = .Some(observe_apps(.Some(left), [(left, left_before), (right, right_before)]))
+        let _ = runtime.execute(.Action(.Retile, outputs), cancelled)
+        assert runtime.rt.gesture.is_none()
+        assert spaceman.at(runtime.backend.frames, left) == left_before
+        assert spaceman.at(runtime.backend.frames, right) == right_before
+    }
+}
+
+test "one pixel hidpi rounding still recovers stranded tiles and reparks drifted windows" {
+    provide { spaceman.Log.Null } {
+        assert is_focused_command(.Action(.Focus(.Right)))
+        assert !is_focused_command(.Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        let stranded_tile = mission_control_app_window(1, 10)
+        let drifted_parked = mission_control_app_window(2, 20)
+        let outputs = outputs()
+        // Off-display stranded bottom sliver whose CGWindowList width/height differ by 1 px from AXSize.
+        let ax_sliver = spaceman.Rect { x: 20, y: 795, width: 500, height: 400 }
+        let cg_sliver = spaceman.Rect { width: 499, height: 399, ..ax_sliver }
+        // Parked window that drifted onto the screen in CGWindowList with 1-px smaller size than AXSize.
+        let original = spaceman.Rect { x: 100, y: 100, width: 500, height: 400 }
+        let parked_pos = main_parked_frame(original)
+        let cg_drifted = spaceman.Rect { x: 120, y: 120, width: 499, height: 399 }
+        let backend = FakeBackend { frontmost: .Some(stranded_tile.app), focused: .Some(stranded_tile) }
+        backend.frames.insert(stranded_tile, ax_sliver)
+        backend.server_frames.insert(stranded_tile, cg_sliver)
+        backend.frames.insert(drifted_parked, parked_pos)
+        backend.server_frames.insert(drifted_parked, cg_drifted)
+        let runtime = runtime_with_parked(backend, [(drifted_parked, original)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, stranded_tile)
+        bind(mut runtime, spaceman.WorkspaceId.TWO, drifted_parked)
+        let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+        let visible = runtime.visible_workspaces(outputs)
+        let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+        runtime.recover_stranded_visible(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+        // 1-px rounding did NOT fool repark into treating `drifted_parked` as an Exposé thumbnail...
+        assert runtime.rt.parked.reparks(drifted_parked) == 1
+        // ...and did NOT fool stranded recovery into skipping `stranded_tile`.
+        assert spaceman.at(runtime.backend.frames, stranded_tile) == outputs.main().frame
+    }
+}

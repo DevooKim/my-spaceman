@@ -1,0 +1,449 @@
+namespace spaceman.app
+
+fn press(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let cancelled = std.sync.Atomic.new(false)
+    let .Some(.Status { result, .. }) = runtime.execute(.Action(action, outputs()), cancelled) else { assert false }
+    spaceman.unwrap_ok(result)
+}
+
+fn observe_cycle(mut runtime: TestRuntime) -> CycleStatus needs { spaceman.Log, std.sys.Clock } {
+    let cancelled = std.sync.Atomic.new(false)
+    spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+}
+
+fn ghost_slots_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: pid.to_u64() }, window_id }
+}
+
+fn multi_app_observation(apps: [(view str, spaceman.PhysicalWindowId, spaceman.Rect)]) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [spaceman.AppObservation.Complete { app: spaceman.ObservedApplication { id: item.1.app, bundle_id: item.0.to_owned() }, focused: .Some(item.1), windows: [spaceman.ObservedWindow { id: item.1, frame: item.2, resizable: true, title: .None, document: .None }] } for item in apps]
+    }
+}
+
+fn assert_clean_persisted_state(rt: TestRuntime) {
+    let state = rt.rt.workspaces.state()
+    spaceman.unwrap_ok(state.validate())
+    let json = spaceman.encode(state)
+    let round_tripped = spaceman.unwrap_ok(spaceman.decode<spaceman.workspace.WorkspaceState>(json))
+    spaceman.unwrap_ok(round_tripped.validate())
+    assert !json.contains("${spaceman.runtime.GHOST_SLOT_BIT}")
+    for ws in spaceman.WorkspaceId.all_slots() {
+        let engine = rt.rt.workspaces.engine(ws)
+        spaceman.unwrap_ok(engine.layout().validate(engine.model().workspace.slots))
+        for slot in engine.model().workspace.slots {
+            assert !spaceman.runtime.is_ghost_slot(slot.id)
+        }
+        for slot_id in engine.layout().slots() {
+            assert !spaceman.runtime.is_ghost_slot(slot_id)
+        }
+    }
+    for window in rt.backend.persisted.keys_view() {
+        assert window.window_id > 0
+    }
+}
+
+fn rects_disjoint(a: spaceman.Rect, b: spaceman.Rect) -> bool {
+    a.x + a.width <= b.x
+        || b.x + b.width <= a.x
+        || a.y + a.height <= b.y
+        || b.y + b.height <= a.y
+}
+
+test "single app launch on empty workspace emits full desk ghost slot and clears when bound" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[settings.gaps]\nouter = 12\ninner = 10\n[[workspaces]]\nworkspace = 2\nlaunch = \"com.tinyspeck.slackmacgap\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let main_frame = outputs().main().frame
+        let expected_full = rt.layout_settings(spaceman.WorkspaceId.ONE, main_frame).single()
+        let switched = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert switched.ghost_displays.len() == 1
+        let gd = switched.ghost_displays[0]
+        assert gd.display_id == "main-id"
+        assert gd.workspace == .Some(spaceman.WorkspaceId.TWO)
+        assert gd.slots.len() == 1
+        assert gd.slots[0].bundle_id == "com.tinyspeck.slackmacgap"
+        assert gd.slots[0].frame == expected_full
+        assert gd.slots[0].single
+        assert switched.close_recheck.is_some()
+        assert_clean_persisted_state(rt)
+        // Periodic Retile while still launching keeps the ghost slot alive.
+        rt.backend.advance(spaceman.seconds(2))
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+        let retiled = press(mut rt, .Retile)
+        assert retiled.ghost_displays.len() == 1
+        assert retiled.ghost_displays[0].slots[0].frame == expected_full
+        // Window arrives -> binds to that exact full-desk frame and ghost slots clear immediately.
+        let slack = ghost_slots_app_window(42, 200)
+        let initial = frame(80)
+        rt.backend.frames.insert(slack, initial)
+        rt.backend.server_frames.insert(slack, initial)
+        rt.backend.observation = .Some(observation_for("com.tinyspeck.slackmacgap", slack, initial))
+        let settled = observe_cycle(mut rt)
+        assert settled.ghost_displays.is_empty()
+        assert spaceman.at(rt.backend.frames, slack) == expected_full
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "multi app launch places arriving windows into final frames with zero churn" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<str> = ["dwindle", "columns"]
+        for layout_mode in items {
+            let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                "\nversion = 1\n[settings]\nlayout = \"$layout_mode\"\n[settings.gaps]\nouter = 10\ninner = 8\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\", \"com.brave.Browser\"]\n"
+            ))
+            let rt = runtime_with_config(FakeBackend.default(), config)
+            let switched = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.THREE))
+            assert switched.ghost_displays.len() == 1
+            let initial_slots = switched.ghost_displays[0].slots
+            assert initial_slots.len() == 3
+            assert initial_slots.all({ item => !item.single })
+            let (reserved_a, reserved_b, reserved_c) = (
+                initial_slots[0].frame,
+                initial_slots[1].frame,
+                initial_slots[2].frame
+            )
+            assert rects_disjoint(reserved_a, reserved_b)
+            assert rects_disjoint(reserved_a, reserved_c)
+            assert rects_disjoint(reserved_b, reserved_c)
+            assert_clean_persisted_state(rt)
+            // 1. App A arrives first: placed directly into its final frame `reserved_a`.
+            let win_a = ghost_slots_app_window(101, 1001)
+            rt.backend.frames.insert(win_a, frame(40))
+            rt.backend.server_frames.insert(win_a, frame(40))
+            rt.backend.observation = .Some(multi_app_observation([("com.mitchellh.ghostty", win_a, frame(40))]))
+            let after_a = observe_cycle(mut rt)
+            let frame_a_initial = spaceman.at(rt.backend.frames, win_a)
+            assert frame_a_initial == reserved_a
+            assert after_a.ghost_displays.len() == 1
+            assert [(s.bundle_id.clone(), s.frame) for s in after_a.ghost_displays[0].slots] == [
+                ("com.apple.Notes", reserved_b),
+                ("com.brave.Browser", reserved_c)
+            ]
+            assert_clean_persisted_state(rt)
+            // 2. App B arrives second: A's frame does NOT move or resize by a single point.
+            let win_b = ghost_slots_app_window(102, 1002)
+            rt.backend.frames.insert(win_b, frame(120))
+            rt.backend.server_frames.insert(win_b, frame(120))
+            rt.backend.calls.clear()
+            rt.backend.observation = .Some(multi_app_observation(
+                [("com.mitchellh.ghostty", win_a, frame_a_initial), ("com.apple.Notes", win_b, frame(120))]
+            ))
+            let after_b = observe_cycle(mut rt)
+            let frame_b_initial = spaceman.at(rt.backend.frames, win_b)
+            assert spaceman.at(rt.backend.frames, win_a) == frame_a_initial
+            assert frame_b_initial == reserved_b
+            assert !rt.backend.calls.any({ item => item is .Apply(w, _) && w == win_a })
+            assert [(s.bundle_id.clone(), s.frame) for s in after_b.ghost_displays[0].slots] == [
+                ("com.brave.Browser", reserved_c)
+            ]
+            assert_clean_persisted_state(rt)
+            // 3. App C arrives third: neither A nor B moves or resizes, and ghost slots clear.
+            let win_c = ghost_slots_app_window(103, 1003)
+            rt.backend.frames.insert(win_c, frame(200))
+            rt.backend.server_frames.insert(win_c, frame(200))
+            rt.backend.calls.clear()
+            rt.backend.observation = .Some(multi_app_observation(
+                [
+                    ("com.mitchellh.ghostty", win_a, frame_a_initial),
+                    ("com.apple.Notes", win_b, frame_b_initial),
+                    ("com.brave.Browser", win_c, frame(200))
+                ]
+            ))
+            let after_c = observe_cycle(mut rt)
+            assert after_c.ghost_displays.is_empty()
+            assert spaceman.at(rt.backend.frames, win_a) == frame_a_initial
+            assert spaceman.at(rt.backend.frames, win_b) == frame_b_initial
+            assert spaceman.at(rt.backend.frames, win_c) == reserved_c
+            assert !rt.backend.calls.any({ item => item is .Apply(w, _) && (w == win_a || w == win_b) })
+            assert_clean_persisted_state(rt)
+        }
+    }
+}
+
+test "out of order arrival claims each apps exact reserved slot without swapping or resizing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[settings]\nlayout = \"dwindle\"\n[settings.gaps]\nouter = 12\ninner = 10\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\", \"com.brave.Browser\"]\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let switched = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.THREE))
+        let slots = switched.ghost_displays[0].slots
+        let (reserved_a, reserved_b, reserved_c) = (slots[0].frame, slots[1].frame, slots[2].frame)
+        let (key_a, key_b) = (slots[0].key, slots[1].key)
+        // C arrives FIRST (before A and B!).
+        let win_c = ghost_slots_app_window(203, 2003)
+        rt.backend.frames.insert(win_c, frame(50))
+        rt.backend.server_frames.insert(win_c, frame(50))
+        rt.backend.observation = .Some(multi_app_observation([("com.brave.Browser", win_c, frame(50))]))
+        let after_c = observe_cycle(mut rt)
+        assert spaceman.at(rt.backend.frames, win_c) == reserved_c
+        assert [(s.key.clone(), s.bundle_id.clone(), s.frame) for s in after_c.ghost_displays[0].slots] == [
+            (key_a, "com.mitchellh.ghostty", reserved_a),
+            (key_b, "com.apple.Notes", reserved_b)
+        ]
+        assert_clean_persisted_state(rt)
+        // A arrives SECOND -> claims `reserved_a`; C does not move.
+        let win_a = ghost_slots_app_window(201, 2001)
+        rt.backend.frames.insert(win_a, frame(90))
+        rt.backend.server_frames.insert(win_a, frame(90))
+        rt.backend.calls.clear()
+        rt.backend.observation = .Some(multi_app_observation(
+            [("com.brave.Browser", win_c, reserved_c), ("com.mitchellh.ghostty", win_a, frame(90))]
+        ))
+        let after_a = observe_cycle(mut rt)
+        assert spaceman.at(rt.backend.frames, win_a) == reserved_a
+        assert spaceman.at(rt.backend.frames, win_c) == reserved_c
+        assert !rt.backend.calls.any({ item => item is .Apply(w, _) && w == win_c })
+        assert after_a.ghost_displays[0].slots.len() == 1
+        assert after_a.ghost_displays[0].slots[0].frame == reserved_b
+        assert_clean_persisted_state(rt)
+        // B arrives LAST -> claims `reserved_b`; A and C do not move.
+        let win_b = ghost_slots_app_window(202, 2002)
+        rt.backend.frames.insert(win_b, frame(130))
+        rt.backend.server_frames.insert(win_b, frame(130))
+        rt.backend.calls.clear()
+        rt.backend.observation = .Some(multi_app_observation(
+            [
+                ("com.brave.Browser", win_c, reserved_c),
+                ("com.mitchellh.ghostty", win_a, reserved_a),
+                ("com.apple.Notes", win_b, frame(130))
+            ]
+        ))
+        let after_b = observe_cycle(mut rt)
+        assert after_b.ghost_displays.is_empty()
+        assert spaceman.at(rt.backend.frames, win_a) == reserved_a
+        assert spaceman.at(rt.backend.frames, win_b) == reserved_b
+        assert spaceman.at(rt.backend.frames, win_c) == reserved_c
+        assert !rt.backend.calls.any({ item => item is .Apply(w, _) && (w == win_a || w == win_c) })
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "launch timeout expires unlaunched ghost slot and reclaims space for live siblings" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[settings]\nlayout = \"dwindle\"\n[[workspaces]]\nworkspace = 3\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\", \"com.brave.Browser\"]\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let t0 = rt.backend.now()
+        let switched = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.THREE))
+        assert switched.close_recheck == .Some(t0 + LAUNCH_ROUTE_TIMEOUT)
+        let reserved_b = switched.ghost_displays[0].slots[1].frame
+        // A and B arrive at t = 2s; C never launches.
+        rt.backend.advance(spaceman.seconds(2))
+        let win_a = ghost_slots_app_window(301, 3001)
+        let win_b = ghost_slots_app_window(302, 3002)
+        let items: Vec<spaceman.PhysicalWindowId> = [win_a, win_b]
+        for w in items {
+            rt.backend.frames.insert(w, frame(60))
+            rt.backend.server_frames.insert(w, frame(60))
+        }
+        rt.backend.observation = .Some(multi_app_observation(
+            [("com.mitchellh.ghostty", win_a, frame(60)), ("com.apple.Notes", win_b, frame(80))]
+        ))
+        let mid = observe_cycle(mut rt)
+        assert mid.ghost_displays.len() == 1
+        assert mid.ghost_displays[0].slots.len() == 1
+        assert mid.ghost_displays[0].slots[0].bundle_id == "com.brave.Browser"
+        assert spaceman.at(rt.backend.frames, win_b) == reserved_b
+        assert mid.close_recheck == .Some(t0 + LAUNCH_ROUTE_TIMEOUT)
+        // Advance past LAUNCH_ROUTE_TIMEOUT (15s total): C's ghost slot vanishes and B expands to
+        // fill the full right half on that exact cycle.
+        let frame_a = spaceman.at(rt.backend.frames, win_a)
+        let frame_b = spaceman.at(rt.backend.frames, win_b)
+        rt.backend.advance(LAUNCH_ROUTE_TIMEOUT - spaceman.seconds(2))
+        rt.backend.observation = .Some(multi_app_observation(
+            [("com.mitchellh.ghostty", win_a, frame_a), ("com.apple.Notes", win_b, frame_b)]
+        ))
+        let expired = observe_cycle(mut rt)
+        assert expired.ghost_displays.is_empty()
+        assert expired.close_recheck == .None
+        assert spaceman.at(rt.backend.frames, win_a).width == 500
+        assert spaceman.at(rt.backend.frames, win_b).width == 500
+        assert spaceman.at(rt.backend.frames, win_b).height == 800
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "floating bundles never leave tile holes in single or multi app launches" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Built-in float (`anomaly.hex`) + rule-floated app alongside a tiled app (`com.apple.Notes`).
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[rules]]\nbundle_id = \"com.example.FloatTool\"\naction = \"float\"\n[[workspaces]]\nworkspace = 2\nlaunch = [\"anomaly.hex\", \"com.apple.Notes\", \"com.example.FloatTool\"]\n[[workspaces]]\nworkspace = 4\nlaunch = \"anomaly.hex\"\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let main_frame = outputs().main().frame
+        // Lone floating app on empty workspace 4 emits zero tile ghost slots.
+        let ws4 = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.FOUR))
+        assert ws4.ghost_displays.is_empty()
+        // Workspace 2 launches all 3 apps, but reserves only 1 full-desk tile slot for Notes.
+        rt.backend.advance(LAUNCH_DEBOUNCE)
+        let ws2 = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert ws2.ghost_displays.len() == 1
+        assert ws2.ghost_displays[0].slots.len() == 1
+        assert ws2.ghost_displays[0].slots[0].bundle_id == "com.apple.Notes"
+        assert ws2.ghost_displays[0].slots[0].frame == main_frame
+        assert ws2.ghost_displays[0].slots[0].single
+        // Notes arrives -> fills the whole display with no hole left for Hex or FloatTool.
+        let notes = ghost_slots_app_window(401, 4001)
+        rt.backend.frames.insert(notes, frame(50))
+        rt.backend.server_frames.insert(notes, frame(50))
+        rt.backend.observation = .Some(observation_for("com.apple.Notes", notes, frame(50)))
+        let after_notes = observe_cycle(mut rt)
+        assert after_notes.ghost_displays.is_empty()
+        assert spaceman.at(rt.backend.frames, notes) == main_frame
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "switching away hides ghost overlay while preserving background out of order routing and pause clears" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[settings]\nlayout = \"columns\"\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let on_two = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert on_two.ghost_displays.len() == 1
+        assert on_two.ghost_displays[0].slots.len() == 2
+        // Switching away to workspace 1 hides workspace 2's ghost overlay immediately.
+        let on_one = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+        assert on_one.ghost_displays.is_empty()
+        assert rt.pending_launch_workspace("com.mitchellh.ghostty") == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.pending_launch_workspace("com.apple.Notes") == .Some(spaceman.WorkspaceId.TWO)
+        // While hidden on workspace 1, Notes (2nd) arrives BEFORE Ghostty (1st)!
+        let notes = ghost_slots_app_window(502, 5002)
+        rt.backend.frames.insert(notes, frame(100))
+        rt.backend.server_frames.insert(notes, frame(100))
+        rt.backend.observation = .Some(observation_for("com.apple.Notes", notes, frame(100)))
+        let bg1 = observe_cycle(mut rt)
+        assert bg1.ghost_displays.is_empty()
+        assert rt.rt.workspaces.workspace_of(notes) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.parked.contains_key(notes)
+        assert_clean_persisted_state(rt)
+        // Ghostty (1st) arrives next while still on workspace 1.
+        let ghostty = ghost_slots_app_window(501, 5001)
+        rt.backend.frames.insert(ghostty, frame(140))
+        rt.backend.server_frames.insert(ghostty, frame(140))
+        rt.backend.observation = .Some(observation_for("com.mitchellh.ghostty", ghostty, frame(140)))
+        let bg2 = observe_cycle(mut rt)
+        assert bg2.ghost_displays.is_empty()
+        assert rt.rt.workspaces.workspace_of(ghostty) == .Some(spaceman.WorkspaceId.TWO)
+        // Switching back to workspace 2 reveals Ghostty on the left (x = 0) and Notes on the right (x = 500)!
+        let back_on_two = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert back_on_two.ghost_displays.is_empty()
+        assert spaceman.at(rt.backend.frames, ghostty).x == 0
+        assert spaceman.at(rt.backend.frames, notes).x == 500
+        assert_clean_persisted_state(rt)
+        // Display sleep and RestoreAll (pause/quit) clear active ghost overlays immediately.
+        let cfg2 = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[workspaces]]\nworkspace = 4\nlaunch = \"com.brave.Browser\"\n"
+        ))
+        rt.replace_config(cfg2)
+        let on_four = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.FOUR))
+        assert on_four.ghost_displays.len() == 1
+        rt.backend.displays_asleep = true
+        assert rt.status(0, outputs()).ghost_displays.is_empty()
+        rt.backend.displays_asleep = false
+        assert rt.status(0, outputs()).ghost_displays.len() == 1
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = rt.execute(.RestoreAll(.Some(outputs())), cancelled)
+        assert rt.rt.pending_launches.is_empty()
+        assert rt.status(0, outputs()).ghost_displays.is_empty()
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "fullscreen layout with live tile does not overlay ghost slots on top" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n"
+        ))
+        let ghostty = ghost_slots_app_window(601, 6001)
+        let main_frame = outputs().main().frame
+        let backend = FakeBackend { focused: .Some(ghostty), frontmost: .Some(ghostty.app) }
+        backend.frames.insert(ghostty, main_frame)
+        backend.server_frames.insert(ghostty, main_frame)
+        let rt = runtime_with_config(backend, config)
+        rt.rt.memory.bundles.insert(ghostty.app, "com.mitchellh.ghostty")
+        bind(mut rt, spaceman.WorkspaceId.TWO, ghostty)
+        rt.rt.workspaces.set_deck(spaceman.WorkspaceId.TWO, .Monocle)
+        // Switching to workspace 2 sees Ghostty already live in Fullscreen Layout and launches Notes,
+        // without covering Ghostty's fullscreen tile with a ghost overlay.
+        let status = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert rt.rt.workspaces.deck(spaceman.WorkspaceId.TWO).is_monocle()
+        assert rt.pending_launch_workspace("com.apple.Notes") == .Some(spaceman.WorkspaceId.TWO)
+        assert status.ghost_displays.is_empty()
+        assert spaceman.at(rt.backend.frames, ghostty) == main_frame
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "displacing pending launch to another workspace clears old ghost stage" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n[[workspaces]]\nworkspace = 3\nlaunch = \"com.apple.Notes\"\n"
+        ))
+        let ghostty = ghost_slots_app_window(701, 7001)
+        let main_frame = outputs().main().frame
+        let backend = FakeBackend { focused: .Some(ghostty), frontmost: .Some(ghostty.app) }
+        backend.frames.insert(ghostty, main_frame)
+        backend.server_frames.insert(ghostty, main_frame)
+        let rt = runtime_with_config(backend, config)
+        rt.rt.memory.bundles.insert(ghostty.app, "com.mitchellh.ghostty")
+        bind(mut rt, spaceman.WorkspaceId.TWO, ghostty)
+        let on_two = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        assert on_two.ghost_displays.len() == 1
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).has_ghost_stage()
+        let on_three = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.THREE))
+        assert on_three.ghost_displays.len() == 1
+        assert on_three.ghost_displays[0].workspace == .Some(spaceman.WorkspaceId.THREE)
+        assert !rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).has_ghost_stage()
+        assert_clean_persisted_state(rt)
+    }
+}
+
+test "toggle axis while ghost staged keeps persisted layout consistent with projection" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "\nversion = 1\n[settings]\nlayout = \"dwindle\"\n[[workspaces]]\nworkspace = 2\nlaunch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\", \"com.brave.Browser\"]\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let _ = press(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+        // Notes (slot 2) and Brave (slot 3) land into the inner vertical split while Ghostty's
+        // root-left ghost slot is still launching: Horizontal(ghost, Vertical(Notes, Brave)).
+        let notes = ghost_slots_app_window(801, 8001)
+        let brave = ghost_slots_app_window(802, 8002)
+        let main_frame = outputs().main().frame
+        let items: Vec<spaceman.PhysicalWindowId> = [notes, brave]
+        for win in items {
+            rt.backend.frames.insert(win, main_frame)
+            rt.backend.server_frames.insert(win, main_frame)
+        }
+        rt.backend.observation = .Some(multi_app_observation(
+            [("com.apple.Notes", notes, main_frame), ("com.brave.Browser", brave, main_frame)]
+        ))
+        let _ = observe_cycle(mut rt)
+        let staged_root_before = rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).root_axis()
+        let real_before = rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).layout().to_owned()
+        // Toggling root axis flips the staged root without independently flipping the unwrapped
+        // inner split in persisted `layout`.
+        rt.rt.workspaces.engines[spaceman.WorkspaceId.TWO.index()].toggle_axis()
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).root_axis() != staged_root_before
+        let after_toggle = rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).layout().to_owned()
+        assert after_toggle.root_axis() == real_before.root_axis()
+        // Expiring Ghostty's ghost slot preserves the exact persisted layout computed at toggle time.
+        rt.backend.advance(LAUNCH_ROUTE_TIMEOUT)
+        let _ = observe_cycle(mut rt)
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.TWO).layout() == after_toggle
+        assert_clean_persisted_state(rt)
+    }
+}

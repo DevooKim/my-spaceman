@@ -1,0 +1,721 @@
+namespace spaceman.app
+
+/// Three tiles side by side on the main display, the first one focused.
+fn three_columns() -> (TestRuntime, [spaceman.PhysicalWindowId; 3]) {
+    let windows: [spaceman.PhysicalWindowId; 3] = [window(10), window(20), window(30)]
+    let backend = FakeBackend { focused: .Some(windows[0]) }
+    let runtime = runtime(backend)
+    for window in windows {
+        bind(mut runtime, spaceman.WorkspaceId.ONE, window)
+    }
+    (runtime, windows)
+}
+
+fn focus(mut runtime: TestRuntime, direction: spaceman.Direction) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(runtime.focus_relative(direction, outputs(), std.sync.Atomic.new(false)))
+}
+
+fn focus_focus_calls(runtime: TestRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .Focus(window) => Option.Some(window.window_id)
+            _ => Option<u32>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+test "quick presses step on while accessibility still reports the old window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, items1) = three_columns()
+        let first = items1[0]
+        let second = items1[1]
+        let single = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+        focus_single(mut runtime, .Right, single)
+        // The target app hasn't activated yet; Accessibility still reports the
+        // window focus left.
+        runtime.backend.focused = .Some(first)
+        focus_single(mut runtime, .Right, single)
+        assert focus_focus_calls(runtime) == [20, 30]
+        // Accessibility catching up to the middle of the run is still stale.
+        runtime.backend.focused = .Some(second)
+        focus_single(mut runtime, .Right, single)
+        assert focus_focus_calls(runtime) == [20, 30]
+        focus_single(mut runtime, .Left, single)
+        assert focus_focus_calls(runtime) == [20, 30, 20]
+    }
+}
+
+priv fn focus_single(
+    mut rt: TestRuntime,
+    dir: spaceman.Direction,
+    single: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.focus_relative(dir, single.clone(), std.sync.Atomic.new(false)))
+}
+
+test "a settled or different focus report wins over the pending target" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, items1) = three_columns()
+        let first = items1[0]
+        let third = items1[2]
+        focus(mut runtime, .Right)
+        runtime.backend.focused = .Some(first)
+        runtime.rt.focus.age_request(FOCUS_SETTLE)
+        focus(mut runtime, .Right)
+        assert focus_focus_calls(runtime) == [20, 20]
+        // The user clicked the third tile: its report replaces the pending one.
+        runtime.backend.focused = .Some(third)
+        focus(mut runtime, .Left)
+        assert focus_focus_calls(runtime) == [20, 20, 20]
+    }
+}
+
+test "directional keys rescue focus from a floating window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let left = window(10)
+        let right = window(20)
+        let dialog = window(99)
+        let backend = FakeBackend { focused: .Some(dialog) }
+        backend.frames.insert(dialog, spaceman.Rect { x: 600, y: 200, width: 300, height: 200 })
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, left)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, right)
+        runtime.rt.workspaces.own_floating(dialog, spaceman.WorkspaceId.ONE)
+        focus(mut runtime, .Left)
+        assert runtime.backend.focused == .Some(left)
+    }
+}
+
+test "directional keys focus a tile when no window has focus" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, items1) = three_columns()
+        let first = items1[0]
+        runtime.backend.focused = .None
+        focus(mut runtime, .Down)
+        assert runtime.backend.focused == .Some(first)
+    }
+}
+
+test "reordering still requires a tiled window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _) = three_columns()
+        runtime.backend.focused = .Some(window(99))
+        let result = runtime.reorder_focused(.Left, outputs(), std.sync.Atomic.new(false))
+        assert result.is_err()
+    }
+}
+
+/// Two workspaces on the main display, the first one showing, and the second
+/// waiting on a focus restore.
+fn switch_to_second_workspace(focus_outcome: bool) -> TestRuntime needs { spaceman.Log } {
+    let shown = window(10)
+    let incoming = window(20)
+    let backend = FakeBackend { focused: .Some(shown), focus_outcome: .Some(focus_outcome) }
+    backend.frames.insert(shown, frame(50))
+    backend.frames.insert(incoming, frame(500))
+    let runtime = runtime(backend)
+    let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, shown)
+    bind(mut runtime, target, incoming)
+    runtime.rt.focus.restore_fullscreen_on(target)
+    let _ = spaceman.unwrap_ok(runtime.switch(target, outputs(), std.sync.Atomic.new(false)))
+    assert focus_focus_calls(runtime) == [20]
+    runtime
+}
+
+test "a workspace switch that cannot focus keeps the focus restore pending" {
+    provide { spaceman.Log.Null } {
+        let runtime = switch_to_second_workspace(false)
+        assert runtime.rt.focus.restores_fullscreen(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+    }
+}
+
+test "a workspace switch that focuses settles the focus restore" {
+    provide { spaceman.Log.Null } {
+        let runtime = switch_to_second_workspace(true)
+        assert !runtime.rt.focus.restores_any_fullscreen()
+    }
+}
+
+test "following focus to a hidden workspace keeps the window that took it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Clicking a notification activates its window on a hidden workspace; the
+        // switch must not hand focus to the tile that workspace last remembered,
+        // whether the window is tiled, floating, or in a Fullscreen Layout.
+        let items: Vec<(bool, bool)> = [(false, false), (true, false), (false, true)]
+        for item in items {
+            let app_window: fn(i32, u32) -> spaceman.PhysicalWindowId = { pid, window_id =>
+                spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+            }
+            let current = window(10)
+            let remembered = app_window(2, 20)
+            let notified = app_window(3, 30)
+            let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+            let backend = FakeBackend { focused: .Some(notified), frontmost: .Some(notified.app) }
+            backend.frames.insert(current, frame(50))
+            let parked: Vec<(spaceman.PhysicalWindowId, spaceman.Rect)> = [
+                (remembered, frame(50)),
+                (notified, frame(500))
+            ]
+            for item in parked {
+                backend.frames.insert(item.0, main_parked_frame(item.1))
+            }
+            let runtime = runtime_with_parked(backend, parked)
+            bind(mut runtime, spaceman.WorkspaceId.ONE, current)
+            bind(mut runtime, target, remembered)
+            if item.1 { runtime.rt.workspaces.own_floating(notified, target) } else {
+                bind(mut runtime, target, notified)
+            }
+            runtime.rt.workspaces.set_deck(target, spaceman.workspace.DeckMode.from_fullscreen(item.0))
+            runtime.rt.workspaces.remember_focus(target, remembered)
+            let status = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+            let case = "fullscreen ${item.0}, floating ${item.1}"
+            assert status.active == [target, spaceman.WorkspaceId.SIX]
+            assert runtime.backend.focused == .Some(notified)
+            assert !focus_focus_calls(runtime).contains(remembered.window_id)
+        }
+    }
+}
+
+test "selecting a desktop item does not follow a parked finder window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // #991: a click on a desktop item activates Finder, whose focused element
+        // is then the desktop (no window). Its parked browser window on another
+        // workspace must not pull that workspace back; Finder activated any other
+        // way with no focused window still follows it.
+        let items: Vec<bool> = [true, false]
+        for on_desktop in items {
+            let current = window(10)
+            let finder = spaceman.PhysicalWindowId {
+                app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+                window_id: 30
+            }
+            let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+            // Staying put runs the rest of the cycle, which observes the screen.
+            let backend = FakeBackend {
+                focused: .None,
+                frontmost: .Some(finder.app),
+                focus_on_desktop: on_desktop,
+                observation: .Some(observation(current, frame(50)))
+            }
+            backend.frames.insert(current, frame(50))
+            backend.frames.insert(finder, main_parked_frame(frame(500)))
+            let runtime = runtime_with_parked(backend, [(finder, frame(500))])
+            bind(mut runtime, spaceman.WorkspaceId.ONE, current)
+            bind(mut runtime, target, finder)
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+            let expected = if on_desktop { spaceman.WorkspaceId.ONE } else { target }
+            assert runtime.rt.workspaces.active_for(.Main) == .Some(expected)
+            if on_desktop { assert runtime.rt.parked.contains_key(finder) }
+        }
+    }
+}
+
+test "a follow cancelled by the activation it answers follows on the next cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Accessibility reports the clicked notification's window before AppKit's
+        // activation notice reaches the main thread, which then cancels the cycle
+        // already switching there. The window must not stay suppressed and hidden.
+        let current = window(10)
+        let notified = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+            window_id: 30
+        }
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend {
+            focused: .Some(notified),
+            frontmost: .Some(notified.app),
+            cancel_on_position: true
+        }
+        backend.frames.insert(current, frame(50))
+        backend.frames.insert(notified, main_parked_frame(frame(500)))
+        let runtime = runtime_with_parked(backend, [(notified, frame(500))])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, current)
+        bind(mut runtime, target, notified)
+        let error = spaceman.unwrap(runtime.cycle(outputs(), cancelled).err())
+        assert error == .Cancelled
+        // The cancelled switch rolled back: the old workspace stays up and the
+        // window keeps its recovery frame.
+        assert runtime.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.get(notified) == .Some(frame(500))
+        assert runtime.rt.focus.guarded_window() == .None
+        let status = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert status.active == [target, spaceman.WorkspaceId.SIX]
+        assert runtime.backend.focused == .Some(notified)
+    }
+}
+
+test "a follow that fails while an activation cancels stays suppressed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Only a cancellation retries; a switch that genuinely failed keeps the
+        // window suppressed even if an activation also raised the cancel flag.
+        let current = window(10)
+        let notified = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+            window_id: 30
+        }
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend {
+            focused: .Some(notified),
+            frontmost: .Some(notified.app),
+            cancel_on_position: true,
+            position_outcome: .Some(.Unavailable)
+        }
+        backend.frames.insert(current, frame(50))
+        backend.frames.insert(notified, main_parked_frame(frame(500)))
+        let runtime = runtime_with_parked(backend, [(notified, frame(500))])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, current)
+        bind(mut runtime, target, notified)
+        let error = spaceman.unwrap(runtime.cycle(outputs(), cancelled).err())
+        assert !error.is_cancelled()
+        assert cancelled.load(std.sync.Ordering.Acquire)
+        assert runtime.rt.focus.guarded_window() == .Some(notified)
+    }
+}
+
+fn config_with_mouse_follows_focus(mode: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nmouse_follows_focus = ${spaceman.quoted(mode)}\n"
+    ))
+}
+
+fn focus_warp_calls(runtime: TestRuntime) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for call in runtime.backend.calls {
+        let .Some(found) = (match call {
+            .WarpPointer(point) => Option.Some(point)
+            _ => Option<(i32, i32)>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+test "mouse follows focus off never warps" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_win = window(10)
+        let sec_win = window(20)
+        let backend = FakeBackend { focused: .Some(main_win), pointer: .Some((100, 100)) }
+        backend.frames.insert(main_win, frame(50))
+        backend.frames.insert(sec_win, frame(1050))
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            config_with_mouse_follows_focus("off")
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main_win)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, sec_win)
+        let cancelled = std.sync.Atomic.new(false)
+        focus(mut runtime, .Right)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.workspace_back_and_forth(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.move_focused(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert focus_warp_calls(runtime).is_empty()
+        assert runtime.backend.pointer == .Some((100, 100))
+    }
+}
+
+test "mouse follows focus display warps across displays and skips same display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_left = window(10)
+        let main_right = window(11)
+        let sec_left = window(20)
+        let sec_right = window(21)
+        let backend = FakeBackend { focused: .Some(main_left), pointer: .Some((100, 100)) }
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            config_with_mouse_follows_focus("display")
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main_left)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main_right)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, sec_left)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, sec_right)
+        let cancelled = std.sync.Atomic.new(false)
+        // Same display: pointer is already on main (0..1000) -> no warp.
+        focus(mut runtime, .Right)
+        assert runtime.backend.focused == .Some(main_right)
+        assert focus_warp_calls(runtime).is_empty()
+        // Cross display edge to secondary's left tile (1000..1500, 0..800 -> center (1250, 400)).
+        focus(mut runtime, .Right)
+        assert runtime.backend.focused == .Some(sec_left)
+        assert focus_warp_calls(runtime) == [(1250, 400)]
+        // Moving within secondary display now sees pointer on secondary -> no warp.
+        focus(mut runtime, .Right)
+        assert runtime.backend.focused == .Some(sec_right)
+        assert focus_warp_calls(runtime) == [(1250, 400)]
+        // Explicit switch back to workspace 1 (main) warps to main's remembered
+        // focused tile (main_right at (750, 400), #639).
+        runtime.record_focused_workspace(spaceman.WorkspaceId.SIX)
+        let _ = spaceman.unwrap(runtime.execute(
+            .Action(.SwitchWorkspace(spaceman.WorkspaceId.ONE), outputs()),
+            cancelled
+        ))
+        assert focus_warp_calls(runtime) == [(1250, 400), (750, 400)]
+        // Option+Tab back to visible workspace 6 on secondary warps back to its
+        // remembered focused tile (sec_right at (1750, 400), #527).
+        let _ = spaceman.unwrap(runtime.execute(.Action(.WorkspaceBackAndForth, outputs()), cancelled))
+        assert focus_warp_calls(runtime) == [(1250, 400), (750, 400), (1750, 400)]
+    }
+}
+
+test "mouse follows focus display centers on empty workspace" {
+    provide { spaceman.Log.Null } {
+        let main_win = window(10)
+        let backend = FakeBackend { focused: .Some(main_win), pointer: .Some((100, 100)) }
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            config_with_mouse_follows_focus("display")
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main_win)
+        let cancelled = std.sync.Atomic.new(false)
+        // Secondary workspace 6 is empty -> warp to secondary display center (1500, 400).
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.SIX, outputs(), cancelled))
+        assert focus_warp_calls(runtime) == [(1500, 400)]
+        // Switching to another empty workspace on secondary while pointer is already there -> no warp.
+        let _ = spaceman.unwrap_ok(runtime.switch(
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)),
+            outputs(),
+            cancelled
+        ))
+        assert focus_warp_calls(runtime) == [(1500, 400)]
+    }
+}
+
+test "mouse follows focus display warps on move workspace and move focused" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_win = window(10)
+        let backend = FakeBackend { focused: .Some(main_win), pointer: .Some((100, 100)) }
+        backend.frames.insert(main_win, frame(50))
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            config_with_mouse_follows_focus("display")
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main_win)
+        let cancelled = std.sync.Atomic.new(false)
+        // Move workspace 1 from main to secondary -> warps to moved tile center (1500, 400).
+        let _ = spaceman.unwrap_ok(runtime.move_workspace_to_display(.Next, outputs(), cancelled))
+        assert focus_warp_calls(runtime) == [(1500, 400)]
+        // Now move the focused window onto workspace 2 (active on main after move) -> warps to main.
+        let _ = spaceman.unwrap_ok(runtime.move_focused(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert focus_warp_calls(runtime) == [(1500, 400), (500, 400)]
+        // Moving onto a hidden workspace (workspace 7 on secondary) does NOT move focus or warp.
+        let _ = spaceman.unwrap_ok(runtime.move_focused(
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(7)),
+            outputs(),
+            cancelled
+        ))
+        assert focus_warp_calls(runtime) == [(1500, 400), (500, 400)]
+    }
+}
+
+test "mouse follows focus window warps within display and skips when already inside" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let left = window(10)
+        let right = window(20)
+        let backend = FakeBackend { focused: .Some(left), pointer: .Some((100, 100)) }
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            Map.new(),
+            config_with_mouse_follows_focus("window")
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, left)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, right)
+        let cancelled = std.sync.Atomic.new(false)
+        // Tile 1 is [0..500), tile 2 is [500..1000). Pointer at (100, 100) is outside tile 2 -> warp.
+        focus(mut runtime, .Right)
+        assert focus_warp_calls(runtime) == [(750, 400)]
+        // CycleFocus back to tile 1 -> warps to (250, 400).
+        let _ = spaceman.unwrap_ok(runtime.cycle_focus(outputs(), cancelled))
+        assert focus_warp_calls(runtime) == [(750, 400), (250, 400)]
+        // Pointer already inside tile 2 -> focusing tile 2 does NOT warp.
+        runtime.backend.pointer = .Some((600, 300))
+        focus(mut runtime, .Right)
+        assert focus_warp_calls(runtime) == [(750, 400), (250, 400)]
+    }
+}
+
+test "mouse follows focus never warps on passive cycle focus follow or mouse down" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let current = window(10)
+        let hidden_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 1 },
+            window_id: 20
+        }
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        let backend = FakeBackend {
+            focused: .Some(hidden_win),
+            frontmost: .Some(hidden_win.app),
+            pointer: .Some((100, 100))
+        }
+        backend.frames.insert(current, frame(50))
+        backend.frames.insert(hidden_win, main_parked_frame(frame(1100)))
+        let runtime = TestRuntime.with_backend_and_config(
+            .Both,
+            backend,
+            spaceman.map_of([(hidden_win, frame(1100))]),
+            config_with_mouse_follows_focus("window")
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, current)
+        bind(mut runtime, target, hidden_win)
+        let cancelled = std.sync.Atomic.new(false)
+        // Passive cycle() triggering focus-follow onto hidden workspace 7 on secondary NEVER warps!
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert focus_warp_calls(runtime).is_empty()
+        // Same via WorkerAction::Retile.
+        let other_hidden = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+            window_id: 30
+        }
+        runtime.backend.frames.insert(other_hidden, main_parked_frame(frame(1200)))
+        let _ = runtime.rt.parked.insert(other_hidden, frame(1200), .None)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(8)), other_hidden)
+        runtime.backend.focused = .Some(other_hidden)
+        runtime.backend.frontmost = .Some(other_hidden.app)
+        let _ = spaceman.unwrap(runtime.execute(.Action(.Retile, outputs()), cancelled))
+        assert focus_warp_calls(runtime).is_empty()
+        // Never warps while mouse_down is true, even on explicit keyboard actions!
+        runtime.backend.mouse_down = true
+        let _ = spaceman.unwrap(runtime.execute(
+            .Action(.SwitchWorkspace(spaceman.WorkspaceId.ONE), outputs()),
+            cancelled
+        ))
+        assert focus_warp_calls(runtime).is_empty()
+    }
+}
+
+/// #120: reselecting the active split workspace keeps focus on the tile of
+/// that workspace that already has it, rather than its remembered tile.
+test "reselecting the active split workspace keeps the focused tile" {
+    provide { spaceman.Log.Null } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let cancelled = std.sync.Atomic.new(false)
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(first)
+        runtime.backend.focused = .Some(second)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(second)
+        // Entering from another workspace still lands on the remembered tile.
+        let _ = spaceman.unwrap_ok(runtime.switch(two, outputs(), cancelled))
+        runtime.backend.focused = .None
+        runtime.rt.workspaces.remember_focus(spaceman.WorkspaceId.ONE, first)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert runtime.backend.focused == .Some(first)
+    }
+}
+
+/// #161: pointer-initiated workspace selection (menu bar or HUD click) switches
+/// and focuses the target workspace without warping the pointer away, whereas
+/// an equivalent keyboard/CLI switch still warps under mouse_follows_focus.
+test "pointer workspace selection preserves pointer while keyboard switch warps" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let sec_six = window(20)
+        let sec_seven = window(21)
+        let seven = spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        let cancelled = std.sync.Atomic.new(false)
+        let items: Vec<str> = ["display", "window"]
+        for mode in items {
+            let backend = FakeBackend { focused: .Some(main_win), pointer: .Some((200, 12)) }
+            backend.frames.insert(main_win, frame(50))
+            backend.frames.insert(sec_six, frame(1050))
+            backend.frames.insert(sec_seven, main_parked_frame(frame(1050)))
+            let runtime = TestRuntime.with_backend_and_config(
+                .Both,
+                backend,
+                spaceman.map_of([(sec_seven, frame(1050))]),
+                config_with_mouse_follows_focus(mode)
+            )
+            bind(mut runtime, spaceman.WorkspaceId.ONE, main_win)
+            bind(mut runtime, spaceman.WorkspaceId.SIX, sec_six)
+            bind(mut runtime, seven, sec_seven)
+            // Menu-bar / HUD click to hidden secondary workspace 7 switches and
+            // focuses it, leaving the pointer where the click happened.
+            let _ = spaceman.unwrap(runtime.execute(.Action(.SelectWorkspace(seven), outputs()), cancelled))
+            assert runtime.backend.focused == .Some(sec_seven)
+            assert focus_warp_calls(runtime).is_empty()
+            assert runtime.backend.pointer == .Some((200, 12))
+            // Clicking an already-visible cross-display workspace also preserves pointer.
+            let _ = spaceman.unwrap(runtime.execute(.Action(.SelectWorkspace(seven), outputs()), cancelled))
+            assert focus_warp_calls(runtime).is_empty()
+            assert runtime.backend.pointer == .Some((200, 12))
+            // Control: keyboard/CLI switch to workspace 6 on secondary DOES warp.
+            let _ = spaceman.unwrap(runtime.execute(
+                .Action(.SwitchWorkspace(spaceman.WorkspaceId.SIX), outputs()),
+                cancelled
+            ))
+            assert runtime.backend.focused == .Some(sec_six)
+            assert focus_warp_calls(runtime) == [(1500, 400)]
+        }
+    }
+}
+
+/// #170: Display mouse-follow mode treats a display's menu-bar and Dock strips
+/// as part of that physical display, both with synthetic visible-only frames
+/// and with full physical bounds.
+test "mouse follows focus display preserves pointer in menu bar and dock strips" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let visible = spaceman.Rect { x: 0, y: 25, width: 1000, height: 750 }
+        let displays = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput { id: "main", name: "Main", frame: visible, is_main: true },
+                spaceman.macos.DisplayOutput {
+                    id: "second",
+                    name: "Second",
+                    frame: spaceman.Rect { x: 1000, ..visible },
+                    is_main: false
+                }
+            ]
+        ))
+        // Already on main display (visible area, menu bar, or Dock): preserve pointer.
+        assert run_switch("display", (500, 300), false, visible, displays) == ([], .Some((500, 300)))
+        assert run_switch("display", (500, 10), false, visible, displays) == ([], .Some((500, 10)))
+        assert run_switch("display", (500, 790), false, visible, displays) == ([], .Some((500, 790)))
+        // Other display (visible area or its menu bar): warp to main's incoming window.
+        assert run_switch("display", (1500, 300), false, visible, displays) == ([(500, 400)], .Some((500, 400)))
+        assert run_switch("display", (1500, 10), false, visible, displays) == ([(500, 400)], .Some((500, 400)))
+        // Window mode still warps from the menu bar into the focused window.
+        assert run_switch("window", (500, 10), false, visible, displays) == ([(500, 400)], .Some((500, 400)))
+        // Mouse button held still suppresses warping.
+        assert run_switch("display", (1500, 300), true, visible, displays) == ([], .Some((1500, 300)))
+    }
+}
+
+priv fn run_switch(
+    mode: str,
+    pointer: (i32, i32),
+    mouse_down: bool,
+    visible: spaceman.Rect,
+    displays: spaceman.macos.DisplayOutputs
+) -> (Vec<(i32, i32)>, Option<(i32, i32)>) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let outgoing = window(10)
+    let incoming = window(20)
+    let backend = FakeBackend { focused: .Some(outgoing), pointer: .Some(pointer), mouse_down }
+    backend.frames.insert(outgoing, visible)
+    backend.frames.insert(incoming, visible)
+    let runtime = TestRuntime.with_backend_and_config(
+        .Both,
+        backend,
+        Map.new(),
+        config_with_mouse_follows_focus(mode)
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, outgoing)
+    bind(mut runtime, spaceman.WorkspaceId.TWO, incoming)
+    let result = spaceman.unwrap(runtime.execute(
+        .Action(.SwitchWorkspace(spaceman.WorkspaceId.TWO), displays.clone()),
+        std.sync.Atomic.new(false)
+    ))
+    let .Status { result, .. } = result else { assert false }
+    assert result.is_ok()
+    assert runtime.backend.focused == .Some(incoming)
+    (focus_warp_calls(runtime), runtime.backend.pointer)
+}
+
+/// #175: swiping with the pointer in a secondary display's menu-bar or Dock
+/// strip switches the secondary display instead of falling back to main.
+test "swipe in secondary menu bar or dock targets secondary display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Secondary visible area, menu bar, and Dock all advance secondary 6 -> 7.
+        assert shown_after_swipe((1500, 400), 775) == [spaceman.WorkspaceId.ONE, ws(7)]
+        assert shown_after_swipe((1500, 10), 775) == [spaceman.WorkspaceId.ONE, ws(7)]
+        assert shown_after_swipe((1500, 790), 750) == [spaceman.WorkspaceId.ONE, ws(7)]
+        // Main menu bar advances main 1 -> 2 and leaves secondary on 6.
+        assert shown_after_swipe((500, 10), 775) == [spaceman.WorkspaceId.TWO, spaceman.WorkspaceId.SIX]
+    }
+}
+
+/// The workspaces shown after swiping left at `point` on displays `height` points tall.
+priv fn shown_after_swipe(
+    point: (i32, i32),
+    height: i32
+) -> Vec<spaceman.WorkspaceId> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let displays = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "main-id",
+                name: "Main",
+                frame: support_rect(0, 25, 1000, height),
+                is_main: true
+            },
+            spaceman.macos.DisplayOutput {
+                id: "secondary-id",
+                name: "Secondary",
+                frame: support_rect(1000, 25, 1000, height),
+                is_main: false
+            }
+        ]
+    ))
+    let rt = runtime(FakeBackend.default())
+    let items: Vec<(u32, u8, i32)> = [(10, 1, 50), (11, 2, 450), (12, 6, 1050), (13, 7, 1450)]
+    for (id, workspace, x) in items {
+        rt.backend.frames.insert(window(id), support_rect(x, 50, 400, 300))
+        bind(mut rt, ws(workspace), window(id))
+    }
+    let tracker = spaceman.swipe.SwipeTracker.default()
+    assert tracker.frame(0.0, [(0.6, 0.5); 3]) == .None
+    let (swipe, fingers) = spaceman.unwrap(tracker.frame(0.1, [(0.3, 0.5); 3]))
+    let .Some(.Status { result, .. }) = rt.execute(
+        .Action(.Swipe(swipe, fingers, point), displays.clone()),
+        std.sync.Atomic.new(false)
+    ) else { assert false }
+    assert spaceman.unwrap_ok(result).failed == 0
+    [entry.workspace for entry in rt.visible_workspaces(displays)]
+}
+
+test "focus next and prev follow pointer onto floating windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for backward in items {
+            let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 3] = [
+                (window(10), frame(50)),
+                (window(20), frame(500)),
+                (window(30), frame(700))
+            ]
+            let backend = FakeBackend {
+                frames: spaceman.map_of(windows.to_vec()),
+                focused: .Some(window(30)),
+                frontmost: .Some(window(30).app),
+                pointer: .Some((100, 100)),
+                observation: .Some(observation_for_windows("com.example.Test", window(30), windows))
+            }
+            let rt = TestRuntime.with_backend_and_config(
+                .Both,
+                backend,
+                Map.new(),
+                config_with_mouse_follows_focus("window")
+            )
+            let _ = press(mut rt, .Retile)
+            let _ = press(mut rt, .ToggleFloat)
+            rt.backend.calls.clear()
+            rt.backend.focused = .Some(window(if backward { 10 } else { 20 }))
+            let target = spaceman.at(rt.backend.frames, window(30))
+            let expected = (target.x + target.width / 2, target.y + target.height / 2)
+            let _ = press(mut rt, if backward { .CycleFocusPrevious } else { .CycleFocus })
+            assert rt.backend.focused == .Some(window(30))
+            assert focus_warp_calls(rt) == [expected]
+        }
+    }
+}

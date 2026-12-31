@@ -1,0 +1,226 @@
+namespace spaceman.app
+
+fn move_handoff_app_window(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+}
+
+fn observe(windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [spaceman.AppObservation.Complete { app: spaceman.ObservedApplication { id: item.0.app, bundle_id: "com.example.App${item.0.app.pid}" }, focused: .Some(item.0), windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None }] } for item in windows]
+    }
+}
+
+test "move focused to hidden workspace hands focus to a remaining tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = move_handoff_app_window(1, 10)
+        let second = move_handoff_app_window(2, 20)
+        let backend = FakeBackend {
+            focused: .Some(second),
+            frontmost: .Some(second.app),
+            observation: .Some(observe([(first, frame(0)), (second, frame(500))]))
+        }
+        backend.frames.insert(first, frame(0))
+        backend.frames.insert(second, frame(500))
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, first)
+        bind(mut rt, spaceman.WorkspaceId.ONE, second)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.move_focused(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        assert rt.rt.parked.contains_key(second)
+        assert rt.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.backend.focused == .Some(first)
+        assert rt.backend.frontmost == .Some(first.app)
+        assert rt.backend.calls.contains(.Focus(first))
+        assert (if rt.rt.focus.in_flight(rt.backend.now()) is .Some(pending) {
+            Option.Some(pending.target)
+        } else { Option<spaceman.PhysicalWindowId>.None }) == .Some(first)
+        assert rt.rt.focus.guarded_window() == .Some(second)
+        // A subsequent cycle while focus has settled on `first` stays on workspace 1.
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.focus.guarded_window() == .None
+    }
+}
+
+test "move focused to hidden workspace hands focus to remaining float when no tiles left" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = move_handoff_app_window(1, 10)
+        let floating = move_handoff_app_window(2, 20)
+        let backend = FakeBackend { focused: .Some(tile), frontmost: .Some(tile.app) }
+        backend.frames.insert(tile, frame(0))
+        backend.frames.insert(floating, frame(200))
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, tile)
+        rt.rt.workspaces.own_floating(floating, spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(rt.move_focused(spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false)))
+        assert rt.backend.focused == .Some(floating)
+        assert rt.backend.calls.contains(.Focus(floating))
+    }
+}
+
+/// #743: the only other window left on the source workspace is a float the
+/// user minimized. Moving the last tile to a hidden workspace must not focus
+/// it (that would bring it back out of the Dock); focus is left alone.
+test "move focused to hidden workspace skips a minimized remaining float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = move_handoff_app_window(1, 10)
+        let floating = move_handoff_app_window(2, 20)
+        let backend = FakeBackend { focused: .Some(tile), frontmost: .Some(tile.app) }
+        backend.frames.insert(tile, frame(0))
+        backend.frames.insert(floating, frame(200))
+        let _ = backend.set_aside.insert(floating)
+        let _ = backend.ordered_out.insert(floating.window_id)
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, tile)
+        rt.rt.workspaces.own_floating(floating, spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(rt.move_focused(spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.parked.contains_key(tile)
+        assert rt.rt.workspaces.floating_workspace_of(floating) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.backend.calls.all({ item => !(item is .Focus(window) | .Raise(window) && window == floating) })
+        assert rt.rt.focus.guarded_window() == .Some(tile)
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #743: a minimized float is passed over for a tile still on screen.
+test "move focused to hidden workspace prefers a shown tile over a minimized float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = move_handoff_app_window(1, 10)
+        let second = move_handoff_app_window(2, 20)
+        let floating = move_handoff_app_window(3, 30)
+        let backend = FakeBackend { focused: .Some(second), frontmost: .Some(second.app) }
+        backend.frames.insert(first, frame(0))
+        backend.frames.insert(second, frame(500))
+        backend.frames.insert(floating, frame(200))
+        let _ = backend.set_aside.insert(floating)
+        let _ = backend.ordered_out.insert(floating.window_id)
+        let rt = runtime(backend)
+        rt.rt.workspaces.own_floating(floating, spaceman.WorkspaceId.ONE)
+        bind(mut rt, spaceman.WorkspaceId.ONE, first)
+        bind(mut rt, spaceman.WorkspaceId.ONE, second)
+        // The float was the workspace's last focused float before it was minimized.
+        rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.ONE, floating)
+        assert rt.rt.workspaces.preferred_float_focus(spaceman.WorkspaceId.ONE) == .Some(floating)
+        let _ = spaceman.unwrap_ok(rt.move_focused(spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false)))
+        assert rt.backend.focused == .Some(first)
+        assert !rt.backend.calls.contains(.Focus(floating))
+    }
+}
+
+test "move focused follow skips source handoff and focuses moved window on target" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = move_handoff_app_window(1, 10)
+        let second = move_handoff_app_window(2, 20)
+        let backend = FakeBackend { focused: .Some(second), frontmost: .Some(second.app) }
+        backend.frames.insert(first, frame(0))
+        backend.frames.insert(second, frame(500))
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, first)
+        bind(mut rt, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(rt.move_focused_follow(
+            spaceman.WorkspaceId.TWO,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.backend.focused == .Some(second)
+        let focused_calls = {
+            let out: Vec<spaceman.PhysicalWindowId> = []
+            for call in rt.backend.calls {
+                let .Some(found) = (match call {
+                    .Focus(window) => Option.Some(window)
+                    _ => Option<spaceman.PhysicalWindowId>.None
+                }) else { continue }
+                out.push(found)
+            }
+            out
+        }
+        assert focused_calls == [second]
+    }
+}
+
+test "move app to hidden workspace hands focus to remaining window after moving all" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let app_a1 = move_handoff_app_window(1, 10)
+        let app_a2 = move_handoff_app_window(1, 11)
+        let app_b = move_handoff_app_window(2, 20)
+        let backend = FakeBackend { focused: .Some(app_a1), frontmost: .Some(app_a1.app) }
+        backend.frames.insert(app_a1, frame(0))
+        backend.frames.insert(app_a2, frame(300))
+        backend.frames.insert(app_b, frame(600))
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, app_a1)
+        bind(mut rt, spaceman.WorkspaceId.ONE, app_a2)
+        bind(mut rt, spaceman.WorkspaceId.ONE, app_b)
+        rt.rt.memory.bundles.insert(app_a1.app, "com.example.A")
+        rt.rt.memory.bundles.insert(app_b.app, "com.example.B")
+        let _ = spaceman.unwrap_ok(rt.move_app(
+            "com.example.A",
+            spaceman.WorkspaceId.TWO,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        assert rt.rt.workspaces.workspace_of(app_a1) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(app_a2) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.backend.focused == .Some(app_b)
+        let focused_calls = {
+            let out: Vec<spaceman.PhysicalWindowId> = []
+            for call in rt.backend.calls {
+                let .Some(found) = (match call {
+                    .Focus(window) => Option.Some(window)
+                    _ => Option<spaceman.PhysicalWindowId>.None
+                }) else { continue }
+                out.push(found)
+            }
+            out
+        }
+        assert focused_calls == [app_b]
+    }
+}
+
+test "move app hands focus away from a parked window when a later window refuses" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let app_a1 = move_handoff_app_window(1, 10)
+        let app_a2 = move_handoff_app_window(1, 11)
+        let app_b = move_handoff_app_window(2, 20)
+        let backend = FakeBackend { focused: .Some(app_a1), frontmost: .Some(app_a1.app) }
+        backend.frames.insert(app_a1, frame(0))
+        backend.frames.insert(app_a2, frame(300))
+        backend.frames.insert(app_b, frame(600))
+        let _ = backend.refuses_parking.insert(app_a2)
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, app_a1)
+        bind(mut rt, spaceman.WorkspaceId.ONE, app_a2)
+        bind(mut rt, spaceman.WorkspaceId.ONE, app_b)
+        rt.rt.memory.bundles.insert(app_a1.app, "com.example.A")
+        rt.rt.memory.bundles.insert(app_b.app, "com.example.B")
+        let result = rt.move_app("com.example.A", spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false))
+        let .Err(error) = result else { assert false }
+        assert error == .Message("Window could not be parked in the target workspace")
+        assert rt.rt.parked.contains_key(app_a1)
+        assert rt.rt.workspaces.workspace_of(app_a1) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(app_a2) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.backend.focused != .Some(app_a1)
+        assert rt.backend.focused is .Some(window) && (window == app_a2 || window == app_b)
+    }
+}
+
+test "move focused in fullscreen layout updates remembered focus to remaining tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = move_handoff_app_window(1, 10)
+        let second = move_handoff_app_window(2, 20)
+        let backend = FakeBackend { focused: .Some(second), frontmost: .Some(second.app) }
+        backend.frames.insert(first, frame(0))
+        backend.frames.insert(second, frame(0))
+        let rt = runtime(backend)
+        bind(mut rt, spaceman.WorkspaceId.ONE, first)
+        bind(mut rt, spaceman.WorkspaceId.ONE, second)
+        rt.rt.workspaces.set_deck(spaceman.WorkspaceId.ONE, .Monocle)
+        rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(rt.move_focused(spaceman.WorkspaceId.TWO, outputs(), std.sync.Atomic.new(false)))
+        assert rt.backend.focused == .Some(first)
+        assert rt.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .Some(first)
+    }
+}

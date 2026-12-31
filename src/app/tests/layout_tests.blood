@@ -1,0 +1,299 @@
+namespace spaceman.app
+
+test "focus navigation follows linear tile order" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(second) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.focus_relative(.Left, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.backend.focused == .Some(first)
+        assert spaceman.last_view(runtime.backend.calls) is .Some(.Focus(window)) && window == first
+        let _ = spaceman.unwrap_ok(runtime.focus_relative(.Right, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.backend.focused == .Some(second)
+    }
+}
+
+test "workspace focus cycle wraps through tile order in every layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let third = window(30)
+        let backend = FakeBackend { focused: .Some(second) }
+        let items: Vec<(spaceman.PhysicalWindowId, i32)> = [(first, 50), (second, 500), (third, 750)]
+        for item in items {
+            backend.frames.insert(item.0, frame(item.1))
+        }
+        let runtime = runtime(backend)
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second, third]
+        for window in items {
+            bind(mut runtime, spaceman.WorkspaceId.ONE, window)
+        }
+        let outputs = outputs()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle_focus(outputs.clone(), cancelled))
+        assert runtime.backend.focused == .Some(third)
+        assert runtime.rt.workspaces.preferred_focus(spaceman.WorkspaceId.ONE) == .None
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs.clone(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle_focus(outputs.clone(), cancelled))
+        assert runtime.backend.focused == .Some(first)
+        let _ = spaceman.unwrap_ok(runtime.cycle_focus(outputs, cancelled))
+        assert runtime.backend.focused == .Some(second)
+    }
+}
+
+test "layout toggle exits fullscreen and applies the next split axis" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let outputs = outputs()
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs.clone(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.toggle_layout(outputs, cancelled))
+        assert !runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).root_axis() == .Vertical
+        assert spaceman.at(runtime.backend.frames, first).height == 400
+        assert spaceman.at(runtime.backend.frames, second).y == 400
+    }
+}
+
+test "focus navigation crosses to the adjacent display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main = window(10)
+        let secondary = window(20)
+        let backend = FakeBackend { focused: .Some(main) }
+        backend.frames.insert(main, frame(50))
+        backend.frames.insert(secondary, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, secondary)
+        let _ = spaceman.unwrap_ok(runtime.focus_relative(.Right, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.backend.focused == .Some(secondary)
+        runtime.backend.focused = .Some(main)
+        let _ = spaceman.unwrap_ok(runtime.focus_relative(.Up, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.backend.focused == .Some(main)
+    }
+}
+
+test "layout toggle repartitions and persists the focused workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.toggle_layout(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().root_axis() == .Vertical
+        assert spaceman.at(runtime.backend.frames, first).height == 400
+        assert spaceman.at(runtime.backend.frames, second).y == 400
+        assert runtime.backend.workspace_state.is_some()
+    }
+}
+
+test "resizing a tile previews its sibling and saves weights on release" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.resize_window(
+            first,
+            spaceman.Rect { x: 0, y: 0, width: 600, height: 800 },
+            true,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        let weights: fn(TestRuntime) -> (Option<u32>, Option<u32>) = { runtime: TestRuntime =>
+            let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+            let slots = engine.model().workspace.slots
+            (engine.layout().weight(slots[0].id), engine.layout().weight(slots[1].id))
+        }
+        // The preview moves the sibling; the split itself waits for mouse-up.
+        assert weights(runtime) == (.Some(1), .Some(1))
+        assert spaceman.at(runtime.backend.frames, second).x == 600
+        assert spaceman.at(runtime.backend.frames, first) == frame(50)
+        assert runtime.backend.workspace_state.is_none()
+        let _ = spaceman.unwrap_ok(runtime.resize_window(
+            first,
+            spaceman.Rect { x: 0, y: 0, width: 600, height: 800 },
+            false,
+            outputs(),
+            std.sync.Atomic.new(false)
+        ))
+        assert weights(runtime) == (.Some(600), .Some(400))
+        assert runtime.backend.workspace_state.is_some()
+    }
+}
+
+test "keyboard resize applies and persists the focused layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.resize_focused(.Grow, outputs(), std.sync.Atomic.new(false)))
+        assert spaceman.at(runtime.backend.frames, first).width == 550
+        assert spaceman.at(runtime.backend.frames, second).x == 550
+        assert runtime.backend.workspace_state.is_some()
+    }
+}
+
+test "balance applies and persists the focused parent split" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.resize_focused(.Grow, outputs(), std.sync.Atomic.new(false)))
+        runtime.backend.workspace_state = .None
+        let _ = spaceman.unwrap_ok(runtime.balance_focused(outputs(), std.sync.Atomic.new(false)))
+        assert spaceman.at(runtime.backend.frames, first).width == 500
+        assert spaceman.at(runtime.backend.frames, second).x == 500
+        assert runtime.backend.workspace_state.is_some()
+    }
+}
+
+test "resize to applies and persists the focused window width" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let second = window(20)
+        let backend = FakeBackend { focused: .Some(second) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let _ = spaceman.unwrap_ok(runtime.resize_focused_to(.Horizontal, 700, outputs(), std.sync.Atomic.new(false)))
+        assert spaceman.at(runtime.backend.frames, second).width == 700
+        assert spaceman.at(runtime.backend.frames, second).x == 300
+        assert spaceman.at(runtime.backend.frames, first).width == 300
+        assert runtime.backend.workspace_state.is_some()
+        // The lone-axis case is a no-op, like `resize grow` with no sibling.
+        runtime.backend.workspace_state = .None
+        let _ = spaceman.unwrap_ok(runtime.resize_focused_to(.Vertical, 300, outputs(), std.sync.Atomic.new(false)))
+        assert spaceman.at(runtime.backend.frames, second).width == 700
+        assert runtime.backend.workspace_state.is_none()
+    }
+}
+
+test "resize to requires leaving fullscreen layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (first, second) = (window(10), window(20))
+        let backend = FakeBackend { focused: .Some(first) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(second, frame(500))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(outputs(), cancelled))
+        let .Err(resize) = runtime.resize_focused_to(.Horizontal, 600, outputs(), cancelled) else { assert false }
+        assert resize.contains("Exit Fullscreen Layout")
+    }
+}
+
+test "reorder moves to the adjacent display at a tile boundary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moving = window(10)
+        let secondary = window(20)
+        let backend = FakeBackend { focused: .Some(moving) }
+        backend.frames.insert(moving, frame(50))
+        backend.frames.insert(secondary, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moving)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, secondary)
+        let _ = spaceman.unwrap_ok(runtime.reorder_focused(.Right, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(moving) == .Some(spaceman.WorkspaceId.SIX)
+        assert runtime.backend.focused == .Some(moving)
+    }
+}
+
+test "perpendicular reorder reorients a two window workspace before crossing displays" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let top = window(10)
+        let bottom = window(20)
+        let other_display = window(30)
+        let backend = FakeBackend { focused: .Some(bottom) }
+        backend.frames.insert(top, frame(50))
+        backend.frames.insert(bottom, frame(500))
+        backend.frames.insert(other_display, frame(1050))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, top)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, bottom)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, other_display)
+        runtime.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].toggle_axis()
+        let _ = spaceman.unwrap_ok(runtime.reorder_focused(.Right, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).layout().root_axis() == .Horizontal
+        assert runtime.rt.workspaces.workspace_of(bottom) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [top, bottom]
+    }
+}
+
+test "perpendicular reorder creates a mixed split for three windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let moving = window(20)
+        let third = window(30)
+        let backend = FakeBackend { focused: .Some(moving) }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(moving, frame(400))
+        backend.frames.insert(third, frame(750))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moving)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, third)
+        let _ = spaceman.unwrap_ok(runtime.reorder_focused(.Up, outputs(), std.sync.Atomic.new(false)))
+        let placements = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).placements(
+            spaceman.Settings.for_output(outputs().main().frame)
+        )
+        assert placements[0].window == .Some(moving)
+        assert placements[0].frame == spaceman.Rect { x: 0, y: 0, width: 1000, height: 400 }
+        assert placements[1].frame == spaceman.Rect { x: 0, y: 400, width: 500, height: 400 }
+        assert placements[2].frame == spaceman.Rect { x: 500, y: 400, width: 500, height: 400 }
+        assert runtime.backend.workspace_state.is_some()
+    }
+}
+
+/// #119: an empty workspace on the adjacent display still takes the tile.
+test "reorder moves to an empty workspace on the adjacent display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let moving = window(10)
+        let backend = FakeBackend { focused: .Some(moving) }
+        backend.frames.insert(moving, frame(50))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, moving)
+        assert runtime.rt.workspaces.windows(spaceman.WorkspaceId.SIX).is_empty()
+        let _ = spaceman.unwrap_ok(runtime.reorder_focused(.Right, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(moving) == .Some(spaceman.WorkspaceId.SIX)
+        assert runtime.is_visible(spaceman.WorkspaceId.SIX, outputs())
+        assert runtime.backend.focused == .Some(moving)
+        // Nothing lies further right: the key does nothing.
+        let _ = spaceman.unwrap_ok(runtime.reorder_focused(.Right, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(moving) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}

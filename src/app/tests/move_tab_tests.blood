@@ -1,0 +1,552 @@
+namespace spaceman.app
+
+pub const MOVE_TAB_BUNDLE: str = "com.example.Test"
+
+fn offset_frame(x: i32, y: i32) -> spaceman.Rect { spaceman.Rect { x, y, width: 400, height: 300 } }
+
+/// One tiled window of `com.example.Test` on workspace 1, focused.
+fn tabbed_runtime(
+    detach: Option<FakeTabDetach>,
+    move config: spaceman.config.Config
+) -> (TestRuntime, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let source = window(1)
+    let backend = FakeBackend {
+        focused: .Some(source),
+        frontmost: .Some(source.app),
+        observation: .Some(observation_for(MOVE_TAB_BUNDLE, source, frame(0))),
+        tab_detach: detach
+    }
+    backend.frames.insert(source, frame(0))
+    let rt = runtime_with_config(backend, config)
+    bind(mut rt, spaceman.WorkspaceId.ONE, source)
+    let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+    rt.backend.calls.clear()
+    (rt, source)
+}
+
+fn move_tab(
+    mut rt: TestRuntime,
+    target: spaceman.WorkspaceId,
+    follow: bool
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    match rt.execute(.Action(WorkerAction.MoveTab { target, follow }, outputs()), std.sync.Atomic.new(false)) {
+        .Some(.Status { result, .. }) => result
+        _ => assert false
+    }
+}
+
+fn applied(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    rt.backend.calls.any({ item => item is .Apply(applied, _) && applied == window })
+}
+
+fn move_tab_focus_calls(rt: TestRuntime) -> Vec<spaceman.PhysicalWindowId> {
+    let out: Vec<spaceman.PhysicalWindowId> = []
+    for call in rt.backend.calls {
+        let .Some(found) = (match call {
+            .Focus(window) => Option.Some(window)
+            _ => Option<spaceman.PhysicalWindowId>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+test "detached tab goes straight to a hidden workspace and focus stays on the source" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let (rt, source) = tabbed_runtime(
+            .Some(.NewWindow(tab, offset_frame(100, 100))),
+            spaceman.config.Config.default()
+        )
+        let status = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.backend.calls.contains(.DetachTab(source))
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.parked.contains_key(tab)
+        assert !applied(rt, tab)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.ONE) == [source]
+        assert move_tab_focus_calls(rt) == [source]
+        assert rt.backend.focused == .Some(source)
+        assert rt.rt.focus.guarded_window() == .Some(tab)
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.tab_detach.is_none()
+        assert status.hud.is_some()
+        // Focus settles on the source: later cycles stay on workspace 1.
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}
+
+test "detached tab ignores the apps route rule" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$MOVE_TAB_BUNDLE'\naction = 'route'\nworkspace = 3"
+        ))
+        let (rt, source) = tabbed_runtime(.Some(.NewWindow(tab, offset_frame(100, 100))), config)
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.THREE).is_empty()
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "follow switches to the target and focuses the detached tab" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let (rt, source) = tabbed_runtime(
+            .Some(.NewWindow(tab, offset_frame(100, 100))),
+            spaceman.config.Config.default()
+        )
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, true))
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+        assert !rt.rt.parked.contains_key(tab)
+        assert rt.backend.focused == .Some(tab)
+        assert rt.rt.parked.contains_key(source)
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "detached tab tiles on a target visible on another display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let (rt, source) = tabbed_runtime(
+            .Some(.NewWindow(tab, offset_frame(100, 100))),
+            spaceman.config.Config.default()
+        )
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.SIX, false))
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.SIX)
+        assert !rt.rt.parked.contains_key(tab)
+        let tab_frame = spaceman.at(rt.backend.frames, tab)
+        assert tab_frame.x >= 1000
+        assert move_tab_focus_calls(rt) == [source]
+        assert rt.rt.focus.guarded_window() == .None
+    }
+}
+
+test "appkit tab group keeps its slot for the next tab and sends the moved tab" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let next = window(2)
+        let (rt, source) = tabbed_runtime(
+            .Some(FakeTabDetach.TabGroup { next, moved_to: offset_frame(300, 300) }),
+            spaceman.config.Config.default()
+        )
+        let slot = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(source)
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).slot_for_window(next) == slot
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.ONE) == [next]
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.parked.contains_key(source)
+        assert move_tab_focus_calls(rt) == [next]
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "appkit tab group sends the moved tab when an ignore rule matches the next tab" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #670: the tab left behind matches Ignore; the moved tab still leaves.
+        let source = window(1)
+        let next = window(2)
+        let observation = observation_for(MOVE_TAB_BUNDLE, source, frame(0))
+        edit_windows(mut observation, 0, { mut windows => windows[0].title = .Some("Work Document") })
+        let backend = FakeBackend {
+            focused: .Some(source),
+            frontmost: .Some(source.app),
+            observation: .Some(observation),
+            tab_detach: .Some(FakeTabDetach.TabGroup { next, moved_to: offset_frame(300, 300) })
+        }
+        backend.frames.insert(source, frame(0))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$MOVE_TAB_BUNDLE'\ntitle = 'Work Document'\naction = 'tile'\n[[rules]]\nbundle_id = '$MOVE_TAB_BUNDLE'\naction = 'ignore'"
+        ))
+        let rt = runtime_with_config(backend, config)
+        bind(mut rt, spaceman.WorkspaceId.ONE, source)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        rt.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, true))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.ONE).is_empty()
+        assert rt.rt.workspaces.workspace_of_any(next) == .None
+        assert !rt.rt.parked.contains_key(next)
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.backend.focused == .Some(source)
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "single tab window moves whole like move" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, source) = tabbed_runtime(.None, spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.backend.calls.contains(.DetachTab(source))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.parked.contains_key(source)
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.ONE).is_empty()
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "single tab window with follow moves and switches" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, source) = tabbed_runtime(.None, spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, true))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+        assert !rt.rt.parked.contains_key(source)
+    }
+}
+
+test "a late window is claimed by a prompt re observation" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let status = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.rt.tab_detach.is_some()
+        let recheck = spaceman.unwrap(status.close_recheck)
+        assert recheck <= rt.backend.now() + TAB_DETACH_RECHECK
+        rt.backend.open_window(tab, offset_frame(100, 100))
+        rt.backend.focused = .Some(tab)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.parked.contains_key(tab)
+        assert rt.backend.focused == .Some(source)
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "an expired detach drops cleanly and later windows open normally" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let late = window(2)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        let pending = spaceman.unwrap(rt.rt.tab_detach.take())
+        pending.expires_at = rt.backend.now()
+        rt.rt.tab_detach = .Some(pending)
+        let status = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.tab_detach.is_none()
+        assert status.close_recheck == .None
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        rt.backend.open_window(late, offset_frame(100, 100))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.workspace_of(late) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.TWO).is_empty()
+    }
+}
+
+test "a failed press reports an error and arms nothing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, source) = tabbed_runtime(.Some(.Failed), spaceman.config.Config.default())
+        let .Err(error) = move_tab(mut rt, spaceman.WorkspaceId.TWO, false) else { assert false }
+        assert error.contains("Move Tab to New Window failed")
+        assert rt.rt.tab_detach.is_none()
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "other apps new windows are not claimed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let other = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 9, launched_at: 1 },
+            window_id: 90
+        }
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        match move rt.backend.observation {
+            .Some(observation) => {
+                observation.applications.push(spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: other.app, bundle_id: "com.example.Other" },
+                    focused: .None,
+                    windows: []
+                })
+                rt.backend.observation = .Some(observation)
+            }
+            .None => rt.backend.observation = .None
+        }
+        rt.backend.open_window(other, offset_frame(500, 100))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.tab_detach.is_some()
+        // Chromium focuses the tab's new window.
+        rt.backend.open_window(tab, offset_frame(100, 100))
+        rt.backend.focused = .Some(tab)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "a second move tab lets the pending detach reach its own target" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let first = window(2)
+        let second = window(3)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.rt.tab_detach.is_some()
+        // The first tab's window is on screen but not yet observed when the
+        // second command arrives (#570).
+        rt.backend.open_window(first, offset_frame(100, 100))
+        rt.backend.focused = .Some(source)
+        rt.backend.tab_detach = .Some(.NewWindow(second, offset_frame(200, 200)))
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, false))
+        assert rt.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.THREE)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "a second move tab waits out a pending detach that never opens" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let second = window(3)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        rt.backend.tab_detach = .Some(.NewWindow(second, offset_frame(200, 200)))
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, false))
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.TWO).is_empty()
+        assert rt.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.THREE)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "rapid double move tab follow detaches two tabs from the source" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let first = window(2)
+        let second = window(3)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, true))
+        assert rt.rt.tab_detach.is_some()
+        // The first tab's window appeared on screen, not yet observed; the user
+        // still has the source window focused and immediately presses move-tab 3 --follow.
+        rt.backend.open_window(first, offset_frame(100, 100))
+        rt.backend.focused = .Some(source)
+        rt.backend.tab_detach = .Some(.NewWindow(second, offset_frame(200, 200)))
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, true))
+        assert rt.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.THREE)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        let detached_from = {
+            let out: Vec<spaceman.PhysicalWindowId> = []
+            for call in rt.backend.calls {
+                let .Some(found) = (match call {
+                    .DetachTab(window) => Option.Some(window)
+                    _ => Option<spaceman.PhysicalWindowId>.None
+                }) else { continue }
+                out.push(found)
+            }
+            out
+        }
+        assert detached_from == [source, source]
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "rapid double move tab follow appkit tab group follows remaining" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let remaining = window(2)
+        let third = window(3)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        // Send first tab to visible workspace 6 on secondary with --follow so
+        // workspace 1 stays on screen while focus jumps to the detached tab.
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.SIX, true))
+        assert rt.rt.tab_detach.is_some()
+        // AppKit tab group: source moves out to a new position, and `remaining`
+        // takes over source's frame on workspace 1.
+        let source_frame = spaceman.at(rt.backend.frames, source)
+        rt.backend.frames.insert(source, offset_frame(120, 120))
+        rt.backend.open_window(remaining, source_frame)
+        rt.backend.focused = .Some(source)
+        rt.backend.tab_detach = .Some(FakeTabDetach.TabGroup { next: third, moved_to: offset_frame(240, 240) })
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, true))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.SIX)
+        assert rt.rt.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.THREE)
+        assert rt.rt.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.ONE)
+        let detached_from = {
+            let out: Vec<spaceman.PhysicalWindowId> = []
+            for call in rt.backend.calls {
+                let .Some(found) = (match call {
+                    .DetachTab(window) => Option.Some(window)
+                    _ => Option<spaceman.PhysicalWindowId>.None
+                }) else { continue }
+                out.push(found)
+            }
+            out
+        }
+        assert detached_from == [source, remaining]
+    }
+}
+
+test "queued move tab follow detaches the next tab after the first settled" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #597: both commands were queued before the first claim, but the first
+        // detach settled in an ordinary cycle before the second command ran.
+        let remaining = window(2)
+        let third = window(3)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.SIX, true))
+        let source_frame = spaceman.at(rt.backend.frames, source)
+        rt.backend.frames.insert(source, offset_frame(120, 120))
+        rt.backend.open_window(remaining, source_frame)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.rt.tab_detach.is_none()
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.SIX)
+        assert rt.backend.focused == .Some(source)
+        rt.backend.tab_detach = .Some(FakeTabDetach.TabGroup { next: third, moved_to: offset_frame(240, 240) })
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, true))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.SIX)
+        assert rt.rt.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.THREE)
+        assert rt.rt.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.tab_detach.is_none()
+    }
+}
+
+test "a second move tab detaches from the group its follow switched away from" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // #597: `move-tab 2 --follow` hides workspace 1 on the same display, so
+        // the group's next tab is parked when the second command presses on it.
+        let items: Vec<bool> = [false, true]
+        for follow in items {
+            let remaining = window(2)
+            let third = window(3)
+            let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+            let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, true))
+            let source_frame = spaceman.at(rt.backend.frames, source)
+            rt.backend.frames.insert(source, offset_frame(120, 120))
+            rt.backend.open_window(remaining, source_frame)
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+            assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.TWO)
+            assert rt.rt.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.ONE)
+            assert rt.rt.parked.contains_key(remaining)
+            assert rt.backend.focused == .Some(source)
+            rt.backend.tab_detach = .Some(FakeTabDetach.TabGroup { next: third, moved_to: offset_frame(240, 240) })
+            let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, follow))
+            assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.TWO)
+            assert rt.rt.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.THREE)
+            assert rt.rt.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.ONE)
+            let (shown, focused) = if follow { (spaceman.WorkspaceId.THREE, remaining) } else {
+                (spaceman.WorkspaceId.TWO, source)
+            }
+            assert rt.rt.workspaces.active_for(.Main) == .Some(shown)
+            assert rt.backend.focused == .Some(focused)
+            assert rt.rt.tab_detach.is_none()
+            // Focus follow does not chase the parked group back to workspace 1.
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+            assert rt.rt.workspaces.active_for(.Main) == .Some(shown)
+        }
+    }
+}
+
+test "a second move tab without follow leaves focus on the followed tab" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let remaining = window(2)
+        let third = window(3)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.SIX, true))
+        let source_frame = spaceman.at(rt.backend.frames, source)
+        rt.backend.frames.insert(source, offset_frame(120, 120))
+        rt.backend.open_window(remaining, source_frame)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert rt.backend.focused == .Some(source)
+        rt.backend.tab_detach = .Some(FakeTabDetach.TabGroup { next: third, moved_to: offset_frame(240, 240) })
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, false))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.SIX)
+        assert rt.rt.workspaces.workspace_of(remaining) == .Some(spaceman.WorkspaceId.THREE)
+        assert rt.rt.workspaces.workspace_of(third) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.backend.focused == .Some(source)
+        assert rt.rt.workspaces.active_for(.Main) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// `source` was just focused by a Spaceman command from `left` on workspace
+/// 6, but Accessibility still reports `left`.
+fn lagging_focus_runtime(
+    detach: Option<FakeTabDetach>
+) -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let left = window(5)
+    let (rt, source) = tabbed_runtime(detach, spaceman.config.Config.default())
+    rt.backend.open_window(left, offset_frame(1100, 100))
+    bind(mut rt, spaceman.WorkspaceId.SIX, left)
+    rt.backend.focused = .Some(left)
+    let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert rt.request_focus(source, [.Some(left)])
+    rt.backend.focused = .Some(left)
+    rt.backend.calls.clear()
+    (rt, source, left)
+}
+
+test "move tab with a lagging focus report keeps focus on the remaining tabs" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tab = window(2)
+        let (rt, source, left) = lagging_focus_runtime(.Some(.NewWindow(tab, offset_frame(100, 100))))
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.rt.workspaces.workspace_of(tab) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.backend.focused == .Some(source)
+        assert !move_tab_focus_calls(rt).contains(left)
+    }
+}
+
+test "single tab move tab with a lagging focus report moves like move" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, source, left) = lagging_focus_runtime(.None)
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.TWO)
+        assert rt.rt.parked.contains_key(source)
+        assert !move_tab_focus_calls(rt).contains(left)
+        // `move` of the focused window guards it as it leaves its emptied workspace.
+        assert rt.rt.focus.guarded_window() == .Some(source)
+    }
+}
+
+test "move tab does not claim unowned window when cg snapshot fails" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let stray = window(2)
+        let (rt, source) = tabbed_runtime(.Some(.Silent), spaceman.config.Config.default())
+        rt.backend.server_snapshot_unavailable = true
+        let _ = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.TWO, false))
+        rt.backend.server_snapshot_unavailable = false
+        rt.backend.open_window(stray, offset_frame(100, 100))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), std.sync.Atomic.new(false)))
+        // Without pre-press CG evidence, `stray` must not be routed to workspace 2.
+        assert rt.rt.workspaces.workspace_of(stray) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.workspace_of(source) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.windows(spaceman.WorkspaceId.TWO).is_empty()
+    }
+}
+
+test "move tab hand back restores pinned shown focus on secondary" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let sec_ws = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n"
+        ))
+        let items: Vec<bool> = [false, true]
+        for detached in items {
+            let (remaining, third) = (window(2), window(3))
+            let (rt, source) = tabbed_runtime(.Some(.Silent), config.clone())
+            let cancelled = std.sync.Atomic.new(false)
+            let _ = spaceman.unwrap_ok(move_tab(mut rt, sec_ws, true))
+            let source_frame = spaceman.at(rt.backend.frames, source)
+            rt.backend.frames.insert(source, offset_frame(1150, 100))
+            rt.backend.open_window(remaining, source_frame)
+            let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancelled))
+            assert rt.backend.focused == .Some(source)
+            // Pin the followed window on Secondary while moving history back to Main.
+            let _ = spaceman.unwrap_ok(rt.toggle_pin(outputs(), cancelled))
+            rt.record_focused_workspace(spaceman.WorkspaceId.ONE)
+            rt.rt.focus.note_shown_focus(source, sec_ws)
+            assert rt.rt.workspaces.is_pinned(source)
+            rt.backend.tab_detach = if detached { .Some(FakeTabDetach.TabGroup {
+                next: third,
+                moved_to: offset_frame(240, 240)
+            }) } else { .None }
+            let status = spaceman.unwrap_ok(move_tab(mut rt, spaceman.WorkspaceId.THREE, false))
+            assert rt.backend.focused == .Some(source)
+            assert rt.rt.focus.live_shown_focus() == .Some((source, sec_ws))
+            assert !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts
+        }
+    }
+}
