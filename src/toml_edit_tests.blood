@@ -1,0 +1,250 @@
+/// Every expected text here is what Rust's `toml_edit` 0.23 and `toml` 1.2 print for the same edit.
+namespace spaceman.toml_edit
+
+priv fn parsed(source: str) -> Document { spaceman.unwrap_ok(Document.parse(source)) }
+
+priv const MIXED: str = r##"# head
+version = 1   # one
+
+  # indented
+  a . "b c" .d   =  [ 1 , 2,3, ]  # tail
+e = { x = 1 , y.z = "q" , "k k" = [ ] }
+g = { }
+h = [
+  # first
+  1, # one
+
+  { a = 'lit', b = """ml
+text""" }, # two
+  # last
+]
+
+[ s . t ]  # header
+x = 0x1F
+[s]
+z = 1e3
+[[r]]
+n = 1
+[[ r ]]
+[r.sub]
+k = true
+[[r.arr]]
+[a2]
+b2.c2 = 1
+b2.d2 = 2
+
+[q."x.y".'z']
+# footer
+"##
+
+test "an unedited document keeps its text" {
+    // The crate drops the spaces inside a header's dots, and nothing else.
+    let expected = MIXED.replace("[ s . t ]", "[ s. t ]").replace("[[ r ]]", "[[r]]")
+    assert "${parsed(MIXED)}" == expected
+    for source in ["", "# only\n\n", "a = 1\n", "a = [\n]\n"] { assert "${parsed(source)}" == source }
+    assert "${parsed("a = 1")}" == "a = 1\n"
+}
+
+test "line ends become plain newlines, and tables print in the order of their headers" {
+    assert "${parsed("a = 1\r\n# c\r\n\r\n[t] # x\r\nb = [\r\n 1\r\n]\r\n")}" == "a = 1\n# c\n\n[t] # x\nb = [\n 1\n]\n"
+    let source = "[a.b.c]\nx = 1\n[a]\ny = 2\n[a.b]\nz = 3\n[[d.e]]\n[d]\nh = 1\n"
+    assert "${parsed(source)}" == source
+}
+
+test "headers give tables positions, and dots and children imply tables" {
+    let document = parsed("v = 1\n[a.b]\nc.d = 1\n[[r]]\n[[r]]\n[a]\n")
+    assert document.root.position.is_none() && !document.root.implicit
+    let .Some(a) = document.root.get("a") else { assert false; return }
+    assert a.position == .Some(4) && !a.implicit && !a.dotted
+    // The header `[a]` claimed the table `[a.b]` had implied, which moves it behind `r`.
+    assert document.root.index_of("a") == .Some(2) && document.root.index_of("r") == .Some(1)
+    let .Some(b) = a.get("b") else { assert false; return }
+    let .Some(c) = b.get("c") else { assert false; return }
+    assert b.position == .Some(1) && c.implicit && c.dotted && c.position.is_none() && c.is_table()
+    let .Some(r) = document.root.get("r") else { assert false; return }
+    assert r.is_array_of_tables() && r.items[1].position == .Some(3)
+}
+
+test "decor splits the text between the nodes" {
+    let document = parsed("# up\n\nk  = 1 # side\n[ t ] # head\n# inside\na.b = [ 1 , 2, ]\n# end\n")
+    let k = document.root.entries[0]
+    assert k.key.leaf == Decor.new("# up\n\n", "  ") && k.item.decor == Decor.new(" ", " # side")
+    let t = document.root.entries[1]
+    assert t.key.leaf == Decor.new(" ", " ") && t.item.decor == Decor.new("", " # head")
+    let .Some(b) = t.item.entries[0].item.key("b") else { assert false; return }
+    assert b.leaf == Decor.new("# inside\n", " ")
+    let list = t.item.entries[0].item.entries[0].item
+    assert list.items[0].decor == Decor.new(" ", " ") && list.items[1].decor == Decor.new(" ", "")
+    assert list.trailing_comma && list.trailing == " " && document.trailing == "# end\n"
+}
+
+test "a multiline inline table comes out reflowed" {
+    let source = "u = {\n  a = 1, # c\n  b = 2\n}\nv = {\n  # c\n  a = 1,\n}\nw = { a = 1, }\n"
+    assert "${parsed(source)}" == "u = {\n  a = 1, # c\n  b = 2\n}\nv = {\n\n  # c\n  a = 1}\nw = {  a = 1}\n"
+}
+
+test "an inserted key goes last and a replaced one stays, written plainly" {
+    let document = parsed("# one\n\"a\"  =  1 # keep\n# two\nb = 2\n\n[t]\nx = 1\n")
+    document.root.insert("a", Item.from_str("new"))
+    document.root.insert("c d", Item.from_bool(true))
+    let at = document.root.index_of("t") ?? 0
+    document.root.entries[at].item.insert("y", Item.from_float(2.0))
+    assert "$document" == "a = \"new\"\n# two\nb = 2\n\"c d\" = true\n\n[t]\nx = 1\ny = 2.0\n"
+}
+
+test "a value set in place keeps what surrounds it" {
+    let document = parsed("# one\na  =  1 # keep\n")
+    let decor = document.root.entries[0].item.decor.clone()
+    document.root.entries[0].item = Item { decor, ..Item.from_integer(5) }
+    assert "$document" == "# one\na  =  5 # keep\n"
+}
+
+test "new tables print after the table before them" {
+    let document = parsed("v = 1\n\n[a]\nx = 1\n\n[z]\ny = 1\n")
+    let at = document.root.ensure("r", Item.array_of_tables())
+    let first = Item.table()
+    first.insert("n", Item.from_integer(1))
+    document.root.entries[at].item.items.push(first.clone())
+    document.root.entries[at].item.items.push(first)
+    assert document.root.ensure("r", Item.table()) == at
+    let a = document.root.index_of("a") ?? 0
+    document.root.entries[a].item.insert("sub", Item.table())
+    assert "$document" == "v = 1\n\n[a]\nx = 1\n\n[a.sub]\n\n[z]\ny = 1\n\n[[r]]\nn = 1\n\n[[r]]\nn = 1\n"
+    assert "${Document.new()}" == ""
+}
+
+test "the first header of a file made by edits has no blank line above it" {
+    let document = Document.new()
+    let _ = document.root.ensure("a", Item.table())
+    let _ = document.root.ensure("b", Item.table())
+    assert "$document" == "[a]\n\n[b]\n"
+}
+
+test "removing takes the key with its decor, and an implied table with nothing left goes too" {
+    let document = parsed("# a\na = 1\nb = 2\n[t.u]\nx = 1\n[w]\n")
+    assert document.root.remove("a") is .Some(gone) && gone.as_integer() == .Some(1)
+    assert document.root.remove("a").is_none()
+    let t = document.root.index_of("t") ?? 0
+    let _ = document.root.entries[t].item.remove("u")
+    assert document.root.contains_key("t") && document.root.entries[t].item.is_empty()
+    assert "$document" == "b = 2\n[w]\n"
+}
+
+test "tables turn into values and back" {
+    let document = parsed("[t] # head\n# up\na = 1 # one\nb.c = 'x'\n[t.sub]\ny = [1,2]\n[[r]]\nn = 1 # one\n[[r]]\nn = 2\n")
+    let t = document.root.remove("t") ?? Item.table()
+    let r = document.root.remove("r") ?? Item.table()
+    document.root.insert("t", t.into_value())
+    document.root.insert("r", r.into_value())
+    assert "$document" == "t = { a = 1, b = { c = 'x' }, sub = { y = [1,2] } }\nr = [{ n = 1 }, { n = 2 }]\n"
+    let back = document.root.remove("t") ?? Item.table()
+    document.root.insert("t", back.into_table())
+    assert "$document" == "r = [{ n = 1 }, { n = 2 }]\n\n[t]\na = 1\nb = { c = 'x' }\nsub = { y = [1,2] }\n"
+}
+
+test "an inline table takes tables as values" {
+    let document = parsed("t = { a = 1 }\n")
+    let sub = Item.table()
+    sub.insert("x", Item.from_integer(1))
+    document.root.entries[0].item.insert("sub", sub)
+    assert "$document" == "t = { a = 1 , sub = { x = 1 } }\n"
+    document.root.entries[0].item.fmt()
+    assert "$document" == "t = { a = 1, sub = { x = 1 } }\n"
+}
+
+test "arrays keep each item's text around an insertion and a removal" {
+    let document = parsed("a = [\n  1, # one\n  2, # two\n]\n")
+    document.root.entries[0].item.items.push(Item.from_integer(3))
+    assert "$document" == "a = [\n  1, # one\n  2, 3, # two\n]\n"
+    let _ = spaceman.remove_at(mut document.root.entries[0].item.items, 0)
+    assert "$document" == "a = [ # one\n  2, 3, # two\n]\n"
+    document.root.entries[0].item.fmt()
+    assert "$document" == "a = [2, 3]\n"
+}
+
+test "a key keeps its writing when it is inserted with it, and sorting moves its comments along" {
+    let document = parsed("# b\n'b' = 1\n# a\na.z = 1\na.y = 2\n")
+    let table = Item.table()
+    for entry in document.root.entries { table.insert_formatted(entry.key.clone(), entry.item.clone()) }
+    table.sort_values_by({ a, b => a.cmp(b) })
+    assert "$table" == "a.y = 2\n# a\na.z = 1\n# b\n'b' = 1\n"
+}
+
+test "strings take the first quote style that shows them plainly" {
+    let cases: Vec<(str, str)> = [
+        ("", "\"\""), ("plain text", "\"plain text\""), ("é", "\"é\""), ("it's", "\"it's\""), ("say \"hi\"", "'say \"hi\"'"),
+        ("back\\slash", "'back\\slash'"), ("both ' and \"", "\"\"\"both ' and \"\"\"\""), ("\\ and '", "'''\\ and ''''"),
+        ("two\nlines", "\"\"\"\ntwo\nlines\"\"\""), ("tab\there", "\"tab\\there\""), ("bell\u{7}\"", "\"bell\\u0007\\\"\""),
+        ("\u{8}\u{c}\r\u{7f}", "\"\\b\\f\\r\\u007F\""), ("'''\"\"\"", "\"'''\\\"\\\"\\\"\""), ("'''\"\"\"\n", "\"\"\"\n'''\"\"\\\"\n\"\"\"")
+    ]
+    for case in cases { assert quoted_value(case.0) == case.1 }
+    let keys: Vec<(str, str)> = [
+        ("bare_key-1", "bare_key-1"), ("", "\"\""), ("a b", "\"a b\""), ("a\"b", "'a\"b'"), ("a\"'b", "\"a\\\"'b\""), ("é", "\"é\""),
+        ("a\nb", "\"a\\nb\""), ("a\\b", "'a\\b'")
+    ]
+    for case in keys { assert quoted_key(case.0) == case.1 }
+}
+
+test "floats always have a point" {
+    let cases: Vec<(f64, str)> = [
+        (1.0, "1.0"), (0.0, "0.0"), (-0.0, "-0.0"), (0.5, "0.5"), (0.3, "0.3"), (1e21, "1000000000000000000000.0"),
+        (1e-7, "0.0000001"), (-1.25e22, "-12500000000000000000000.0"), (1.5e-9, "0.0000000015"), (std.f64.INFINITY, "inf"), (-std.f64.INFINITY, "-inf"), (123456789.25, "123456789.25")
+    ]
+    for case in cases { assert float_text(case.0) == case.1 }
+}
+
+@derive(std.Json)
+priv struct Fresh { name: str, @std.Json(omit_empty: true) gone: Option<i64>, sizes: Vec<i64>, one: Vec<i64>, none: Vec<i64>, table: FreshTable, rows: Vec<FreshRow>, last: f64 }
+@derive(std.Json)
+priv struct FreshTable { inner: FreshRow, on: bool }
+@derive(std.Json)
+priv struct FreshRow { n: i64, mixed: Vec<Vec<i64>> }
+
+test "a fresh document puts values before tables and long arrays on their own lines" {
+    let row = FreshRow { n: 1, mixed: [[1, 2], [3]] }
+    let value = Fresh {
+        name: "a b", gone: .None, sizes: [1, 2], one: [1], none: [], table: FreshTable { inner: row.clone(), on: true },
+        rows: [row.clone(), row], last: 1.0
+    }
+    let mixed = "mixed = [\n    [\n    1,\n    2,\n],\n    [3],\n]\n"
+    assert to_string_pretty(value) == "name = \"a b\"\nsizes = [\n    1,\n    2,\n]\none = [1]\nnone = []\nlast = 1.0\n\n[table]\non = true\n\n[table.inner]\nn = 1\n${mixed}\n[[rows]]\nn = 1\n${mixed}\n[[rows]]\nn = 1\n$mixed"
+}
+
+@derive(Eq, Show)
+priv struct Reading { on: bool, sizes: Option<(i64, i64)>, rows: Vec<str>, width: f64 }
+
+impl Read for Reading {
+    fn read(item: Item) -> Reading fails { Error } {
+        let found = Reading { on: false, sizes: .None, rows: [], width: 0.0 }
+        let has_rows: bool = false
+        for at in item.fields("struct Reading")? {
+            let entry = item.entries[at]
+            match entry.key.name {
+                "on" => found.on = Read.read(entry.item)?
+                "sizes" => found.sizes = Read.read(entry.item)?
+                "rows" => { found.rows = Read.read(entry.item)?; has_rows = true }
+                "width" => found.width = Read.read(entry.item)?
+                _ => fail entry.unknown_field(["on", "sizes", "rows", "width"])
+            }
+        }
+        if !has_rows { fail item.missing_field("rows") }
+        found
+    }
+}
+
+test "values read into a type" {
+    let found: Result<Reading, str> = from_str("on = true\nwidth = 1\nrows = ['a']\nsizes = [1, 2, 3]\n")
+    assert found == .Ok(Reading { on: true, sizes: .Some((1, 2)), rows: ["a"], width: 1.0 })
+}
+
+test "a mistake names its line, the first in key order" {
+    let cases: Vec<(str, str)> = [
+        ("rows = []\n\non = 1 # x\n", "TOML parse error at line 3, column 6\n  |\n3 | on = 1 # x\n  |      ^\ninvalid type: integer `1`, expected a boolean\n")
+        ("on = true\n", "TOML parse error at line 1, column 1\n  |\n1 | on = true\n  | ^\nmissing field `rows`\n")
+        ("wide = 1\nrows = [1.5]\n", "TOML parse error at line 2, column 9\n  |\n2 | rows = [1.5]\n  |         ^^^\ninvalid type: floating point `1.5`, expected a string\n")
+        ("  \"é\" = 1\n", "TOML parse error at line 1, column 3\n  |\n1 |   \"é\" = 1\n  |   ^^^^\nunknown field `é`, expected one of `on`, `sizes`, `rows`, `width`\n")
+        ("sizes = [ 1 ]", "TOML parse error at line 1, column 9\n  |\n1 | sizes = [ 1 ]\n  |         ^^^^^\ninvalid length 1, expected an array of length 2\n")
+        ("a = 1\na = 2\n", "TOML parse error at line 2, column 1\n  |\n2 | a = 2\n  | ^\nduplicate key\n")
+    ]
+    for case in cases { assert spaceman.unwrap_err(from_str<Reading>(case.0)) == case.1 }
+}
