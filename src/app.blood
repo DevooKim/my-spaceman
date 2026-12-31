@@ -19,11 +19,18 @@ pub const UPDATE_FAILED_PREFIX: str = "Update failed: "
 pub const UPDATE_REOPEN_PREFIX: str = "Update installed: "
 
 /// The menu and `ctl status` text for a cycle that left `failed` window operations failed.
-pub fn window_operations_failed_status(failed: u64) -> str { spaceman.app.window_operations_failed_status(failed) }
+pub fn window_operations_failed_status(failed: u64) -> str {
+    "$failed window operation${if failed == 1 { "" } else { "s" }} failed"
+}
 
 /// Whether a `UiAgentSnapshot::last_error` is a cycle's transient window-operation failure
 /// (see [`window_operations_failed_status`]) rather than a lasting agent error.
-pub fn is_window_operations_failed_error(error: str) -> bool { spaceman.app.is_window_operations_failed_error(error) }
+pub fn is_window_operations_failed_error(error: str) -> bool {
+    let .Some((count, rest)) = spaceman.split_once(error, " ") else { return false }
+    !count.is_empty()
+        && spaceman.chars(count).all({ c => spaceman.is_ascii_digit(c) })
+        && (rest == "window operation failed" || rest == "window operations failed")
+}
 
 /// Retile without an event this often while the user is active...
 pub const FALLBACK_REFRESH_INTERVAL: u64 = spaceman.seconds(1)
@@ -80,25 +87,26 @@ pub fn opening_recheck(
     until: Option<u64>,
     frontmost: Option<spaceman.AppInstanceId>,
     missing: Option<spaceman.AppInstanceId>
-) -> Option<u64> { spaceman.app.opening_recheck(now, until, frontmost, missing) }
+) -> Option<u64> {
+    let deadline = until?
+    let next = now + WINDOW_OPENING_RECHECK
+    if frontmost? == missing? && next <= deadline { .Some(next) } else { .None }
+}
 
 /// The next retile while a cancelled cycle's retry window is open.
-pub fn cancelled_cycle_recheck(
-    now: u64,
-    until: Option<u64>
-) -> Option<u64> { spaceman.app.cancelled_cycle_recheck(now, until) }
+pub fn cancelled_cycle_recheck(now: u64, until: Option<u64>) -> Option<u64> {
+    let next = now + WINDOW_OPENING_RECHECK
+    if next <= until? { .Some(next) } else { .None }
+}
 
 /// How long since the last refresh a retile without an event waits.
-pub fn fallback_refresh_interval(
-    since_activity: u64
-) -> u64 { spaceman.app.fallback_refresh_interval(since_activity) }
+pub fn fallback_refresh_interval(since_activity: u64) -> u64 {
+    if since_activity < RECENT_ACTIVITY { FALLBACK_REFRESH_INTERVAL } else { IDLE_FALLBACK_REFRESH_INTERVAL }
+}
 
-pub fn refresh_due(
-    window_created: bool,
-    event_dirty: bool,
-    fallback_due: bool,
-    activation_ready: bool
-) -> bool { spaceman.app.refresh_due(window_created, event_dirty, fallback_due, activation_ready) }
+pub fn refresh_due(window_created: bool, event_dirty: bool, fallback_due: bool, activation_ready: bool) -> bool {
+    window_created || (activation_ready && (event_dirty || fallback_due))
+}
 
 @derive(Copy)
 pub enum ManagementScope {
@@ -107,20 +115,45 @@ pub enum ManagementScope {
     Secondary
 }
 
-pub fn ManagementScope.initial_workspaces(
-    me: ManagementScope
-) -> Vec<spaceman.WorkspaceId> { me.initial_workspaces() }
+pub fn ManagementScope.initial_workspaces(me: ManagementScope) -> Vec<spaceman.WorkspaceId> {
+    match me {
+        .Both => [spaceman.WorkspaceId.ONE, spaceman.WorkspaceId.SIX]
+        .Main => [spaceman.WorkspaceId.ONE]
+        .Secondary => [spaceman.WorkspaceId.SIX]
+    }
+}
 
-pub fn ManagementScope.automatic_status(me: ManagementScope) -> str { me.automatic_status() }
+pub fn ManagementScope.automatic_status(me: ManagementScope) -> str {
+    match me {
+        .Both => "Automatic tiling enabled · Workspaces 1 / 6"
+        .Main => "Automatic tiling enabled · Workspace 1"
+        .Secondary => "Automatic tiling enabled · Workspace 6"
+    }
+}
 
-pub fn ManagementScope.from_environment() -> Result<ManagementScope, str> needs { std.sys.Env } { spaceman.app.ManagementScope.from_environment() }
+pub fn ManagementScope.from_environment() -> Result<ManagementScope, str> needs { std.sys.Env } {
+    match spaceman.config.managed_display_env()? {
+        .Some(value) => ManagementScope.parse(value)
+        .None => .Ok(.Both)
+    }
+}
 
-pub fn ManagementScope.parse(value: str) -> Result<ManagementScope, str> { spaceman.app.ManagementScope.parse(value) }
+pub fn ManagementScope.parse(value: str) -> Result<ManagementScope, str> {
+    match value {
+        "main" => .Ok(.Main)
+        "secondary" => .Ok(.Secondary)
+        "both" => .Ok(.Both)
+        _ => .Err("SPACEMAN_MANAGED_DISPLAY must be main, secondary, or both; got ${spaceman.quoted(value)}")
+    }
+}
 
-pub fn ManagementScope.manages_selector(
-    me: ManagementScope,
-    display: spaceman.DisplaySelector
-) -> bool { me.manages_selector(display) }
+pub fn ManagementScope.manages_selector(me: ManagementScope, display: spaceman.DisplaySelector) -> bool {
+    match me {
+        .Both => true
+        .Main => display is .Main
+        .Secondary => display is .Secondary
+    }
+}
 
 @derive(Eq, Show)
 pub enum Action {
@@ -226,7 +259,52 @@ pub enum WorkerAction {
     WindowOverlay(WindowOverlayCommand)
 }
 
-pub fn WorkerAction.queued_acknowledgement(me: WorkerAction) -> str { me.queued_acknowledgement() }
+pub fn WorkerAction.queued_acknowledgement(me: WorkerAction) -> str {
+    match me {
+        .Retile => "retile queued"
+        .SwitchWorkspace(workspace) | .SelectWorkspace(workspace) => "switch to workspace $workspace queued"
+        .SwitchTarget { workspace, target: .Some(target), .. } => "switch to $target on workspace $workspace queued"
+        .SwitchTarget { workspace, target: .None, .. } => "switch to workspace $workspace queued"
+        .SwitcherBring { target, to, .. } => "bring $target to workspace $to queued"
+        .SwitcherPlace(UiSwitcherDrop { target, to, float, .. }) => match float {
+            .Some(true) => "float $target on workspace $to queued"
+            .Some(false) => "tile $target on workspace $to queued"
+            .None => "move $target to workspace $to queued"
+        }
+        .WorkspaceBackAndForth => "workspace back-and-forth queued"
+        .MoveWorkspaceToDisplay(_) => "move workspace to display queued"
+        .Swipe(_, _, _) => "swipe queued"
+        .StepWorkspace(step) => "switch ${step.as_str()} queued"
+        .MoveFocused(workspace) => "move to workspace $workspace queued"
+        .MoveFocusedFollow(workspace) => "move and switch to workspace $workspace queued"
+        .MoveFocusedStep { step, follow } => {
+            let follow = if follow { " and follow" } else { "" }
+            "move ${step.as_str()}$follow queued"
+        }
+        .MoveApp(_, workspace) => "move app to workspace $workspace queued"
+        .MoveTab { target, follow: false } => "move tab to workspace $target queued"
+        .MoveTab { target, follow: true } => "move tab and switch to workspace $target queued"
+        .CycleFocus => "focus cycle queued"
+        .CycleFocusPrevious => "reverse focus cycle queued"
+        .FocusRecent => "focus recent queued"
+        .Focus(_) => "focus queued"
+        .Reorder(_) => "directional move queued"
+        .ToggleLayout => "layout toggle queued"
+        .Resize(_) => "resize queued"
+        .ResizeTo(_, _) => "resize queued"
+        .Balance => "balance queued"
+        .ColumnWidth(_) => "column width queued"
+        .Column(command) => "${command.description()} queued"
+        .ToggleFullscreenLayout => "fullscreen layout toggle queued"
+        .ToggleFloat => "float toggle queued"
+        .TogglePin => "pin toggle queued"
+        .MarkWrong(_) => "marking the journal"
+        .Arrange(_) => "arrangement queued"
+        .Scratchpad(command) => "scratchpad ${command.as_str()} queued"
+        .FocusHovered { .. } => "hover focus queued"
+        .WindowOverlay(_) => "window overlay queued"
+    }
+}
 
 pub enum WorkerCommand {
     Action(WorkerAction, spaceman.macos.DisplayOutputs)
@@ -246,9 +324,20 @@ pub enum WorkerCommand {
 /// otherwise look like Spaceman silently doing nothing.
 pub const SLOW_WORKER_COMMAND: u64 = spaceman.seconds(2)
 
-pub fn WorkerCommand.label(me: WorkerCommand) -> str { me.label() }
+pub fn WorkerCommand.label(me: WorkerCommand) -> str {
+    match me {
+        .Action(.Retile, _) => "retile"
+        .Action(_, _) => "action"
+        .Gesture(_, _, _) => "gesture"
+        .RestoreAll(_) => "restore all"
+        .UndoArrangement(_) => "undo arrangement"
+        .Inventory(_) => "inventory"
+        .Debug(_) => "debug"
+        .Stop => "stop"
+    }
+}
 
-pub fn WorkerCommand.interruptible(me: WorkerCommand) -> bool { me.interruptible() }
+pub fn WorkerCommand.interruptible(me: WorkerCommand) -> bool { me is .Action(.Retile, _) | .Gesture(_, true, _) }
 
 @derive(Eq, Show)
 pub enum FinalGesture {
@@ -271,7 +360,14 @@ pub enum ExitIntent {
     Terminate
 }
 
-pub fn ExitIntent.mode_label(me: ExitIntent) -> str { me.mode_label() }
+pub fn ExitIntent.mode_label(me: ExitIntent) -> str {
+    match me {
+        .Quit => "quitting"
+        .Restart => "restarting"
+        .Update => "updating"
+        .Terminate => "terminating"
+    }
+}
 
 /// Failure returned by a worker cycle or command: either a routine cancellation
 /// triggered by pause or superseding input, or a genuine operational failure.
@@ -282,10 +378,15 @@ pub enum WorkerError {
 }
 
 impl Show for WorkerError {
-    fn show(me: WorkerError, mut f: str) {}
+    fn show(me: WorkerError, mut f: str) {
+        match me {
+            .Cancelled => f.push("workspace operation cancelled")
+            .Message(message) => f.push(message)
+        }
+    }
 }
 
-pub fn WorkerError.from_str(move message: str) -> WorkerError { spaceman.app.WorkerError.from_str(move message) }
+pub fn WorkerError.from_str(move message: str) -> WorkerError { .Message(message) }
 
 pub enum WorkerResult {
     Status {
@@ -330,6 +431,6 @@ pub fn PreparedAgent.start_main_thread(
     setup_tour_open: bool
 ) -> Result<MainThreadAgent, str> needs { spaceman.Log, spaceman.input_supervisor.InputPort, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { me.start_main_thread(move callbacks, setup_tour_open) }
 
-pub fn allow_immediate_termination() { spaceman.app.allow_immediate_termination() }
+pub fn allow_immediate_termination() { spaceman.termination.allow_next() }
 
-pub fn finish_appkit_termination() { spaceman.app.finish_appkit_termination() }
+pub fn finish_appkit_termination() { spaceman.termination.finish() }

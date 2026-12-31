@@ -221,12 +221,7 @@ pub layer WorkspaceBackend.Mac(
         outputs: spaceman.macos.DisplayOutputs,
         cancelled: std.sync.Atomic<bool>
     ) -> Result<Option<spaceman.NativeObservation>, str> {
-        // Checked before each app, so a cancelled cycle waits for one app's reads at most.
-        match move spaceman.macos.snapshot_in_outputs_while(cycle, outputs, { => !cancelled.load(std.sync.Ordering.Acquire) }) {
-            .Ok(observation) => .Ok(.Some(observation))
-            .Err(.Cancelled) => .Ok(.None)
-            .Err(error) => .Err("$error")
-        }
+        snapshot_while(cycle, outputs, cancelled)
     }
     fn is_process_running(app: spaceman.AppInstanceId) -> bool { spaceman.macos.is_process_incarnation_running(app) }
     fn confirms_no_windows(app: spaceman.AppInstanceId) -> bool { spaceman.macos.confirms_no_windows(app) }
@@ -320,16 +315,31 @@ pub layer WorkspaceBackend.Mac(
             .Some(paths) => spaceman.journal.append(paths.0, paths.1, line)
             .None => .Err("HOME is unavailable")
         }
-        // Log the first failure of a run, not every event.
-        if !journal_failed.swap(written.is_err(), std.sync.Ordering.Relaxed) && written is .Err(error) {
-            spaceman.Log.line("arrangement journal unavailable: $error")
-        }
+        note_journal(written, journal_failed)
     }
     fn flush_state() {
         if !writer.flush(STATE_FLUSH_TIMEOUT) {
             spaceman.Log.line("state writes still pending after ${spaceman.show_duration(STATE_FLUSH_TIMEOUT)}")
         }
     }
+}
+
+/// A snapshot, or `None` once `cancelled` is raised. It is checked before each app, so a cancelled
+/// cycle waits for one app's reads at most.
+priv fn snapshot_while(
+    cycle: u64,
+    outputs: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) -> Result<Option<spaceman.NativeObservation>, str> needs { spaceman.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let observed = spaceman.macos.snapshot_in_outputs_while(cycle, outputs, { => !cancelled.load(std.sync.Ordering.Acquire) })
+    if observed is .Err(.Cancelled) { return .Ok(.None) }
+    observed.map({ move observation => Option.Some(observation) }).map_err({ move error => "$error" })
+}
+
+/// Logs the first failure of a run of failed journal writes, not every event.
+priv fn note_journal(written: Result<(), str>, failed: std.sync.Atomic<bool>) needs { spaceman.Log } {
+    let had_failed = failed.swap(written.is_err(), std.sync.Ordering.Relaxed)
+    if !had_failed && written is .Err(error) { spaceman.Log.line("arrangement journal unavailable: $error") }
 }
 
 pub const STATE_FLUSH_TIMEOUT: u64 = spaceman.seconds(5)
@@ -443,7 +453,7 @@ pub fn recover_startup_metadata(
 ) -> (spaceman.config.Config, Option<spaceman.workspace.WorkspaceState>) needs { spaceman.Log } {
     if config is .Err(error) { spaceman.Log.line("ignoring invalid Spaceman config during recovery: $error") }
     if workspace_state is .Err(error) { spaceman.Log.line("ignoring invalid Spaceman workspace state during recovery: $error") }
-    (config.ok() ?? spaceman.config.Config.initial(), workspace_state.ok() ?? .None)
+    (config.ok() ?? spaceman.config.Config {}, workspace_state.ok() ?? .None)
 }
 
 pub fn persist_json<T: std.Json>(path: str, value: T, state: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
