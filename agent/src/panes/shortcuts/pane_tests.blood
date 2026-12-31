@@ -1,0 +1,104 @@
+/// Settings › Shortcuts through its messages, its keys and the pointer.
+namespace spaceman.agent.panes.shortcuts
+
+fn shortcuts_app(config: str) -> spaceman.agent.Ui {
+    let app = spaceman.agent.playground.blank()
+    spaceman.agent.playground.reset(mut app, .Shortcuts)
+    app.doc = spaceman.agent.rules.Doc.parse(config)
+    app
+}
+
+fn tell(mut app: spaceman.agent.Ui, move msg: Msg) needs { spaceman.agent.World } {
+    let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+    spaceman.agent.on(mut app, .Shortcuts(move msg), mut cmds)
+}
+
+fn parsed(app: spaceman.agent.Ui) -> spaceman.config.Config { spaceman.unwrap_ok(spaceman.config.Config.parse(app.doc.source())) }
+
+test "the swipe picker switches modes and clears the legacy four finger Lab" {
+    provide { spaceman.agent.World } {
+        let app = shortcuts_app("version = 1\n")
+        assert SwipeMode.of(app.doc) == .Three
+        tell(mut app, .Swipe(2))
+        assert SwipeMode.of(app.doc) == .Four
+        assert parsed(app).trackpad_swipe() && parsed(app).swipe_fingers() == .Four
+        tell(mut app, .Swipe(0))
+        assert SwipeMode.of(app.doc) == .Off && !parsed(app).trackpad_swipe()
+        tell(mut app, .Swipe(1))
+        assert SwipeMode.of(app.doc) == .Three && parsed(app).swipe_fingers() == .Three
+        assert !app.doc.source().contains("trackpad_swipe")
+        app = shortcuts_app("version = 1\n[labs]\nfour_finger_swipe = true\n")
+        assert SwipeMode.of(app.doc) == .Four
+        tell(mut app, .Swipe(1))
+        assert !app.doc.source().contains("four_finger_swipe")
+        assert parsed(app).swipe_fingers() == .Three
+    }
+}
+
+test "a custom swipe distance picks no preset and any preset replaces it" {
+    provide { spaceman.agent.World } {
+        let app = shortcuts_app("version = 1\n[settings]\ntrackpad_swipe_threshold = 4\n")
+        assert swipe_preset_index(app.doc.trackpad_swipe_threshold()).is_none()
+        assert swipe_distance_description(app.doc.trackpad_swipe_threshold()) == "Custom: 4% of trackpad width (config.toml)"
+        for (at, percent) in [(0u64, 6u32), (2u64, 25u32)] {
+            tell(mut app, .SwipeDistance(at))
+            assert app.doc.source().contains("trackpad_swipe_threshold = $percent")
+            assert swipe_preset_index(app.doc.trackpad_swipe_threshold()) == .Some(at)
+        }
+        // Normal is the default, so its key goes.
+        tell(mut app, .SwipeDistance(1))
+        assert !app.doc.source().contains("trackpad_swipe_threshold") && !app.doc.source().contains("[settings]")
+        assert swipe_distance_description(app.doc.trackpad_swipe_threshold()) == "15% of trackpad width"
+    }
+}
+
+test "a recording hears the window's keys, and another window taking them ends it" {
+    let control_option = PRESETS[1].1
+    provide { spaceman.agent.World } {
+        let app = shortcuts_app("version = 1\n")
+        assert !typed(mut app, .Some(0x23), control_option)
+        tell(mut app, .Record("float"))
+        assert app.shortcuts.recording()
+        assert typed(mut app, .None, control_option)
+        assert app.shortcuts.recorder.capture is .Listening { held, .. } && held == control_option
+        // ⌃⌥F5: a key whose name is the same on every layout.
+        assert typed(mut app, .Some(0x60), control_option)
+        assert !app.shortcuts.recording()
+        assert app.shortcuts.recorder.capture == .Saved { action: "float" }
+        assert app.doc.source().contains("\"ctrl+alt+f5\" = \"float\"")
+        // A scene keeps its checkmark, and has no agent to tell.
+        assert !poll(mut app, 100 * SAVED_HOLD) && app.shortcuts.saved.is_none()
+        tell(mut app, .Record("float"))
+        assert keyboard_gone(mut app) && !app.shortcuts.recording()
+        assert !keyboard_gone(mut app)
+    }
+}
+
+test "the modifier picker and the reset end a recording and change the table" {
+    provide { spaceman.agent.World } {
+        let app = shortcuts_app("version = 1\n[shortcuts.bindings]\n\"ctrl+alt+y\" = \"float\"\n")
+        tell(mut app, .Record("float"))
+        tell(mut app, .Modifier(1))
+        assert !app.shortcuts.recording() && app.doc.shortcuts().modifier == PRESETS[1].1
+        tell(mut app, .Reset)
+        assert !app.doc.has_custom_shortcuts()
+    }
+}
+
+test "a press on a shortcut's keys records it, and one on another control stops" {
+    provide { spaceman.agent.World } {
+        // Tall enough to show the whole pane.
+        let window = spaceman.agent.TestWindow.open(shortcuts_app("version = 1\n"), 3_400.0)
+        window.press("Change shortcut, ⌥H")
+        assert window.state.app.shortcuts.recorder.capture.listening() == .Some("focus-left")
+        // The next shortcut takes over in one press.
+        window.press("Change shortcut, ⌥J")
+        assert window.state.app.shortcuts.recorder.capture.listening() == .Some("focus-down")
+        window.press("Press shortcut")
+        assert !window.state.app.shortcuts.recording()
+        window.press("Change shortcut, ⌥H")
+        window.press("4 fingers")
+        assert !window.state.app.shortcuts.recording()
+        assert SwipeMode.of(window.state.app.doc) == .Four
+    }
+}

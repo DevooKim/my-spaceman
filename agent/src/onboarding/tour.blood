@@ -1,50 +1,282 @@
-/// The setup tour, drawn over the Settings window: permission, Arrange, Try it.
+/// The setup tour in the Settings window: what its messages do, and what the host asks of it. The
+/// tour itself is `session.blood`; `view.blood` draws it.
 namespace spaceman.agent.onboarding
 
 /// Every field needs a default.
-pub struct State {}
-
-@derive(Eq)
-pub enum Msg { Nothing }
-
-pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+pub struct State {
+    /// The tour covering the window, if there is one.
+    pub tour: Option<Tour> = .None
+    /// How many times Undo & restore was asked of the agent, which counts them too.
+    pub undone: u64 = 0
+    /// What System Settings calls the Accessibility list, and how Spaceman gets on it.
+    pub list_name: str = "Accessibility"
+    pub how_to_allow: str = spaceman.permission_guide.instructions("Accessibility", true)
 }
 
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+@derive(Eq)
+pub enum Msg {
+    Ask(Input)
+    /// The button of the conflict in this place.
+    Resolve(u64)
+    /// A press on this workspace's tile in this place, by the keyboard or VoiceOver.
+    SendOn(spaceman.WorkspaceId, u64)
+    Drag(spaceman.WorkspaceId, u64, spaceman.agent.map.DragEvent)
+    /// The floating app in this place tiles again.
+    TileApp(u64)
+    /// A base modifier, by its place in `panes.shortcuts.PRESETS`.
+    Modifier(u64)
+}
+
+pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut _cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
+    match move msg {
+        .Ask(input) => ask(mut app, input)
+        .Modifier(at) => set_modifier(mut app, spaceman.agent.panes.shortcuts.PRESETS[at].1)
+        .Resolve(at) => {
+            let .Some(tour) = app.tour.tour.take() else { return }
+            if !app.fixture { tour.resolve(at, std.sys.Clock.now()) } else if at < tour.conflicts.len() {
+                // A scene has nothing to switch, so its row just goes.
+                let _ = try tour.conflicts.remove(at)
+            }
+            app.tour.tour = .Some(tour)
+        }
+        .SendOn(from, at) => {
+            let .Some(tour) = app.tour.tour.take() else { return }
+            let _ = tour.board.click(from, at)
+            app.tour.tour = .Some(tour)
+        }
+        .Drag(from, at, event) => {
+            let .Some(tour) = app.tour.tour.take() else { return }
+            tour.board.drag_tile(from, at, event)
+            app.tour.tour = .Some(tour)
+        }
+        .TileApp(at) => {
+            let .Some(tour) = app.tour.tour.take() else { return }
+            if at < tour.board.plan.floating.len() { tour.board.set_floating(tour.board.plan.floating[at].clone(), false) }
+            app.tour.tour = .Some(tour)
+        }
+    }
+}
+
+/// Gives the tour one of the user's inputs and does what it asks for.
+pub fn ask(mut app: spaceman.agent.Ui, input: Input) needs { spaceman.agent.World } {
+    let .Some(tour) = app.tour.tour.take() else { return }
+    let chores = tour.input(input, std.sys.Clock.now(), app.doc, setup_state(app.agent))
+    app.tour.tour = .Some(tour)
+    carry_out(mut app, chores)
+}
+
+/// Does each chore in order. A scene shows what they would do and asks nothing of the agent, this
+/// Mac or its files.
+priv fn carry_out(mut app: spaceman.agent.Ui, chores: [Chore]) needs { spaceman.agent.World } {
+    let live = !app.fixture
+    for chore in chores {
+        if app.agent.take() is .Some(agent) {
+            let shown = agent.clone()
+            chore.show_on(mut shown, !live)
+            app.agent = .Some(shown)
+        }
+        match chore {
+            .OpenAccessibility => app.send(.OpenAccessibility)
+            .SetLaunchAtLogin(enabled) => app.send(.SetLaunchAtLogin(enabled))
+            .AskPlan => app.send(.PlanSetup)
+            .Arrange(arrangement) => app.send(.Arrange(arrangement.clone()))
+            .SkipSetup => app.send(.SkipSetup)
+            .FinishSetup { .. } => app.send(.FinishSetup)
+            // `practicing` and `floating` say it.
+            .Practice(_) => ()
+            .Mark(marker) => if live {
+                // Without its marker the next launch only asks again.
+                let _ = marker.write()
+            }
+            .SaveRules(places) => app.edit({ mut doc =>
+                for place in places { doc.set_app_place(place.0, .Some(place.1)) }
+                .Ok(())
+            })
+            .ReadConflicts => if live && app.tour.tour.take() is .Some(tour) {
+                tour.conflicts = current_conflicts()
+                app.tour.tour = .Some(tour)
+            }
+            .UndoArrangement => if live && app.tour.tour.take() is .Some(tour) {
+                app.tour.undone += 1
+                app.send(.UndoArrangement)
+                tour.pending_undo_ack = .Some(app.tour.undone)
+                app.tour.tour = .Some(tour)
+            }
+            .Close => app.tour.tour = .None
+        }
+    }
+    // A scene has no agent to answer, so it plays the agent's part.
+    if !live && app.tour.tour.take() is .Some(tour) {
+        let _ = tour.flow.on(.Status(setup_state(app.agent)))
+        app.tour.tour = .Some(tour)
+    }
+}
+
+/// Takes the agent's news and whatever beat is over. The host turns again by `due`.
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    let .Some(tour) = app.tour.tour.take() else { return false }
+    let (flow, card, pressed) = (tour.flow.view(), tour.play.card(), tour.play.down.is_some())
+    let chores = tour.poll(now, app.doc, setup_state(app.agent))
+    let changed = flow != tour.flow.view() || card != tour.play.card() || pressed != tour.play.down.is_some()
+    app.tour.tour = .Some(tour)
+    if chores.is_empty() { return changed }
+    carry_out(mut app, chores)
+    true
+}
+
+/// When `poll` next has something to do.
+pub fn due(app: spaceman.agent.Ui) -> Option<u64> { if app.tour.tour is .Some(tour) { tour.due() } else { .None } }
 
 /// Whether the tour covers the window.
-pub fn is_open(app: spaceman.agent.Ui) -> bool { false }
+pub fn is_open(app: spaceman.agent.Ui) -> bool { app.tour.tour.is_some() }
+
+priv fn step(app: spaceman.agent.Ui) -> Option<Step> { if app.tour.tour is .Some(tour) { .Some(tour.flow.step) } else { .None } }
 
 /// Whether a first launch opens the tour.
-pub fn at_launch(mut app: spaceman.agent.Ui, accessibility: bool) -> bool needs { spaceman.agent.World } { false }
+pub fn at_launch(mut app: spaceman.agent.Ui, accessibility: bool) -> bool needs { spaceman.agent.World } {
+    let .Some(step) = launch_step(accessibility) else { return false }
+    open_tour(mut app, Flow.new(step, SetupState { accessibility, ..setup_state(app.agent) }, false))
+    true
+}
 
 /// Opens the tour from the menu, keeping a first run's own.
-pub fn start(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {}
+pub fn start(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {
+    if app.tour.tour is .Some(tour) && !tour.flow.manual { return }
+    if !app.fixture && spaceman.config.paused_after_skip() { return open_arrange(mut app) }
+    open_tour(mut app, Flow.new(.Welcome, setup_state(app.agent), true))
+}
 
-/// Opens the Arrange board when tiling resumes after a skipped setup.
-pub fn open_arrange(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {}
+/// Opens the Arrange board when tiling resumes after a skipped setup; one already open keeps its
+/// edits.
+pub fn open_arrange(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {
+    if app.tour.tour is .Some(tour) && !tour.flow.manual && tour.flow.step == .Arrange { return }
+    let status = setup_state(app.agent)
+    if !app.fixture { status.accessibility = spaceman.macos.accessibility_trusted() }
+    open_tour(mut app, Flow.resumed_arrange(status))
+}
+
+priv fn open_tour(mut app: spaceman.agent.Ui, flow: Flow) needs { spaceman.agent.World } {
+    app.menu = .None
+    app.sheet = .None
+    app.shortcuts.recorder.cancel()
+    // The miniature desktop's windows wear their apps' icons.
+    for desk in APPS { for bundle_id in desk { app.apps.look_up(bundle_id) } }
+    app.tour.list_name = spaceman.permission_guide.PermissionGuide.list_name()
+    app.tour.how_to_allow = spaceman.permission_guide.add_instructions()
+    let tour = Tour.new(flow)
+    let chores: Vec<Chore> = []
+    tour.sync(app.doc, mut chores)
+    app.tour.tour = .Some(tour)
+    carry_out(mut app, chores)
+}
 
 /// Closes the tour. A first run closed before Arrange & start or Skip leaves the windows paused
 /// where they are.
-pub fn dismiss(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {}
+pub fn dismiss(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } { ask(mut app, .Dismiss) }
 
 /// Escape: drops what is being dragged, else closes the tour.
-pub fn escape(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } { spaceman.agent.onboarding.dismiss(mut app) }
+pub fn escape(mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {
+    let .Some(tour) = app.tour.tour.take() else { return }
+    let dropped = tour.board.drag.take().is_some()
+    app.tour.tour = .Some(tour)
+    if !dropped { dismiss(mut app) }
+}
 
 /// The snapshot as the tour lets the window see it.
-pub fn filter(app: spaceman.agent.Ui, mut snapshot: spaceman.app.UiAgentSnapshot) {}
+pub fn filter(mut app: spaceman.agent.Ui, mut snapshot: spaceman.app.UiAgentSnapshot) {
+    let .Some(tour) = app.tour.tour.take() else { return }
+    tour.filter_snapshot(mut snapshot)
+    app.tour.tour = .Some(tour)
+}
 
-pub fn inventory(mut app: spaceman.agent.Ui, move inventory: spaceman.onboarding_plan.Inventory) {}
+/// The worker's answer to the Arrange step: the open windows, title-free.
+pub fn inventory(
+    mut app: spaceman.agent.Ui,
+    move inventory: spaceman.onboarding_plan.Inventory
+) needs { spaceman.agent.apps.AppKit } {
+    let .Some(tour) = app.tour.tour.take() else { return }
+    for open in inventory.apps { app.apps.look_up(open.bundle_id) }
+    tour.take_inventory(move inventory)
+    app.tour.tour = .Some(tour)
+}
 
-pub fn undo_kept(mut app: spaceman.agent.Ui, kept: u64) {}
+/// Undo couldn't resize `kept` windows back to where they were.
+pub fn undo_kept(mut app: spaceman.agent.Ui, kept: u64) {
+    let .Some(tour) = app.tour.tour.take() else { return }
+    let _ = tour.undo_kept(kept)
+    app.tour.tour = .Some(tour)
+}
 
 /// Whether the Try it step holds the real shortcuts off while its window is key.
-pub fn practicing(app: spaceman.agent.Ui) -> bool { false }
+pub fn practicing(app: spaceman.agent.Ui) -> bool { !app.fixture && step(app) == .Some(.TryIt) }
 
 /// Whether the tour's window stays above other apps' windows.
-pub fn floating(app: spaceman.agent.Ui) -> bool { false }
+pub fn floating(app: spaceman.agent.Ui) -> bool { practicing(app) }
 
-pub fn draw(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+/// Whether the Try it step listens to its window's keyboard; a scene's does too.
+pub fn hears_keys(app: spaceman.agent.Ui) -> bool { step(app) == .Some(.TryIt) }
 
-pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {}
+/// What the key tap listens for: each move's key code and modifiers on this keyboard layout.
+pub fn tap_presses(doc: spaceman.agent.rules.Doc) -> [Option<(u32, u32)>; 4] needs { spaceman.agent.World } {
+    move_presses(move_chords(doc), { chord => spaceman.hotkeys.key_press(chord) })
+}
+
+/// The key tap is up with `presses`, or down.
+pub fn tapping(mut app: spaceman.agent.Ui, presses: Option<[Option<(u32, u32)>; 4]>) {
+    let .Some(tour) = app.tour.tour.take() else { return }
+    tour.tap = presses
+    app.tour.tour = .Some(tour)
+}
+
+/// The key tap heard Option and a key, wherever the keyboard is.
+pub fn tapped(mut app: spaceman.agent.Ui, code: u32, modifiers: u32, now: u64) -> bool needs { spaceman.agent.World } {
+    if app.tour.tour is .Some(tour) && tour.tap is .Some(presses) && heard(presses, code, modifiers) is .Some(mv) {
+        return pressed(mut app, mv, now)
+    }
+    false
+}
+
+/// A key went down in the window with `held`, or only the modifiers changed. A chord the key tap
+/// also hears is left to the tap, so one press never counts twice.
+pub fn typed(
+    mut app: spaceman.agent.Ui,
+    code: Option<u32>,
+    held: spaceman.shortcuts.Modifiers,
+    now: u64
+) -> bool needs { spaceman.agent.World } {
+    if !hears_keys(app) { return false }
+    if code is .Some(code) {
+        let .Some(chord) = spaceman.agent.panes.shortcuts.pressed_chord(code, held) else { return false }
+        let .Some(mv) = asked(move_chords(app.doc), chord) else { return false }
+        if app.tour.tour is .Some(tour) && tour.tap_hears(mv) { return false }
+        return pressed(mut app, mv, now)
+    }
+    let .Some(tour) = app.tour.tour.take() else { return false }
+    let changed = tour.play.hold(held)
+    app.tour.tour = .Some(tour)
+    changed
+}
+
+/// A move's shortcut was pressed: its keys go down, the miniature desktop makes the move, and the
+/// real setup window plays a learned lesson's sound.
+pub fn pressed(mut app: spaceman.agent.Ui, mv: Move, now: u64) -> bool needs { spaceman.agent.host.System } {
+    let .Some(tour) = app.tour.tour.take() else { return false }
+    let result = tour.press(mv, now, app.doc)
+    let cue: Option<Cue> = if result is .Some(pressed) { tour.cue(pressed) } else { .None }
+    app.tour.tour = .Some(tour)
+    if cue is .Some(cue) && !app.fixture {
+        let (name, volume) = cue.sound()
+        spaceman.agent.host.System.play(std.bytes.of_str(name), volume)
+    }
+    result.is_some()
+}
+
+/// The Try it step's Modifier picker: saves the base modifier every built-in shortcut holds, and
+/// listens for the new chords at once, so they can be tried on the spot.
+priv fn set_modifier(mut app: spaceman.agent.Ui, modifier: spaceman.shortcuts.Modifiers) needs { spaceman.agent.World } {
+    spaceman.agent.panes.shortcuts.set_modifier(mut app, modifier)
+    let .Some(tour) = app.tour.tour.take() else { return }
+    let _ = tour.play.sync_chords(move_chords(app.doc))
+    if tour.tap.is_some() { tour.tap = .Some(tap_presses(app.doc)) }
+    app.tour.tour = .Some(tour)
+}

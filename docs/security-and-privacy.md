@@ -18,6 +18,9 @@ While tiling runs, the following session event taps are active (and removed whil
   Secure Input (Spaceman never enables Secure Input itself). The setup tour's `Try it` step uses the
   same tap while open and holds global hotkeys while focused so practice presses move only its
   miniature desktop.
+- **Settings' own keyboard:** while a shortcut is being recorded, or the tour's `Try it` step shows, and
+  only while the Settings window is in front, key presses in that window are read by virtual key code
+  and modifiers. The recorder keeps them from everything else in the window; nothing is stored.
 
 With `[labs] command_tab = true`, the Option tap also observes `Command` release, and an active
 `kCGHIDEventTap` turns on strictly while the `⌘Tab` Desk Switcher is visible (never during ordinary

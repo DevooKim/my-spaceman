@@ -1,21 +1,143 @@
-/// Settings › Activity.
+/// Settings › Activity: the last 24 hours of the arrangement journal, and what Spaceman takes.
 namespace spaceman.agent.activity
 
 /// What this pane keeps between frames. Every field needs a default.
-pub struct State {}
+pub struct State {
+    pub pane: ActivityPane = ActivityPane {}
+    /// Where the journal is, for its row.
+    pub journal_path: str = "journal.jsonl"
+}
 
 @derive(Eq)
-pub enum Msg { Nothing }
+pub enum Msg {
+    RevealJournal
+    SaveSnapshot
+}
 
-pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut _cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
+    match msg {
+        .RevealJournal => if !app.fixture && spaceman.journal.default_paths() is .Some((live, _)) {
+            spaceman.agent.host.System.reveal(std.bytes.of_str(live))
+        }
+        .SaveSnapshot => app.send(.MarkWrong)
+    }
 }
 
 /// Work due on a clock while this pane shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    if app.fixture { return false }
+    if !app.activity.pane.loaded && spaceman.journal.default_paths() is .Some((live, _)) {
+        app.activity.journal_path = spaceman.agent.rules.home_relative(live)
+    }
+    app.activity.pane.poll(now)
+}
 
-pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+/// The dot at the end of a row, and what its line says.
+priv struct Health { line: str, ink: spaceman.agent.controls.Ink, dot: spaceman.agent.controls.Ink }
+
+priv fn runtime(agent: Option<spaceman.app.UiAgentSnapshot>, list_name: str) -> Health {
+    match agent {
+        .Some(agent) => if agent.automatic {
+            let line = if agent.active_workspaces.is_empty() { "Automatic tiling active" } else {
+                "Automatic tiling · Workspaces ${std.text.join(["$workspace" for workspace in agent.active_workspaces], " · ")}"
+            }
+            Health { line, ink: .Muted, dot: .Success }
+        } else if !agent.accessibility {
+            Health { line: "Paused · $list_name permission required", ink: .Muted, dot: .Warning }
+        } else { Health { line: "Paused · Parked windows restored", ink: .Muted, dot: .Muted } }
+        .None => Health { line: "Agent disconnected", ink: .Muted, dot: .Muted }
+    }
+}
+
+priv fn layout_issues(report: DoctorReport) -> Health {
+    if report.anomalies == 0 { return Health { line: "None", ink: .Muted, dot: .Success } }
+    let parts: Vec<str> = ["${report.anomalies} lasting over 3s"]
+    if report.top_anomaly is .Some((kind, count)) { parts.push("mostly ${kind.display_label()} (${count}×)") }
+    if report.open_anomalies > 0 { parts.push("${report.open_anomalies} still open") }
+    Health { line: std.text.join(parts, " · "), ink: .Warning, dot: .Warning }
+}
+
+priv fn recovery(report: DoctorReport) -> Health {
+    let failed = if report.restore_failures == 0 { "" } else { " (${report.restore_failures} failed)" }
+    Health {
+        line: "${report.starts} start${plural(report.starts)} · ${report.restores} restore${plural(report.restores)}$failed"
+        ink: .Muted
+        dot: if failed == "" { .Success } else { .Warning }
+    }
+}
+
+pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let state = app.activity.pane
+    let report = state.report
+    spaceman.agent.controls.page(mut v) { mut v =>
+        spaceman.agent.controls.section(mut v, p, "health", "Health (last 24 hours)") { mut v =>
+            let now = runtime(app.agent, app.tour.list_name)
+            spaceman.agent.controls.setting_row(mut v, p, key: "runtime", title: "Runtime", description: now.line.clone()) { mut v =>
+                if state.vitals != "" { reading(state.vitals, p, mut v) }
+                spaceman.agent.controls.status_dot(mut v, p.ink(now.dot))
+            }
+            let issues = layout_issues(report)
+            spaceman.agent.controls.setting_row(mut v, p, key: "anomalies", title: "Layout issues", description: issues.line.clone(), ink: issues.ink) { mut v =>
+                spaceman.agent.controls.status_dot(mut v, p.ink(issues.dot))
+            }
+            let recalled = report.recalled_windows
+            let recall = "$recalled window${plural(recalled)} recalled on relaunch · ${report.wrong_placements} hand-moved within 2m"
+            spaceman.agent.controls.setting_row(mut v, p, key: "memory", title: "Placement recall", description: recall) { mut v =>
+                reading("${report.total_events} events", p, mut v)
+            }
+            let recovered = recovery(report)
+            spaceman.agent.controls.setting_row(mut v, p, key: "recovery", title: "Window recovery", description: recovered.line.clone()) { mut v =>
+                spaceman.agent.controls.status_dot(mut v, p.ink(recovered.dot))
+            }
+        }
+        spaceman.agent.controls.section(mut v, p, "journal", "Recent activity") { mut v =>
+            if state.error is .Some(error) {
+                spaceman.agent.controls.setting_row(mut v, p, key: "journal-error", title: "Couldn't read arrangement journal", description: error.clone(), ink: .Danger) { mut v =>
+                    spaceman.agent.controls.status_dot(mut v, p.ink(.Danger))
+                }
+            } else if report.rows.is_empty() {
+                spaceman.agent.controls.setting_row(mut v, p, key: "journal-empty", title: "No arrangement events yet", description: "Starts, restores, recalls, and layout issues show up here") { mut v =>
+                    spaceman.agent.controls.status_dot(mut v, p.c.border_strong)
+                }
+            } else {
+                for i in 0..report.rows.len() {
+                    let entry = report.rows[i]
+                    let ink: spaceman.agent.controls.Ink = if entry.tone == .Warning { .Warning } else { .Muted }
+                    spaceman.agent.controls.setting_row(mut v, p, key: "entry-$i", title: entry.title.clone(), description: entry.detail.clone(), ink: ink) { mut v =>
+                        reading(entry.age, p, mut v)
+                    }
+                }
+            }
+        }
+        spaceman.agent.controls.section(mut v, p, "diagnostics", "Diagnostics") { mut v =>
+            spaceman.agent.controls.setting_row(mut v, p, key: "journal-file", title: "Journal", description: app.activity.journal_path.clone()) { mut v =>
+                spaceman.agent.controls.button(mut v, p, "reveal-journal", "Show in Finder", .Secondary, .Activity(.RevealJournal))
+            }
+            if app.agent is .Some(agent) && agent.automatic {
+                let saved = if report.last_snapshot is .Some(age) { "Last saved $age" } else { "Records the current arrangement for spaceman doctor" }
+                spaceman.agent.controls.setting_row(mut v, p, key: "snapshot", title: "Snapshot", description: saved) { mut v =>
+                    spaceman.agent.controls.button(mut v, p, "save-snapshot", "Save snapshot", .Secondary, .Activity(.SaveSnapshot))
+                }
+            }
+        }
+    }
+}
+
+/// A figure or an age at the end of a row.
+priv fn reading(value: str, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    spaceman.agent.controls.text(mut v, p, "reading", value, .Meta, .Faint)
+}
+
+/// This process's memory and open files, as Activity Monitor counts them.
+pub fn process_vitals() -> str needs { spaceman.agent.host.System } {
+    let memory = spaceman.agent.host.System.footprint()
+    let files = spaceman.agent.host.System.open_files()
+    if memory == 0 { "" } else if files == 0 { "${memory >> 20} MB" } else { "${memory >> 20} MB · $files fds" }
+}
 
 pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
-    out.push(.{ name: "activity", set: { mut app => spaceman.agent.playground.reset(mut app, .Activity) } })
+    out.push(.{ name: "activity", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Activity)
+        app.activity = State { pane: ActivityPane.fixture_healthy(), journal_path: "~/Library/Application Support/Spaceman/journal.jsonl" }
+    } } })
 }

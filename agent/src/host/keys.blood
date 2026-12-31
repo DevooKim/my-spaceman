@@ -1,0 +1,85 @@
+/// The keyboard by key code, for the shortcut recorder and the setup tour's Try it step.
+namespace spaceman.agent.host
+
+/// `native/keys.m`.
+pub extern service Keys {
+    fn prepare() = "spaceman_keys_prepare"
+    fn listen(hearing: u32) = "spaceman_keys_listen"
+    fn next(mut out: [u32]) -> u32 = "spaceman_keys_next"
+}
+
+// How the window's keyboard is heard: not at all, beside `ui`, or instead of it.
+priv const NOTHING: u32 = 0
+priv const BESIDE: u32 = 1
+priv const ALONE: u32 = 2
+
+/// A change of modifiers with no key.
+priv const NO_KEY: u32 = 0xffff_ffff
+
+/// What hears the keyboard for as long as the recorder or the tour wants it.
+pub linear struct Ears {
+    /// A listen-only key tap, up only while the Try it step is. It never stops a press, and what
+    /// it hears plays on the step's miniature desktop. While the setup window has the keyboard the
+    /// global hotkeys are held off, so the press moves the miniature and no real window; with
+    /// another window in front the real shortcut runs as usual and the miniature follows along.
+    tap: Option<spaceman.macos.KeyMonitor>
+    /// The tour was practicing last turn. Without Accessibility there is no tap, and no second try.
+    practicing: bool = false
+}
+
+pub fn Ears.new() -> Ears { Ears { tap: .None } }
+
+pub fn Ears.drop(move me: Ears) needs { Keys, spaceman.macos.Native } {
+    Keys.listen(NOTHING)
+    let Ears { tap, .. } = move me
+    if move tap is .Some(tap) { tap.drop() }
+}
+
+/// Hands what was typed to the recorder or the tour. With Settings closed or another window in
+/// front the window's keyboard is not heard, so no recorder keeps a key from anyone. Runs once a
+/// turn; answers whether anything on screen changed.
+pub fn Ears.hear(mut me: Ears, mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    me.follow(mut app)
+    let changed = false
+    if me.tap is .Some(tap) {
+        for event in tap.take_events() {
+            if event is .OptionChord { key_code, modifiers } {
+                changed = spaceman.agent.onboarding.tapped(mut app, key_code, modifiers, now) || changed
+            }
+        }
+    }
+    let wants = app.open && (app.shortcuts.recording() || spaceman.agent.onboarding.hears_keys(app))
+    let has_keyboard = wants && Native.is_key(std.bytes.of_str(spaceman.agent.overlay.title(.Settings))) != 0
+    if has_keyboard {
+        let press: [u32; 2] = [0; 2]
+        while Keys.next(mut press) != 0 {
+            let held = spaceman.shortcuts.Modifiers {
+                command: press[1] & 1 != 0
+                control: press[1] & 2 != 0
+                option: press[1] & 4 != 0
+                shift: press[1] & 8 != 0
+            }
+            let code: Option<u32> = if press[0] == NO_KEY { .None } else { .Some(press[0]) }
+            changed = spaceman.agent.panes.shortcuts.typed(mut app, code, held)
+                || spaceman.agent.onboarding.typed(mut app, code, held, now)
+                || changed
+        }
+    } else if wants {
+        changed = spaceman.agent.panes.shortcuts.keyboard_gone(mut app)
+            || spaceman.agent.onboarding.typed(mut app, .None, spaceman.shortcuts.Modifiers {}, now)
+            || changed
+    }
+    // A press may have ended the recording.
+    Keys.listen(if !has_keyboard { NOTHING } else if app.shortcuts.recording() { ALONE } else { BESIDE })
+    changed
+}
+
+/// Puts the key tap up or down with the Try it step.
+priv fn Ears.follow(mut me: Ears, mut app: spaceman.agent.Ui) needs { spaceman.agent.World } {
+    let practicing = spaceman.agent.onboarding.practicing(app)
+    if practicing == me.practicing { return }
+    me.practicing = practicing
+    let next: Option<spaceman.macos.KeyMonitor> = if practicing { spaceman.macos.KeyMonitor.install().ok() } else { .None }
+    if move std.mem.replace(mut me.tap, move next) is .Some(old) { old.drop() }
+    spaceman.agent.onboarding.tapping(mut app, if me.tap.is_some() { .Some(spaceman.agent.onboarding.tap_presses(app.doc)) } else { .None })
+}

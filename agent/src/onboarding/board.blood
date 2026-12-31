@@ -1,0 +1,150 @@
+/// The Arrange step's board, drawn: the plan's workspaces as miniatures with the apps' real icons,
+/// the Floating line under them, and the tile being dragged. `arrange.blood` says where each sits.
+namespace spaceman.agent.onboarding
+
+/// A tile moving to its new place, and a card taking a drop.
+priv const SETTLE: motion.Spring = motion.SETTLE.enter
+
+priv fn app_name(app: spaceman.agent.Ui, bundle_id: str) -> str {
+    if app.apps.cached(bundle_id) is .Some(found) { found.name.clone() } else { spaceman.agent.apps.fallback_name(bundle_id) }
+}
+
+/// The app's Finder icon, or its initial when it isn't installed here.
+pub fn icon_of(app: spaceman.agent.Ui, bundle_id: str, size: f32, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let path: Option<str> = if app.apps.cached(bundle_id) is .Some(found) { found.path.clone() } else { .None }
+    spaceman.agent.controls.app_icon(mut v, p, "icon", path, app_name(app, bundle_id), size)
+}
+
+priv fn board(app: spaceman.agent.Ui, board: Board, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let geometry = Geometry.new(board.plan)
+    let shortcuts = app.doc.shortcuts()
+    let (held, target): (Option<(spaceman.WorkspaceId, u64)>, Option<Target>) = if board.drag is .Some(drag) && drag.moved {
+        (.Some((drag.from, drag.index)), drag.target)
+    } else { (.None, .None) }
+    v.stack("board", ui.Box.fixed(WIDTH, geometry.height)) { mut v =>
+        for i in 0..geometry.cards.len() {
+            let card = geometry.cards[i]
+            let tiles = board.plan.workspaces[i].tiles
+            workspace_head(card, shortcuts, p, mut v)
+            miniature(card, tiles.is_empty(), target == .Some(.Workspace(card.workspace)), p, mut v)
+            let frames = geometry.tiles(card, tiles.len())
+            for at in 0..tiles.len() {
+                let is_held = held == .Some((card.workspace, at))
+                board_tile(app, card.workspace, at, tiles[at], frames[at], is_held, p, mut v)
+            }
+        }
+        floating_line(app, board, geometry.strip_y, target == .Some(.Float), p, mut v)
+        if board.drag is .Some(drag) && drag.moved {
+            let size = icon_size(drag.size)
+            let x = drag.origin.0 + drag.grab.0 + drag.delta.0 - size / 2.0
+            let y = drag.origin.1 + drag.grab.1 + drag.delta.1 - size / 2.0
+            spaceman.agent.controls.place(mut v, "ghost", x, y) { mut v => icon_of(app, drag.bundle_id, size, p, mut v) }
+        }
+    }
+}
+
+/// "1 · ⌥1" over a card, and its display's name over the first of each when there are two.
+priv fn workspace_head(card: CardRect, shortcuts: spaceman.shortcuts.Shortcuts, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    if card.caption is .Some(screen) {
+        spaceman.agent.controls.place(mut v, "caption-${card.workspace}", card.x, card.y - CAPTION_H) { mut v =>
+            spaceman.agent.controls.text(mut v, p, "name", if screen == .Main { "Main display" } else { "Second display" }, .Meta, .Faint)
+        }
+    }
+    spaceman.agent.controls.place(mut v, "head-${card.workspace}", card.x, card.y) { mut v =>
+        v.row("line", ui.Box { gap: 6.0, align: .Center, ..ui.Box.fixed(card.w, HEAD_H) }) { mut v =>
+            spaceman.agent.controls.text(mut v, p, "number", "${card.workspace}", .Strong, .Text)
+            if spaceman.agent.panes.shortcuts.switch_keys(shortcuts, card.workspace) is .Some(keys) {
+                spaceman.agent.controls.text(mut v, p, "dot", "·", .RowTitle, .Faint)
+                spaceman.agent.controls.text(mut v, p, "keys", keys, .RowTitle, .Muted)
+            }
+        }
+    }
+}
+
+priv fn miniature(card: CardRect, is_empty: bool, aimed: bool, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let at = card.mini()
+    spaceman.agent.controls.place(mut v, "card-${card.workspace}", at[0], at[1]) { mut v =>
+        let style = v.style(ui.Style {
+            border_w: if aimed { 1.5 } else { p.hair }
+            border: .Some(if aimed { p.ink(.Accent) } else { p.c.border_weak })
+            opacity: if is_empty && !aimed { 0.55 } else { 1.0 }
+            transition: .Curve(SETTLE)
+            ..spaceman.agent.controls.raised(p)
+        })
+        v.rect("mini", ui.Box { style, ..ui.Box.fixed(at[2], at[3]) })
+        v.describe_image("Workspace ${card.workspace}")
+    }
+}
+
+/// One window of the plan. A press sends it to the next workspace, a drag to any other.
+priv fn board_tile(
+    app: spaceman.agent.Ui,
+    workspace: spaceman.WorkspaceId,
+    index: u64,
+    bundle_id: str,
+    frame: [f32; 4],
+    is_held: bool,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    spaceman.agent.controls.place(mut v, "tile-$workspace-$index", frame[0], frame[1]) { mut v =>
+        let id = v.scope_id().child("tile")
+        let style = v.style(ui.Style {
+            // Concentric with the miniature.
+            radius: spaceman.agent.controls.RADIUS_LG - INSET
+            bg: .Some(p.c.layer_02)
+            hover_bg: .Some(p.c.layer_03)
+            border_w: p.hair
+            border: .Some(p.c.border_muted)
+            opacity: if is_held { 0.3 } else { 1.0 }
+            transition: .Curve(SETTLE)
+            focus_for: id
+        })
+        let size = (frame[2], frame[3])
+        v.row("tile", ui.Box { style, align: .Center, justify: .Center, ..ui.Box.fixed(size.0, size.1) }) { mut v =>
+            v.on_click(.Tour(.SendOn(workspace, index)))
+            v.on_drag { ev =>
+                let phase: spaceman.agent.map.DragPhase = match ev.kind {
+                    .Start => .Down
+                    .Move => .Move
+                    .End | .Cancel => .Up
+                }
+                let start = (ev.start_x - ev.rect.x, ev.start_y - ev.rect.y)
+                .Some(.Tour(.Drag(workspace, index, .{ phase, start, delta: (ev.dx, ev.dy), cancelled: ev.kind == .Cancel })))
+            }
+            v.describe(0, "Click to send it to the next workspace, or drag it to another")
+            v.describe_label("${app_name(app, bundle_id)}, workspace $workspace")
+            icon_of(app, bundle_id, icon_size(size), p, mut v)
+        }
+    }
+}
+
+/// The Floating line: the apps that stay out of the tiles, each pressed to tile it. While a tile
+/// is dragged it is also where a drop floats that app.
+priv fn floating_line(app: spaceman.agent.Ui, board: Board, y: f32, aimed: bool, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let dragging = board.drag is .Some(drag) && drag.moved
+    let floating = board.plan.floating
+    spaceman.agent.controls.place(mut v, "floating", 0.0, y) { mut v =>
+        let style = v.style(ui.Style {
+            radius: spaceman.agent.controls.RADIUS_MD
+            bg: .Some(if aimed { p.c.layer_02 } else { ui.Color.clear() })
+            transition: .Curve(SETTLE)
+        })
+        v.row("line", ui.Box { style, align: .Center, justify: .Center, gap: 4.0, ..ui.Box.fixed(WIDTH, STRIP_H) }) { mut v =>
+            if board.nothing_to_arrange() && !dragging {
+                // One window or none: say so where the Floating line would be.
+                spaceman.agent.controls.text(mut v, p, "starter", "Nothing to arrange yet. New windows tile on the workspace you’re on.", .RowTitle, .Muted)
+            } else if !floating.is_empty() {
+                spaceman.agent.controls.text(mut v, p, "label", "Floating:", .RowTitle, .Muted)
+                for i in 0..floating.len() {
+                    if i > 0 { spaceman.agent.controls.text(mut v, p, "dot$i", "·", .RowTitle, .Faint) }
+                    let name = app_name(app, floating[i])
+                    spaceman.agent.controls.button(mut v, p, "float-$i", name, .Quiet, .Tour(.TileApp(i)))
+                    v.describe(0, "Tile $name instead")
+                }
+            } else if dragging {
+                spaceman.agent.controls.text(mut v, p, "hint", "Drop here to float", .RowTitle, .Faint)
+            }
+        }
+    }
+}

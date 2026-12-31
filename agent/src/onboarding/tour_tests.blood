@@ -1,0 +1,131 @@
+/// The tour in the window: its messages, its keyboard, the pointer on the Arrange board, and the
+/// miniature desktop's motion.
+namespace spaceman.agent.onboarding
+
+fn showing(name: str) -> spaceman.agent.TestWindow {
+    let app = spaceman.agent.playground.blank()
+    let list = spaceman.agent.playground.scenes()
+    (spaceman.unwrap(list.find({ scene => scene.name == name })).set)(mut app)
+    spaceman.agent.TestWindow.open(app, 660.0)
+}
+
+/// The chord with key code `code`, as the window's keyboard reports it.
+fn type_key(mut window: spaceman.agent.TestWindow, code: u32, held: spaceman.shortcuts.Modifiers) -> bool needs { spaceman.agent.World } {
+    let changed = typed(mut window.state.app, .Some(code), held, window.now)
+    window.draw()
+    changed
+}
+
+fn shown(window: spaceman.agent.TestWindow) -> Tour { spaceman.unwrap(window.state.app.tour.tour.clone()) }
+
+priv const KEY_1: u32 = 18
+priv const KEY_2: u32 = 19
+priv const KEY_SPACE: u32 = 49
+priv const OPTION: spaceman.shortcuts.Modifiers = spaceman.shortcuts.Modifiers.OPTION
+
+fn tiles(window: spaceman.agent.TestWindow, number: u64) -> Vec<str> { shown(window).board.plan.workspaces[number - 1].tiles.clone() }
+
+test "a press on a tile sends it on, a drag drops it on a card or floats it, and Escape lets it go" {
+    provide { spaceman.agent.World } {
+        let window = showing("onboarding-arrange")
+        window.press("Terminal, workspace 2")
+        assert tiles(window, 2) == []
+        assert tiles(window, 3).contains("com.apple.Terminal")
+
+        // Dragged back onto workspace 2's card.
+        let from = window.find("Terminal, workspace 3")
+        let to = window.find("Workspace 2")
+        let (x, y) = (from.x + 4.0, from.y + 4.0)
+        window.input(.Down { x, y })
+        window.input(.Move { x: to.x + 40.0, y: to.y + 20.0 })
+        window.draw()
+        assert shown(window).board.drag is .Some(drag) && drag.moved
+        window.input(.Up { x: to.x + 40.0, y: to.y + 20.0 })
+        window.draw()
+        assert tiles(window, 2) == ["com.apple.Terminal"]
+
+        // Escape drops what is held; only the next one closes the tour.
+        let held = window.find("Terminal, workspace 2")
+        window.input(.Down { x: held.x + 4.0, y: held.y + 4.0 })
+        window.input(.Move { x: held.x + 200.0, y: held.y + 4.0 })
+        window.state.app.escape()
+        assert shown(window).board.drag.is_none()
+        window.input(.Up { x: held.x + 200.0, y: held.y + 4.0 })
+        assert tiles(window, 2) == ["com.apple.Terminal"]
+        window.state.app.escape()
+        assert !is_open(window.state.app)
+    }
+}
+
+test "arriving on Try it, its shortcuts land, and a second Return does not end the tour" {
+    provide { spaceman.agent.World } {
+        let window = showing("onboarding-arrange")
+        window.press("Arrange & start")
+        assert shown(window).flow.step == .TryIt
+        window.input(.Key { key: .Enter })
+        assert is_open(window.state.app)
+        assert type_key(mut window, KEY_2, OPTION)
+        assert shown(window).play.demo.workspace == 1
+        // Option-Shift-2 moves a window in the real thing; it is not one of the four.
+        assert !type_key(mut window, KEY_2, OPTION.with_shift())
+        // The key tap hears the chord too: then the window's own press is left to it.
+        tapping(mut window.state.app, .Some(tap_presses(window.state.app.doc)))
+        assert !type_key(mut window, KEY_1, OPTION)
+        assert tapped(mut window.state.app, KEY_1, spaceman.hotkeys.OPTION_KEY, window.now)
+        assert shown(window).play.demo.workspace == 0
+        assert shown(window).play.demo.learned == 2
+        // A scene leaves the real hotkeys alone.
+        assert !practicing(window.state.app) && hears_keys(window.state.app)
+        window.press("Done")
+        assert !is_open(window.state.app)
+    }
+}
+
+test "holding a modifier shows on the keys and the picker changes the chords on the spot" {
+    provide { spaceman.agent.World } {
+        let window = showing("onboarding-try-it")
+        assert typed(mut window.state.app, .None, OPTION, 0)
+        assert !typed(mut window.state.app, .None, OPTION, 0)
+        assert shown(window).play.held == OPTION
+        window.input(.Tick { now_ns: 1 })
+        let cmds = ui.Cmds.new<spaceman.agent.Msg>()
+        spaceman.agent.on(mut window.state.app, .Tour(.Modifier(1)), mut cmds)
+        assert !type_key(mut window, KEY_2, OPTION)
+        assert type_key(mut window, KEY_2, spaceman.agent.panes.shortcuts.PRESETS[1].1)
+        assert shown(window).play.demo.learned == 1
+    }
+}
+
+test "a switch slides the workspaces with no jump, and settles on the other one" {
+    provide { spaceman.agent.World } {
+        let window = showing("onboarding-try-it")
+        window.play(80)
+        let name = "Practice desktop"
+        let display = window.find(name)
+        assert display.w == DISPLAY_W && display.h == DISPLAY_H
+        assert type_key(mut window, KEY_2, OPTION)
+        assert shown(window).play.card() == .Lesson { index: 0, learned: true }
+        window.play(400)
+        assert window.moves()
+        // The tick's beat ends by itself and the next lesson is asked for; then nothing moves.
+        window.play(2_400)
+        assert shown(window).play.card() == .Lesson { index: 1, learned: false }
+        assert !window.moves()
+        assert due(window.state.app).is_none()
+        assert window.find(name) == display
+    }
+}
+
+test "the HUD's tiles and icons follow each layout" {
+    let tiled = frames(Desk {})
+    let (a, b) = (hud_tile(Desk {}, tiled[0]), hud_tile(Desk {}, tiled[1]))
+    assert a.x + a.w <= b.x && b.x + b.w <= HUD_SCREEN.w
+    // Fullscreen Layout: the app in front large, the one behind small beside it.
+    let stacked = Desk { mode: .Fullscreen, focus: 1 }
+    let (front, behind) = (hud_icon(stacked, 1), hud_icon(stacked, 0))
+    assert front.w > behind.w * 1.4 && front.x + front.w < behind.x
+    // Floating: its tile inset from every edge.
+    let floated = Desk { mode: .Floated }
+    let lifted = hud_tile(floated, frames(floated)[0])
+    assert lifted.x > a.x && lifted.y > a.y && lifted.x + lifted.w < b.x + b.w
+}

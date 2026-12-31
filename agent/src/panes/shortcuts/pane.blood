@@ -1,4 +1,6 @@
-/// Settings › Shortcuts.
+/// Settings › Shortcuts: every global shortcut with its chord from `[shortcuts]`. Pressing a
+/// shortcut's keys records a new chord (`recorder.blood`), the base modifier moves every built-in
+/// shortcut at once, and each change is saved to `config.toml` and registered live.
 namespace spaceman.agent.panes.shortcuts
 
 /// What this pane keeps between frames. Every field needs a default.
@@ -14,17 +16,309 @@ pub struct State {
 pub fn State.recording(me: State) -> bool { me.recorder.capture.listening().is_some() }
 
 @derive(Eq)
-pub enum Msg { Nothing }
-
-pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
-    match move msg { .Nothing => () }
+pub enum Msg {
+    /// Presses the keys of the shortcut with this catalog ID: listens for its new chord, or stops.
+    Record(str)
+    /// Picks a base modifier, by its place in `PRESETS`.
+    Modifier(u64)
+    Reset
+    /// Picks by place in `SWIPE_MODES` and `SWIPE_PRESETS`.
+    Swipe(u64)
+    SwipeDistance(u64)
 }
 
-/// Work due on a clock while this pane shows. Answers whether anything on screen changed.
-pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } { false }
+pub fn on(mut app: spaceman.agent.Ui, move msg: Msg, mut _cmds: ui.Cmds<spaceman.agent.Msg>) needs { spaceman.agent.World } {
+    // Any other control takes the keyboard from the recorder.
+    if !(msg is .Record(_)) { app.shortcuts.recorder.cancel() }
+    match move msg {
+        .Record(id) => app.shortcuts.recorder.begin(id)
+        .Modifier(at) => set_modifier(mut app, PRESETS[at].1)
+        .Reset => edit(mut app, { mut doc => { doc.reset_shortcuts(); .Ok(()) } })
+        .Swipe(at) => {
+            let mode = SWIPE_MODES[at].1
+            app.edit({ mut doc => { mode.write(mut doc); .Ok(()) } })
+            if app.error.is_none() { app.send(.SetSwipeMode(mode.fingers())) }
+        }
+        .SwipeDistance(at) => {
+            let threshold = SWIPE_PRESETS[at].1
+            app.edit({ mut doc => { doc.set_trackpad_swipe_threshold(threshold); .Ok(()) } })
+            if app.error.is_none() { app.send(.SetSwipeThreshold(threshold)) }
+        }
+    }
+}
 
-pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {}
+/// Saves the base modifier every built-in shortcut holds.
+pub fn set_modifier(mut app: spaceman.agent.Ui, modifier: spaceman.shortcuts.Modifiers) needs { spaceman.agent.World } {
+    app.shortcuts.recorder.cancel()
+    edit(mut app, { mut doc => { doc.set_shortcut_modifier(modifier); .Ok(()) } })
+}
+
+/// Saves a `[shortcuts]` edit and leaves the new table for the agent, so it registers on the next
+/// turn instead of when the config probe next looks.
+@inline
+priv fn edit(
+    mut app: spaceman.agent.Ui,
+    change: (mut spaceman.agent.rules.Doc) -> Result<(), str>
+) needs { spaceman.agent.World } {
+    app.edit(change)
+    if app.error.is_none() && !app.fixture { app.shortcuts.saved = .Some(app.doc.shortcuts()) }
+}
+
+/// A key went down with `held`, or only the modifiers changed. Whether the recorder took it.
+pub fn typed(
+    mut app: spaceman.agent.Ui,
+    code: Option<u32>,
+    held: spaceman.shortcuts.Modifiers
+) -> bool needs { spaceman.agent.World } {
+    if !app.shortcuts.recording() { return false }
+    let .Some(code) = code else { return app.shortcuts.recorder.hold(held) }
+    let outcome = press(code, held, { code => layout_character(code) })
+    let edited = app.shortcuts.recorder.record(app.doc, app.agent, outcome, { key => spaceman.shortcuts.shifted_character(key) })
+    if edited is .Some(rebinding) {
+        edit(mut app, { mut doc => { rebinding.write(mut doc); .Ok(()) } })
+        app.shortcuts.recorder.saved(app.error.is_none())
+    }
+    true
+}
+
+/// Another window took the keyboard.
+pub fn keyboard_gone(mut app: spaceman.agent.Ui) -> bool {
+    let recording = app.shortcuts.recording()
+    app.shortcuts.recorder.cancel()
+    recording
+}
+
+/// Ends the saved checkmark. A scene keeps its own, so a still shows it.
+pub fn poll(mut app: spaceman.agent.Ui, now: u64) -> bool needs { spaceman.agent.World } {
+    !app.fixture && app.shortcuts.recorder.expire(now)
+}
+
+/// The previous table, while it still runs because the saved one (which the rows show) was
+/// rejected. The agent publishes it only while those shortcuts are registered.
+pub fn running_shortcuts(app: spaceman.agent.Ui) -> Option<view spaceman.shortcuts.Shortcuts> {
+    if app.agent is .Some(agent) && agent.running_shortcuts is .Some(running) { .Some(running) } else { .None }
+}
+
+pub fn pane(app: spaceman.agent.Ui, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let saved = app.doc.shortcuts()
+    let named = running_named_workspaces(app.doc, app.agent)
+    let running = running_shortcuts(app)
+    let holder: Option<view spaceman.app.UiSecureInput> = if app.agent is .Some(agent) && agent.secure_input is .Some(holder) { .Some(holder) } else { .None }
+    let badge = if running is .Some(table) { SecureInputBadge.of(holder, table) } else { SecureInputBadge.of(holder, saved) }
+    spaceman.agent.controls.page(mut v) { mut v =>
+        spaceman.agent.controls.section_with(mut v, p, "modifier", "Modifier", { mut v =>
+            if badge is .Some(badge) {
+                spaceman.agent.controls.status_dot(mut v, p.ink(if badge.active { .Success } else { .Warning }))
+                spaceman.agent.controls.caption(mut v, p, badge.label)
+            }
+        }, { mut v => modifier_rows(app, saved, running, p, mut v) })
+        spaceman.agent.controls.section(mut v, p, "workspaces", "Switch & move") { mut v =>
+            family_rows(saved, running, named, p, mut v)
+            for action in WORKSPACE_ACTIONS { action_row(app, action, saved, running, named, p, mut v) }
+            for action in WORKSPACE_STEP_ACTIONS { action_row(app, action, saved, running, named, p, mut v) }
+            swipe_rows(app.doc, p, mut v)
+        }
+        spaceman.agent.controls.section(mut v, p, "windows-layout", "Tiling & windows") { mut v =>
+            for action in LAYOUT_ACTIONS { action_row(app, action, saved, running, named, p, mut v) }
+        }
+    }
+}
+
+/// The base modifier every built-in shortcut holds, and a way back to the built-ins.
+priv fn modifier_rows(
+    app: spaceman.agent.Ui,
+    saved: spaceman.shortcuts.Shortcuts,
+    running: Option<view spaceman.shortcuts.Shortcuts>,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    if running.is_some() {
+        spaceman.agent.controls.setting_row(mut v, p, key: "not-applied", title: "Previous shortcuts still run", description: "These rows show config.toml, which wasn't applied") { mut _v => }
+    }
+    let note: Option<str> = if running is .Some(table) { modifier_running_note(table, saved) } else { .None }
+    if saved.defaults {
+        spaceman.agent.controls.setting_row(mut v, p, key: "base-modifier", title: "Base modifier", description: note ?? "") { mut v =>
+            let labels = [preset.0.clone() for preset in PRESETS]
+            let at = PRESETS.find_index({ preset => preset.1 == saved.modifier }) ?? PRESETS.len()
+            spaceman.agent.controls.segmented(mut v, p, "picker", labels, at, 400.0) { at => .Shortcuts(.Modifier(at)) }
+        }
+    } else {
+        let description = if note is .Some(note) { "defaults = false in config.toml · $note" } else {
+            "defaults = false in config.toml: only your bindings run"
+        }
+        spaceman.agent.controls.setting_row(mut v, p, key: "defaults-off", title: "Built-in shortcuts are off", description: description) { mut _v => }
+    }
+    if app.doc.has_custom_shortcuts() {
+        spaceman.agent.controls.setting_row(mut v, p, key: "reset", title: "Custom shortcuts") { mut v =>
+            spaceman.agent.controls.button(mut v, p, "reset-button", "Reset to defaults", .Secondary, .Shortcuts(.Reset))
+        }
+    }
+}
+
+/// The workspace shortcuts, reflecting `[shortcuts.bindings]`, `defaults`, and `modifier`; then the
+/// workspaces the saved table has no row for (it turned the built-ins off and binds nothing to
+/// them) but the previous table still runs: shown unset, with the chord that still runs.
+priv fn family_rows(
+    saved: spaceman.shortcuts.Shortcuts,
+    running: Option<view spaceman.shortcuts.Shortcuts>,
+    named: [spaceman.WorkspaceId],
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let running_rows: Vec<WorkspaceRow> = if running is .Some(table) { workspaces_rows(table, named) } else { [] }
+    for entry in workspaces_rows(saved, named) {
+        let note: Option<str> = if running is .Some(table) { workspace_running_note(table, saved, named, running_rows, entry) } else { .None }
+        spaceman.agent.controls.setting_row(mut v, p, key: "${entry.key}-row", title: entry.title.clone(), description: note ?? "") { mut v =>
+            match entry.keys {
+                .Range(caps) => spaceman.agent.controls.tray(mut v, p, "tray", caps)
+                .Chords(chords) => spaceman.agent.controls.chords(mut v, p, chords)
+            }
+        }
+    }
+    let .Some(table) = running else { return }
+    for entry in workspaces_running_only_rows(table, saved, named) {
+        spaceman.agent.controls.setting_row(mut v, p, key: "${entry.key}-row", title: entry.title.clone(), description: "Still runs ${workspace_row_caps(entry.keys)}") { mut v =>
+            spaceman.agent.controls.chords(mut v, p, [])
+        }
+    }
+}
+
+priv fn action_row(
+    app: spaceman.agent.Ui,
+    action: Action,
+    saved: spaceman.shortcuts.Shortcuts,
+    running: Option<view spaceman.shortcuts.Shortcuts>,
+    named: [spaceman.WorkspaceId],
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let note: Option<str> = if running is .Some(table) { running_note(table, saved, named, action) } else { .None }
+    spaceman.agent.controls.setting_row(mut v, p, key: "${action.id}-row", title: action.title.clone(), description: note ?? "", hang: spaceman.agent.controls.TRAY_FOCUS_PAD) { mut v =>
+        shortcut_button(app.shortcuts.recorder.capture, action, action.chords(saved, named), p, mut v)
+    }
+}
+
+/// A shortcut's keys, pressed to record a new chord; while recording, the recorder in their
+/// place, taking every key until it saves, refuses or cancels.
+priv fn shortcut_button(
+    capture: Capture,
+    action: Action,
+    chords: [spaceman.shortcuts.Chord],
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let is_listening = capture is .Listening { action: active, .. } && active == action.id
+    let id = v.scope_id().child("shortcut")
+    let plain = ui.Style { radius: spaceman.agent.controls.TRAY_BUTTON_RADIUS, focus_for: id }
+    let style = v.style(if is_listening {
+        // A quiet ring says the keyboard belongs to this shortcut now.
+        ui.Style { bg: .Some(p.c.button), border_w: 1.5, border: .Some(p.c.fill_accent), ..plain }
+    } else {
+        ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.c.hover), pressed_bg: .Some(p.c.pressed), ..plain }
+    })
+    let pad = ui.Insets.all(spaceman.agent.controls.TRAY_FOCUS_PAD)
+    v.row("shortcut", ui.Box { style, w: .Hug, align: .Center, pad }) { mut v =>
+        v.on_click(.Shortcuts(.Record(action.id.clone())))
+        if capture is .Listening { held, message, .. } && is_listening {
+            v.describe_label(p.say(message ?? "Press shortcut"))
+            v.describe_live_polite()
+            recorder_face(held, message, p, mut v)
+        } else {
+            let keys = if chords.is_empty() { "Not set" } else { caps(chords[0]) }
+            v.describe_label(p.say("Change shortcut, $keys"))
+            v.row("face", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                if capture is .Saved { action: saved } && saved == action.id {
+                    spaceman.agent.controls.icon(mut v, p, "saved", "checkmark", spaceman.agent.controls.ICON, .Success)
+                }
+                spaceman.agent.controls.chords(mut v, p, chords)
+            }
+        }
+    }
+}
+
+/// Listening: a breathing dot, then the held modifiers sunk into their keys (or why the last
+/// chord was refused), then the two keys that end it: ⌫ clears the shortcut, esc keeps it.
+priv fn recorder_face(
+    held: spaceman.shortcuts.Modifiers,
+    message: Option<str>,
+    p: spaceman.agent.controls.Paint,
+    mut v: ui.View<spaceman.agent.Msg>
+) {
+    let pad = ui.Insets { left: 12.0, top: 0.0, right: spaceman.agent.controls.TRAY_PAD, bottom: 0.0 }
+    v.row("listening", ui.Box { w: .Hug, h: .Fixed { pt: spaceman.agent.controls.TRAY_H }, gap: 8.0, align: .Center, pad }) { mut v =>
+        spaceman.agent.controls.pulsing_dot(mut v, p.ink(.Danger))
+        let keycaps = held.keycaps()
+        if message is .Some(message) {
+            spaceman.agent.controls.text(mut v, p, "refused", message, .Label, .Danger)
+        } else if keycaps.is_empty() {
+            spaceman.agent.controls.text(mut v, p, "prompt", "Press shortcut", .Label, .Text)
+        } else {
+            v.row("held", ui.Box { w: .Hug, gap: spaceman.agent.controls.KEY_GAP, align: .Center }) { mut v =>
+                for i in 0..keycaps.len() { spaceman.agent.controls.keycap(mut v, p, "keycap$i", keycaps[i], true) }
+                spaceman.agent.controls.text(mut v, p, "ellipsis", "…", .Label, .Muted)
+            }
+        }
+        v.row("ends", ui.Box { w: .Hug, gap: spaceman.agent.controls.KEY_GAP, align: .Center }) { mut v =>
+            spaceman.agent.controls.keycap(mut v, p, "clear", "⌫", false)
+            v.describe_label(p.say("Delete to clear"))
+            spaceman.agent.controls.keycap(mut v, p, "escape", "esc", false)
+            v.describe_label(p.say("Esc to cancel"))
+        }
+    }
+}
+
+/// The workspace swipe, and how far it goes while it is on.
+priv fn swipe_rows(doc: spaceman.agent.rules.Doc, p: spaceman.agent.controls.Paint, mut v: ui.View<spaceman.agent.Msg>) {
+    let mode = SwipeMode.of(doc)
+    spaceman.agent.controls.setting_row(mut v, p, key: "swipe-row", title: "Workspace swipe", description: SWIPE_MODES[mode.index()].2) { mut v =>
+        spaceman.agent.controls.segmented(mut v, p, "swipe-mode-picker", [item.0.clone() for item in SWIPE_MODES], mode.index(), 230.0) { at => .Shortcuts(.Swipe(at)) }
+    }
+    if mode == .Off { return }
+    let threshold = doc.trackpad_swipe_threshold()
+    spaceman.agent.controls.setting_row(mut v, p, key: "swipe-distance-row", title: "Swipe distance", description: swipe_distance_description(threshold)) { mut v =>
+        let at = swipe_preset_index(threshold) ?? SWIPE_PRESETS.len()
+        spaceman.agent.controls.segmented(mut v, p, "swipe-distance-picker", [item.0.clone() for item in SWIPE_PRESETS], at, 210.0) { at => .Shortcuts(.SwipeDistance(at)) }
+    }
+}
 
 pub fn scenes(mut out: Vec<spaceman.agent.playground.Scene>) {
     out.push(.{ name: "shortcuts", set: { mut app => spaceman.agent.playground.reset(mut app, .Shortcuts) } })
+    out.push(.{ name: "shortcuts-recording", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Shortcuts)
+        app.shortcuts.recorder.capture = recording(.None)
+    } } })
+    out.push(.{ name: "shortcuts-refused", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Shortcuts)
+        app.shortcuts.recorder.capture = recording(.Some("Used by Next window"))
+    } } })
+    out.push(.{ name: "shortcuts-custom", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Shortcuts)
+        app.doc.set_shortcut_modifier(PRESETS[1].1)
+        // Previous workspace on ⌘⌥P just saved, and Move workspace to next display unbound.
+        rebind(mut app.doc, "back-and-forth", spaceman.shortcuts.parse_chord("cmd+alt+p").ok())
+        rebind(mut app.doc, "move-workspace", .None)
+        app.shortcuts.recorder.capture = .Saved { action: "back-and-forth" }
+    } } })
+    out.push(.{ name: "shortcuts-swipe-off", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Shortcuts)
+        SwipeMode.Off.write(mut app.doc)
+    } } })
+    // A custom `trackpad_swipe_threshold` in `config.toml` leaves the presets unselected.
+    out.push(.{ name: "shortcuts-swipe-custom", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Shortcuts)
+        if spaceman.swipe.SwipeThreshold.check(4) is .Ok(custom) { app.doc.set_trackpad_swipe_threshold(custom) }
+    } } })
+    // Live Secure Input held by 1Password: the Modifier header names the holding app.
+    out.push(.{ name: "shortcuts-secure-input", set: { mut app => {
+        spaceman.agent.playground.reset(mut app, .Shortcuts)
+        app.agent = .Some(spaceman.app.UiAgentSnapshot { accessibility: true, automatic: true, secure_input: .Some(.App("1Password")) })
+    } } })
+}
+
+/// Previous workspace listening, holding ⌃⌥, or refused with `message`.
+priv fn recording(move message: Option<str>) -> Capture { .Listening { action: "back-and-forth", held: PRESETS[1].1, message } }
+
+priv fn rebind(mut doc: spaceman.agent.rules.Doc, id: str, chord: Option<spaceman.shortcuts.Chord>) {
+    let .Some(action) = find(id) else { return }
+    doc.set_shortcut(action.command, action.default_chord(doc.shortcuts().modifier), chord)
 }

@@ -1,12 +1,12 @@
 /// Activity pane: the last 24 hours of the arrangement journal (`journal.jsonl`), summarized
-/// with the same `Summary` as `spaceman doctor`, plus `procwatch` process vitals.
+/// with the same `Summary` as `spaceman doctor`, plus this process's memory and open files.
 namespace spaceman.agent.activity
 
 pub const WINDOW_24H_MS: u64 = 24 * 3_600 * 1_000
 
 pub const MAX_ROWS: u64 = 16
 
-pub const VITALS_POLL_INTERVAL: u64 = spaceman.seconds(1)
+pub const POLL_INTERVAL: u64 = spaceman.seconds(1)
 
 @derive(Copy, Eq, Show)
 pub enum Tone {
@@ -190,53 +190,29 @@ pub struct ActivityPane {
     pub skipped: u64 = 0
     pub loaded: bool = false
     pub vitals: str = ""
-    pub vitals_at: Option<u64> = .None
+    pub polled_at: Option<u64> = .None
     pub error: Option<str> = .None
     pub report: DoctorReport = DoctorReport {}
-    pub fixture_vitals: Option<str> = .None
 }
 
-/// Primes vitals and journal state when entering the Activity pane so the
-/// initial instant frame renders populated data instead of blank defaults.
-pub fn ActivityPane.prepare_open(
-    mut me: ActivityPane,
-    fixture: bool,
-    vitals: () -> str
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    if fixture { return }
-    me.vitals_at = .None
-    let _ = me.poll(true, false, vitals)
-}
-
-/// Polls the journal (incrementally tailing appends) and refreshes process vitals (what
-/// `vitals` reads: footprint and open files) at 1 Hz while the Activity pane is visible.
+/// Polls the journal (incrementally tailing appends) and the process's vitals, at most once a
+/// second. Only a pane that shows is polled.
 pub fn ActivityPane.poll(
     mut me: ActivityPane,
-    visible: bool,
-    fixture: bool,
-    vitals: () -> str
-) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    if !visible || fixture { return false }
-    let changed = false
-    let now = std.sys.Clock.now()
-    if !(me.vitals_at is .Some(at) && !(now.saturating_sub(at) >= VITALS_POLL_INTERVAL)) {
-        me.vitals_at = .Some(now)
-        let next = vitals()
-        if next != me.vitals {
-            me.vitals = next
-            changed = true
-        }
+    now: u64
+) -> bool needs { spaceman.agent.host.System, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if me.polled_at is .Some(at) && now.saturating_sub(at) < POLL_INTERVAL { return false }
+    me.polled_at = .Some(now)
+    let vitals = process_vitals()
+    let changed = vitals != me.vitals
+    me.vitals = vitals
+    if spaceman.journal.default_paths() is .Some((live, rotated)) {
+        return me.poll_paths(live, rotated, spaceman.journal.unix_millis()) || changed
     }
-    let .Some((live, rotated)) = spaceman.journal.default_paths() else {
-        if !me.loaded {
-            me.loaded = true
-            me.error = .Some("HOME is unavailable")
-            return true
-        }
-        return changed
-    }
-    if me.poll_paths(live, rotated, spaceman.journal.unix_millis()) { changed = true }
-    changed
+    if me.loaded { return changed }
+    me.loaded = true
+    me.error = .Some("HOME is unavailable")
+    true
 }
 
 /// Reads or incrementally tails `live` (with `rotated` fallback on first load or rotation).
@@ -355,17 +331,9 @@ pub fn ActivityPane.fixture_healthy() -> ActivityPane {
         }
     ]
     ActivityPane {
-        live_stamp: .None,
-        rotated_stamp: .None,
-        live_offset: 0,
-        lines: [],
-        skipped: 0,
-        loaded: true,
-        vitals: "",
-        vitals_at: .None,
-        error: .None,
-        report: DoctorReport.from_lines(lines, now_ms, 0),
-        fixture_vitals: .Some("28 MB · 34 fds")
+        loaded: true
+        vitals: "28 MB · 34 fds"
+        report: DoctorReport.from_lines(lines, now_ms, 0)
     }
 }
 

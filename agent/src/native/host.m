@@ -4,6 +4,9 @@
 // the main thread.
 #import <AppKit/AppKit.h>
 
+// Of `keys.m`: makes the application object.
+void spaceman_keys_prepare(void);
+
 // Runs one pump of the agent from inside a nested loop.
 typedef void (*SpacemanPump)(uint64_t pump, uint32_t fast);
 
@@ -137,7 +140,7 @@ static SpacemanSystem *g_system;
 // Makes this an accessory app (no Dock icon) before `ui` opens its first window, which keeps the
 // policy it finds.
 void spaceman_host_prepare(void) {
-    [NSApplication sharedApplication];
+    spaceman_keys_prepare();
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 

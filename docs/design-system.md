@@ -162,7 +162,7 @@ pane changes or its setting is turned off. Which sheet is open is `Ui.sheet` (`S
 | Tray | Recessed, `TRAY_PAD` (3) round the keys, so a tray is `TRAY_H` (28) tall |
 | Several chords | Trays joined by "or"; none: "Not set" |
 | Range | One key with the range as its legend ("1…9, 0", "A…Z"), never ten rows |
-| Recorder | The tray is the button; listening shows a red dot, the modifiers held so far, then ⌫ (clear) and esc (cancel) |
+| Recorder | The tray is the button; listening shows a red dot, the modifiers held so far, then ⌫ (clear) and esc (cancel). Its fill reaches 2 past the control rail (`Row.hang`), so the tray itself stays on it |
 | Result | A check after a saved chord; a refusal names the shortcut already using it |
 
 Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
