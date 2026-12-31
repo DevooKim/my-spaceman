@@ -1,0 +1,249 @@
+/// My Spaceman: the Scroll layout's `column` commands and `scroll_center_focused_column`
+/// (MY-137) end to end.
+namespace spaceman.app
+
+fn scroll_columns_config(extra: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = \"scroll\"\n$extra"))
+}
+
+fn scroll_columns_column(
+    mut rt: TestRuntime,
+    command: spaceman.column_command.ColumnCommand
+) -> Result<(), str> needs { spaceman.Log, std.sys.Clock } {
+    match rt.column_command(command, single_display(), std.sync.Atomic.new(false)) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err("$error")
+    }
+}
+
+fn step(side: spaceman.column_command.Side) -> spaceman.column_command.ColumnCommand { .Move(.Side(side)) }
+
+/// `windows` in the order of the strip's tiles, each column's tiles top to bottom.
+fn strip(rt: TestRuntime) -> Vec<Vec<spaceman.PhysicalWindowId>> {
+    let engine = rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+    let layout = engine.layout()
+    [([spaceman.unwrap(spaceman.unwrap(engine.model().slot(slot)).bound_window()) for slot in column]) for column in move layout.strip_column_slots()]
+}
+
+fn scroll_columns_focus(
+    mut rt: TestRuntime,
+    window: spaceman.PhysicalWindowId,
+    windows: [spaceman.PhysicalWindowId]
+) needs { spaceman.Log, std.sys.Clock } { scroll_layout_observe(mut rt, window, windows) }
+
+fn x(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> i32 { spaceman.at(rt.backend.frames, window).x }
+
+test "always centers each focus and on overflow only a column that was not whole" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Three half-width columns on a 1280 display: 640 points each.
+        let (rt, windows) = opened(
+            scroll_columns_config("scroll_center_focused_column = \"always\"\n"),
+            3,
+            single_display()
+        )
+        // The last column was opened with focus and centered: space shows past the strip's end.
+        assert x(rt, windows[2]) == 320
+        scroll_columns_focus(mut rt, windows[0], windows)
+        assert x(rt, windows[0]) == 320
+        scroll_columns_focus(mut rt, windows[1], windows)
+        assert x(rt, windows[1]) == 320
+        let (rt, windows) = opened(
+            scroll_columns_config("scroll_center_focused_column = \"on_overflow\"\n"),
+            3,
+            single_display()
+        )
+        // Opening the third scrolled to it: centered at the end of the strip.
+        assert x(rt, windows[2]) == 640
+        // The second is whole in view: nothing scrolls.
+        scroll_columns_focus(mut rt, windows[1], windows)
+        assert x(rt, windows[1]) == 0
+        // The first is not: it is centered, as far as the strip's start allows.
+        scroll_columns_focus(mut rt, windows[0], windows)
+        assert x(rt, windows[0]) == 0
+    }
+}
+
+test "column center holds any column in the middle and lets go" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll_columns_config(""), 2, single_display())
+        // Two halves fill the display. The first, centered, leaves the second partly in view.
+        scroll_columns_focus(mut rt, windows[0], windows)
+        for item in 0..2 {
+            rt.backend.slides.clear()
+            spaceman.unwrap_ok(scroll_columns_column(mut rt, .Center))
+            assert !rt.backend.slides.is_empty()
+            // It stays through the next cycle.
+            scroll_columns_focus(mut rt, windows[0], windows)
+            assert (x(rt, windows[0]), x(rt, windows[1])) == (320, 960)
+            // The same command puts the strip back.
+            spaceman.unwrap_ok(scroll_columns_column(mut rt, .Center))
+            assert (x(rt, windows[0]), x(rt, windows[1])) == (0, 640)
+        }
+        // So does focus on the other column.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .Center))
+        let _ = spaceman.unwrap_ok(rt.focus_relative(.Right, single_display(), std.sync.Atomic.new(false)))
+        assert (x(rt, windows[0]), x(rt, windows[1])) == (0, 640)
+    }
+}
+
+test "focus first and last go to the end columns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll_columns_config(""), 3, single_display())
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .Focus(.First)))
+        assert rt.backend.focused == .Some(windows[0])
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .Focus(.Last)))
+        assert rt.backend.focused == .Some(windows[2])
+        // Stacked, the end column's most recently focused tile is the one focused.
+        scroll_layout_observe(mut rt, windows[1], windows)
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), std.sync.Atomic.new(false)))
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert strip(rt) == [[windows[0], windows[1]], [windows[2]]]
+        scroll_columns_focus(mut rt, windows[0], windows)
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .Focus(.Last)))
+        assert rt.backend.focused == .Some(windows[2])
+    }
+}
+
+test "a moved column keeps its tiles and width and stays in view" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll_columns_config(""), 3, single_display())
+        // 2 stacked under 1, the column a third wide.
+        scroll_columns_focus(mut rt, windows[1], windows)
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), std.sync.Atomic.new(false)))
+        scroll_layout_observe(mut rt, windows[1], windows)
+        let _ = spaceman.unwrap_ok(rt.column_width_focused(.Prev, single_display(), std.sync.Atomic.new(false)))
+        let (a, b, c) = (windows[0], windows[1], windows[2])
+        assert strip(rt) == [[a, b], [c]]
+        assert spaceman.at(rt.backend.frames, a).width == 426
+        // Right: the stacked column swaps with the last one and its width goes with it.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, step(.Right)))
+        assert strip(rt) == [[c], [a, b]]
+        assert spaceman.at(rt.backend.frames, a).width == 426
+        assert spaceman.at(rt.backend.frames, b).width == 426
+        assert spaceman.at(rt.backend.frames, c).width == 640
+        // The focused column is whole in view.
+        assert x(rt, b) >= 0 && x(rt, b) + 426 <= 1280
+        // The stack shares its column, written at once.
+        assert spaceman.at(rt.backend.frames, a).x == spaceman.at(rt.backend.frames, b).x
+        // At the end: nothing, and no error.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, step(.Right)))
+        assert strip(rt) == [[c], [a, b]]
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .Move(.End(.First))))
+        assert strip(rt) == [[a, b], [c]]
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .Move(.End(.Last))))
+        assert strip(rt) == [[c], [a, b]]
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, step(.Left)))
+        assert strip(rt) == [[a, b], [c]]
+        assert spaceman.at(rt.backend.frames, a).width == 426
+    }
+}
+
+test "consume or expel goes sideways and does nothing at the ends" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(scroll_columns_config(""), 3, single_display())
+        let (a, b, c) = (windows[0], windows[1], windows[2])
+        // The last column has no neighbor on its right.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .ConsumeOrExpel(.Right)))
+        assert strip(rt) == [[a], [b], [c]]
+        // Left: it joins the middle column at the bottom.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .ConsumeOrExpel(.Left)))
+        assert strip(rt) == [[a], [b, c]]
+        // Stacked, it leaves for a column of its own on the right, at the default width.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .ConsumeOrExpel(.Right)))
+        assert strip(rt) == [[a], [b], [c]]
+        assert spaceman.at(rt.backend.frames, c).width == 640
+        // And on the left when it asks for the left: stacked again, then expelled leftwards.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .ConsumeOrExpel(.Left)))
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .ConsumeOrExpel(.Left)))
+        assert strip(rt) == [[a], [c], [b]]
+        // The first column has no neighbor on its left.
+        scroll_columns_focus(mut rt, a, windows)
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .ConsumeOrExpel(.Left)))
+        assert strip(rt) == [[a], [c], [b]]
+    }
+}
+
+/// Workspace 3 is a Dwindle workspace; the others scroll.
+fn scroll_and_dwindle() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = \"scroll\"\n[[workspace_settings]]\nworkspace = 3\nlayout = \"dwindle\"\n"
+    ))
+}
+
+/// Windows 0 and 1 stacked in a column a third wide, window 2 in a column of its own, with
+/// the stacked column focused.
+fn stacked_third() -> (TestRuntime, Vec<spaceman.PhysicalWindowId>) needs { spaceman.Log, std.sys.Clock } {
+    let (rt, windows) = opened(scroll_and_dwindle(), 3, single_display())
+    scroll_columns_focus(mut rt, windows[1], windows)
+    let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), std.sync.Atomic.new(false)))
+    scroll_layout_observe(mut rt, windows[1], windows)
+    let _ = spaceman.unwrap_ok(rt.column_width_focused(.Prev, single_display(), std.sync.Atomic.new(false)))
+    (rt, windows)
+}
+
+test "move to a scroll workspace arrives as one stacked column of the same width" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = stacked_third()
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .MoveTo(target)))
+        for window in windows[..2] {
+            assert rt.rt.workspaces.workspace_of(window) == .Some(target)
+            // Parked with its original frame recorded for recovery, as `move` does.
+            assert rt.rt.parked.contains_key(window)
+            assert rt.backend.persisted.contains(window)
+        }
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+        let engine = rt.rt.workspaces.engine(target)
+        assert engine.column_windows(windows[0]) == [windows[0], windows[1]]
+        let settings = rt.layout_settings(target, single_display().main().frame)
+        assert engine.column_width_units(windows[0], settings) == .Some(1200)
+        // Focus stays on the source workspace, on the tile that stayed.
+        assert rt.backend.focused == .Some(windows[2])
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).column_windows(windows[2]).len() == 1
+    }
+}
+
+test "move to another layout arrives as its ordinary tiles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = stacked_third()
+        let target = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .MoveTo(target)))
+        for window in windows[..2] {
+            assert rt.rt.workspaces.workspace_of(window) == .Some(target)
+            assert rt.rt.parked.contains_key(window)
+        }
+        assert rt.rt.workspaces.engine(target).bound_windows().len() == 2
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+        // Moving to the workspace it is on moves nothing.
+        spaceman.unwrap_ok(scroll_columns_column(mut rt, .MoveTo(spaceman.WorkspaceId.ONE)))
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "every column command says so outside a scroll workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let dwindle = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1"))
+        let (rt, windows) = opened(dwindle, 2, single_display())
+        let before = rt.backend.frames.clone()
+        let items: Vec<spaceman.column_command.ColumnCommand> = [
+            .Center,
+            .Focus(.First),
+            .Focus(.Last),
+            step(.Left),
+            step(.Right),
+            .Move(.End(.First)),
+            .Move(.End(.Last)),
+            .MoveTo(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))),
+            .ConsumeOrExpel(.Left),
+            .ConsumeOrExpel(.Right)
+        ]
+        for command in items {
+            let error = spaceman.unwrap_err(scroll_columns_column(mut rt, command))
+            assert error.contains("Scroll workspace")
+        }
+        assert rt.backend.frames == before
+        for window in windows {
+            assert rt.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        }
+    }
+}

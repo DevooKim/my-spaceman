@@ -1,0 +1,133 @@
+/// #203: a tile whose display disconnects before its layout settles returns
+/// to its tile when the display reconnects. Spaceman and macOS moved it, not
+/// its app, so that position is no refusal of the tile.
+namespace spaceman.app
+
+@derive(Copy, Default)
+pub struct Case {
+    pub focus_secondary: bool = false
+    pub settle: bool = false
+    pub switch_away: bool = false
+}
+
+/// Age every timer the runtime started by `by`, instead of sleeping.
+fn age(mut rt: TestRuntime, by: u64) {
+    for state in mut rt.rt.frame_state {
+        {
+            let slots = state.applied.values_view_mut()
+            for item in mut slots {
+                back(mut item.at, by)
+            }
+        }
+    }
+    rt.backend.advance(by)
+}
+
+priv fn back(mut at: u64, by: u64) { at = (try at.checked_sub(by)).ok() ?? at }
+
+fn tile_frame_after_reconnect(case: Case) -> spaceman.Rect needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let window_of: fn(i32, u32) -> spaceman.PhysicalWindowId = { pid, window_id =>
+        spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 1 }, window_id }
+    }
+    let (one, six) = (window_of(1, 10), window_of(6, 60))
+    let focused = if case.focus_secondary { six } else { one }
+    let alone = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().displays()[0].clone()]))
+    let backend = FakeBackend { focused: .Some(focused), frontmost: .Some(focused.app) }
+    backend.frames.insert(one, frame(100))
+    backend.frames.insert(six, frame(1100))
+    let rt = runtime(backend)
+    let cancelled = std.sync.Atomic.new(false)
+    for item in 0..3 {
+        reconnect_retile(mut rt, outputs(), one, six, cancelled)
+    }
+    if case.settle {
+        age(mut rt, spaceman.millis(600))
+        reconnect_retile(mut rt, outputs(), one, six, cancelled)
+    }
+    // macOS moves the window onto main when Secondary disconnects.
+    rt.backend.frames.insert(six, frame(200))
+    for item in 0..3 {
+        reconnect_retile(mut rt, alone.clone(), one, six, cancelled)
+    }
+    age(mut rt, spaceman.millis(1300))
+    for item in 0..6 {
+        reconnect_retile(mut rt, outputs(), one, six, cancelled)
+    }
+    if case.switch_away {
+        let items: Vec<u8> = [7, 6]
+        for n in items {
+            let switch = WorkerAction.SwitchWorkspace(spaceman.unwrap_ok(spaceman.WorkspaceId.new(n)))
+            let _ = rt.execute(.Action(switch, outputs()), cancelled)
+        }
+    }
+    assert rt.rt.workspaces.workspace_of(six) == .Some(spaceman.WorkspaceId.SIX)
+    assert rt.is_visible(spaceman.WorkspaceId.SIX, outputs())
+    spaceman.at(rt.backend.frames, six)
+}
+
+priv fn reconnect_retile(
+    mut rt: TestRuntime,
+    move displays: spaceman.macos.DisplayOutputs,
+    one: spaceman.PhysicalWindowId,
+    six: spaceman.PhysicalWindowId,
+    cancelled: std.sync.Atomic<bool>
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let all = observation_for_windows("com.example.One", one, [(one, spaceman.at(rt.backend.frames, one))])
+    spaceman.extend(mut all.applications, move observation_for_windows(
+        "com.example.Six",
+        six,
+        [(six, spaceman.at(rt.backend.frames, six))]
+    ).applications)
+    rt.backend.observation = .Some(all)
+    let _ = rt.execute(.Action(.Retile, displays), cancelled)
+}
+
+fn secondary_tile() -> spaceman.Rect { outputs().displays()[1].frame }
+
+test "a tile returns to its reconnected display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        assert tile_frame_after_reconnect(Case.default()) == secondary_tile()
+    }
+}
+
+test "control a settled layout returns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let case = Case { settle: true }
+        assert tile_frame_after_reconnect(case) == secondary_tile()
+    }
+}
+
+test "control a focused tile returns" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let case = Case { focus_secondary: true }
+        assert tile_frame_after_reconnect(case) == secondary_tile()
+    }
+}
+
+test "a display change disarms readback but keeps a refusing app frozen" {
+    provide { spaceman.Log.Null } {
+        let huddle = window(11)
+        let rt = runtime(FakeBackend.default())
+        let target = outputs().main().frame
+        let limit = APPLY_ATTEMPT_LIMIT
+        let one = spaceman.WorkspaceId.ONE.index()
+        rt.note_outputs(outputs())
+        rt.rt.frame_state[one].applied.insert(huddle, AppliedFrame { target, at: rt.backend.now() })
+        rt.rt.frame_state[one].constrained.insert(huddle, (target, frame(350)))
+        rt.rt.frame_state[one].apply_attempts.insert(huddle, (target, limit))
+        rt.note_outputs(outputs())
+        assert rt.rt.frame_state[one].applied.contains(huddle)
+        let alone = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().displays()[0].clone()]))
+        rt.note_outputs(alone)
+        assert rt.rt.frame_state[one].applied.is_empty()
+        assert rt.rt.frame_state[one].constrained.get_cloned(huddle) == .Some((target, frame(350)))
+        assert rt.rt.frame_state[one].apply_attempts.get_cloned(huddle) == .Some((target, limit))
+    }
+}
+
+test "switching away and back returns it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let case = Case { switch_away: true }
+        assert tile_frame_after_reconnect(case) == secondary_tile()
+    }
+}

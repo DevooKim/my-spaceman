@@ -1,0 +1,157 @@
+/// My Spaceman: the Scroll layout (`layout = "scroll"`) end to end.
+namespace spaceman.app
+
+test "a strip shows two columns and scrolls to the focused one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let windows: [spaceman.PhysicalWindowId; 4] = [window(10), window(11), window(12), window(13)]
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        let left = support_rect(0, 0, 640, 800)
+        let right = support_rect(640, 0, 640, 800)
+        scroll_layout_observe(mut rt, windows[0], windows[..1])
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 1280, 800)
+        scroll_layout_observe(mut rt, windows[1], windows[..2])
+        assert spaceman.at(rt.backend.frames, windows[0]) == left
+        assert spaceman.at(rt.backend.frames, windows[1]) == right
+        // A third column scrolls the first out of view: it waits behind the focused tile, on screen.
+        scroll_layout_observe(mut rt, windows[2], windows[..3])
+        assert spaceman.at(rt.backend.frames, windows[1]) == left
+        assert spaceman.at(rt.backend.frames, windows[2]) == right
+        assert spaceman.at(rt.backend.frames, windows[0]) == right
+        scroll_layout_observe(mut rt, windows[3], windows)
+        assert spaceman.at(rt.backend.frames, windows[2]) == left
+        assert spaceman.at(rt.backend.frames, windows[3]) == right
+        assert spaceman.at(rt.backend.frames, windows[0]) == right
+        assert spaceman.at(rt.backend.frames, windows[1]) == right
+        // Focus left twice: the first step stays in view, the second scrolls one column.
+        assert scroll_widths_focus(mut rt, .Left) == windows[2]
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert spaceman.at(rt.backend.frames, windows[2]) == left
+        assert spaceman.at(rt.backend.frames, windows[3]) == right
+        assert spaceman.at(rt.backend.frames, windows[0]) == left
+        assert scroll_widths_focus(mut rt, .Left) == windows[1]
+        scroll_layout_observe(mut rt, windows[1], windows)
+        assert spaceman.at(rt.backend.frames, windows[1]) == left
+        assert spaceman.at(rt.backend.frames, windows[2]) == right
+        assert spaceman.at(rt.backend.frames, windows[0]) == left
+        assert spaceman.at(rt.backend.frames, windows[3]) == left
+        // Closing a column in view pulls the next one in.
+        let _ = rt.backend.frames.remove(windows[2])
+        scroll_layout_observe(mut rt, windows[1], [windows[0], windows[1], windows[3]])
+        assert spaceman.at(rt.backend.frames, windows[1]) == left
+        assert spaceman.at(rt.backend.frames, windows[3]) == right
+        assert spaceman.at(rt.backend.frames, windows[0]) == left
+    }
+}
+
+test "moving down stacks into the neighboring column and keeps the strip" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let windows: [spaceman.PhysicalWindowId; 4] = [window(10), window(11), window(12), window(13)]
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        for count in 1..=windows.len() {
+            scroll_layout_observe(mut rt, windows[count - 1], windows[..count])
+        }
+        // The last column joins the one to its left: three columns remain, still a strip.
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), std.sync.Atomic.new(false)))
+        scroll_layout_observe(mut rt, windows[3], windows)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(0, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 0, 640, 400)
+        assert spaceman.at(rt.backend.frames, windows[3]) == support_rect(640, 400, 640, 400)
+        // The column out of view waits behind the focused tile, at its frame.
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(640, 400, 640, 400)
+        // What other features read is where the windows are, never the strip.
+        let tiles = rt.navigation_tiles(single_display())
+        assert tiles.all({ item => item.frame.x >= 0 })
+        assert rt.direction_tiles(single_display(), windows[3]).any({ item => item.frame.x < 0 })
+        // Down again leaves the stack for a column of its own, to the right.
+        let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), std.sync.Atomic.new(false)))
+        scroll_layout_observe(mut rt, windows[3], windows)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[3]) == support_rect(640, 0, 640, 800)
+    }
+}
+
+/// Focuses the tile to the left and gives the focus and frame writes it made, in order.
+fn focused_to_the_left(mut rt: TestRuntime) -> Vec<(u32, Option<spaceman.Rect>)> needs { spaceman.Log, std.sys.Clock } {
+    rt.backend.calls.clear()
+    let _ = spaceman.unwrap_ok(rt.focus_relative(.Left, single_display(), std.sync.Atomic.new(false)))
+    let writes: Vec<(u32, Option<spaceman.Rect>)> = []
+    for call in rt.backend.calls {
+        match call {
+            .Focus(window) => writes.push((window.window_id, .None))
+            .Apply(window, frame) => writes.push((window.window_id, .Some(frame)))
+            _ => ()
+        }
+    }
+    writes
+}
+
+test "a focus command scrolls at once and writes the tiles in view first" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let windows: [spaceman.PhysicalWindowId; 4] = [window(10), window(11), window(12), window(13)]
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n"
+        ))
+        let backend = FakeBackend { honors_tolerance: true }
+        let rt = runtime_with_config(backend, config)
+        for count in 1..=windows.len() {
+            scroll_layout_observe(mut rt, windows[count - 1], windows[..count])
+        }
+        let left = support_rect(0, 0, 640, 800)
+        let right = support_rect(640, 0, 640, 800)
+        // Within the view only the columns out of view move, to behind the newly focused tile.
+        assert focused_to_the_left(mut rt) == [(12, .None), (10, .Some(left)), (11, .Some(left))]
+        // Past the edge the strip scrolls with the command, no cycle between: the column coming
+        // in waits at the display's edge before it is raised, the strip slides into place, and
+        // only then does the column leaving view go behind the focused tile.
+        assert focused_to_the_left(mut rt) == [
+            (11, .Some(support_rect(-639, 0, 640, 800))),
+            (11, .None),
+            (10, .Some(left)),
+            (13, .Some(left))
+        ]
+        // The first tile, out of view throughout, rode under the tile covering it.
+        assert slid_to(rt, windows[0]) == .Some((640, 0))
+        assert slid_to(rt, windows[0]) == slid_to(rt, windows[2])
+        assert spaceman.at(rt.backend.frames, windows[1]) == left
+        assert spaceman.at(rt.backend.frames, windows[2]) == right
+        assert spaceman.at(rt.backend.frames, windows[0]) == left
+        assert spaceman.at(rt.backend.frames, windows[3]) == left
+    }
+}
+
+fn slid_to(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> Option<(i32, i32)> { spaceman.last(slid(rt, window)) }
+
+test "a focus command that scrolls slides the strip to its new places" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let windows: [spaceman.PhysicalWindowId; 3] = [window(10), window(11), window(12)]
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = \"scroll\"\nscroll_visible_columns = 2\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        for shown in 1..=windows.len() {
+            scroll_layout_observe(mut rt, windows[shown - 1], windows[..shown])
+        }
+        // The second and third columns share the display: focusing the second scrolls nothing.
+        let _ = spaceman.unwrap_ok(rt.focus_relative(.Left, single_display(), std.sync.Atomic.new(false)))
+        assert rt.backend.slides.is_empty()
+        // Focusing the first scrolls one column: it comes in from the left edge as the second
+        // moves right and the third leaves past the right edge, a sliver still on the display.
+        let _ = spaceman.unwrap_ok(rt.focus_relative(.Left, single_display(), std.sync.Atomic.new(false)))
+        assert rt.backend.focused == .Some(windows[0])
+        let first = slid(rt, windows[0])[0]
+        assert first.0 < 0 && first.0 > -640
+        assert slid_to(rt, windows[0]) == .Some((0, 0))
+        assert slid_to(rt, windows[1]) == .Some((640, 0))
+        assert slid_to(rt, windows[2]) == .Some((1279, 0))
+        // The layout's frames follow the slide: the column out of view waits behind the focused tile.
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 640, 800)
+    }
+}

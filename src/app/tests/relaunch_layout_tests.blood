@@ -1,0 +1,849 @@
+/// Regression tests for #785 and #825: remembering and restoring a relaunched
+/// window's tiled layout position, split weight/size, route-rule cooperation,
+/// and floating window size + position.
+namespace spaceman.app
+
+pub const ASIDE: str = "com.example.Aside"
+
+pub const SLACK: str = "com.example.Slack"
+
+pub const ZED: str = "com.example.Zed"
+
+pub const REX: str = "com.example.Rex"
+
+pub const ZEN: str = "com.example.Zen"
+
+fn relaunch_layout_app_window(pid: i32, launched_at: u64, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at }, window_id }
+}
+
+fn ultrawide_outputs() -> spaceman.macos.DisplayOutputs {
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+        [
+            spaceman.macos.DisplayOutput {
+                id: "ultrawide-id",
+                name: "Ultrawide",
+                frame: support_rect(0, 0, 5120, 1440),
+                is_main: true
+            }
+        ]
+    ))
+}
+
+fn relaunch_layout_multi_app_observation(
+    apps: [(str, spaceman.PhysicalWindowId)],
+    frames: Map<spaceman.PhysicalWindowId, spaceman.Rect>,
+    focused: Option<spaceman.PhysicalWindowId>
+) -> spaceman.NativeObservation {
+    let applications = {
+        let out: Vec<spaceman.AppObservation> = []
+        for item in apps {
+            let mapped1 = {
+                let win_frame = frames.get_cloned(item.1) ?? frame(50)
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: item.1.app, bundle_id: item.0.clone() },
+                    focused: if (focused == .Some(item.1)) { .Some(item.1) } else { .None },
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: item.1,
+                            frame: win_frame,
+                            resizable: true,
+                            document: .None,
+                            title: .None
+                        }
+                    ]
+                }
+            }
+            out.push(mapped1)
+        }
+        out
+    }
+    spaceman.NativeObservation { cycle: 0, mouse_down: false, applications }
+}
+
+fn sync_and_settle(
+    mut rt: TestRuntime,
+    apps: [(str, spaceman.PhysicalWindowId)],
+    focused: spaceman.PhysicalWindowId,
+    displays: spaceman.macos.DisplayOutputs
+) needs { spaceman.Log, std.sys.Clock } {
+    let cancelled = std.sync.Atomic.new(false)
+    rt.backend.focused = .Some(focused)
+    rt.backend.running_apps = .Some({
+        let out: Set<spaceman.AppInstanceId> = Set.new()
+        for item in apps {
+            let _ = out.insert(item.1.app)
+        }
+        out
+    })
+    for item in 0..2 {
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(apps, rt.backend.frames, .Some(focused)))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+    }
+    rt.backend.advance(MEMORY_SETTLE)
+    rt.backend.observation = .Some(relaunch_layout_multi_app_observation(apps, rt.backend.frames, .Some(focused)))
+    let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+}
+
+/// My Spaceman (MY-146, MY-147): a Scroll column comes back at its own width, and pinned, when
+/// its app relaunches.
+test "a relaunched scroll column returns at its own width and pinned" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_v1 = relaunch_layout_app_window(10, 1, 100)
+        let sidebar = relaunch_layout_app_window(20, 1, 200)
+        let displays = outputs()
+        // 1000x800 main display
+        let cancelled = std.sync.Atomic.new(false)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = \"scroll\""))
+        let rt = runtime_with_config(
+            FakeBackend {
+                frames: spaceman.map_of([
+                    (main_v1, support_rect(0, 0, 500, 800)),
+                    (sidebar, support_rect(500, 0, 500, 800))
+                ]),
+                focused: .Some(main_v1)
+            },
+            config
+        )
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+        let pair_v1: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Main", main_v1),
+            ("com.example.Sidebar", sidebar)
+        ]
+        sync_and_settle(mut rt, pair_v1, main_v1, displays)
+        let _ = spaceman.unwrap_ok(rt.column_width_focused(.Prev, displays.clone(), cancelled))
+        assert spaceman.at(rt.backend.frames, main_v1) == support_rect(0, 0, 333, 800)
+        // Moved to the right of the sidebar, it is pinned there.
+        let right = spaceman.column_command.ColumnCommand.Move(.Side(.Right))
+        let items: Vec<spaceman.column_command.ColumnCommand> = [right, .Pin]
+        for command in items {
+            let _ = spaceman.unwrap_ok(rt.column_command(command, displays.clone(), cancelled))
+        }
+        assert spaceman.at(rt.backend.frames, main_v1) == support_rect(666, 0, 334, 800)
+        sync_and_settle(mut rt, pair_v1, main_v1, displays)
+        spaceman.unwrap_ok(rt.rt.memory.memory.validate())
+        // Main quits and is back within the relaunch window.
+        let _ = rt.backend.frames.remove(main_v1)
+        rt.backend.focused = .Some(sidebar)
+        rt.backend.running_apps = .Some(spaceman.set_of([sidebar.app]))
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            [("com.example.Sidebar", sidebar)],
+            rt.backend.frames,
+            .Some(sidebar)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        rt.backend.advance(spaceman.seconds(5))
+        let main_v2 = relaunch_layout_app_window(11, 2, 101)
+        rt.backend.frames.insert(main_v2, support_rect(120, 80, 480, 360))
+        let pair_v2: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Main", main_v2),
+            ("com.example.Sidebar", sidebar)
+        ]
+        sync_and_settle(mut rt, pair_v2, main_v2, displays)
+        assert spaceman.at(rt.backend.frames, main_v2) == support_rect(666, 0, 334, 800)
+        assert spaceman.at(rt.backend.frames, sidebar) == support_rect(0, 0, 500, 800)
+    }
+}
+
+/// #825: a main window resized to 70% width next to a 30% sidebar returns at
+/// 70/30 when closed and reopened within the relaunch window, rather than
+/// resetting to 50/50.
+test "main window and sidebar restore 70 30 split ratio after relaunch" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main_v1 = relaunch_layout_app_window(10, 1, 100)
+        let sidebar_v1 = relaunch_layout_app_window(20, 1, 200)
+        let displays = outputs()
+        // 1000x800 main display
+        let cancelled = std.sync.Atomic.new(false)
+        let rt = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([
+                    (main_v1, support_rect(0, 0, 500, 800)),
+                    (sidebar_v1, support_rect(500, 0, 500, 800))
+                ]),
+                focused: .Some(main_v1)
+            }
+        )
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+        let pair_v1: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Main", main_v1),
+            ("com.example.Sidebar", sidebar_v1)
+        ]
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            pair_v1,
+            rt.backend.frames,
+            .Some(main_v1)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // User resizes Main to 70% (700 px) and Sidebar to 30% (300 px).
+        let _ = spaceman.unwrap_ok(rt.resize_focused_to(.Horizontal, 700, displays.clone(), cancelled))
+        assert spaceman.at(rt.backend.frames, main_v1) == support_rect(0, 0, 700, 800)
+        assert spaceman.at(rt.backend.frames, sidebar_v1) == support_rect(700, 0, 300, 800)
+        sync_and_settle(mut rt, pair_v1, main_v1, displays)
+        spaceman.unwrap_ok(rt.rt.memory.memory.validate())
+        // Main quits; Sidebar temporarily fills the display.
+        let _ = rt.backend.frames.remove(main_v1)
+        rt.backend.focused = .Some(sidebar_v1)
+        rt.backend.running_apps = .Some(spaceman.set_of([sidebar_v1.app]))
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            [("com.example.Sidebar", sidebar_v1)],
+            rt.backend.frames,
+            .Some(sidebar_v1)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert spaceman.at(rt.backend.frames, sidebar_v1) == support_rect(0, 0, 1000, 800)
+        // Main relaunches within 30 s at a small default frame: restores on the left at 700/300!
+        rt.backend.advance(spaceman.seconds(5))
+        let main_v2 = relaunch_layout_app_window(11, 2, 101)
+        rt.backend.frames.insert(main_v2, support_rect(120, 80, 480, 360))
+        rt.backend.focused = .Some(main_v2)
+        rt.backend.running_apps = .Some(spaceman.set_of([main_v2.app, sidebar_v1.app]))
+        let pair_v2: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Main", main_v2),
+            ("com.example.Sidebar", sidebar_v1)
+        ]
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            pair_v2,
+            rt.backend.frames,
+            .Some(main_v2)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert spaceman.at(rt.backend.frames, main_v2) == support_rect(0, 0, 700, 800)
+        assert spaceman.at(rt.backend.frames, sidebar_v1) == support_rect(700, 0, 300, 800)
+        // Settle again, then quit & relaunch Sidebar (30% right): restores on the right at 700/300!
+        sync_and_settle(mut rt, pair_v2, main_v2, displays)
+        let _ = rt.backend.frames.remove(sidebar_v1)
+        rt.backend.running_apps = .Some(spaceman.set_of([main_v2.app]))
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            [("com.example.Main", main_v2)],
+            rt.backend.frames,
+            .Some(main_v2)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert spaceman.at(rt.backend.frames, main_v2) == support_rect(0, 0, 1000, 800)
+        rt.backend.advance(spaceman.seconds(4))
+        let sidebar_v2 = relaunch_layout_app_window(21, 2, 201)
+        rt.backend.frames.insert(sidebar_v2, support_rect(80, 60, 420, 320))
+        rt.backend.running_apps = .Some(spaceman.set_of([main_v2.app, sidebar_v2.app]))
+        let pair_v3: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Main", main_v2),
+            ("com.example.Sidebar", sidebar_v2)
+        ]
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            pair_v3,
+            rt.backend.frames,
+            .Some(sidebar_v2)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert spaceman.at(rt.backend.frames, main_v2) == support_rect(0, 0, 700, 800)
+        assert spaceman.at(rt.backend.frames, sidebar_v2) == support_rect(700, 0, 300, 800)
+    }
+}
+
+fn build_five_app_ultrawide() -> (TestRuntime, [spaceman.PhysicalWindowId; 5], Map<str, spaceman.Rect>) needs { spaceman.Log, std.sys.Clock } {
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n         [settings]\nlayout = 'dwindle'\n         [[rules]]\nbundle_id = '$ASIDE'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$SLACK'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$ZED'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$REX'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$ZEN'\naction = 'route'\nworkspace = 1"
+    ))
+    let displays = ultrawide_outputs()
+    let cancelled = std.sync.Atomic.new(false)
+    let aside = relaunch_layout_app_window(10, 1, 100)
+    let slack = relaunch_layout_app_window(20, 1, 200)
+    let zed = relaunch_layout_app_window(30, 1, 300)
+    let rex = relaunch_layout_app_window(40, 1, 400)
+    let zen = relaunch_layout_app_window(50, 1, 500)
+    let bundles: [str; 5] = [ASIDE, SLACK, ZED, REX, ZEN]
+    let wins: [spaceman.PhysicalWindowId; 5] = [aside, slack, zed, rex, zen]
+    let rt = runtime_with_config(FakeBackend.default(), config)
+    rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+    rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+    // Open Aside, Zed, Rex, Zen as columns, then stack Slack under Aside and resize.
+    let open_apps: Vec<(str, spaceman.PhysicalWindowId)> = []
+    let items: Vec<u64> = [0, 2, 3, 4, 1]
+    for idx in items {
+        rt.backend.frames.insert(wins[idx], support_rect(100, 100, 800, 600))
+        open_apps.push((bundles[idx].clone(), wins[idx]))
+        rt.backend.focused = .Some(wins[idx])
+        rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in open_apps {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            open_apps,
+            rt.backend.frames,
+            .Some(wins[idx])
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+    }
+    // Arrange exact 5-app tree: [Split(V, [Aside, Slack]), Zed, Rex, Zen] on 5120x1440.
+    {
+        let settings = rt.layout_settings(spaceman.WorkspaceId.ONE, support_rect(0, 0, 5120, 1440))
+        let engine = rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()]
+        assert engine.move_window_relative(zed, aside, .Right)
+        assert engine.move_window_relative(rex, zed, .Right)
+        assert engine.move_window_relative(zen, rex, .Right)
+        assert engine.move_window_relative(slack, aside, .Down)
+        let mins = Map.new()
+        // Equal 4 columns start at [1280, 1280, 1280, 1280]; moving the first seam to 1024
+        // yields [1024, 1536, 1280, 1280] (20%, 30%, 25%, 25%), and moving Aside's bottom
+        // seam to 576 yields [576, 864] (40%, 60%).
+        assert engine.resize_window(aside, support_rect(0, 0, 1024, 720), settings, mins)
+        assert engine.resize_window(aside, support_rect(0, 0, 1024, 576), settings, mins)
+    }
+    let all_pairs: [(str, spaceman.PhysicalWindowId); 5] = [
+        (ASIDE, wins[0]),
+        (SLACK, wins[1]),
+        (ZED, wins[2]),
+        (REX, wins[3]),
+        (ZEN, wins[4])
+    ]
+    sync_and_settle(mut rt, all_pairs, aside, displays)
+    spaceman.unwrap_ok(rt.rt.memory.memory.validate())
+    // Privacy invariant: single-window apps never persist titles or AXDocument paths.
+    let serialized = spaceman.encode(rt.rt.memory.memory)
+    assert !serialized.contains("title")
+    assert !serialized.contains("document")
+    let expected = spaceman.map_of([
+        (ASIDE, spaceman.at(rt.backend.frames, wins[0])),
+        (SLACK, spaceman.at(rt.backend.frames, wins[1])),
+        (ZED, spaceman.at(rt.backend.frames, wins[2])),
+        (REX, spaceman.at(rt.backend.frames, wins[3])),
+        (ZEN, spaceman.at(rt.backend.frames, wins[4]))
+    ])
+    assert spaceman.at(expected, ASIDE).approximately_equals(support_rect(0, 0, 1024, 576), 2)
+    assert spaceman.at(expected, SLACK).approximately_equals(support_rect(0, 576, 1024, 864), 2)
+    assert spaceman.at(expected, ZED).approximately_equals(support_rect(1024, 0, 1536, 1440), 2)
+    assert spaceman.at(expected, REX).approximately_equals(support_rect(2560, 0, 1280, 1440), 2)
+    assert spaceman.at(expected, ZEN).approximately_equals(support_rect(3840, 0, 1280, 1440), 2)
+    (rt, wins, expected)
+}
+
+/// #785: in a 5-app 32:9 nested Dwindle layout where every app has a bundle-level
+/// `route` rule to workspace 1, an app that quits and relaunches within 30 s
+/// returns to its exact column or nested vertical stack and split weight (both
+/// when workspace 1 is visible and when workspace 1 is hidden).
+test "routed apps in five app nested dwindle return to exact tile and weight on relaunch" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, wins, expected) = build_five_app_ultrawide()
+        let displays = ultrawide_outputs()
+        let cancelled = std.sync.Atomic.new(false)
+        // 1. Rex quits while Aside has focus; Rex relaunches within 30 s on visible workspace 1.
+        let rex_old = wins[3]
+        let _ = rt.backend.frames.remove(rex_old)
+        let four_without_rex: [(str, spaceman.PhysicalWindowId); 4] = [
+            (ASIDE, wins[0]),
+            (SLACK, wins[1]),
+            (ZED, wins[2]),
+            (ZEN, wins[4])
+        ]
+        rt.backend.focused = .Some(wins[0])
+        rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in four_without_rex {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            four_without_rex,
+            rt.backend.frames,
+            .Some(wins[0])
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        rt.backend.advance(spaceman.seconds(5))
+        let rex_new = relaunch_layout_app_window(41, 2, 401)
+        wins[3] = rex_new
+        rt.backend.frames.insert(rex_new, support_rect(200, 120, 900, 650))
+        let all_five: [(str, spaceman.PhysicalWindowId); 5] = [
+            (ASIDE, wins[0]),
+            (SLACK, wins[1]),
+            (ZED, wins[2]),
+            (REX, wins[3]),
+            (ZEN, wins[4])
+        ]
+        rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in all_five {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            all_five,
+            rt.backend.frames,
+            .Some(wins[0])
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        for item in all_five {
+            assert spaceman.at(rt.backend.frames, item.1).approximately_equals(spaceman.at(expected, item.0), 2)
+        }
+        // 2. Settle, then Aside (nested top-left vertical stack) quits while Zen has focus, and relaunches.
+        sync_and_settle(mut rt, all_five, wins[4], displays)
+        let aside_old = wins[0]
+        let _ = rt.backend.frames.remove(aside_old)
+        let four_without_aside: [(str, spaceman.PhysicalWindowId); 4] = [
+            (SLACK, wins[1]),
+            (ZED, wins[2]),
+            (REX, wins[3]),
+            (ZEN, wins[4])
+        ]
+        rt.backend.focused = .Some(wins[4])
+        rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in four_without_aside {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            four_without_aside,
+            rt.backend.frames,
+            .Some(wins[4])
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        rt.backend.advance(spaceman.seconds(4))
+        let aside_new = relaunch_layout_app_window(11, 2, 101)
+        wins[0] = aside_new
+        rt.backend.frames.insert(aside_new, support_rect(400, 200, 800, 600))
+        let all_five: [(str, spaceman.PhysicalWindowId); 5] = [
+            (ASIDE, wins[0]),
+            (SLACK, wins[1]),
+            (ZED, wins[2]),
+            (REX, wins[3]),
+            (ZEN, wins[4])
+        ]
+        rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in all_five {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            all_five,
+            rt.backend.frames,
+            .Some(wins[4])
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        for item in all_five {
+            assert spaceman.at(rt.backend.frames, item.1).approximately_equals(spaceman.at(expected, item.0), 2)
+        }
+        // 3. Switch to workspace 2 so workspace 1 is hidden; Rex quits and relaunches onto hidden workspace 1.
+        sync_and_settle(mut rt, all_five, wins[0], displays)
+        let _ = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.TWO, displays.clone(), cancelled))
+        let rex_v2 = wins[3]
+        let _ = rt.backend.frames.remove(rex_v2)
+        let remaining_running = {
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            let items: Vec<u64> = [0, 1, 2, 4]
+            for i in items {
+                let _ = out.insert(wins[i].app)
+            }
+            out
+        }
+        rt.backend.running_apps = .Some(remaining_running.clone())
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        rt.backend.advance(spaceman.seconds(3))
+        let rex_v3 = relaunch_layout_app_window(42, 3, 402)
+        wins[3] = rex_v3
+        rt.backend.frames.insert(rex_v3, support_rect(300, 150, 900, 700))
+        let running_with_rex = remaining_running
+        let _ = running_with_rex.insert(rex_v3.app)
+        rt.backend.running_apps = .Some(running_with_rex)
+        rt.backend.observation = .Some(observation_for(REX, rex_v3, support_rect(300, 150, 900, 700)))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert rt.rt.workspaces.workspace_of(rex_v3) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.parked.contains_key(rex_v3)
+        // Switch back to workspace 1: all 5 tiles reveal in their exact positions and weights!
+        let _ = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.ONE, displays.clone(), cancelled))
+        let all_five: [(str, spaceman.PhysicalWindowId); 5] = [
+            (ASIDE, wins[0]),
+            (SLACK, wins[1]),
+            (ZED, wins[2]),
+            (REX, wins[3]),
+            (ZEN, wins[4])
+        ]
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            all_five,
+            rt.backend.frames,
+            .Some(wins[0])
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        for item in all_five {
+            assert spaceman.at(rt.backend.frames, item.1).approximately_equals(spaceman.at(expected, item.0), 2)
+        }
+    }
+}
+
+/// #785: after a reboot, apps recalled onto workspace 1 in scrambled launch order
+/// rebuild the remembered nested layout and weights; and when all remembered
+/// neighbors are gone, a returning app falls back to splitting the focused tile.
+test "startup recall rebuilds five app layout in scrambled order and falls back when neighbors gone" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (settled_rt, _, expected) = build_five_app_ultrawide()
+        let saved_json = spaceman.encode(settled_rt.rt.memory.memory)
+        let reloaded_memory: spaceman.window_memory.WindowMemory = spaceman.unwrap_ok(spaceman.decode(saved_json))
+        spaceman.unwrap_ok(reloaded_memory.validate())
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n         [settings]\nlayout = 'dwindle'\n         [[rules]]\nbundle_id = '$ASIDE'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$SLACK'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$ZED'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$REX'\naction = 'route'\nworkspace = 1\n         [[rules]]\nbundle_id = '$ZEN'\naction = 'route'\nworkspace = 1"
+        ))
+        let displays = ultrawide_outputs()
+        let cancelled = std.sync.Atomic.new(false)
+        // Fresh reboot runtime with saved WindowMemory; apps launch in scrambled order:
+        // Zen -> Slack -> Rex -> Aside -> Zed.
+        let reboot_rt = runtime_with_config(FakeBackend.default(), config.clone())
+        reboot_rt.restore_window_memory(reloaded_memory.clone())
+        let aside = relaunch_layout_app_window(110, 10, 1100)
+        let slack = relaunch_layout_app_window(120, 10, 1200)
+        let zed = relaunch_layout_app_window(130, 10, 1300)
+        let rex = relaunch_layout_app_window(140, 10, 1400)
+        let zen = relaunch_layout_app_window(150, 10, 1500)
+        let scrambled: [(str, spaceman.PhysicalWindowId); 5] = [
+            (ZEN, zen),
+            (SLACK, slack),
+            (REX, rex),
+            (ASIDE, aside),
+            (ZED, zed)
+        ]
+        let launched: Vec<(str, spaceman.PhysicalWindowId)> = []
+        for item in scrambled {
+            reboot_rt.backend.frames.insert(item.1, support_rect(300, 100, 800, 600))
+            launched.push((item.0.clone(), item.1))
+            reboot_rt.backend.focused = .Some(item.1)
+            reboot_rt.backend.running_apps = .Some({
+                let out: Set<spaceman.AppInstanceId> = Set.new()
+                for item in launched {
+                    let _ = out.insert(item.1.app)
+                }
+                out
+            })
+            reboot_rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+                launched,
+                reboot_rt.backend.frames,
+                .Some(item.1)
+            ))
+            let _ = spaceman.unwrap_ok(reboot_rt.cycle(displays.clone(), cancelled))
+        }
+        for item in launched {
+            assert spaceman.at(reboot_rt.backend.frames, item.1).approximately_equals(
+                spaceman.at(expected, item.0),
+                2
+            )
+        }
+        // Fallback check: on a workspace with only unrelated windows Browser (focused, left)
+        // and Mail (right), Rex's remembered neighbors are all gone -> splits focused Browser!
+        let browser = relaunch_layout_app_window(210, 20, 2100)
+        let mail = relaunch_layout_app_window(220, 20, 2200)
+        let rex_lone = relaunch_layout_app_window(240, 20, 2400)
+        let fallback_rt = runtime_with_config(
+            FakeBackend {
+                frames: spaceman.map_of([
+                    (browser, support_rect(0, 0, 2560, 1440)),
+                    (mail, support_rect(2560, 0, 2560, 1440))
+                ]),
+                focused: .Some(browser)
+            },
+            config
+        )
+        fallback_rt.restore_window_memory(reloaded_memory)
+        let unrelated: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Browser", browser),
+            ("com.example.Mail", mail)
+        ]
+        fallback_rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in unrelated {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        fallback_rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            unrelated,
+            fallback_rt.backend.frames,
+            .Some(browser)
+        ))
+        let _ = spaceman.unwrap_ok(fallback_rt.cycle(displays.clone(), cancelled))
+        fallback_rt.backend.frames.insert(rex_lone, support_rect(200, 200, 800, 600))
+        let with_rex: [(str, spaceman.PhysicalWindowId); 3] = [
+            ("com.example.Browser", browser),
+            ("com.example.Mail", mail),
+            (REX, rex_lone)
+        ]
+        fallback_rt.backend.running_apps = .Some({
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in with_rex {
+                let _ = out.insert(item.1.app)
+            }
+            out
+        })
+        fallback_rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            with_rex,
+            fallback_rt.backend.frames,
+            .Some(browser)
+        ))
+        let _ = spaceman.unwrap_ok(fallback_rt.cycle(displays, cancelled))
+        // Browser (2560x1440) split along its longer Horizontal side into 1280 + 1280; Mail stays 2560!
+        assert spaceman.at(fallback_rt.backend.frames, browser) == support_rect(0, 0, 1280, 1440)
+        assert spaceman.at(fallback_rt.backend.frames, rex_lone) == support_rect(1280, 0, 1280, 1440)
+        assert spaceman.at(fallback_rt.backend.frames, mail) == support_rect(2560, 0, 2560, 1440)
+    }
+}
+
+/// #785 & #825: floating windows restore both their remembered position and size
+/// (clamped cleanly onto their workspace's display when oversized or off-edge).
+test "recalled floating window restores both size and position and clamps to display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let displays = outputs()
+        // main: (0, 0, 1000, 800)
+        let cancelled = std.sync.Atomic.new(false)
+        let float_v1 = relaunch_layout_app_window(10, 1, 100)
+        let custom_float = support_rect(180, 120, 740, 560)
+        let rt = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(float_v1, support_rect(100, 100, 500, 400))]),
+                focused: .Some(float_v1),
+                observation: .Some(observation_for("com.example.Notes", float_v1, support_rect(100, 100, 500, 400)))
+            }
+        )
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let _ = spaceman.unwrap_ok(rt.toggle_float(displays.clone(), cancelled))
+        rt.backend.frames.insert(float_v1, custom_float)
+        sync_and_settle(mut rt, [("com.example.Notes", float_v1)], float_v1, displays)
+        // Quit and relaunch with a smaller initial frame (40, 40, 420, 310) on visible workspace 1.
+        let _ = rt.backend.frames.remove(float_v1)
+        rt.backend.running_apps = .Some(Set.new())
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        rt.backend.advance(spaceman.seconds(3))
+        let float_v2 = relaunch_layout_app_window(11, 2, 101)
+        let small_reopen = support_rect(40, 40, 420, 310)
+        rt.backend.frames.insert(float_v2, small_reopen)
+        rt.backend.running_apps = .Some(spaceman.set_of([float_v2.app]))
+        rt.backend.observation = .Some(observation_for("com.example.Notes", float_v2, small_reopen))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert rt.rt.workspaces.floating_workspace_of(float_v2) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(rt.backend.frames, float_v2) == custom_float
+        // Oversized remembered float (recorded on a larger external display) clamps inside 1000x800.
+        let oversized_mem = spaceman.window_memory.WindowMemory.default()
+        assert oversized_mem.record(
+            "com.example.GiantFloat",
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: spaceman.WorkspaceId.ONE,
+                    frame: support_rect(700, 500, 1600, 1200),
+                    floating: true,
+                    tile: .None,
+                    document: .None,
+                    title: .None
+                }
+            ],
+            1
+        )
+        let giant = relaunch_layout_app_window(30, 1, 300)
+        let clamp_rt = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(giant, small_reopen)]),
+                observation: .Some(observation_for("com.example.GiantFloat", giant, small_reopen))
+            }
+        )
+        clamp_rt.restore_window_memory(oversized_mem)
+        let _ = spaceman.unwrap_ok(clamp_rt.cycle(displays, cancelled))
+        assert spaceman.at(clamp_rt.backend.frames, giant) == support_rect(0, 0, 1000, 800)
+    }
+}
+
+test "fixed size startup splash does not steal tiled recall or route" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = outputs()
+        // main: 1000x800
+        let cancelled = std.sync.Atomic.new(false)
+        let ws2 = spaceman.WorkspaceId.TWO
+        // Settle a 70/30 [Editor, Sidebar] layout on workspace 2, routed there by bundle rule.
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n         [[rules]]\nbundle_id = 'com.example.Editor'\naction = 'route'\nworkspace = 2\n         [[rules]]\nbundle_id = 'com.example.Sidebar'\naction = 'route'\nworkspace = 2"
+        ))
+        let editor_v1 = relaunch_layout_app_window(10, 1, 100)
+        let sidebar = relaunch_layout_app_window(20, 1, 200)
+        let rt = runtime_with_config(FakeBackend.default(), config)
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+        let _ = spaceman.unwrap_ok(rt.switch(ws2, displays.clone(), cancelled))
+        rt.backend.frames.insert(editor_v1, support_rect(0, 0, 500, 800))
+        rt.backend.frames.insert(sidebar, support_rect(500, 0, 500, 800))
+        let pair: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Editor", editor_v1),
+            ("com.example.Sidebar", sidebar)
+        ]
+        rt.backend.focused = .Some(editor_v1)
+        rt.backend.observation = .Some(relaunch_layout_multi_app_observation(
+            pair,
+            rt.backend.frames,
+            .Some(editor_v1)
+        ))
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        let _ = spaceman.unwrap_ok(rt.resize_focused_to(.Horizontal, 700, displays.clone(), cancelled))
+        sync_and_settle(mut rt, pair, editor_v1, displays)
+        // Switch to workspace 1; Editor quits and relaunches opening a fixed-size splash (400)
+        // first, followed by its resizable main window (401).
+        let _ = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.ONE, displays.clone(), cancelled))
+        let _ = rt.backend.frames.remove(editor_v1)
+        rt.backend.running_apps = .Some(spaceman.set_of([sidebar.app]))
+        rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        rt.backend.advance(spaceman.seconds(3))
+        let splash = relaunch_layout_app_window(11, 2, 400)
+        let editor_v2 = relaunch_layout_app_window(11, 2, 401)
+        let splash_frame = support_rect(300, 250, 320, 200)
+        let main_frame = support_rect(100, 80, 600, 500)
+        rt.backend.frames.insert(splash, splash_frame)
+        rt.backend.frames.insert(editor_v2, main_frame)
+        rt.backend.running_apps = .Some(spaceman.set_of([sidebar.app, editor_v2.app]))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: editor_v2.app, bundle_id: "com.example.Editor" },
+                    focused: .Some(editor_v2),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: splash,
+                            frame: splash_frame,
+                            resizable: false,
+                            document: .None,
+                            title: .None
+                        },
+                        spaceman.ObservedWindow {
+                            id: editor_v2,
+                            frame: main_frame,
+                            resizable: true,
+                            document: .None,
+                            title: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        // Splash floated (routed to ws2 as first window), while editor_v2 STILL routed to ws2
+        // as first tiled window AND claimed the tiled 70/30 memory entry!
+        assert rt.rt.workspaces.floating_workspace_of(splash) == .Some(ws2)
+        assert rt.rt.workspaces.workspace_of(editor_v2) == .Some(ws2)
+        let _ = spaceman.unwrap_ok(rt.switch(ws2, displays.clone(), cancelled))
+        assert spaceman.at(rt.backend.frames, editor_v2) == support_rect(0, 0, 700, 800)
+        assert spaceman.at(rt.backend.frames, sidebar) == support_rect(700, 0, 300, 800)
+    }
+}
+
+test "newly rule floated window keeps its launch size instead of saved tiled frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = outputs()
+        // main: (0, 0, 1000, 800)
+        let cancelled = std.sync.Atomic.new(false)
+        let ws3 = spaceman.unwrap_ok(spaceman.WorkspaceId.new(3))
+        // Saved memory was tiled (floating: false) at fullscreen (0, 0, 1000, 800) on workspace 3.
+        let mem = spaceman.window_memory.WindowMemory.default()
+        assert mem.record(
+            "com.example.App",
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: ws3,
+                    frame: support_rect(0, 0, 1000, 800),
+                    floating: false,
+                    tile: .None,
+                    document: .None,
+                    title: .None
+                }
+            ],
+            1
+        )
+        // User added a float rule before relaunching; reopened window opens at (120, 90, 480, 360).
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\naction = 'float'"
+        ))
+        let reopened = relaunch_layout_app_window(10, 1, 100)
+        let launch_frame = support_rect(120, 90, 480, 360)
+        let rt = runtime_with_config(
+            FakeBackend {
+                frames: spaceman.map_of([(reopened, launch_frame)]),
+                observation: .Some(observation_for("com.example.App", reopened, launch_frame))
+            },
+            config
+        )
+        rt.restore_window_memory(mem)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays.clone(), cancelled))
+        assert rt.rt.workspaces.floating_workspace_of(reopened) == .Some(ws3)
+        assert rt.rt.parked.contains_key(reopened)
+        let _ = spaceman.unwrap_ok(rt.switch(ws3, displays, cancelled))
+        assert spaceman.at(rt.backend.frames, reopened) == launch_frame
+    }
+}
+
+test "non resizable float preserves its fixed dimensions when clamped onto display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = outputs()
+        // main: (0, 0, 1000, 800)
+        let cancelled = std.sync.Atomic.new(false)
+        // Saved at (820, 650, 500, 420); reopens fixed-size at (50, 50, 340, 260).
+        // Clamped onto 1000x800 keeping 340x260 -> x = min(820, 1000 - 340) = 660, y = min(650, 800 - 260) = 540.
+        let mem = spaceman.window_memory.WindowMemory.default()
+        assert mem.record(
+            "com.example.Dialog",
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: spaceman.WorkspaceId.ONE,
+                    frame: support_rect(820, 650, 500, 420),
+                    floating: true,
+                    tile: .None,
+                    document: .None,
+                    title: .None
+                }
+            ],
+            1
+        )
+        let dialog = relaunch_layout_app_window(10, 1, 100)
+        let fixed_open = support_rect(50, 50, 340, 260)
+        let obs = observation_for("com.example.Dialog", dialog, fixed_open)
+        edit_windows(mut obs, 0, { mut windows => windows[0].resizable = false })
+        let rt = runtime(FakeBackend { frames: spaceman.map_of([(dialog, fixed_open)]), observation: .Some(obs) })
+        rt.restore_window_memory(mem)
+        let _ = spaceman.unwrap_ok(rt.cycle(displays, cancelled))
+        assert spaceman.at(rt.backend.frames, dialog) == support_rect(660, 540, 340, 260)
+        assert !rt.rt.float_frames.contains(dialog)
+    }
+}
+
+test "overlong neighbor bundle id is ignored so window memory stays valid" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let displays = outputs()
+        let valid = relaunch_layout_app_window(10, 1, 100)
+        let overlong_win = relaunch_layout_app_window(20, 1, 200)
+        let overlong_bundle = "com.example.${"x".repeat(260)}"
+        let rt = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([
+                    (valid, support_rect(0, 0, 500, 800)),
+                    (overlong_win, support_rect(500, 0, 500, 800))
+                ]),
+                focused: .Some(valid)
+            }
+        )
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        let apps: [(str, spaceman.PhysicalWindowId); 2] = [
+            ("com.example.Valid", valid),
+            (overlong_bundle.clone(), overlong_win)
+        ]
+        sync_and_settle(mut rt, apps, valid, displays)
+        spaceman.unwrap_ok(rt.rt.memory.memory.validate())
+        assert rt.rt.memory.memory.get(overlong_bundle).is_none()
+        let entry = spaceman.unwrap(rt.rt.memory.memory.get("com.example.Valid")).windows[0]
+        assert entry.tile.is_none()
+    }
+}

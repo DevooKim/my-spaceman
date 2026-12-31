@@ -1,0 +1,604 @@
+namespace spaceman.app
+
+test "new ghostty window opens on its current display active workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let created = window(11)
+        let main_frame = frame(50)
+        let secondary_frame = frame(1050)
+        let backend = FakeBackend {
+            focused: .Some(created),
+            frontmost: .Some(created.app),
+            observation: .Some(observation_for_windows(
+                "com.mitchellh.ghostty",
+                created,
+                [(existing, main_frame), (created, secondary_frame)]
+            ))
+        }
+        backend.frames.insert(existing, main_frame)
+        backend.frames.insert(created, secondary_frame)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(existing) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.SIX)
+        assert spaceman.at(runtime.backend.frames, created).x >= 1000
+    }
+}
+
+test "bundle route applies to initial window while secondary windows stay on active workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let created = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, frame(50)), (created, frame(100))]
+            ))
+        }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(created, frame(100))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(existing) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, created).x < 1000
+    }
+}
+
+/// Where a second window of `com.example.Test` lands, beside one already tiled on workspace 1,
+/// under `config`'s rules. Asserts the tiled window stays put.
+fn second_window_home(config: str) -> Option<spaceman.WorkspaceId> needs { spaceman.Log, std.sys.Clock } {
+    let tiled = window(20)
+    let opened = window(21)
+    let backend = FakeBackend {
+        observation: .Some(observation_for_windows(
+            "com.example.Test",
+            opened,
+            [(tiled, frame(50)), (opened, frame(100))]
+        ))
+    }
+    backend.frames.insert(tiled, frame(50))
+    backend.frames.insert(opened, frame(100))
+    let runtime = runtime_with_config(backend, spaceman.unwrap_ok(spaceman.config.Config.parse(config)))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+    runtime.rt.workspaces.workspace_of(opened)
+}
+
+test "windows all sends a later window to the route" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let RULE: view str = "[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\n"
+        let cases: [(str, spaceman.WorkspaceId); 3] = [
+            ("windows = 'first'", spaceman.WorkspaceId.ONE),
+            ("", spaceman.WorkspaceId.ONE),
+            ("windows = 'all'", spaceman.WorkspaceId.SIX)
+        ]
+        for item in cases {
+            let config = "version = 1\n$RULE${item.0}\n"
+            assert second_window_home(config) == .Some(item.1)
+        }
+    }
+}
+
+test "title route rule routes matching secondary window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let created = window(11)
+        let observed = observation_for_windows(
+            "com.example.Test",
+            created,
+            [(existing, frame(50)), (created, frame(100))]
+        )
+        edit_windows(mut observed, 0, { mut windows => windows[1].title = .Some("Huddle") })
+        let backend = FakeBackend { observation: .Some(observed) }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(created, frame(100))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Huddle'\naction = 'route'\nworkspace = 6"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(existing) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.SIX)
+        assert spaceman.at(runtime.backend.frames, created).x >= 1000
+    }
+}
+
+/// Routes a new `Huddle` window from the main display into visible workspace 6 (Columns),
+/// which already tiles `tiled` and is first arranged by `arrange`. Returns the routed window.
+fn route_huddle_into_columns(
+    tiled: [spaceman.PhysicalWindowId],
+    arrange: (mut TestRuntime) -> ()
+) -> (TestRuntime, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    route_huddle_into("columns", tiled, arrange)
+}
+
+/// Routes a new `Huddle` window from the main display into visible workspace 6 in `layout`,
+/// which already tiles `tiled` and is first arranged by `arrange`. Returns the routed window.
+fn route_huddle_into(
+    layout: str,
+    tiled: [spaceman.PhysicalWindowId],
+    arrange: (mut TestRuntime) -> ()
+) -> (TestRuntime, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let created = window(40)
+    let windows = [(tiled[index], frame(1050 + 250 * index.to_i32())) for index in 0..tiled.len()]
+    windows.push((created, frame(100)))
+    let observed = observation_for_windows("com.example.Test", created, windows)
+    edit_windows(mut observed, 0, { mut windows => windows[windows.len() - 1].title = .Some("Huddle") })
+    let backend = FakeBackend { observation: .Some(observed) }
+    spaceman.extend_map(mut backend.frames, windows)
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = '$layout'\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Huddle'\naction = 'route'\nworkspace = 6"
+    ))
+    let runtime = runtime_with_config(backend, config)
+    for window in tiled {
+        bind(mut runtime, spaceman.WorkspaceId.SIX, window)
+    }
+    arrange(mut runtime)
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.SIX)
+    (runtime, created)
+}
+
+test "columns route into a visible workspace joins its focused tile split" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (left, right) = (window(30), window(31))
+        let (runtime, created) = route_huddle_into_columns(
+            [left, right],
+            { mut rt => rt.rt.workspaces.engines[spaceman.WorkspaceId.SIX.index()].remember_insertion_focus(left) }
+        )
+        // Beside the focused tile, as if it had opened there, not appended after `right` (#494).
+        let frames = runtime.backend.frames
+        assert spaceman.at(frames, left).x < spaceman.at(frames, created).x
+        assert spaceman.at(frames, created).x < spaceman.at(frames, right).x
+    }
+}
+
+test "columns route joins a nested focused split and keeps the other column" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (top, right, below) = (window(30), window(31), window(32))
+        let tiled: [spaceman.PhysicalWindowId; 3] = [top, right, below]
+        let (runtime, created) = route_huddle_into_columns(
+            tiled,
+            { mut rt =>
+                let engine = rt.rt.workspaces.engines[spaceman.WorkspaceId.SIX.index()]
+                // (top / below) | right, with `below` focused.
+                assert engine.move_window_relative(below, top, .Down)
+                engine.remember_insertion_focus(below)
+            }
+        )
+        // A third row under `below`; `right` keeps half the display at full height (#494).
+        let frames = runtime.backend.frames
+        let column = [spaceman.at(frames, window) for window in [top, below, created]]
+        assert column.all({ item => item.x == column[0].x })
+        assert column[0].y < column[1].y && column[1].y < column[2].y
+        assert spaceman.at(frames, right).width == column[0].width
+        assert spaceman.at(frames, right).x > column[0].x
+        assert spaceman.at(frames, right).height > column[0].height * 2
+    }
+}
+
+test "dwindle route splits the clicked tile not the one remembered from the last visit" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (left, right) = (window(30), window(31))
+        let (runtime, created) = route_huddle_into(
+            "dwindle",
+            [left, right],
+            { mut rt =>
+                // `left` had focus when workspace 6 was last switched to; a click then focused `right`.
+                rt.rt.workspaces.remember_focus(spaceman.WorkspaceId.SIX, left)
+                rt.rt.workspaces.engines[spaceman.WorkspaceId.SIX.index()].remember_insertion_focus(right)
+            }
+        )
+        // `right` is split; `left` keeps its full-height column (#603).
+        let frames = runtime.backend.frames
+        assert spaceman.at(frames, left).x < spaceman.at(frames, right).x
+        assert spaceman.at(frames, created).x == spaceman.at(frames, right).x
+        assert spaceman.at(frames, created).width == spaceman.at(frames, right).width
+        assert spaceman.at(frames, left).height > spaceman.at(frames, right).height
+        assert spaceman.at(frames, left).height > spaceman.at(frames, created).height
+    }
+}
+
+test "floating rule converts existing and new windows to floating ownership" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let created = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, frame(50)), (created, frame(1050))]
+            ))
+        }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(created, frame(1050))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(existing) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(existing) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(created) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(created) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "ignore rule releases the window and never adopts it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let ignored = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                existing,
+                [(existing, frame(50)), (ignored, frame(400))]
+            ))
+        }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(ignored, frame(400))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'ignore'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        // Both windows match the ignore rule: the owned one is released and
+        // the new one is never adopted; neither is ever parked.
+        assert runtime.rt.workspaces.workspace_of_any(existing) == .None
+        assert runtime.rt.workspaces.workspace_of_any(ignored) == .None
+        assert runtime.rt.parked.is_empty()
+    }
+}
+
+test "app spanning workspaces keeps current display routing" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let main = window(10)
+        let secondary = window(11)
+        let created = window(12)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                created,
+                [(main, frame(50)), (secondary, frame(1050)), (created, frame(1100))]
+            ))
+        }
+        backend.frames.insert(main, frame(50))
+        backend.frames.insert(secondary, frame(1050))
+        backend.frames.insert(created, frame(1100))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, main)
+        bind(mut runtime, spaceman.WorkspaceId.SIX, secondary)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.SIX)
+    }
+}
+
+test "simultaneous new windows stay on their display active workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let first = window(11)
+        let second = window(12)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                second,
+                [(existing, frame(50)), (first, frame(1050)), (second, frame(1100))]
+            ))
+        }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(first, frame(1050))
+        backend.frames.insert(second, frame(1100))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.SIX)
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.SIX)
+        assert spaceman.at(runtime.backend.frames, first).x >= 1000
+        assert spaceman.at(runtime.backend.frames, second).x >= 1000
+    }
+}
+
+test "new window opens on active workspace even when app has window on inactive workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let created = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                created,
+                [(existing, frame(50)), (created, frame(1050))]
+            ))
+        }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(created, frame(1050))
+        let runtime = runtime(backend)
+        let inactive = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, inactive, existing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(created) == .Some(spaceman.WorkspaceId.SIX)
+        assert !runtime.rt.parked.contains_key(created)
+        assert spaceman.unwrap(outputs().secondary()).frame.contains_center(
+            spaceman.at(runtime.backend.frames, created)
+        )
+    }
+}
+
+test "floating rule owns window without adding it to layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { observation: .Some(observation(window, normal)) }
+        backend.frames.insert(window, normal)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).model().workspace.slots.is_empty()
+        assert runtime.rt.workspaces.workspace_of(window) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.backend.calls.any({ item => item is .Apply(_, _) })
+    }
+}
+
+/// Each slot of Workspace 1 with its window and its weight in the layout.
+fn tiled_slots(runtime: TestRuntime) -> Vec<(spaceman.SlotId, Option<spaceman.PhysicalWindowId>, Option<u32>)> {
+    let engine = runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE)
+    [(slot.id, slot.bound_window(), engine.layout().weight(slot.id)) for slot in engine.model().workspace.slots]
+}
+
+test "tiled window keeps its tile through modal sheet non resizable state" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = window(10)
+        let sibling = window(11)
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend {
+            focused: .Some(first),
+            frontmost: .Some(first.app),
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, frame(50)), (sibling, frame(550))]
+            ))
+        }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(sibling, frame(550))
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.resize_focused(.Grow, outputs(), cancelled))
+        let slots_before = tiled_slots(runtime)
+        let first_frame = spaceman.at(runtime.backend.frames, first)
+        let sibling_frame = spaceman.at(runtime.backend.frames, sibling)
+        assert first_frame.width > sibling_frame.width
+        assert sibling_frame.width < outputs().main().frame.width
+        // A window-modal close/save sheet temporarily flips the tiled window non-resizable.
+        runtime.backend.edit_windows(first.app, { mut windows => windows[0].resizable = false })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(first) == .None
+        assert tiled_slots(runtime) == slots_before
+        assert spaceman.at(runtime.backend.frames, first) == first_frame
+        assert spaceman.at(runtime.backend.frames, sibling) == sibling_frame
+        // When the sheet closes and resizable returns to true, tiling resumes normally.
+        runtime.backend.edit_windows(first.app, { mut windows => windows[0].resizable = true })
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert tiled_slots(runtime) == slots_before
+        assert spaceman.at(runtime.backend.frames, first) == first_frame
+        assert spaceman.at(runtime.backend.frames, sibling) == sibling_frame
+        let _ = spaceman.unwrap_ok(runtime.resize_focused(.Grow, outputs(), cancelled))
+        assert spaceman.at(runtime.backend.frames, first).width > first_frame.width
+    }
+}
+
+test "newly opened non resizable dialog floats without tiling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let dialog = window(11)
+        let dialog_frame = frame(300)
+        let observed = observation_for_windows(
+            "com.example.Test",
+            dialog,
+            [(tiled, frame(50)), (dialog, dialog_frame)]
+        )
+        edit_windows(mut observed, 0, { mut windows => windows[1].resizable = false })
+        let backend = FakeBackend { observation: .Some(observed) }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(dialog, dialog_frame)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(dialog) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, tiled) == outputs().main().frame
+        assert spaceman.at(runtime.backend.frames, dialog) == dialog_frame
+        assert !runtime.backend.calls.any({ item => item is .Apply(window, _) && window == dialog })
+    }
+}
+
+test "a tile rule tiles a window that looks like a dialog until toggled to float" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tiled = window(10)
+        let dialog = window(11)
+        let cancelled = std.sync.Atomic.new(false)
+        let observed = observation_for_windows("com.example.Test", dialog, [(tiled, frame(50)), (dialog, frame(300))])
+        edit_windows(mut observed, 0, { mut windows => windows[1].resizable = false })
+        let backend = FakeBackend {
+            focused: .Some(dialog),
+            frontmost: .Some(dialog.app),
+            observation: .Some(observed)
+        }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(dialog, frame(300))
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'tile'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(dialog) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(dialog) == .None
+        assert runtime.backend.calls.any({ item => item is .Apply(window, _) && window == dialog })
+        // Toggle Float still wins over the tile rule, and keeps winning.
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(dialog) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(dialog) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "manual float and float rule still release tiled windows immediately" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let first = window(10)
+        let sibling = window(11)
+        let cancelled = std.sync.Atomic.new(false)
+        let backend = FakeBackend {
+            focused: .Some(first),
+            frontmost: .Some(first.app),
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                first,
+                [(first, frame(50)), (sibling, frame(550))]
+            ))
+        }
+        backend.frames.insert(first, frame(50))
+        backend.frames.insert(sibling, frame(550))
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.toggle_float(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.is_manual_float(first)
+        assert spaceman.at(runtime.backend.frames, sibling) == outputs().main().frame
+        // Subsequent cycles keep the manually floated window floating.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        // A float rule also releases the remaining tiled window immediately.
+        let float_config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'"
+        ))
+        runtime.replace_config(float_config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(sibling) == .None
+        assert runtime.rt.workspaces.floating_workspace_of(sibling) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "route rule moves only inserted window to inactive workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { observation: .Some(observation(window, normal)) }
+        backend.frames.insert(window, normal)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)))
+        assert runtime.rt.parked.contains_key(window)
+        assert runtime.backend.workspace_state.is_some()
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows().is_empty()
+    }
+}
+
+test "cross display route survives later reconciliation in same cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { observation: .Some(observation(window, normal)) }
+        backend.frames.insert(window, normal)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.SIX)
+        assert spaceman.at(runtime.backend.frames, window).x >= 1000
+    }
+}
+
+test "unmanaged route is rejected before insertion" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { observation: .Some(observation(window, normal)) }
+        backend.frames.insert(window, normal)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6"
+        ))
+        let runtime = TestRuntime.with_backend_and_config(.Main, backend, Map.new(), config)
+        assert runtime.cycle(outputs(), std.sync.Atomic.new(false)).is_err()
+        assert runtime.rt.workspaces.workspace_of(window) == .None
+    }
+}
+
+test "startup splash window does not suppress bundle route for main window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let splash = window(640)
+        let main_window = window(641)
+        let splash_frame = spaceman.Rect { x: 350, y: 250, width: 300, height: 300 }
+        let main_frame = spaceman.Rect { x: 50, y: 30, width: 900, height: 700 }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Discord'\naction = 'route'\nworkspace = 6"
+        ))
+        // Start focused on workspace 2 (main display); workspace 6 is active on secondary.
+        let splash_obs = observation_for_windows("com.example.Discord", splash, [(splash, splash_frame)])
+        edit_windows(mut splash_obs, 0, { mut windows => windows[0].resizable = false })
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(splash, splash_frame)]),
+            focused: .Some(splash),
+            frontmost: .Some(splash.app),
+            observation: .Some(splash_obs)
+        }
+        let rt = runtime_with_config(backend, config)
+        let cancel = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.TWO, outputs(), cancel))
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancel))
+        assert rt.rt.workspaces.floating_workspace_of(splash) == .Some(spaceman.WorkspaceId.SIX)
+        // Main resizable window opens while the splash is still alive: it must still
+        // route to workspace 6 instead of tiling on active workspace 2.
+        let both_obs = observation_for_windows(
+            "com.example.Discord",
+            main_window,
+            [(splash, splash_frame), (main_window, main_frame)]
+        )
+        edit_windows(mut both_obs, 0, { mut windows =>
+            windows[0].resizable = false
+            windows[1].resizable = true
+        })
+        rt.backend.frames.insert(main_window, main_frame)
+        rt.backend.focused = .Some(main_window)
+        rt.backend.observation = .Some(both_obs)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancel))
+        assert rt.rt.workspaces.workspace_of(main_window) == .Some(spaceman.WorkspaceId.SIX)
+        // Control: a second tiled window opened later still lands on the current display.
+        let secondary = window(642)
+        let with_second = observation_for_windows(
+            "com.example.Discord",
+            secondary,
+            [(main_window, spaceman.at(rt.backend.frames, main_window)), (secondary, main_frame)]
+        )
+        edit_windows(mut with_second, 0, { mut windows =>
+            windows[0].resizable = true
+            windows[1].resizable = true
+        })
+        rt.backend.frames.insert(secondary, main_frame)
+        rt.backend.focused = .Some(secondary)
+        rt.backend.observation = .Some(with_second)
+        let _ = spaceman.unwrap_ok(rt.cycle(outputs(), cancel))
+        assert rt.rt.workspaces.workspace_of(secondary) == .Some(spaceman.WorkspaceId.TWO)
+    }
+}

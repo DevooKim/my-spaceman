@@ -1,0 +1,109 @@
+/// Recent focus (#374): of several tiles bordering the focused one,
+/// directional focus goes to the most recently focused.
+namespace spaceman.app
+
+fn config() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = \"columns\"\n"))
+}
+
+/// `1 | (2 / 3)` on the main display, tile 2 focused.
+fn stacked_pair() -> (TestRuntime, [spaceman.PhysicalWindowId; 3]) {
+    let windows: [spaceman.PhysicalWindowId; 3] = [window(10), window(20), window(30)]
+    let backend = FakeBackend { focused: .Some(windows[1]) }
+    let runtime = runtime_with_config(backend, config())
+    for window in windows {
+        bind(mut runtime, spaceman.WorkspaceId.ONE, window)
+    }
+    assert runtime.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].move_window_relative(
+        windows[2],
+        windows[1],
+        .Down
+    )
+    let tiles = runtime.navigation_tiles(outputs())
+    let frames = [spaceman.unwrap(spaceman.find(tiles, { tile => tile.window == window })).frame for window in windows]
+    let (first, second, third) = (frames[0], frames[1], frames[2])
+    assert first.x + first.width <= second.x
+    assert second.x == third.x
+    assert second.y + second.height <= third.y
+    (runtime, windows)
+}
+
+fn recent_focus_focus(mut runtime: TestRuntime, direction: spaceman.Direction) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(runtime.focus_relative(direction, outputs(), std.sync.Atomic.new(false)))
+}
+
+/// Where `ctl debug` says the key goes from the effective focus now.
+fn debug_target(mut runtime: TestRuntime, direction: spaceman.Direction) -> Option<spaceman.PhysicalWindowId> {
+    let reported = runtime.backend.focused
+    let origin = runtime.effective_focus(reported)
+    runtime.focus_target(origin, direction, outputs())
+}
+
+/// Focus 3 with a key from 2, and let macOS report it.
+fn settle_on_third(mut runtime: TestRuntime, third: spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    recent_focus_focus(mut runtime, .Down)
+    assert runtime.backend.focused == .Some(third)
+    runtime.rt.focus.age_request(FOCUS_SETTLE)
+}
+
+test "left and back returns to the lower tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, windows) = stacked_pair()
+        let (first, third) = (windows[0], windows[2])
+        settle_on_third(mut runtime, third)
+        recent_focus_focus(mut runtime, .Left)
+        assert runtime.backend.focused == .Some(first)
+        runtime.rt.focus.age_request(FOCUS_SETTLE)
+        assert debug_target(mut runtime, .Right) == .Some(third)
+        recent_focus_focus(mut runtime, .Right)
+        assert runtime.backend.focused == .Some(third)
+    }
+}
+
+test "quick presses return before the new focus is reported" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, windows) = stacked_pair()
+        let (first, third) = (windows[0], windows[2])
+        settle_on_third(mut runtime, third)
+        recent_focus_focus(mut runtime, .Left)
+        // macOS still reports the window focus left.
+        runtime.backend.focused = .Some(third)
+        assert debug_target(mut runtime, .Left) == .None
+        assert debug_target(mut runtime, .Right) == .Some(third)
+        recent_focus_focus(mut runtime, .Right)
+        let focused = {
+            let out: Vec<spaceman.PhysicalWindowId> = []
+            for call in runtime.backend.calls {
+                let .Some(found2) = (match call {
+                    .Focus(window) => Option.Some(window)
+                    _ => Option<spaceman.PhysicalWindowId>.None
+                }) else { continue }
+                out.push(found2)
+            }
+            out
+        }
+        assert focused == [third, first, third]
+    }
+}
+
+test "a window capped short of its tile borders only what it reaches" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, windows) = stacked_pair()
+        let (first, second, third) = (windows[0], windows[1], windows[2])
+        settle_on_third(mut runtime, third)
+        recent_focus_focus(mut runtime, .Left)
+        assert runtime.backend.focused == .Some(first)
+        runtime.rt.focus.age_request(FOCUS_SETTLE)
+        // macOS kept 1 to the height of 2, leaving a gap beside 3 (#648).
+        let tiles = runtime.navigation_tiles(outputs())
+        let capped = spaceman.Rect { height: frame_3(second, tiles).height, ..frame_3(first, tiles) }
+        runtime.backend.server_frames.insert(first, capped)
+        assert debug_target(mut runtime, .Right) == .Some(second)
+        recent_focus_focus(mut runtime, .Right)
+        assert runtime.backend.focused == .Some(second)
+    }
+}
+
+priv fn frame_3(window: spaceman.PhysicalWindowId, tiles: Vec<spaceman.NavigationTile>) -> spaceman.Rect {
+    spaceman.unwrap(spaceman.find(tiles, { item => item.window == window })).frame
+}

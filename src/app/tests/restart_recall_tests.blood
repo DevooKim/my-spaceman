@@ -1,0 +1,378 @@
+/// Reopening an app whose windows lived on several workspaces: every window parked at quit is
+/// rescued, and the arrangement is recalled however long the app was closed.
+namespace spaceman.app
+
+pub const SAFARI: str = "com.apple.Safari"
+
+pub const RESTART_RECALL_STICKIES: str = "com.apple.Stickies"
+
+fn restart_recall_workspace(value: u8) -> spaceman.WorkspaceId { spaceman.unwrap_ok(spaceman.WorkspaceId.new(value)) }
+
+fn reopened(pid: i32, window_id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid, launched_at: 9 }, window_id }
+}
+
+fn remembered(bundle_id: str, placements: [(u8, spaceman.Rect, bool)]) -> spaceman.window_memory.WindowMemory {
+    let memory = spaceman.window_memory.WindowMemory.default()
+    assert memory.record(
+        bundle_id,
+        [spaceman.window_memory.RememberedWindow { workspace: restart_recall_workspace(item.0), frame: item.1, floating: item.2, tile: .None, document: .None, title: .None } for item in placements],
+        1
+    )
+    memory
+}
+
+/// A runtime long past its startup recall window, with no recent quit on record: the app was
+/// closed minutes ago, not relaunched by an update.
+fn reopened_minutes_later(
+    bundle_id: str,
+    move memory: spaceman.window_memory.WindowMemory,
+    windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]
+) -> TestRuntime {
+    let runtime = runtime(
+        FakeBackend {
+            frames: {
+                let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+                for item in windows {
+                    out.insert(item.0, item.1)
+                }
+                out
+            },
+            observation: .Some(observation_for_windows(bundle_id, windows[0].0, windows))
+        }
+    )
+    runtime.restore_window_memory(memory)
+    runtime.rt.memory.started_at = .Some(runtime.backend.now() - RECALL_WINDOW)
+    runtime
+}
+
+fn restart_recall_recalls(runtime: TestRuntime) -> Vec<(u32, spaceman.WorkspaceId)> {
+    let out: Vec<(u32, spaceman.WorkspaceId)> = []
+    for event in runtime.backend.journal {
+        let .Some(found) = (match event {
+            .Recall { window, workspace, .. } => Option.Some((window, workspace))
+            _ => Option<(u32, spaceman.WorkspaceId)>.None
+        }) else { continue }
+        out.push(found)
+    }
+    out
+}
+
+test "every window reopened at a parking spot is rescued and recalled" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Safari quit with windows on workspaces 1, 2 and 3 while 2 and 3 were parked; macOS
+        // reopens those two at the parking spot, and Safari is not even frontmost.
+        let tile = outputs().main().frame
+        let parked = main_parked_frame(tile)
+        let (first, second, third) = (reopened(7, 30), reopened(7, 31), reopened(7, 32))
+        let runtime = reopened_minutes_later(
+            SAFARI,
+            remembered(SAFARI, [(1, tile, false), (2, tile, false), (3, tile, false)]),
+            [(first, tile), (second, parked), (third, parked)]
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(restart_recall_workspace(2))
+        assert runtime.rt.workspaces.workspace_of(third) == .Some(restart_recall_workspace(3))
+        assert !runtime.rt.parked.contains_key(first)
+        assert runtime.rt.parked.contains_key(second)
+        assert runtime.rt.parked.contains_key(third)
+        assert restart_recall_recalls(runtime) == [
+            (30, spaceman.WorkspaceId.ONE),
+            (31, restart_recall_workspace(2)),
+            (32, restart_recall_workspace(3))
+        ]
+    }
+}
+
+test "a window parked by spaceman is never rescued" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = outputs().main().frame
+        let owned = window(10)
+        let runtime = runtime(
+            FakeBackend { frames: spaceman.map_of([(owned, tile)]), observation: .Some(observation(owned, tile)) }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.TWO, outputs(), cancelled))
+        let hidden = spaceman.at(runtime.backend.frames, owned)
+        runtime.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.parked.contains_key(owned)
+        assert spaceman.at(runtime.backend.frames, owned) == hidden
+        assert runtime.backend.calls.is_empty()
+    }
+}
+
+test "a single window cold launch still opens on the active workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = outputs().main().frame
+        let only = reopened(7, 30)
+        let runtime = reopened_minutes_later(
+            SAFARI,
+            remembered(SAFARI, [(2, tile, false), (3, tile, false)]),
+            [(only, tile)]
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(only) == .Some(spaceman.WorkspaceId.ONE)
+        assert restart_recall_recalls(runtime).is_empty()
+    }
+}
+
+test "reopened notes find their workspaces by size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let sized: fn(i32, i32, i32) -> spaceman.Rect = { x, width, height =>
+            spaceman.Rect { x, y: 100, width, height }
+        }
+        // Three notes of different sizes on workspaces 1, 2 and 3, reopened elsewhere and in a
+        // different creation order.
+        let memory = remembered(
+            RESTART_RECALL_STICKIES,
+            [(1, sized(50, 220, 180), true), (2, sized(60, 300, 240), true), (3, sized(70, 180, 400), true)]
+        )
+        let (tall, small, wide) = (reopened(8, 40), reopened(8, 41), reopened(8, 42))
+        let runtime = reopened_minutes_later(
+            RESTART_RECALL_STICKIES,
+            memory,
+            [(tall, sized(100, 180, 400)), (small, sized(400, 220, 180)), (wide, sized(650, 300, 240))]
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.floating_workspace_of(small) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.floating_workspace_of(wide) == .Some(restart_recall_workspace(2))
+        assert runtime.rt.workspaces.floating_workspace_of(tall) == .Some(restart_recall_workspace(3))
+        // A recalled float joins its workspace this cycle and parks with it on the next.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert !runtime.rt.parked.contains_key(small)
+        assert runtime.rt.parked.contains_key(wide)
+        assert runtime.rt.parked.contains_key(tall)
+        let persisted = spaceman.encode(runtime.rt.memory.memory)
+        assert !persisted.contains("title")
+        assert !persisted.contains("document")
+    }
+}
+
+test "same size reopened windows match by document and fuzzy title in reverse order" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = outputs().main().frame
+        let memory = spaceman.window_memory.WindowMemory.default()
+        assert memory.record(
+            SAFARI,
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: restart_recall_workspace(2),
+                    frame: tile,
+                    floating: false,
+                    tile: .None,
+                    document: .Some("file:///Users/example/code/spaceman"),
+                    title: .Some("spaceman — Cargo.toml")
+                },
+                spaceman.window_memory.RememberedWindow {
+                    workspace: restart_recall_workspace(3),
+                    frame: tile,
+                    floating: false,
+                    tile: .None,
+                    document: .None,
+                    title: .Some("Inbox (3) - Gmail")
+                }
+            ],
+            1
+        )
+        let (gmail, editor) = (reopened(9, 50), reopened(9, 51))
+        let observation = observation_for_windows(SAFARI, gmail, [(gmail, tile), (editor, tile)])
+        edit_windows(mut observation, 0, { mut windows =>
+            windows[0].title = .Some("Inbox (4) - Gmail")
+            windows[1].document = .Some("file:///Users/example/code/spaceman")
+            windows[1].title = .Some("spaceman — src/window_memory.rs")
+        })
+        let runtime = runtime(
+            FakeBackend { frames: spaceman.map_of([(gmail, tile), (editor, tile)]), observation: .Some(observation) }
+        )
+        runtime.restore_window_memory(memory)
+        runtime.rt.memory.started_at = .Some(runtime.backend.now() - RECALL_WINDOW)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(gmail) == .Some(restart_recall_workspace(3))
+        assert runtime.rt.workspaces.workspace_of(editor) == .Some(restart_recall_workspace(2))
+        assert restart_recall_recalls(runtime) == [
+            (50, restart_recall_workspace(3)),
+            (51, restart_recall_workspace(2))
+        ]
+        // Journal and doctor output must never leak remembered titles or documents.
+        for event in runtime.backend.journal {
+            let json = spaceman.encode(event)
+            assert !json.contains("Gmail")
+            assert !json.contains("spaceman —")
+            assert !json.contains("file:///Users/example")
+        }
+    }
+}
+
+fn position_writes(runtime: TestRuntime, id: u32) -> u64 {
+    runtime.backend.calls.count({ call => (call is .SetPosition(window, _) && window.window_id == id) })
+}
+
+test "a window at a parking spot that cannot move backs off and is rescued later" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Each failed write can wait out the Accessibility timeout, so retrying it on every cycle
+        // makes every retile slow (#481). A relaunching app may refuse the first writes, so the
+        // window is still rescued once it accepts, with its frame unchanged.
+        let tile = outputs().main().frame
+        let stuck = reopened(7, 30)
+        let parked = main_parked_frame(tile)
+        let other = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(stuck, parked), (other, tile)]),
+                observation: .Some(observation(other, tile)),
+                refuses_position: .Some(.Everything)
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert position_writes(runtime, 30) == 1
+        // After the first delay it is tried once more, still refused; the next wait is longer.
+        runtime.backend.advance(RESCUE_RETRY_FIRST)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert position_writes(runtime, 30) == 2
+        runtime.backend.advance(RESCUE_RETRY_FIRST)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert position_writes(runtime, 30) == 2
+        // The app now accepts the move: the next retry rescues the window on screen.
+        runtime.backend.refuses_position = .None
+        runtime.backend.advance(RESCUE_RETRY_CAP)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert position_writes(runtime, 30) == 3
+        let rescued = spaceman.at(runtime.backend.frames, stuck)
+        assert tile.contains_center(rescued)
+    }
+}
+
+test "a window that moves after a failed rescue is tried again at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = outputs().main().frame
+        let stuck = reopened(7, 30)
+        let other = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(stuck, main_parked_frame(tile)), (other, tile)]),
+                observation: .Some(observation(other, tile)),
+                refuses_position: .Some(.Everything)
+            }
+        )
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert position_writes(runtime, 30) == 1
+        // Still at the spot, but another size.
+        let resized = main_parked_frame(spaceman.Rect { width: tile.width / 2, ..tile })
+        runtime.backend.frames.insert(stuck, resized)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert position_writes(runtime, 30) == 2
+    }
+}
+
+test "a window one pixel off its parking spot is still rescued" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tile = outputs().main().frame
+        let parked = main_parked_frame(tile)
+        // One pixel toward the display, so two columns of it show.
+        let toward: i32 = if parked.x < tile.x { 1 } else { -1 }
+        let off = spaceman.Rect { x: parked.x + toward, ..parked }
+        let stray = reopened(7, 30)
+        let other = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(stray, off), (other, tile)]),
+                observation: .Some(observation(other, tile))
+            }
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert position_writes(runtime, 30) == 1
+    }
+}
+
+test "one pixel and empty windows at a parking spot are never rescued" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let dot = spaceman.Rect { width: 1, height: 1 }
+        let empty = spaceman.Rect { width: 0, height: 0 }
+        let tile = outputs().main().frame
+        let other = window(10)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([
+                    (reopened(7, 30), main_parked_frame(dot)),
+                    (reopened(7, 31), main_parked_frame(empty)),
+                    (other, tile)
+                ]),
+                observation: .Some(observation(other, tile))
+            }
+        )
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert position_writes(runtime, 30) == 0
+        assert position_writes(runtime, 31) == 0
+    }
+}
+
+test "a reopened window its title rule ignores stays at the parking spot" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // The app was never observed before relaunching, and its windows are judged by title: an
+        // ignored one is left where it opened, while its sibling is still rescued (#562).
+        let CORNER: str = "test.example.corner"
+        let tile = outputs().main().frame
+        let parked = main_parked_frame(tile)
+        let (quiet, work, unread) = (reopened(7, 30), reopened(7, 31), reopened(7, 32))
+        let other = window(10)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(quiet, parked), (work, parked), (unread, parked), (other, tile)]),
+            observation: .Some(observation(other, tile)),
+            rule_probes: spaceman.map_of([
+                (30, (CORNER.clone(), Option.Some("C1 Quiet"), true)),
+                (31, (CORNER.clone(), Option.Some("C2 Work"), true)),
+                (32, (CORNER.clone(), Option.None, false))
+            ])
+        }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = '$CORNER'\ntitle = 'C1 Quiet'\naction = 'ignore'\n[[rules]]\nbundle_id = '$CORNER'\naction = 'route'\nworkspace = 5\nwindows = 'all'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert position_writes(runtime, 30) == 0
+        assert spaceman.at(runtime.backend.frames, quiet) == parked
+        assert position_writes(runtime, 31) == 1
+        // A title it could not read yet might still match the ignore rule: it waits.
+        assert position_writes(runtime, 32) == 0
+        assert spaceman.at(runtime.backend.frames, unread) == parked
+    }
+}
+
+test "an ignored window at a parking spot is judged once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Judging a window reads its title through Accessibility, which a hung app makes wait out
+        // the timeout: an ignored one is not read again every cycle, only once it moves (#562).
+        let tile = outputs().main().frame
+        let parked = main_parked_frame(tile)
+        let quiet = reopened(7, 30)
+        let other = window(10)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(quiet, parked), (other, tile)]),
+            observation: .Some(observation(other, tile)),
+            rule_probes: spaceman.map_of([(30, ("test.example.corner", Option.Some("C1 Quiet"), true))])
+        }
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'test.example.corner'\ntitle = 'C1 Quiet'\naction = 'ignore'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.backend.rule_probe_calls == [30]
+        assert position_writes(runtime, 30) == 0
+        // Resized at the spot: judged again, and still left alone.
+        let resized = main_parked_frame(spaceman.Rect { width: tile.width / 2, ..tile })
+        runtime.backend.frames.insert(quiet, resized)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.backend.rule_probe_calls == [30, 30]
+        assert position_writes(runtime, 30) == 0
+        assert spaceman.at(runtime.backend.frames, quiet) == resized
+    }
+}

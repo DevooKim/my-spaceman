@@ -1,0 +1,247 @@
+/// My Spaceman: a Scroll strip keeps every column that reaches the display at its place, a
+/// column is as wide as its window's minimum, and every change of the strip slides (MY-139).
+namespace spaceman.app
+
+fn strip_scroll(extra: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nlayout = \"scroll\"\n$extra"))
+}
+
+/// The last column as [`overhanging`] leaves it: 214 of its 640 points in view, its window's
+/// center past the display's right edge.
+fn past_the_edge() -> spaceman.Rect { support_rect(1066, 0, 640, 800) }
+
+fn strip_focus(mut rt: TestRuntime, direction: spaceman.Direction) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.focus_relative(direction, single_display(), std.sync.Atomic.new(false)))
+}
+
+fn strip_width(
+    mut rt: TestRuntime,
+    change: spaceman.column_width.ColumnWidthChange
+) needs { spaceman.Log, std.sys.Clock } {
+    let _ = spaceman.unwrap_ok(rt.column_width_focused(change, single_display(), std.sync.Atomic.new(false)))
+}
+
+/// Three half-display columns, the middle one a third wide, the first one focused.
+fn overhanging(
+    move config: spaceman.config.Config
+) -> (TestRuntime, Vec<spaceman.PhysicalWindowId>) needs { spaceman.Log, std.sys.Clock } {
+    let (rt, windows) = opened(config, 3, single_display())
+    strip_focus(mut rt, .Left)
+    scroll_layout_observe(mut rt, windows[1], windows)
+    strip_width(mut rt, .Prev)
+    strip_focus(mut rt, .Left)
+    scroll_layout_observe(mut rt, windows[0], windows)
+    assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 640, 800)
+    assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 426, 800)
+    assert spaceman.at(rt.backend.frames, windows[2]) == past_the_edge()
+    assert !single_display().main().frame.contains_center(past_the_edge())
+    (rt, windows)
+}
+
+fn writes(rt: TestRuntime) -> Vec<BackendCall> {
+    [call.clone() for call in rt.backend.calls if call is .Apply(_, _) | .SetPosition(_, _)]
+}
+
+fn slid(rt: TestRuntime, window: spaceman.PhysicalWindowId) -> Vec<(i32, i32)> {
+    [item.1 for item in rt.backend.slides if item.0 == window]
+}
+
+test "a tile past a free edge stays a tile of its workspace cycle after cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        rt.backend.calls.clear()
+        for item in 0..3 {
+            scroll_layout_observe(mut rt, windows[0], windows)
+        }
+        // Observed, bound, never parked, never written again, never recovered as stranded.
+        assert spaceman.at(rt.backend.frames, windows[2]) == past_the_edge()
+        assert writes(rt).is_empty()
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows().contains(windows[2])
+        assert rt.rt.parked.is_empty()
+        // Only the strip's own frame counts: the window anywhere else off screen does not.
+        assert rt.rt.strip_overhang.accepts(windows[2], past_the_edge())
+        assert !rt.rt.strip_overhang.accepts(windows[2], support_rect(1180, 0, 640, 800))
+        assert !rt.rt.strip_overhang.accepts(windows[1], past_the_edge())
+    }
+}
+
+test "a tile past a free edge parks whole on its display and comes back to its place" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(rt.switch(ws(2), single_display(), cancelled))
+        // Its recovery frame is wholly on the display, so a pause or a crash recovery brings it
+        // back in view.
+        assert rt.rt.parked.get(windows[2]) == .Some(support_rect(640, 0, 640, 800))
+        assert rt.rt.parked.get(windows[0]) == .Some(support_rect(0, 0, 640, 800))
+        let _ = spaceman.unwrap_ok(rt.switch(spaceman.WorkspaceId.ONE, single_display(), cancelled))
+        scroll_layout_observe(mut rt, windows[0], windows)
+        assert rt.rt.parked.is_empty()
+        assert spaceman.at(rt.backend.frames, windows[2]) == past_the_edge()
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "pause and quit bring a tile past a free edge wholly on screen" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        let .Some(.Restored { failed }) = rt.execute(
+            .RestoreAll(.Some(single_display())),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        assert failed == 0
+        // Moved by position only, its size kept; the tiles in view stay where they are.
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 426, 800)
+        assert rt.backend.persisted.is_empty()
+    }
+}
+
+test "a display beside the free edge sends the tile behind the focused one" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        observe_on(mut rt, beside_another(), windows[0], windows)
+        // The edge is shared now: the window would show on the neighbor, so it waits behind the
+        // focused tile instead, and stays a tile of its workspace.
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 426, 800)
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+        assert !rt.rt.strip_overhang.accepts(windows[2], past_the_edge())
+    }
+}
+
+test "a window wider than its column widens the column as soon as it refuses" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        rt.backend.minimum_widths.insert(windows[2], 800)
+        // Focused for the first time, it refuses its 640 points: the same command learns its
+        // minimum and lays the strip out again, the whole window in view and the column before it
+        // ending where it starts.
+        strip_focus(mut rt, .Right)
+        scroll_layout_observe(mut rt, windows[1], windows)
+        strip_focus(mut rt, .Right)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(480, 0, 800, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(53, 0, 427, 800)
+        scroll_layout_observe(mut rt, windows[2], windows)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(480, 0, 800, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(53, 0, 427, 800)
+        // Its column keeps its own width, which it returns to once the window accepts it.
+        let output = single_display().main().frame
+        let settings = rt.layout_settings(spaceman.WorkspaceId.ONE, output)
+        assert rt.rt.workspaces.engine(spaceman.WorkspaceId.ONE).column_width_units(
+            windows[2],
+            settings
+        ) == .Some(1800)
+        // Back on the first column it reaches further past the edge, still at its place.
+        strip_focus(mut rt, .Left)
+        scroll_layout_observe(mut rt, windows[1], windows)
+        strip_focus(mut rt, .Left)
+        scroll_layout_observe(mut rt, windows[0], windows)
+        scroll_layout_observe(mut rt, windows[0], windows)
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(1066, 0, 800, 800)
+        assert rt.rt.workspaces.workspace_of(windows[2]) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "a known minimum width does not scroll a column already in view" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        rt.backend.minimum_widths.insert(windows[0], 700)
+        strip_width(mut rt, .Prev)
+        let places: [spaceman.Rect; 2] = [support_rect(0, 0, 700, 800), support_rect(700, 0, 426, 800)]
+        assert spaceman.at(rt.backend.frames, windows[0]) == places[0]
+        assert spaceman.at(rt.backend.frames, windows[1]) == places[1]
+        strip_focus(mut rt, .Right)
+        assert rt.backend.focused == .Some(windows[1])
+        assert spaceman.at(rt.backend.frames, windows[0]) == places[0]
+        assert spaceman.at(rt.backend.frames, windows[1]) == places[1]
+    }
+}
+
+test "a full width column waits behind the next one as soon as focus leaves it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = opened(strip_scroll(""), 2, single_display())
+        strip_width(mut rt, .Full)
+        strip_focus(mut rt, .Left)
+        strip_width(mut rt, .Full)
+        let items: Vec<spaceman.Direction> = [.Right, .Left]
+        for direction in items {
+            rt.backend.slides.clear()
+            strip_focus(mut rt, direction)
+            assert !rt.backend.slides.is_empty()
+            for window in windows {
+                assert spaceman.at(rt.backend.frames, window) == support_rect(0, 0, 1280, 800)
+            }
+        }
+    }
+}
+
+test "a click on a column partly in view slides it whole into view" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (rt, windows) = overhanging(strip_scroll(""))
+        rt.backend.slides.clear()
+        // macOS reports the click's focus change; the cycle scrolls and slides.
+        scroll_layout_observe(mut rt, windows[2], windows)
+        let path = slid(rt, windows[2])
+        assert path.len() > 2
+        assert path.all({ item => item.0 >= 640 && item.0 < 1066 })
+        assert spaceman.last(path) == .Some((640, 0))
+        assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 0, 640, 800)
+        assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(213, 0, 427, 800)
+    }
+}
+
+/// Notes whether `change` slid the strip, and forgets the slide.
+fn note_slide(mut rt: TestRuntime, mut changes: Vec<(str, bool)>, change: str) {
+    changes.push((change.clone(), !rt.backend.slides.is_empty()))
+    rt.backend.slides.clear()
+}
+
+test "every change of the strip slides and scroll animation off writes it at once" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<bool> = [true, false]
+        for animate in items {
+            let config = strip_scroll(if animate { "" } else { "scroll_animation = false" })
+            let (rt, windows) = opened(config, 3, single_display())
+            let cancelled = std.sync.Atomic.new(false)
+            let changes: Vec<(str, bool)> = []
+            rt.backend.slides.clear()
+            // A column growing to the full display takes its size before it slides.
+            rt.backend.calls.clear()
+            strip_width(mut rt, .Full)
+            assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 1280, 800)
+            let grown = rt.backend.calls.find_index({ item =>
+                (item == .Apply(windows[2], support_rect(640, 0, 1280, 800)))
+            })
+            assert grown.is_some() == animate
+            note_slide(mut rt, mut changes, "width")
+            strip_width(mut rt, .Full)
+            note_slide(mut rt, mut changes, "width back")
+            let _ = spaceman.unwrap_ok(rt.column_command(.Move(.Side(.Left)), single_display(), cancelled))
+            assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 640, 800)
+            assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 640, 800)
+            note_slide(mut rt, mut changes, "column move")
+            scroll_layout_observe(mut rt, windows[2], windows)
+            let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+            assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 400, 640, 400)
+            note_slide(mut rt, mut changes, "restack")
+            scroll_layout_observe(mut rt, windows[2], windows)
+            let _ = spaceman.unwrap_ok(rt.reorder_focused(.Down, single_display(), cancelled))
+            note_slide(mut rt, mut changes, "expel")
+            scroll_layout_observe(mut rt, windows[2], windows)
+            // The first column closing: from a cycle, the focused column slides to the start and
+            // the last one comes into view.
+            assert spaceman.at(rt.backend.frames, windows[0]) == support_rect(0, 0, 640, 800)
+            assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(640, 0, 640, 800)
+            let _ = rt.backend.frames.remove(windows[0])
+            let remaining: [spaceman.PhysicalWindowId; 2] = [windows[2], windows[1]]
+            scroll_layout_observe(mut rt, windows[2], remaining)
+            assert spaceman.at(rt.backend.frames, windows[2]) == support_rect(0, 0, 640, 800)
+            assert spaceman.at(rt.backend.frames, windows[1]) == support_rect(640, 0, 640, 800)
+            note_slide(mut rt, mut changes, "close")
+            assert changes.all({ item => item.1 == animate })
+        }
+    }
+}

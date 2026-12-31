@@ -1,0 +1,712 @@
+/// A bound window the window server still lists but has ordered out: a
+/// closed window its app keeps alive, or one set aside with ⌘H or ⌘M. A
+/// confirmed close or a set-aside window reflows its sibling at once; anything
+/// uncertain waits out the omission settle.
+namespace spaceman.app
+
+/// Two apps share a display. The second app disappears from the observation
+/// while Core Graphics still lists its former surface off screen.
+fn ordered_out_pair(
+    bundle: str
+) -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let kept = reconciliation_app_window(10, 1, 100)
+    let missing = reconciliation_app_window(20, 1, 200)
+    let left = column(0, 1280)
+    let right = column(1280, 1280)
+    let runtime = runtime(
+        FakeBackend {
+            frames: spaceman.map_of([(kept, left), (missing, right)]),
+            observation: .Some(apps_observation([("com.example.Kept", kept, left), (bundle.clone(), missing, right)]))
+        }
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, kept)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, missing)
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+    runtime.backend.observation = .Some(apps_observation([("com.example.Kept", kept, left)]))
+    let _ = runtime.backend.frames.remove(missing)
+    runtime.backend.server_frames.insert(missing, right)
+    let _ = runtime.backend.ordered_out.insert(missing.window_id)
+    (runtime, kept, missing)
+}
+
+test "confirmed last window close reflows the sibling in the same cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Closing")
+        let _ = runtime.backend.apps_confirming_no_windows.insert(missing.app)
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.backend.close_probes == [missing.app]
+        assert status.close_recheck.is_none()
+        assert runtime.rt.workspaces.workspace_of(missing) == .None
+        assert spaceman.at(runtime.backend.frames, kept) == column(0, 2560)
+    }
+}
+
+test "uncertain close requests one early retry" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<bool> = [false, true]
+        for confirmed_on_retry in items {
+            let (runtime, kept, missing) = ordered_out_pair("com.example.Closing")
+            let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+            let deadline = spaceman.unwrap(status.close_recheck)
+            assert deadline <= runtime.backend.now() + spaceman.millis(75)
+            assert spaceman.at(runtime.backend.frames, kept) == column(0, 1280)
+            if confirmed_on_retry { let _ = runtime.backend.apps_confirming_no_windows.insert(missing.app) }
+            let wait = std.u64.saturating_sub(deadline, runtime.backend.now())
+            runtime.backend.advance(wait)
+            let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+            assert status.close_recheck.is_none()
+            assert spaceman.at(runtime.backend.frames, kept).width == (if confirmed_on_retry { 2560 } else { 1280 })
+            assert runtime.rt.workspaces.workspace_of(missing).is_none() == confirmed_on_retry
+            let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+            assert runtime.backend.close_probes == [missing.app, missing.app]
+        }
+    }
+}
+
+test "recheck reflows when the ordered out surface disappears" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Closing")
+        let cancelled = std.sync.Atomic.new(false)
+        let first = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert first.close_recheck.is_some()
+        assert spaceman.at(runtime.backend.frames, kept) == column(0, 1280)
+        let _ = runtime.backend.server_frames.remove(missing)
+        let next = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert next.close_recheck.is_none()
+        assert runtime.rt.workspaces.workspace_of(missing) == .None
+        assert spaceman.at(runtime.backend.frames, kept) == column(0, 2560)
+        assert runtime.backend.close_probes.len() == 1
+    }
+}
+
+test "stale ax sibling during space switch does not confirm a close" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Closing")
+        let _ = runtime.backend.ordered_out.insert(kept.window_id)
+        let _ = runtime.backend.apps_confirming_no_windows.insert(missing.app)
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.backend.close_probes.is_empty()
+        assert status.close_recheck.is_none()
+        assert runtime.rt.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "multiple missing slots of one app keep the ordinary grace period" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, _, missing) = ordered_out_pair("com.example.Closing")
+        let another = reconciliation_app_window(missing.app.pid, missing.app.launched_at, 201)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, another)
+        let _ = runtime.backend.apps_confirming_no_windows.insert(missing.app)
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.backend.close_probes.is_empty()
+        assert status.close_recheck.is_none()
+        let items: Vec<spaceman.PhysicalWindowId> = [missing, another]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        }
+    }
+}
+
+test "a possible tab replacement or incomplete snapshot keeps its tile" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let items: Vec<str> = ["com.mitchellh.ghostty", "com.example.Busy"]
+        for bundle in items {
+            let (runtime, kept, missing) = ordered_out_pair(bundle)
+            if bundle == "com.example.Busy" {
+                runtime.backend.observe_also(spaceman.AppObservation.Unavailable {
+                    app: missing.app,
+                    error: "timeout"
+                })
+            }
+            let _ = runtime.backend.apps_confirming_no_windows.insert(missing.app)
+            let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+            assert runtime.backend.close_probes.is_empty()
+            assert status.close_recheck.is_none()
+            assert runtime.rt.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.ONE)
+            assert spaceman.at(runtime.backend.frames, kept) == column(0, 1280)
+        }
+    }
+}
+
+test "hidden or minimized window reflows the sibling in the same cycle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Hidden")
+        let _ = runtime.backend.set_aside.insert(missing)
+        let status = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert status.close_recheck.is_none()
+        assert runtime.backend.close_probes.is_empty()
+        assert runtime.rt.workspaces.workspace_of(missing) == .None
+        assert spaceman.at(runtime.backend.frames, kept) == column(0, 2560)
+    }
+}
+
+test "an app keeps its tiles while one of its windows is still settling" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Minimized")
+        let settling = reconciliation_app_window(missing.app.pid, missing.app.launched_at, 201)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, settling)
+        let right = spaceman.at(runtime.backend.server_frames, missing)
+        runtime.backend.server_frames.insert(settling, right)
+        let _ = runtime.backend.ordered_out.insert(settling.window_id)
+        let _ = runtime.backend.set_aside.insert(missing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        let items: Vec<spaceman.PhysicalWindowId> = [missing, settling]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        }
+        assert spaceman.at(runtime.backend.frames, kept) != column(0, 2560)
+    }
+}
+
+test "a parked window keeps its tile through the settle" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Parked")
+        let right = spaceman.at(runtime.backend.server_frames, missing)
+        let _ = runtime.rt.parked.insert(missing, right, .None)
+        runtime.rt.parked.park_applied(missing, runtime.backend.now())
+        let _ = runtime.backend.set_aside.insert(missing)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, kept) == column(0, 1280)
+    }
+}
+
+test "a minimized only window releases its tile with nothing else observed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let only = reconciliation_app_window(20, 1, 200)
+        let full = column(0, 2560)
+        let runtime = runtime(
+            FakeBackend {
+                frames: spaceman.map_of([(only, full)]),
+                observation: .Some(apps_observation([("com.example.Only", only, full)]))
+            }
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, only)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        runtime.backend.observation = .Some(apps_observation([]))
+        let _ = runtime.backend.frames.remove(only)
+        runtime.backend.server_frames.insert(only, full)
+        let _ = runtime.backend.ordered_out.insert(only.window_id)
+        // Nothing on the display is observed, as on another macOS Space: kept.
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(only) == .Some(spaceman.WorkspaceId.ONE)
+        // ⌘M confirms it left the layout (#496).
+        let _ = runtime.backend.set_aside.insert(only)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(only) == .None
+    }
+}
+
+test "returning to a workspace leaves a window minimized while away alone" {
+    provide { spaceman.Log.Null } {
+        let minimized = window(10)
+        let ordinary = window(11)
+        let (minimized_frame, ordinary_frame) = (frame(50), frame(500))
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                minimized,
+                [(minimized, minimized_frame), (ordinary, ordinary_frame)]
+            ))
+        }
+        backend.frames.insert(minimized, minimized_frame)
+        backend.frames.insert(ordinary, ordinary_frame)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, minimized)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, ordinary)
+        runtime.rt.workspaces.remember_focus(spaceman.WorkspaceId.ONE, minimized)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.switch(
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)),
+            outputs(),
+            cancelled
+        ))
+        assert runtime.rt.parked.contains_key(minimized)
+        assert runtime.rt.parked.contains_key(ordinary)
+        // Minimized from the Dock while its workspace is away.
+        let _ = runtime.backend.set_aside.insert(minimized)
+        let _ = runtime.backend.ordered_out.insert(minimized.window_id)
+        runtime.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), cancelled))
+        assert !runtime.rt.parked.contains_key(minimized)
+        assert !runtime.rt.parked.contains_key(ordinary)
+        assert runtime.rt.workspaces.workspace_of(minimized) == .None
+        assert runtime.rt.workspaces.workspace_of(ordinary) == .Some(spaceman.WorkspaceId.ONE)
+        assert (
+            spaceman.at(runtime.backend.frames, minimized).x,
+            spaceman.at(runtime.backend.frames, minimized).y
+        ) == (minimized_frame.x, minimized_frame.y)
+        assert runtime.backend.calls.all({ item =>
+            !(item is .Focus(window) | .Raise(window) | .Apply(window, _) && window == minimized)
+        })
+        assert runtime.backend.calls.contains(.Focus(ordinary))
+    }
+}
+
+/// Two Fullscreen Layout tiles on workspace 1, then both hidden (⌘H) or
+/// minimized (⌘M): every slot is released and the workspace is empty.
+fn fullscreen_pair_set_aside() -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let (runtime, first, second) = fullscreen_pair(spaceman.config.Config.default())
+    let cancelled = std.sync.Atomic.new(false)
+    runtime.backend.focused = .None
+    runtime.backend.observation = .Some(apps_observation([]))
+    let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+    for window in items {
+        hide_from_ax(mut runtime, window)
+    }
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+    let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+    for window in items {
+        assert runtime.rt.workspaces.workspace_of(window) == .None
+    }
+    (runtime, first, second)
+}
+
+/// Mark `window` hidden or minimized: off the Accessibility list, ordered out
+/// in the window server, and confirmed set aside.
+fn hide_from_ax(mut runtime: TestRuntime, window: spaceman.PhysicalWindowId) {
+    let frame = spaceman.unwrap(runtime.backend.frames.remove(window))
+    runtime.backend.server_frames.insert(window, frame)
+    let _ = runtime.backend.ordered_out.insert(window.window_id)
+    let _ = runtime.backend.set_aside.insert(window)
+}
+
+/// Two tiles (`com.example.First`, `com.example.Second`) on workspace 1 in
+/// Fullscreen Layout.
+fn fullscreen_pair(
+    move config: spaceman.config.Config
+) -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let first = reconciliation_app_window(10, 1, 100)
+    let second = reconciliation_app_window(20, 1, 200)
+    let (left, right) = (column(0, 1280), column(1280, 1280))
+    let runtime = runtime_with_config(
+        FakeBackend {
+            focused: .Some(second),
+            frames: spaceman.map_of([(first, left), (second, right)]),
+            observation: .Some(apps_observation(
+                [("com.example.First", first, left), ("com.example.Second", second, right)]
+            ))
+        },
+        config
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+    let cancelled = std.sync.Atomic.new(false)
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+    let _ = spaceman.unwrap_ok(runtime.toggle_fullscreen_layout(studio_display(), cancelled))
+    assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    (runtime, first, second)
+}
+
+fn bring_back(
+    mut runtime: TestRuntime,
+    windows: [(str, spaceman.PhysicalWindowId)]
+) needs { spaceman.Log, std.sys.Clock } {
+    let (left, right) = (column(0, 1280), column(1280, 1280))
+    let observed: Vec<(str, spaceman.PhysicalWindowId, spaceman.Rect)> = []
+    for index in 0..windows.len() {
+        let returning = runtime.backend.set_aside.remove(windows[index].1)
+        let _ = runtime.backend.server_frames.remove(windows[index].1)
+        let _ = runtime.backend.ordered_out.remove(windows[index].1.window_id)
+        let fallback = if index == 0 { left } else { right }
+        let frame = if returning { fallback } else { runtime.backend.frames.get_cloned(windows[index].1) ?? fallback }
+        runtime.backend.frames.insert(windows[index].1, frame)
+        observed.push((windows[index].0.clone(), windows[index].1, frame))
+    }
+    runtime.backend.observation = .Some(apps_observation(observed))
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+}
+
+test "hiding every fullscreen tile keeps fullscreen layout for their return" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, first, second) = fullscreen_pair_set_aside()
+        bring_back(mut runtime, [("com.example.First", first), ("com.example.Second", second)])
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+            assert spaceman.at(runtime.backend.frames, window) == column(0, 2560)
+        }
+    }
+}
+
+test "a different window arriving first ends the set aside fullscreen hold" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, first, _second) = fullscreen_pair_set_aside()
+        let other = reconciliation_app_window(30, 1, 300)
+        bring_back(mut runtime, [("com.example.Other", other)])
+        assert !runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        bring_back(mut runtime, [("com.example.Other", other), ("com.example.First", first)])
+        assert !runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+    }
+}
+
+test "fullscreen tiles minimized one at a time resume fullscreen layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, first, second) = fullscreen_pair(spaceman.config.Config.default())
+        let cancelled = std.sync.Atomic.new(false)
+        let full = column(0, 2560)
+        // ⌘M on `first`: `second` keeps the workspace in Fullscreen Layout.
+        hide_from_ax(mut runtime, first)
+        runtime.backend.observation = .Some(apps_observation([("com.example.Second", second, full)]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .None
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        // ⌘M on `second` empties the workspace.
+        runtime.backend.focused = .None
+        hide_from_ax(mut runtime, second)
+        runtime.backend.observation = .Some(apps_observation([]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(second) == .None
+        bring_back(mut runtime, [("com.example.First", first)])
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert spaceman.at(runtime.backend.frames, first) == full
+        bring_back(mut runtime, [("com.example.First", first), ("com.example.Second", second)])
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+            assert spaceman.at(runtime.backend.frames, window) == full
+        }
+    }
+}
+
+test "fullscreen tiles minimized while away resume fullscreen layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, first, second) = fullscreen_pair(spaceman.config.Config.default())
+        let cancelled = std.sync.Atomic.new(false)
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let _ = spaceman.unwrap_ok(runtime.switch(two, studio_display(), cancelled))
+        assert runtime.rt.parked.contains_key(first)
+        assert runtime.rt.parked.contains_key(second)
+        // Both minimized from the Dock while workspace 1 is away.
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+        for window in items {
+            let _ = runtime.backend.set_aside.insert(window)
+            let _ = runtime.backend.ordered_out.insert(window.window_id)
+        }
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, studio_display(), cancelled))
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+        for window in items {
+            assert runtime.rt.workspaces.workspace_of(window) == .None
+        }
+        bring_back(mut runtime, [("com.example.First", first)])
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert spaceman.at(runtime.backend.frames, first) == column(0, 2560)
+    }
+}
+
+test "a set aside tile routed back while hidden resumes fullscreen layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.First'\naction = 'route'\nworkspace = 1"
+        ))
+        let (runtime, first, second) = fullscreen_pair(config)
+        let cancelled = std.sync.Atomic.new(false)
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(apps_observation([]))
+        let items: Vec<spaceman.PhysicalWindowId> = [first, second]
+        for window in items {
+            hide_from_ax(mut runtime, window)
+        }
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let _ = spaceman.unwrap_ok(runtime.switch(two, studio_display(), cancelled))
+        // Restored on workspace 2's display; its route rule sends it back to
+        // workspace 1, hidden, outside reconciliation.
+        bring_back(mut runtime, [("com.example.First", first)])
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.contains_key(first)
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, studio_display(), cancelled))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert spaceman.at(runtime.backend.frames, first) == column(0, 2560)
+    }
+}
+
+/// #740: a web video's fullscreen button puts the browser window, the
+/// workspace's one Fullscreen Layout tile, into macOS native fullscreen.
+/// Observation skips it while the window server shows it on its own Space,
+/// so its slot is released once the omission settles; leaving the video's
+/// fullscreen brings Fullscreen Layout back with it.
+test "leaving native fullscreen resumes fullscreen layout" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, first, second) = fullscreen_pair(spaceman.config.Config.default())
+        let cancelled = std.sync.Atomic.new(false)
+        let full = column(0, 2560)
+        // `first` is minimized: `second` is the workspace's one tile.
+        hide_from_ax(mut runtime, first)
+        runtime.backend.observation = .Some(apps_observation([("com.example.Second", second, full)]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .None
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        // `second` enters native fullscreen and stays there past the settle.
+        let _ = runtime.backend.frames.remove(second)
+        runtime.backend.server_frames.insert(second, full)
+        let _ = runtime.backend.native_fullscreen.insert(second)
+        runtime.backend.focused = .None
+        // The app answers, but its fullscreen window is omitted by observation.
+        // Omitting the entire app would preserve its lone tile on another Space.
+        runtime.backend.observation = .Some(apps_observation([("com.example.Second", second, full)]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(second) == .None
+        let _ = runtime.backend.native_fullscreen.remove(second)
+        bring_back(mut runtime, [("com.example.Second", second)])
+        assert runtime.rt.workspaces.workspace_of(second) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.deck(spaceman.WorkspaceId.ONE).is_monocle()
+        assert spaceman.at(runtime.backend.frames, second) == full
+    }
+}
+
+/// #874: the left of two side-by-side tiles goes into a web video's native
+/// fullscreen long enough for its slot to be released. Leaving fullscreen
+/// brings it back to the left, not appended or stacked beside the other tile.
+test "leaving native fullscreen returns a split tile to its place" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let first = reconciliation_app_window(10, 1, 100)
+        let second = reconciliation_app_window(20, 1, 200)
+        let (left, right, full) = (column(0, 1280), column(1280, 1280), column(0, 2560))
+        let runtime = runtime(
+            FakeBackend {
+                focused: .Some(first),
+                frames: spaceman.map_of([(first, left), (second, right)]),
+                observation: .Some(apps_observation(
+                    [("com.example.First", first, left), ("com.example.Second", second, right)]
+                ))
+            }
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, first)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, second)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert spaceman.at(runtime.backend.frames, first) == left
+        // `first` enters native fullscreen and stays there past the settle.
+        let _ = runtime.backend.frames.remove(first)
+        runtime.backend.server_frames.insert(first, full)
+        let _ = runtime.backend.native_fullscreen.insert(first)
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .None
+        assert spaceman.at(runtime.backend.frames, second) == full
+        // It comes back observed after `second`, at the right half.
+        let _ = runtime.backend.native_fullscreen.remove(first)
+        let _ = runtime.backend.server_frames.remove(first)
+        runtime.backend.frames.insert(first, right)
+        runtime.backend.observation = .Some(apps_observation(
+            [("com.example.Second", second, full), ("com.example.First", first, right)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(first) == .Some(spaceman.WorkspaceId.ONE)
+        assert spaceman.at(runtime.backend.frames, first) == left
+        assert spaceman.at(runtime.backend.frames, second) == right
+    }
+}
+
+/// #884: a workspace's one tile spends long enough in native fullscreen for
+/// its slot to be released, and a switch to another workspace lands right
+/// as it leaves fullscreen. It goes back to the workspace it left, parked
+/// there, instead of joining the workspace now on screen.
+test "leaving native fullscreen returns to the workspace it left" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let browser = reconciliation_app_window(10, 1, 100)
+        let full = column(0, 2560)
+        let runtime = runtime(
+            FakeBackend {
+                focused: .Some(browser),
+                frames: spaceman.map_of([(browser, full)]),
+                observation: .Some(apps_observation([("com.example.Browser", browser, full)]))
+            }
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, browser)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        // It enters native fullscreen and stays there past the settle.
+        let _ = runtime.backend.frames.remove(browser)
+        runtime.backend.server_frames.insert(browser, full)
+        let _ = runtime.backend.native_fullscreen.insert(browser)
+        runtime.backend.focused = .None
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(browser) == .None
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let _ = spaceman.unwrap_ok(runtime.switch(two, studio_display(), cancelled))
+        let _ = runtime.backend.native_fullscreen.remove(browser)
+        bring_back(mut runtime, [("com.example.Browser", browser)])
+        assert runtime.rt.workspaces.workspace_of(browser) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.contains_key(browser)
+    }
+}
+
+/// One app's complete observation listing `windows`.
+fn one_app(bundle_id: str, windows: [(spaceman.PhysicalWindowId, spaceman.Rect)]) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: windows[0].0.app, bundle_id: bundle_id.clone() },
+                focused: .None,
+                windows: [spaceman.ObservedWindow { id: item.0, frame: item.1, resizable: true, title: .None, document: .None } for item in windows]
+            }
+        ]
+    }
+}
+
+/// #952: a routed browser has a second window tiled beside the one that
+/// goes into native fullscreen, so its route rule no longer applies to the
+/// returning window. A switch to another workspace lands as it leaves
+/// fullscreen; it still goes back to the workspace it left.
+test "a routed window leaving native fullscreen returns to the workspace it left" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Browser'\naction = 'route'\nworkspace = 1"
+        ))
+        let fullscreen = reconciliation_app_window(10, 1, 100)
+        let other = reconciliation_app_window(10, 1, 101)
+        let (left, right, full) = (column(0, 1280), column(1280, 1280), column(0, 2560))
+        let runtime = runtime_with_config(
+            FakeBackend {
+                focused: .Some(fullscreen),
+                frames: spaceman.map_of([(fullscreen, left), (other, right)]),
+                observation: .Some(one_app("com.example.Browser", [(fullscreen, left), (other, right)]))
+            },
+            config
+        )
+        bind(mut runtime, spaceman.WorkspaceId.ONE, fullscreen)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, other)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        // It enters native fullscreen and stays there past the settle.
+        let _ = runtime.backend.frames.remove(fullscreen)
+        runtime.backend.server_frames.insert(fullscreen, full)
+        let _ = runtime.backend.native_fullscreen.insert(fullscreen)
+        runtime.backend.focused = .None
+        runtime.backend.observation = .Some(one_app("com.example.Browser", [(other, right)]))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        runtime.backend.advance(OMISSION_SETTLE * 2)
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(fullscreen) == .None
+        assert runtime.rt.workspaces.workspace_of(other) == .Some(spaceman.WorkspaceId.ONE)
+        let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let _ = spaceman.unwrap_ok(runtime.switch(two, studio_display(), cancelled))
+        let _ = runtime.backend.native_fullscreen.remove(fullscreen)
+        let _ = runtime.backend.server_frames.remove(fullscreen)
+        runtime.backend.frames.insert(fullscreen, full)
+        let other_frame = spaceman.at(runtime.backend.frames, other)
+        runtime.backend.observation = .Some(one_app(
+            "com.example.Browser",
+            [(fullscreen, full), (other, other_frame)]
+        ))
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(fullscreen) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.parked.contains_key(fullscreen)
+    }
+}
+
+/// #955: a browser's two tiles on workspace 1; one goes into native
+/// fullscreen while the other is left off screen on the desktop it moved off
+/// (or, with `minimized`, is minimized). Both stay away past the settle, then
+/// workspace 2 is switched to and both are shown again.
+fn sibling_of_native_fullscreen_returns(
+    minimized: bool
+) -> (TestRuntime, spaceman.PhysicalWindowId, spaceman.PhysicalWindowId) needs { spaceman.Log, std.sys.Clock } {
+    let fullscreen = reconciliation_app_window(10, 1, 100)
+    let sibling = reconciliation_app_window(10, 1, 101)
+    let (left, right, full) = (column(0, 1280), column(1280, 1280), column(0, 2560))
+    let runtime = runtime(
+        FakeBackend {
+            focused: .Some(fullscreen),
+            frames: spaceman.map_of([(fullscreen, left), (sibling, right)]),
+            observation: .Some(one_app("com.example.Browser", [(fullscreen, left), (sibling, right)]))
+        }
+    )
+    bind(mut runtime, spaceman.WorkspaceId.ONE, fullscreen)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, sibling)
+    let cancelled = std.sync.Atomic.new(false)
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+    let _ = runtime.backend.frames.remove(fullscreen)
+    runtime.backend.server_frames.insert(fullscreen, full)
+    let _ = runtime.backend.native_fullscreen.insert(fullscreen)
+    let sibling_frame = spaceman.unwrap(runtime.backend.frames.remove(sibling))
+    runtime.backend.server_frames.insert(sibling, sibling_frame)
+    let _ = runtime.backend.ordered_out.insert(sibling.window_id)
+    if minimized { let _ = runtime.backend.set_aside.insert(sibling) }
+    runtime.backend.focused = .None
+    runtime.backend.observation = .Some(spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: fullscreen.app, bundle_id: "com.example.Browser" },
+                focused: .None,
+                windows: []
+            }
+        ]
+    })
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+    runtime.backend.advance(OMISSION_SETTLE * 2)
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+    assert runtime.rt.workspaces.workspace_of(fullscreen) == .None
+    assert runtime.rt.workspaces.workspace_of(sibling) == .None
+    let two = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+    let _ = spaceman.unwrap_ok(runtime.switch(two, studio_display(), cancelled))
+    let _ = runtime.backend.native_fullscreen.remove(fullscreen)
+    let _ = runtime.backend.set_aside.remove(sibling)
+    let _ = runtime.backend.server_frames.remove(fullscreen)
+    let _ = runtime.backend.server_frames.remove(sibling)
+    let _ = runtime.backend.ordered_out.remove(sibling.window_id)
+    runtime.backend.frames.insert(fullscreen, full)
+    runtime.backend.frames.insert(sibling, sibling_frame)
+    runtime.backend.observation = .Some(one_app(
+        "com.example.Browser",
+        [(fullscreen, full), (sibling, sibling_frame)]
+    ))
+    let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), cancelled))
+    (runtime, fullscreen, sibling)
+}
+
+/// #955: the browser's other window, released with the one that went into
+/// native fullscreen, goes back to the workspace it left with it, not to
+/// the workspace showing when fullscreen ends.
+test "a sibling released with a native fullscreen window returns to its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, fullscreen, sibling) = sibling_of_native_fullscreen_returns(false)
+        assert runtime.rt.workspaces.workspace_of(fullscreen) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(sibling) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+/// #955: a sibling minimized while the other window is in native fullscreen
+/// is not part of that move; un-minimized on another workspace, it stays
+/// there instead of being sent back and parked out of sight.
+test "a minimized sibling of a native fullscreen window is not sent back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, fullscreen, sibling) = sibling_of_native_fullscreen_returns(true)
+        assert runtime.rt.workspaces.workspace_of(fullscreen) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.workspace_of(sibling) != .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(sibling)
+    }
+}
+
+/// #874: an unavailable app's tiles are held this cycle, so their windows are
+/// not asked whether they are in native fullscreen (each ask is an
+/// Accessibility query a hung app can stall).
+test "an unavailable apps tiles are not probed for native fullscreen" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let (runtime, kept, missing) = ordered_out_pair("com.example.Busy")
+        runtime.backend.observe_also(spaceman.AppObservation.Unavailable {
+            app: missing.app,
+            error: "timeout"
+        })
+        let _ = spaceman.unwrap_ok(runtime.cycle(studio_display(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(missing) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.backend.native_fullscreen_probes.contains(missing)
+        assert !runtime.backend.native_fullscreen_probes.contains(kept)
+    }
+}

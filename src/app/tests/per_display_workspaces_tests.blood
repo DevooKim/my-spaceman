@@ -1,0 +1,830 @@
+/// Issue #824 Part B (`[settings] per_display_workspaces = true`): independent workspaces `1–10`
+/// on each connected display, scoped switching/moving/routing, HUD/menu display, cross-display
+/// workspace moves (`⌥⇧Tab`), and clean recovery on secondary display disconnect.
+namespace spaceman.app
+
+fn per_display_workspaces_sec_ws(n: u8) -> spaceman.WorkspaceId {
+    spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, n))
+}
+
+fn per_display_config(extra: str) -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[settings]\nper_display_workspaces = true\n$extra"))
+}
+
+fn per_display_workspaces_act(
+    mut rt: TestRuntime,
+    move outputs: spaceman.macos.DisplayOutputs,
+    move action: WorkerAction
+) -> CycleStatus needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, outputs), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    spaceman.unwrap_ok(result)
+}
+
+test "each display gets independent workspaces one through ten" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let sec_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 1 },
+            window_id: 20
+        }
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        backend.frames.insert(sec_win, frame(1050))
+        let rt = runtime_with_config(backend, per_display_config(""))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_win.app, bundle_id: "com.example.Sec" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: sec_win,
+                            frame: frame(1050),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let status = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        // Both displays start on their own Workspace "1".
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(ws(1))
+        assert rt.rt.workspaces.workspace_of(sec_win) == .Some(per_display_workspaces_sec_ws(1))
+        assert status.active == [ws(1), per_display_workspaces_sec_ws(1)]
+        assert [l.workspace.clone() for l in status.layouts] == ["1", "1"]
+        assert status.menu.len() == 2
+        assert "${status.menu[0].workspaces[0].workspace}" == "1"
+        assert "${status.menu[1].workspaces[0].workspace}" == "1"
+        assert status.menu[0].workspaces[0].workspace.index() != status.menu[1].workspaces[0].workspace.index()
+        // Pressing ⌥2 while focused on Main switches Main to 2; Secondary stays on its 1.
+        let s1 = per_display_workspaces_act(mut rt, outputs(), .SwitchWorkspace(ws(2)))
+        assert s1.active == [ws(2), per_display_workspaces_sec_ws(1)]
+        assert rt.rt.parked.contains_key(main_win)
+        assert !rt.rt.parked.contains_key(sec_win)
+        // Focus right onto Secondary's window, then press ⌥2: Secondary switches to its 2 while Main stays on 2!
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.backend.focused == .Some(sec_win)
+        let s2 = per_display_workspaces_act(mut rt, outputs(), .SwitchWorkspace(ws(2)))
+        assert s2.active == [ws(2), per_display_workspaces_sec_ws(2)]
+        assert rt.rt.parked.contains_key(sec_win)
+        // Secondary's empty Workspace 2 holds focus intent: pressing ⌥1 switches Secondary back to 1!
+        let s3 = per_display_workspaces_act(mut rt, outputs(), .SwitchWorkspace(ws(1)))
+        assert s3.active == [ws(2), per_display_workspaces_sec_ws(1)]
+        assert !rt.rt.parked.contains_key(sec_win)
+        // Clicking Main's Workspace 1 directly in the HUD / status menu (SelectWorkspace(ws(1)))
+        // switches Main even while keyboard focus is on Secondary!
+        let s4 = per_display_workspaces_act(mut rt, outputs(), .SelectWorkspace(ws(1)))
+        assert s4.active == [ws(1), per_display_workspaces_sec_ws(1)]
+        assert !rt.rt.parked.contains_key(main_win)
+    }
+}
+
+test "move focused and move workspace to display work in per display mode" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let sec_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 1 },
+            window_id: 20
+        }
+        let backend = FakeBackend { focused: .Some(sec_win), frontmost: .Some(sec_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        backend.frames.insert(sec_win, frame(1050))
+        let rt = runtime_with_config(backend, per_display_config(""))
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        bind(mut rt, per_display_workspaces_sec_ws(1), sec_win)
+        // Focused on Secondary: ⌥⇧7 (MoveFocusedFollow(7)) moves sec_win to Secondary's 7, not Main's 7!
+        let moved = per_display_workspaces_act(mut rt, outputs(), .MoveFocusedFollow(ws(7)))
+        assert rt.rt.workspaces.workspace_of(sec_win) == .Some(per_display_workspaces_sec_ws(7))
+        assert moved.active == [ws(1), per_display_workspaces_sec_ws(7)]
+        rt.backend.parked_writes.clear()
+        // ⌥⇧Tab (MoveWorkspaceToDisplay(Next)) switches Main to 7 first and moves sec_win directly
+        // on-screen without park/unpark thrash or writing [[workspaces]] overrides into config.toml!
+        let across = per_display_workspaces_act(mut rt, outputs(), .MoveWorkspaceToDisplay(.Next))
+        assert rt.rt.workspaces.workspace_of(sec_win) == .Some(ws(7))
+        assert across.active == [ws(7), per_display_workspaces_sec_ws(7)]
+        assert !rt.backend.parked_writes.contains(sec_win)
+        assert rt.backend.persisted_monitors.is_empty()
+    }
+}
+
+test "route rules target focused display workspace in per display mode" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let routed_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+            window_id: 30
+        }
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        let config = per_display_config(
+            "[[rules]]\nbundle_id = \"com.example.Routed\"\naction = \"route\"\nworkspace = 3\n"
+        )
+        let rt = runtime_with_config(backend, config)
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        // Focus empty Secondary via ⌥L, then open com.example.Routed (even with frame on Main):
+        // route workspace = 3 resolves to Secondary's Workspace 3!
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Focus(.Right))
+        assert rt.rt.focus.history().current == .Some(per_display_workspaces_sec_ws(1))
+        rt.backend.frames.insert(routed_win, frame(100))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: routed_win.app, bundle_id: "com.example.Routed" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: routed_win,
+                            frame: frame(100),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(routed_win) == .Some(per_display_workspaces_sec_ws(3))
+        assert rt.rt.parked.contains_key(routed_win)
+    }
+}
+
+test "disconnecting secondary display rehomes visible and parked windows onto main" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let sec_vis = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 1 },
+            window_id: 20
+        }
+        let sec_hidden = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+            window_id: 30
+        }
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        backend.frames.insert(sec_vis, frame(1050))
+        backend.frames.insert(sec_hidden, frame(1100))
+        let rt = runtime_with_config(backend, per_display_config(""))
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        bind(mut rt, per_display_workspaces_sec_ws(1), sec_vis)
+        bind(mut rt, per_display_workspaces_sec_ws(2), sec_hidden)
+        // Park sec_hidden onto Secondary's Workspace 2.
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_vis.app, bundle_id: "com.example.SecVis" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: sec_vis,
+                            frame: frame(1050),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_hidden.app, bundle_id: "com.example.SecHidden" },
+                    focused: .None,
+                    windows: []
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        assert rt.rt.parked.contains_key(sec_hidden)
+        // Unplug Secondary: only Main remains.
+        let single = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: spaceman.at(rt.backend.frames, main_win),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_vis.app, bundle_id: "com.example.SecVis" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: sec_vis,
+                            frame: spaceman.at(rt.backend.frames, sec_vis),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let status = per_display_workspaces_act(mut rt, single.clone(), .Retile)
+        assert status.active == [ws(1)]
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(ws(1))
+        assert rt.rt.workspaces.workspace_of(sec_vis) == .Some(ws(1))
+        assert rt.rt.workspaces.workspace_of(sec_hidden) == .Some(ws(2))
+        // Recovery frame for parked sec_hidden was clamped onto Main (0..1000), never stranded on Secondary!
+        let recovery = spaceman.unwrap(rt.rt.parked.get(sec_hidden))
+        assert single.main().frame.contains_center(recovery)
+        spaceman.unwrap_ok(rt.rt.workspaces.state().validate())
+    }
+}
+
+test "clamshell and primary display swap rehome extra pool without duplicate main pools" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let sec_vis = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 2, launched_at: 1 },
+            window_id: 20
+        }
+        let sec_hidden = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 3, launched_at: 1 },
+            window_id: 30
+        }
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        backend.frames.insert(sec_vis, frame(1050))
+        backend.frames.insert(sec_hidden, frame(1100))
+        let rt = runtime_with_config(backend, per_display_config(""))
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        bind(mut rt, per_display_workspaces_sec_ws(1), sec_vis)
+        bind(mut rt, per_display_workspaces_sec_ws(2), sec_hidden)
+        // Park sec_hidden on Secondary's Workspace 2.
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_vis.app, bundle_id: "com.example.SecVis" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: sec_vis,
+                            frame: frame(1050),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_hidden.app, bundle_id: "com.example.SecHidden" },
+                    focused: .None,
+                    windows: []
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        assert rt.rt.parked.contains_key(sec_hidden)
+        // Close laptop lid (clamshell mode): "secondary-id" is still connected, now as is_main = true!
+        let clamshell = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new(
+            [
+                spaceman.macos.DisplayOutput {
+                    id: "secondary-id",
+                    name: "Secondary",
+                    frame: spaceman.Rect { x: 0, y: 0, width: 1000, height: 800 },
+                    is_main: true
+                }
+            ]
+        ))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: spaceman.at(rt.backend.frames, main_win),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: sec_vis.app, bundle_id: "com.example.SecVis" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: sec_vis,
+                            frame: spaceman.at(rt.backend.frames, sec_vis),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let status = per_display_workspaces_act(mut rt, clamshell.clone(), .Retile)
+        assert status.active == [ws(1)]
+        assert !rt.rt.workspaces.is_enabled(per_display_workspaces_sec_ws(1))
+        assert rt.rt.workspaces.workspace_of(main_win) == .Some(ws(1))
+        assert rt.rt.workspaces.workspace_of(sec_vis) == .Some(ws(1))
+        assert rt.rt.workspaces.workspace_of(sec_hidden) == .Some(ws(2))
+        let recovery = spaceman.unwrap(rt.rt.parked.get(sec_hidden))
+        assert clamshell.main().frame.contains_center(recovery)
+        spaceman.unwrap_ok(rt.rt.workspaces.state().validate())
+    }
+}
+
+test "launch on switch works per display and routes arriving window to secondary pool" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let launched_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 9, launched_at: 1 },
+            window_id: 90
+        }
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        let config = per_display_config("[[workspaces]]\nworkspace = 2\nlaunch = \"com.example.Notes\"\n")
+        let rt = runtime_with_config(backend, config)
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        // Focus empty Secondary (sec_ws(1)), then press ⌥2: switches Secondary to sec_ws(2) and launches Notes!
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Focus(.Right))
+        let switched = per_display_workspaces_act(mut rt, outputs(), .SwitchWorkspace(ws(2)))
+        assert switched.active == [ws(1), per_display_workspaces_sec_ws(2)]
+        assert rt.backend.calls.contains(.LaunchApplication("com.example.Notes"))
+        // Notes opens its initial window on Main's coordinates while Secondary shows sec_ws(2):
+        // pending launch routes it straight onto sec_ws(2) on Secondary!
+        rt.backend.frames.insert(launched_win, frame(100))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: launched_win.app, bundle_id: "com.example.Notes" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: launched_win,
+                            frame: frame(100),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(launched_win) == .Some(per_display_workspaces_sec_ws(2))
+        assert spaceman.at(rt.backend.frames, launched_win).x >= 1000
+    }
+}
+
+test "relaunched routed app keeps remembered display pool and split weights" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let main_win = window(10)
+        let coder_v1 = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 20, launched_at: 1 },
+            window_id: 200
+        }
+        let logs = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 30, launched_at: 1 },
+            window_id: 300
+        }
+        let config = per_display_config(
+            "[[rules]]\nbundle_id = \"com.example.Coder\"\naction = \"route\"\nworkspace = 2\n[[rules]]\nbundle_id = \"com.example.Logs\"\naction = \"route\"\nworkspace = 2\n"
+        )
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        let rt = runtime_with_config(backend, config)
+        rt.restore_window_memory(spaceman.window_memory.WindowMemory.default())
+        rt.rt.memory.started_at = .Some(rt.backend.now() - RECALL_WINDOW)
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        // Focus Secondary and switch Secondary to sec_ws(2), then open Coder and Logs there at 70/30.
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Focus(.Right))
+        let _ = per_display_workspaces_act(mut rt, outputs(), .SwitchWorkspace(ws(2)))
+        rt.backend.frames.insert(coder_v1, frame(1050))
+        rt.backend.frames.insert(logs, frame(1550))
+        rt.backend.focused = .Some(coder_v1)
+        rt.backend.frontmost = .Some(coder_v1.app)
+        rt.backend.observation = .Some(obs_two(
+            coder_v1,
+            frame(1050),
+            frame(1550),
+            spaceman.at(rt.backend.frames, main_win),
+            main_win,
+            logs
+        ))
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        let _ = per_display_workspaces_act(mut rt, outputs(), .ResizeTo(.Horizontal, 700))
+        assert spaceman.at(rt.backend.frames, coder_v1).width == 700
+        assert spaceman.at(rt.backend.frames, logs).width == 300
+        // Settle window memory on sec_ws(2).
+        rt.backend.observation = .Some(obs_two(
+            coder_v1,
+            spaceman.at(rt.backend.frames, coder_v1),
+            spaceman.at(rt.backend.frames, logs),
+            spaceman.at(rt.backend.frames, main_win),
+            main_win,
+            logs
+        ))
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        rt.backend.advance(MEMORY_SETTLE + spaceman.seconds(1))
+        rt.backend.observation = .Some(obs_two(
+            coder_v1,
+            spaceman.at(rt.backend.frames, coder_v1),
+            spaceman.at(rt.backend.frames, logs),
+            spaceman.at(rt.backend.frames, main_win),
+            main_win,
+            logs
+        ))
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        assert rt.rt.memory.memory.get("com.example.Coder").is_some()
+        // Hide sec_ws(2) by switching Secondary back to sec_ws(1), then focus Main (ws(1)).
+        let _ = per_display_workspaces_act(mut rt, outputs(), .SwitchWorkspace(ws(1)))
+        rt.backend.focused = .Some(main_win)
+        rt.backend.frontmost = .Some(main_win.app)
+        let _ = per_display_workspaces_act(mut rt, outputs(), .SelectWorkspace(ws(1)))
+        // Coder quits while hidden on sec_ws(2) and relaunches within RELAUNCH_WINDOW, spawning on Main!
+        let running: Set<spaceman.AppInstanceId> = {
+            let out: Set<spaceman.AppInstanceId> = Set.new()
+            for item in [main_win.app, logs.app] {
+                let _ = out.insert(item)
+            }
+            out
+        }
+        let _ = rt.backend.frames.remove(coder_v1)
+        rt.backend.running_apps = .Some(running.clone())
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: spaceman.at(rt.backend.frames, main_win),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        let coder_v2 = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 21, launched_at: 2 },
+            window_id: 201
+        }
+        let _ = running.insert(coder_v2.app)
+        rt.backend.running_apps = .Some(running)
+        rt.backend.advance(spaceman.seconds(2))
+        rt.backend.frames.insert(coder_v2, frame(100))
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: spaceman.at(rt.backend.frames, main_win),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: coder_v2.app, bundle_id: "com.example.Coder" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: coder_v2,
+                            frame: frame(100),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        // Relaunched Coder returns to Secondary's sec_ws(2) (NOT Main's ws(2)) AND keeps its 700/300 split!
+        assert rt.rt.workspaces.workspace_of(coder_v2) == .Some(per_display_workspaces_sec_ws(2))
+        assert rt.rt.workspaces.workspace_of(coder_v2) == rt.rt.workspaces.workspace_of(logs)
+        let _ = per_display_workspaces_act(mut rt, outputs(), .SelectWorkspace(per_display_workspaces_sec_ws(2)))
+        assert spaceman.at(rt.backend.frames, coder_v2).x == 1000
+        assert spaceman.at(rt.backend.frames, coder_v2).width == 700
+        assert spaceman.at(rt.backend.frames, logs).width == 300
+    }
+}
+
+priv fn obs_two(
+    coder: spaceman.PhysicalWindowId,
+    coder_rect: spaceman.Rect,
+    logs_rect: spaceman.Rect,
+    main_rect: spaceman.Rect,
+    main_win: spaceman.PhysicalWindowId,
+    logs: spaceman.PhysicalWindowId
+) -> spaceman.NativeObservation {
+    spaceman.NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: [
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                focused: .None,
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: main_win,
+                        frame: main_rect,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            },
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: coder.app, bundle_id: "com.example.Coder" },
+                focused: .Some(coder),
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: coder,
+                        frame: coder_rect,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            },
+            spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: logs.app, bundle_id: "com.example.Logs" },
+                focused: .None,
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: logs,
+                        frame: logs_rect,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+test "numbered workspace route ignores leftover monitor while named workspace keeps it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let m = spaceman.unwrap_ok(spaceman.WorkspaceId.named('M'))
+        let main_win = window(10)
+        let num_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 40, launched_at: 1 },
+            window_id: 400
+        }
+        let named_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 50, launched_at: 1 },
+            window_id: 500
+        }
+        let config = per_display_config(
+            "[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\n[[workspaces]]\nworkspace = \"M\"\nmonitor = \"secondary\"\n[[rules]]\nbundle_id = \"com.example.Num\"\naction = \"route\"\nworkspace = 3\n[[rules]]\nbundle_id = \"com.example.Named\"\naction = \"route\"\nworkspace = \"M\"\n"
+        )
+        let backend = FakeBackend { focused: .Some(main_win), frontmost: .Some(main_win.app) }
+        backend.frames.insert(main_win, frame(50))
+        backend.frames.insert(num_win, frame(100))
+        backend.frames.insert(named_win, frame(150))
+        let rt = runtime_with_config(backend, config)
+        rt.note_outputs(outputs())
+        bind(mut rt, ws(1), main_win)
+        assert rt.rt.workspaces.assignment(m) == .Secondary
+        rt.backend.observation = .Some(spaceman.NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: [
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: main_win.app, bundle_id: "com.example.Main" },
+                    focused: .Some(main_win),
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: main_win,
+                            frame: frame(50),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: num_win.app, bundle_id: "com.example.Num" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: num_win,
+                            frame: frame(100),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                },
+                spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: named_win.app, bundle_id: "com.example.Named" },
+                    focused: .None,
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: named_win,
+                            frame: frame(150),
+                            resizable: true,
+                            title: .None,
+                            document: .None
+                        }
+                    ]
+                }
+            ]
+        })
+        let _ = per_display_workspaces_act(mut rt, outputs(), .Retile)
+        assert rt.rt.workspaces.workspace_of(num_win) == .Some(ws(3))
+        assert rt.rt.workspaces.workspace_of(named_win) == .Some(m)
+        let named_recovery = spaceman.unwrap(rt.rt.parked.get(named_win))
+        assert named_recovery.x >= 1000
+    }
+}
+
+test "per display named workspaces boot switch restart and unplug cleanly" {
+    provide { spaceman.Log.Null } {
+        let outs = outputs()
+        let ext = outs.displays()[1].id.clone()
+        let named_a = spaceman.unwrap_ok(spaceman.WorkspaceId.named('A'))
+        let main_only = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outs.main().to_owned()]))
+        // 1. monitor = '<ext>' cold boots onto pool workspace 1 (not A), and restart preserves pool workspace 3.
+        let cfg_uuid = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = '$ext'\n"
+        ))
+        let rt = runtime_with_config(FakeBackend.default(), cfg_uuid.clone())
+        rt.sync_display_pools(outs)
+        let pool1_ws1 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 1))
+        let pool1_ws3 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 3))
+        assert visible_on_ext_2(rt, outs, ext) == .Some(pool1_ws1)
+        rt.rt.workspaces.switch_on(ext, pool1_ws3, .Some(pool1_ws1))
+        let saved_ws3 = rt.rt.workspaces.state()
+        let restarted = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            cfg_uuid.clone(),
+            .Some(saved_ws3)
+        )
+        restarted.sync_display_pools(outs)
+        assert visible_on_ext_2(restarted, outs, ext) == .Some(pool1_ws3)
+        // Switching to A and restarting preserves A on ext.
+        restarted.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws3))
+        let saved_a = restarted.rt.workspaces.state()
+        let restarted_a = TestRuntime.with_backend_config_state(
+            .Both,
+            FakeBackend.default(),
+            Map.new(),
+            cfg_uuid,
+            .Some(saved_a)
+        )
+        restarted_a.sync_display_pools(outs)
+        assert visible_on_ext_2(restarted_a, outs, ext) == .Some(named_a)
+        // Unplug + reconnect while showing A preserves A; while showing pool ws 3 restores pool ws 1.
+        restarted_a.sync_display_pools(main_only)
+        restarted_a.sync_display_pools(outs)
+        assert visible_on_ext_2(restarted_a, outs, ext) == .Some(named_a)
+        rt.sync_display_pools(main_only)
+        rt.sync_display_pools(outs)
+        assert visible_on_ext_2(rt, outs, ext) == .Some(pool1_ws1)
+        // 2. monitor = 'secondary': switching to A AFTER initial sync_display_pools works,
+        //    unplug while showing A restores A, and unplug after switching away to pool ws 2 restores pool ws 1.
+        let cfg_sec = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nper_display_workspaces = true\n\n[[workspaces]]\nworkspace = 'A'\nmonitor = 'secondary'\n"
+        ))
+        let rt_sec = runtime_with_config(FakeBackend.default(), cfg_sec)
+        rt_sec.sync_display_pools(outs)
+        assert visible_on_ext_2(rt_sec, outs, ext) == .Some(pool1_ws1)
+        rt_sec.rt.workspaces.switch_on(ext, named_a, .Some(pool1_ws1))
+        assert visible_on_ext_2(rt_sec, outs, ext) == .Some(named_a)
+        rt_sec.sync_display_pools(main_only)
+        rt_sec.sync_display_pools(outs)
+        assert visible_on_ext_2(rt_sec, outs, ext) == .Some(named_a)
+        let pool1_ws2 = spaceman.unwrap(spaceman.WorkspaceId.for_pool(1, 2))
+        rt_sec.rt.workspaces.switch_on(ext, pool1_ws2, .Some(named_a))
+        assert visible_on_ext_2(rt_sec, outs, ext) == .Some(pool1_ws2)
+        rt_sec.sync_display_pools(main_only)
+        rt_sec.sync_display_pools(outs)
+        assert visible_on_ext_2(rt_sec, outs, ext) == .Some(pool1_ws1)
+    }
+}
+
+priv fn visible_on_ext_2(
+    rt: TestRuntime,
+    outs: spaceman.macos.DisplayOutputs,
+    ext: str
+) -> Option<spaceman.WorkspaceId> {
+    if spaceman.find_view(rt.visible_workspaces(outs), { item => item.display_id == ext }) is .Some(resolved) {
+        .Some(resolved.workspace)
+    } else { .None }
+}
+
+test "menu number shortcuts bind only to focused display" {
+    let rt = runtime_with_config(FakeBackend.default(), per_display_config(""))
+    let menu = rt.status(0, outputs()).menu
+    assert menu[0].bind_number_shortcuts && !menu[1].bind_number_shortcuts
+    rt.record_focused_workspace(per_display_workspaces_sec_ws(1))
+    let menu = rt.status(0, outputs()).menu
+    assert !menu[0].bind_number_shortcuts && menu[1].bind_number_shortcuts
+}

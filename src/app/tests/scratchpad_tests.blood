@@ -1,0 +1,732 @@
+namespace spaceman.app
+
+fn lab() -> spaceman.config.Config {
+    spaceman.unwrap_ok(spaceman.config.Config.parse("version = 1\n[labs]\nscratchpad = true\n"))
+}
+
+/// Windows 10 and 20 tiled on Workspace 1 and window 30 parked on Workspace 2, all on the
+/// main display; window 10 is focused.
+fn scratchpad_runtime(move config: spaceman.config.Config) -> TestRuntime needs { spaceman.Log, std.sys.Clock } {
+    let windows: [(spaceman.PhysicalWindowId, spaceman.Rect); 3] = [
+        (window(10), frame(50)),
+        (window(20), frame(500)),
+        (window(30), frame(200))
+    ]
+    let backend = FakeBackend {
+        frames: {
+            let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+            for item in windows {
+                out.insert(item.0, item.1)
+            }
+            out
+        },
+        focused: .Some(window(10)),
+        frontmost: .Some(window(10).app),
+        observation: .Some(observation_for_windows("com.example.Test", window(10), windows))
+    }
+    let runtime = runtime_with_config(backend, config)
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(10))
+    bind(mut runtime, spaceman.WorkspaceId.ONE, window(20))
+    bind(mut runtime, spaceman.WorkspaceId.TWO, window(30))
+    let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+    assert runtime.rt.parked.contains_key(window(30))
+    runtime.backend.calls.clear()
+    runtime
+}
+
+fn scratchpad_run(
+    mut runtime: TestRuntime,
+    move action: WorkerAction
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    match runtime.execute(.Action(action, outputs()), std.sync.Atomic.new(false)) {
+        .Some(.Status { result, .. }) => result
+        _ => assert false
+    }
+}
+
+fn scratchpad(
+    mut runtime: TestRuntime,
+    command: spaceman.scratchpad.ScratchpadCommand
+) -> Result<CycleStatus, WorkerError> needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    scratchpad_run(mut runtime, .Scratchpad(command))
+}
+
+fn error(move result: Result<CycleStatus, WorkerError>) -> str {
+    match result {
+        .Ok(_) => assert false
+        .Err(error) => "${error}"
+    }
+}
+
+fn on_screen(runtime: TestRuntime, window: spaceman.PhysicalWindowId) -> bool {
+    outputs().frames().any({ item => item.contains_center(spaceman.at(runtime.backend.frames, window)) })
+}
+
+/// Where a window without a remembered size is summoned on the main display.
+fn summoned() -> spaceman.Rect { spaceman.scratchpad.summon_frame(outputs().main().frame, .None) }
+
+fn pad(runtime: TestRuntime) -> spaceman.scratchpad.Scratchpad { runtime.rt.workspaces.scratchpad() }
+
+fn assert_hidden(runtime: TestRuntime, window: spaceman.PhysicalWindowId) {
+    assert pad(runtime).contains(window)
+    assert spaceman.unwrap(pad(runtime).entry(window)).shown_on == .None
+    assert runtime.rt.parked.contains_key(window)
+    assert runtime.backend.persisted.contains(window)
+    assert runtime.rt.workspaces.workspace_of_any(window) == .None
+    assert !on_screen(runtime, window)
+}
+
+test "marking a tiled window parks it durably and reflows its siblings" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let original = spaceman.at(runtime.backend.frames, marked)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        assert_hidden(runtime, marked)
+        assert runtime.rt.parked.index(marked) == original
+        assert spaceman.at(runtime.backend.persisted, marked) == original
+        let persisted = spaceman.unwrap(runtime.backend.calls.find_index({ item => item == .Persist }))
+        let moved = spaceman.unwrap(runtime.backend.calls.find_index({ item =>
+            item is .SetPosition(window, _) && window == marked
+        }))
+        assert persisted < moved
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows() == [window(20)]
+        assert spaceman.at(runtime.backend.frames, window(20)) == outputs().main().frame
+        assert runtime.backend.focused == .Some(window(20))
+        // Later cycles leave it hidden instead of recovering it as a stray window.
+        for item in 0..3 {
+            let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .Retile))
+            assert_hidden(runtime, marked)
+        }
+    }
+}
+
+test "summoning on workspace two floats it centred without disturbing the tiles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        let tile = spaceman.at(runtime.backend.frames, window(30))
+        assert tile == outputs().main().frame
+        let status = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+        assert status.hud.is_some()
+        assert spaceman.at(runtime.backend.frames, marked) == summoned()
+        assert runtime.rt.workspaces.floating_workspace_of(marked) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.workspaces.is_manual_float(marked)
+        assert spaceman.unwrap(pad(runtime).entry(marked)).shown_on == .Some(spaceman.WorkspaceId.TWO)
+        assert !runtime.rt.parked.contains_key(marked)
+        assert !runtime.backend.persisted.contains(marked)
+        assert runtime.backend.focused == .Some(marked)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.TWO).bound_windows() == [window(30)]
+        assert spaceman.at(runtime.backend.frames, window(30)) == tile
+        for item in 0..3 {
+            let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .Retile))
+            assert spaceman.at(runtime.backend.frames, marked) == summoned()
+            assert runtime.rt.workspaces.workspace_of(marked) == .None
+        }
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+        assert_hidden(runtime, marked)
+        assert runtime.rt.parked.index(marked) == summoned()
+        assert runtime.backend.focused == .Some(window(30))
+        assert spaceman.at(runtime.backend.frames, window(30)) == tile
+    }
+}
+
+test "marking a shown scratchpad window tiles it on the current workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        assert !pad(runtime).contains(marked)
+        assert !runtime.rt.workspaces.is_manual_float(marked)
+        assert runtime.rt.workspaces.workspace_of(marked) == .Some(spaceman.WorkspaceId.TWO)
+        let bound = runtime.rt.workspaces.engine(spaceman.WorkspaceId.TWO).bound_windows()
+        assert bound.len() == 2
+        assert bound.contains(window(30))
+        assert !runtime.rt.parked.contains_key(marked)
+    }
+}
+
+test "toggles cycle through several scratchpad windows" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        runtime.backend.focused = .Some(window(20))
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows().is_empty()
+        let items: Vec<u32> = [10, 20, 10]
+        for expected in items {
+            let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+            let shown = pad(runtime).shown_on(spaceman.WorkspaceId.ONE)
+            assert shown == [window(expected)]
+            assert on_screen(runtime, window(expected))
+            let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+            assert_hidden(runtime, window(expected))
+        }
+        assert_hidden(runtime, window(20))
+    }
+}
+
+test "a closed scratchpad window is pruned with its recovery frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let closed = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        let _ = runtime.backend.frames.remove(closed)
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .Retile))
+        assert !pad(runtime).contains(closed)
+        assert !runtime.rt.parked.contains_key(closed)
+        assert !runtime.backend.persisted.contains(closed)
+        assert error(scratchpad(mut runtime, .Toggle)) == "Scratchpad is empty"
+    }
+}
+
+test "a shown window hides when its workspace is switched away and stays hidden" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+        assert runtime.rt.workspaces.floating_workspace_of(marked) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        assert_hidden(runtime, marked)
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .SwitchWorkspace(spaceman.WorkspaceId.ONE)))
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .Retile))
+        assert_hidden(runtime, marked)
+        assert on_screen(runtime, window(20))
+    }
+}
+
+test "pause restores hidden scratchpad windows without leaks" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let original = spaceman.at(runtime.backend.frames, marked)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        let result = runtime.execute(.RestoreAll(.Some(outputs())), std.sync.Atomic.new(false))
+        assert result is .Some(.Restored { failed: 0, .. })
+        assert runtime.rt.parked.is_empty()
+        assert runtime.backend.persisted.is_empty()
+        assert pad(runtime).is_empty()
+        assert spaceman.at(runtime.backend.frames, marked) == original
+    }
+}
+
+test "a crash while hidden restores the window on the next start" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let original = spaceman.at(runtime.backend.frames, marked)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        let persisted = runtime.backend.persisted.clone()
+        let backend = std.mem.take(mut runtime.backend)
+        backend.calls.clear()
+        // A new agent starts from parked-windows.json alone: the scratchpad is not persisted.
+        let restarted = TestRuntime.with_backend_and_config(.Both, backend, persisted, lab())
+        let _ = spaceman.unwrap_ok(restarted.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert !restarted.rt.parked.contains_key(marked)
+        assert !restarted.backend.persisted.contains(marked)
+        assert (spaceman.at(restarted.backend.frames, marked).x, spaceman.at(restarted.backend.frames, marked).y) == (
+            original.x,
+            original.y
+        )
+    }
+}
+
+test "turning the lab off brings hidden windows back" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let marked = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        runtime.replace_config(spaceman.config.Config.default())
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut runtime, .Retile))
+        assert pad(runtime).is_empty()
+        assert !runtime.rt.parked.contains_key(marked)
+        assert !runtime.backend.persisted.contains(marked)
+        assert on_screen(runtime, marked)
+    }
+}
+
+test "the scratchpad does nothing while the lab is off" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(spaceman.config.Config.default())
+        let items: Vec<spaceman.scratchpad.ScratchpadCommand> = [.Mark, .Toggle]
+        for command in items {
+            let error = error(scratchpad(mut runtime, command))
+            assert error.starts_with("Scratchpad is off")
+        }
+        assert pad(runtime).is_empty()
+        assert !runtime.rt.parked.contains_key(window(10))
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows().len() == 2
+        assert !runtime.backend.calls.any({ item => item is .SetPosition(_, _) })
+    }
+}
+
+test "an empty scratchpad toggle is a clean no op" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        assert error(scratchpad(mut runtime, .Toggle)) == "Scratchpad is empty"
+        assert runtime.backend.calls.is_empty()
+    }
+}
+
+test "adding a display reparks hidden scratchpad windows without dropping membership" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let single = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+        let runtime = scratchpad_runtime(lab())
+        let .Some(.Status { result, .. }) = runtime.execute(
+            .Action(.Retile, single.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+        let .Some(.Status { result, .. }) = runtime.execute(
+            .Action(.Scratchpad(.Mark), single.clone()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+        assert pad(runtime).hidden().contains(window(10))
+        assert !spaceman.geometry.shows_on(
+            spaceman.at(runtime.backend.frames, window(10)),
+            [item for item in single.frames()]
+        )
+        // Connect a second display over the right parking edge: hidden scratchpad window stays hidden.
+        let .Some(.Status { result, .. }) = runtime.execute(
+            .Action(.Retile, outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+        let all_displays = [item for item in outputs().frames()]
+        assert !spaceman.geometry.shows_on(spaceman.at(runtime.backend.frames, window(10)), all_displays)
+        assert pad(runtime).hidden().contains(window(10))
+        assert runtime.rt.workspaces.workspace_of_any(window(10)) == .None
+        assert runtime.rt.parked.contains_key(window(10))
+        // Summoning it still reveals it cleanly.
+        let .Some(.Status { result, .. }) = runtime.execute(
+            .Action(.Scratchpad(.Toggle), outputs()),
+            std.sync.Atomic.new(false)
+        ) else { assert false }
+        let _ = spaceman.unwrap_ok(result)
+        assert pad(runtime).entry(window(10)) is .Some(entry) && entry.shown_on.is_some()
+        assert spaceman.geometry.shows_on(spaceman.at(runtime.backend.frames, window(10)), all_displays)
+    }
+}
+
+test "delayed scratchpad summon stays centered when a later cycle confirms it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let runtime = scratchpad_runtime(lab())
+        let w = window(10)
+        // Tile and then hide into scratchpad.
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Mark))
+        assert runtime.rt.parked.contains_key(w)
+        let parked_pos = spaceman.at(runtime.backend.frames, w)
+        // Simulate a lagging window server: reports the old parked frame during summon's immediate check.
+        runtime.backend.server_frames.insert(w, parked_pos)
+        runtime.backend.frozen_server_frames = true
+        let _ = spaceman.unwrap_ok(scratchpad(mut runtime, .Toggle))
+        runtime.backend.frozen_server_frames = false
+        let centered = spaceman.at(runtime.backend.frames, w)
+        assert centered == spaceman.Rect { x: 125, y: 100, width: 750, height: 600 }
+        assert runtime.rt.parked.contains_key(w)
+        assert runtime.rt.parked.summon_destination(w) == .Some(centered)
+        // Expire the retry throttle and let the window server catch up to the centered frame.
+        runtime.backend.advance(spaceman.seconds(5))
+        runtime.backend.server_frames.insert(w, centered)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert spaceman.at(runtime.backend.frames, w) == centered
+        assert !runtime.rt.parked.contains_key(w)
+        assert runtime.rt.parked.summon_destination(w) == .None
+    }
+}
+
+test "second toggle supersedes an unconfirmed scratchpad summon with a park write" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = scratchpad_runtime(lab())
+        let w = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Mark))
+        assert_hidden(rt, w)
+        let parked = spaceman.at(rt.backend.frames, w)
+        rt.backend.server_frames.insert(w, parked)
+        rt.backend.frozen_server_frames = true
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        assert rt.rt.parked.summon_destination(w).is_some()
+        rt.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        assert rt.backend.calls.any({ item =>
+            item is .SetPosition(
+                target_window,
+                target
+            ) && (target_window == w && !spaceman.geometry.shows_on(target, [item for item in outputs().frames()]))
+        })
+        assert rt.rt.parked.summon_destination(w) == .None
+        assert_hidden(rt, w)
+    }
+}
+
+test "background bounds reassertion reparks hidden scratchpad window while frontmost honors it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let target = window(10)
+        let other = window(20)
+        other.app.pid = 2
+        let snapshot = observation_for("com.example.Target", target, frame(50))
+        spaceman.extend(mut snapshot.applications, move observation_for(
+            "com.example.Other",
+            other,
+            frame(500)
+        ).applications)
+        let backend = FakeBackend {
+            frames: {
+                let out: Map<spaceman.PhysicalWindowId, spaceman.Rect> = Map.new()
+                for item in [(target, frame(50)), (other, frame(500))] {
+                    out.insert(item.0, item.1)
+                }
+                out
+            },
+            focused: .Some(target),
+            frontmost: .Some(target.app),
+            observation: .Some(snapshot)
+        }
+        let rt = runtime_with_config(backend, lab())
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .Retile))
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Mark))
+        assert_hidden(rt, target)
+        let recovery = rt.rt.parked.index(target)
+        // Expire settle grace and simulate a background app reasserting saved bounds
+        // while another app stays frontmost.
+        rt.backend.focused = .Some(other)
+        rt.backend.frontmost = .Some(other.app)
+        rt.backend.advance(spaceman.seconds(5))
+        rt.backend.frames.insert(target, recovery)
+        rt.backend.server_frames.insert(target, recovery)
+        for item in 0..3 {
+            let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .Retile))
+        }
+        assert_hidden(rt, target)
+        assert rt.rt.parked.get(target) == .Some(recovery)
+        assert rt.backend.persisted.get_cloned(target) == .Some(recovery)
+        assert rt.rt.workspaces.workspace_of_any(target) == .None
+        // Still summonable via Toggle.
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        assert (if pad(rt).entry(target) is .Some(e) {
+            e.shown_on
+        } else { Option<spaceman.WorkspaceId>.None }) == .Some(spaceman.WorkspaceId.ONE)
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        assert_hidden(rt, target)
+        // Control: frontmost activation still honors the reappearance and adopts it.
+        let recovery = rt.rt.parked.index(target)
+        rt.backend.advance(spaceman.seconds(5))
+        rt.backend.frames.insert(target, recovery)
+        rt.backend.server_frames.insert(target, recovery)
+        rt.backend.focused = .Some(target)
+        rt.backend.frontmost = .Some(target.app)
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .Retile))
+        assert !pad(rt).contains(target)
+        assert !rt.rt.parked.contains_key(target)
+        assert rt.rt.workspaces.workspace_of_any(target) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "tiling an unconfirmed scratchpad summon keeps tiles separate after arrival" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = scratchpad_runtime(lab())
+        let w = window(10)
+        let sibling = window(20)
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Mark))
+        assert_hidden(rt, w)
+        rt.backend.server_frames.insert(w, spaceman.at(rt.backend.frames, w))
+        rt.backend.frozen_server_frames = true
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        assert rt.rt.parked.summon_destination(w).is_some()
+        // Tile while the summon is still unconfirmed.
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .ToggleFloat))
+        assert rt.rt.workspaces.workspace_of(w) == .Some(spaceman.WorkspaceId.ONE)
+        assert !pad(rt).contains(w)
+        let tile_frame = spaceman.at(rt.backend.frames, w)
+        assert tile_frame != spaceman.at(rt.backend.frames, sibling)
+        // Delayed tile move arrives and retry throttle expires: later cycle must not
+        // overwrite the tile with its pre-summon recovery frame.
+        rt.backend.server_frames.insert(w, tile_frame)
+        rt.backend.frozen_server_frames = false
+        rt.backend.advance(spaceman.seconds(5))
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .Retile))
+        assert spaceman.at(rt.backend.frames, w) == tile_frame
+        assert spaceman.at(rt.backend.frames, w) != spaceman.at(rt.backend.frames, sibling)
+        assert !rt.rt.parked.contains_key(w)
+        assert !rt.backend.persisted.contains(w)
+    }
+}
+
+test "switching away before delayed summon confirmation remembers floated size" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = scratchpad_runtime(lab())
+        let w = window(10)
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Mark))
+        assert_hidden(rt, w)
+        rt.backend.server_frames.insert(w, spaceman.at(rt.backend.frames, w))
+        rt.backend.frozen_server_frames = true
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        assert spaceman.at(rt.backend.frames, w) == summoned()
+        assert rt.rt.parked.summon_destination(w).is_some()
+        // Summon arrives on the window server, then the user switches away before a cycle confirms it.
+        rt.backend.frozen_server_frames = false
+        rt.backend.server_frames.insert(w, summoned())
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO)))
+        assert_hidden(rt, w)
+        assert spaceman.unwrap(pad(rt).entry(w)).size == .Some((750, 600))
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE)))
+        let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Toggle))
+        let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, .Retile))
+        assert spaceman.at(rt.backend.frames, w) == summoned()
+        assert spaceman.at(rt.backend.server_frames, w) == summoned()
+        assert rt.rt.parked.summon_destination(w) == .None
+        assert !rt.rt.parked.contains_key(w)
+    }
+}
+
+/// Window `id` of an app of its own.
+fn own_app(id: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId { app: spaceman.AppInstanceId { pid: id.to_i32(), launched_at: 1 }, window_id: id }
+}
+
+fn report_own(mut rt: TestRuntime, id: u32) {
+    rt.backend.focused = .Some(own_app(id))
+    rt.backend.frontmost = .Some(own_app(id).app)
+}
+
+/// Runs `action` while the apps of windows 10, 20 and 30 answer; only the reported window has focus.
+fn lagging_act(mut rt: TestRuntime, move action: WorkerAction) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let applications: Vec<spaceman.AppObservation> = []
+    let ids: Vec<u32> = [10, 20, 30]
+    for id in ids {
+        let window = own_app(id)
+        applications.push(spaceman.AppObservation.Complete {
+            app: spaceman.ObservedApplication { id: window.app, bundle_id: "com.example.App$id" },
+            focused: rt.backend.focused.filter({ focused => focused == window }),
+            windows: [
+                spaceman.ObservedWindow {
+                    id: window,
+                    frame: spaceman.at(rt.backend.frames, window),
+                    resizable: true,
+                    title: .None,
+                    document: .None
+                }
+            ]
+        })
+    }
+    rt.backend.observation = .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications })
+    let _ = spaceman.unwrap_ok(scratchpad_run(mut rt, move action))
+}
+
+/// Windows 10 and 20 on Workspace 1, window 30 on Workspace 6 of the other display; 10 is focused.
+fn three_apps() -> TestRuntime {
+    let backend = FakeBackend {
+        frames: spaceman.map_of([(own_app(10), frame(50)), (own_app(20), frame(500)), (own_app(30), frame(1050))]),
+        focused: .Some(own_app(10)),
+        frontmost: .Some(own_app(10).app)
+    }
+    let rt = runtime_with_config(backend, lab())
+    bind(mut rt, spaceman.WorkspaceId.ONE, own_app(10))
+    bind(mut rt, spaceman.WorkspaceId.ONE, own_app(20))
+    bind(mut rt, spaceman.WorkspaceId.SIX, own_app(30))
+    rt
+}
+
+/// `three_apps` with window 20 summoned from the scratchpad.
+fn twenty_shown() -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let rt = three_apps()
+    report_own(mut rt, 20)
+    lagging_act(mut rt, .Scratchpad(.Mark))
+    lagging_act(mut rt, .Scratchpad(.Toggle))
+    assert spaceman.unwrap(pad(rt).entry(own_app(20))).shown_on == .Some(spaceman.WorkspaceId.ONE)
+    rt
+}
+
+fn hidden_ids(rt: TestRuntime) -> Vec<u32> {
+    let ids = [entry.window.window_id for entry in pad(rt).entries() if entry.shown_on.is_none()]
+    ids.sort()
+    ids
+}
+
+test "scratchpad actions honor and track pending focus during activation lag" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [true, false]
+        for stale in items {
+            // 1. Focus right 10 -> 20, then Mark hides 20.
+            let rt = three_apps()
+            lagging_act(mut rt, .Focus(.Right))
+            if stale { report_own(mut rt, 10) }
+            lagging_act(mut rt, .Scratchpad(.Mark))
+            assert hidden_ids(rt) == [20]
+            // 2. Hide 20, focus right 10 -> 30 on secondary, Toggle summons onto ws 6.
+            let rt = three_apps()
+            report_own(mut rt, 20)
+            lagging_act(mut rt, .Scratchpad(.Mark))
+            lagging_act(mut rt, .Focus(.Right))
+            if stale { report_own(mut rt, 10) }
+            lagging_act(mut rt, .Scratchpad(.Toggle))
+            assert spaceman.unwrap(pad(rt).entry(own_app(20))).shown_on == .Some(spaceman.WorkspaceId.SIX)
+            // 3. Summon 20, then Mark tiles 20 instead of hiding 10.
+            let rt = twenty_shown()
+            if stale { report_own(mut rt, 10) }
+            lagging_act(mut rt, .Scratchpad(.Mark))
+            assert hidden_ids(rt).is_empty()
+            assert rt.rt.workspaces.workspace_of(own_app(20)) == .Some(spaceman.WorkspaceId.ONE)
+            // 4. Summon 20, then ToggleFloat tiles 20 instead of floating 10.
+            let rt = twenty_shown()
+            if stale { report_own(mut rt, 10) }
+            lagging_act(mut rt, .ToggleFloat)
+            assert rt.rt.workspaces.workspace_of(own_app(20)) == .Some(spaceman.WorkspaceId.ONE)
+            assert rt.rt.workspaces.floating_workspace_of(own_app(10)) == .None
+            // 5. Hide shown 20 (focuses 10), then Mark hides 10 while AX still reports 20.
+            let rt = twenty_shown()
+            lagging_act(mut rt, .Scratchpad(.Toggle))
+            if stale { report_own(mut rt, 20) }
+            lagging_act(mut rt, .Scratchpad(.Mark))
+            assert hidden_ids(rt) == [10, 20]
+        }
+    }
+}
+
+test "mark after quick focus and summon ignores intermediate focus report" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<u32> = [20, 30]
+        for reported_after_summon in items {
+            let backend = FakeBackend {
+                frames: spaceman.map_of([(own_app(10), frame(50)), (own_app(20), frame(500)), (own_app(30), frame(200))]),
+                focused: .Some(own_app(10)),
+                frontmost: .Some(own_app(10).app)
+            }
+            let rt = runtime_with_config(backend, lab())
+            bind(mut rt, spaceman.WorkspaceId.ONE, own_app(10))
+            bind(mut rt, spaceman.WorkspaceId.ONE, own_app(20))
+            bind(mut rt, spaceman.WorkspaceId.TWO, own_app(30))
+            lagging_act(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.TWO))
+            report_own(mut rt, 30)
+            lagging_act(mut rt, .Scratchpad(.Mark))
+            lagging_act(mut rt, .SwitchWorkspace(spaceman.WorkspaceId.ONE))
+            report_own(mut rt, 10)
+            // 10 -> 20, AX lags at 10, summon 30, AX catches up only to intermediate 20 before Mark.
+            lagging_act(mut rt, .Focus(.Right))
+            report_own(mut rt, 10)
+            lagging_act(mut rt, .Scratchpad(.Toggle))
+            report_own(mut rt, reported_after_summon)
+            lagging_act(mut rt, .Scratchpad(.Mark))
+            report_own(mut rt, 30)
+            lagging_act(mut rt, .Retile)
+            assert !pad(rt).contains(own_app(30))
+            assert !pad(rt).contains(own_app(20))
+            assert rt.rt.workspaces.workspace_of(own_app(30)) == .Some(spaceman.WorkspaceId.ONE)
+            assert rt.rt.workspaces.workspace_of(own_app(20)) == .Some(spaceman.WorkspaceId.ONE)
+            assert rt.rt.parked.is_empty()
+        }
+    }
+}
+
+test "settled scratchpad summon confirms translated target after display removal" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let w = window(10)
+        let other = window(20)
+        let backend = FakeBackend {
+            frames: spaceman.map_of([(w, frame(500)), (other, frame(1050))]),
+            focused: .Some(w),
+            frontmost: .Some(w.app),
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                w,
+                [(w, frame(500)), (other, frame(1050))]
+            ))
+        }
+        let rt = runtime_with_config(backend, lab())
+        bind(mut rt, spaceman.WorkspaceId.ONE, w)
+        bind(mut rt, spaceman.WorkspaceId.SIX, other)
+        let cancelled = std.sync.Atomic.new(false)
+        exec(mut rt, .Retile, outputs(), cancelled)
+        exec(mut rt, .Scratchpad(.Mark), outputs(), cancelled)
+        let parked = spaceman.at(rt.backend.frames, w)
+        rt.backend.server_frames.insert(w, parked)
+        rt.backend.frozen_server_frames = true
+        rt.backend.focused = .Some(other)
+        rt.backend.frontmost = .Some(other.app)
+        exec(mut rt, .Scratchpad(.Toggle), outputs(), cancelled)
+        let target = spaceman.unwrap(rt.rt.parked.summon_destination(w))
+        // Secondary display disconnects and the window settles at the translated frame on main.
+        rt.backend.frozen_server_frames = false
+        let main_only = spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.new([outputs().main().to_owned()]))
+        let settled = spaceman.Rect { x: 250, y: 100, ..target }
+        rt.backend.frames.insert(w, settled)
+        rt.backend.server_frames.insert(w, settled)
+        rt.backend.advance(spaceman.seconds(5))
+        exec(mut rt, .Retile, main_only.clone(), cancelled)
+        assert rt.rt.parked.summon_destination(w) == .None
+        assert !rt.rt.parked.contains_key(w)
+        // A subsequent drag and pause both preserve the dragged frame.
+        let dragged = spaceman.Rect { x: 100, y: 150, ..target }
+        rt.backend.frames.insert(w, dragged)
+        rt.backend.server_frames.insert(w, dragged)
+        rt.backend.focused = .Some(w)
+        rt.backend.frontmost = .Some(w.app)
+        let gesture = rt.execute(.Gesture(FinalGesture.drop(w, (150, 200)), false, main_only.clone()), cancelled)
+        assert gesture is .Some(.Status { result: .Ok(_), .. })
+        exec(mut rt, .Retile, main_only.clone(), cancelled)
+        assert spaceman.at(rt.backend.frames, w) == dragged
+        let restored = rt.execute(.RestoreAll(.Some(main_only)), cancelled)
+        assert restored is .Some(.Restored { failed: 0, .. })
+        assert spaceman.at(rt.backend.frames, w) == dragged
+    }
+}
+
+priv fn exec(
+    mut rt: TestRuntime,
+    move action: WorkerAction,
+    move out: spaceman.macos.DisplayOutputs,
+    cancelled: std.sync.Atomic<bool>
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, out), cancelled) else { assert false }
+    let _ = spaceman.unwrap_ok(result)
+}
+
+test "moving unconfirmed scratchpad float preserves summoned position" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<spaceman.WorkspaceId> = [
+            spaceman.WorkspaceId.SIX,
+            spaceman.unwrap_ok(spaceman.WorkspaceId.new(7))
+        ]
+        for target in items {
+            let items: Vec<bool> = [true, false]
+            for arrived in items {
+                let rt = scratchpad_runtime(lab())
+                let w = window(10)
+                let _ = spaceman.unwrap_ok(scratchpad(mut rt, .Mark))
+                rt.backend.server_frames.insert(w, spaceman.at(rt.backend.frames, w))
+                rt.backend.frozen_server_frames = true
+                assert spaceman.unwrap_ok(scratchpad(mut rt, .Toggle)).failed == 0
+                let summoned = spaceman.at(rt.backend.frames, w)
+                assert rt.rt.parked.summon_destination(w).is_some()
+                rt.backend.frozen_server_frames = false
+                if arrived { rt.backend.server_frames.insert(w, summoned) }
+                assert spaceman.unwrap_ok(scratchpad_run(mut rt, .MoveFocused(target))).failed == 0
+                assert !pad(rt).contains(w)
+                assert rt.rt.workspaces.floating_workspace_of(w) == .Some(target)
+                if !rt.is_visible(target, outputs()) {
+                    assert spaceman.unwrap_ok(scratchpad_run(mut rt, .SwitchWorkspace(target))).failed == 0
+                }
+                rt.backend.advance(spaceman.seconds(5))
+                for item in 0..2 {
+                    assert spaceman.unwrap_ok(scratchpad_run(mut rt, .Retile)).failed == 0
+                }
+                let expected = translate_frame_to_output(
+                    summoned,
+                    outputs().main().frame,
+                    spaceman.unwrap(outputs().secondary()).frame
+                )
+                assert spaceman.at(rt.backend.frames, w) == expected
+                assert !rt.rt.parked.contains_key(w)
+                assert !rt.backend.persisted.contains(w)
+            }
+        }
+    }
+}

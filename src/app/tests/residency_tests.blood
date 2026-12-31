@@ -1,0 +1,528 @@
+/// Window residency regressions (#414, #415, #416): a window's workspace and the display it
+/// shows on come from one residency, so marking, detaching and recalling never strand it.
+namespace spaceman.app
+
+pub const CENTER: spaceman.Rect = spaceman.Rect { x: 0, y: 30, width: 2560, height: 1410 }
+
+pub const LEFT: spaceman.Rect = spaceman.Rect { x: -1440, y: -583, width: 1440, height: 2530 }
+
+pub const RIGHT: spaceman.Rect = spaceman.Rect { x: 2560, y: -539, width: 1440, height: 2530 }
+
+fn monitors() -> spaceman.macos.DisplayOutputs {
+    let rows: [(str, spaceman.Rect, bool); 3] = [
+        ("center", CENTER, true),
+        ("left", LEFT, false),
+        ("right", RIGHT, false)
+    ]
+    spaceman.unwrap_ok(spaceman.macos.DisplayOutputs.with_bounds(
+        [spaceman.macos.DisplayOutput { id: item.0.clone(), name: item.0.clone(), frame: item.1, is_main: item.2 } for item in rows],
+        [spaceman.Rect { y: item.1.y - 30, height: item.1.height + 30, ..item.1 } for item in rows]
+    ))
+}
+
+fn id(number: u32) -> spaceman.PhysicalWindowId {
+    spaceman.PhysicalWindowId {
+        app: spaceman.AppInstanceId { pid: number.to_i32(), launched_at: 1 },
+        window_id: number
+    }
+}
+
+fn inset(output: spaceman.Rect) -> spaceman.Rect {
+    spaceman.Rect { x: output.x + 100, y: output.y + 100, width: 400, height: 300 }
+}
+
+fn open(mut rt: TestRuntime, window: spaceman.PhysicalWindowId, frame: spaceman.Rect) {
+    rt.backend.frames.insert(window, frame)
+    rt.backend.observe_also(spaceman.AppObservation.Complete {
+        app: spaceman.ObservedApplication { id: window.app, bundle_id: "com.example.Fixture${window.app.pid}" },
+        focused: .Some(window),
+        windows: [spaceman.ObservedWindow { id: window, frame, resizable: true, title: .None, document: .None }]
+    })
+}
+
+fn residency_act(
+    mut rt: TestRuntime,
+    move action: WorkerAction
+) needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let .Some(.Status { result, .. }) = rt.execute(.Action(action, monitors()), std.sync.Atomic.new(false)) else {
+        assert false
+    }
+    assert spaceman.unwrap_ok(result).failed == 0
+}
+
+fn residency_fixture(
+    rules: str,
+    windows: [(u32, spaceman.Rect)]
+) -> TestRuntime needs { spaceman.Log, std.sys.Clock, std.sys.Process } {
+    let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+        "version = 1\n[settings]\nlayout = 'columns'\nmouse_follows_focus = 'display'\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n[[workspaces]]\nworkspace = 10\nmonitor = 'right'\n$rules"
+    ))
+    let rt = runtime_with_config(
+        FakeBackend {
+            observation: .Some(spaceman.NativeObservation { cycle: 0, mouse_down: false, applications: [] })
+        },
+        config
+    )
+    for item in windows {
+        open(mut rt, id(item.0), inset(item.1))
+    }
+    residency_act(mut rt, .Retile)
+    rt
+}
+
+fn residency_focus(mut rt: TestRuntime, window: spaceman.PhysicalWindowId) {
+    rt.backend.focused = .Some(window)
+    rt.backend.frontmost = .Some(window.app)
+}
+
+/// #414: Mark on a shown scratchpad window tiles it where it is shown, whatever its route says.
+test "scratchpad mark keeps current workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for routed in items {
+            let rules = if routed {
+                "[[rules]]\nbundle_id = 'com.example.Fixture91'\naction = 'route'\nworkspace = 9\n"
+            } else { "" }
+            let rt = residency_fixture(rules, [(61, LEFT), (91, RIGHT)])
+            let marked = id(91)
+            residency_focus(mut rt, marked)
+            residency_act(mut rt, .Scratchpad(.Mark))
+            residency_focus(mut rt, id(61))
+            residency_act(mut rt, .Scratchpad(.Toggle))
+            assert rt.rt.workspaces.floating_workspace_of(marked) == .Some(ws(6))
+            assert rt.backend.focused == .Some(marked)
+            residency_act(mut rt, .Scratchpad(.Mark))
+            assert !rt.rt.workspaces.scratchpad().contains(marked)
+            assert rt.rt.workspaces.workspace_of(marked) == .Some(ws(6))
+            assert LEFT.contains_center(spaceman.at(rt.backend.frames, marked))
+        }
+    }
+}
+
+/// #415: a detached floating tab lands on the display of the visible workspace it was sent to.
+test "detached floating tab reaches visible display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for floating in items {
+            let rules = if floating { "[[rules]]\nbundle_id = 'com.example.Fixture11'\naction = 'float'\n" } else {
+                ""
+            }
+            let rt = residency_fixture(rules, [(11, CENTER), (61, LEFT), (91, RIGHT)])
+            let source = id(11)
+            let tab = spaceman.PhysicalWindowId { app: source.app, window_id: 100 }
+            residency_focus(mut rt, source)
+            rt.backend.tab_detach = .Some(.NewWindow(tab, inset(CENTER)))
+            residency_act(mut rt, WorkerAction.MoveTab { target: ws(9), follow: false })
+            assert rt.rt.workspaces.workspace_of_any(tab) == .Some(ws(9))
+            assert rt.rt.workspaces.floating_workspace_of(tab) == (if floating { .Some(ws(9)) } else { .None })
+            assert rt.backend.focused == .Some(source)
+            let immediate = spaceman.at(rt.backend.frames, tab)
+            residency_act(mut rt, .Retile)
+            let settled = spaceman.at(rt.backend.frames, tab)
+            assert RIGHT.contains_center(immediate) && RIGHT.contains_center(settled)
+        }
+    }
+}
+
+/// #416: a recalled float reopens on its remembered workspace's display.
+test "recalled float returns to remembered display" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<bool> = [false, true]
+        for floating in items {
+            let rt = residency_fixture("", [(61, LEFT), (91, RIGHT)])
+            let reopened = id(51)
+            let memory = spaceman.window_memory.WindowMemory.default()
+            assert memory.record(
+                "com.example.Fixture51",
+                [
+                    spaceman.window_memory.RememberedWindow {
+                        workspace: ws(9),
+                        frame: inset(RIGHT),
+                        floating,
+                        tile: Option.None,
+                        document: Option.None,
+                        title: Option.None
+                    }
+                ],
+                1
+            )
+            rt.restore_window_memory(memory)
+            open(mut rt, reopened, inset(CENTER))
+            residency_act(mut rt, .Retile)
+            residency_act(mut rt, .Retile)
+            assert rt.rt.workspaces.workspace_of_any(reopened) == .Some(ws(9))
+            assert rt.rt.workspaces.floating_workspace_of(reopened) == (if floating { .Some(ws(9)) } else { .None })
+            let initial = spaceman.at(rt.backend.frames, reopened)
+            residency_act(mut rt, .SwitchWorkspace(ws(10)))
+            assert rt.rt.parked.contains_key(reopened)
+            residency_act(mut rt, .SwitchWorkspace(ws(9)))
+            assert !rt.rt.parked.contains_key(reopened)
+            let restored = spaceman.at(rt.backend.frames, reopened)
+            assert RIGHT.contains_center(initial) && RIGHT.contains_center(restored)
+        }
+    }
+}
+
+/// #560: a float recalled onto a hidden workspace reveals at its remembered position, not at
+/// the place it reopened carried over to that workspace's display.
+test "recalled float on hidden workspace reveals at remembered frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let remembered = spaceman.Rect { x: RIGHT.x + 450, y: RIGHT.y + 679, width: 610, height: 460 }
+        let reopened_at = spaceman.Rect { x: LEFT.x + 190, y: LEFT.y + 173, width: 670, height: 520 }
+        let rt = residency_fixture("", [(61, LEFT), (91, RIGHT)])
+        residency_act(mut rt, .SwitchWorkspace(ws(10)))
+        let reopened = id(51)
+        let memory = spaceman.window_memory.WindowMemory.default()
+        assert memory.record(
+            "com.example.Fixture51",
+            [
+                spaceman.window_memory.RememberedWindow {
+                    workspace: ws(9),
+                    frame: remembered,
+                    floating: true,
+                    tile: Option.None,
+                    document: Option.None,
+                    title: Option.None
+                }
+            ],
+            1
+        )
+        rt.restore_window_memory(memory)
+        open(mut rt, reopened, reopened_at)
+        residency_act(mut rt, .Retile)
+        residency_act(mut rt, .Retile)
+        assert rt.rt.workspaces.floating_workspace_of(reopened) == .Some(ws(9))
+        assert rt.rt.parked.contains_key(reopened)
+        residency_act(mut rt, .SwitchWorkspace(ws(9)))
+        assert !rt.rt.parked.contains_key(reopened)
+        let revealed = spaceman.at(rt.backend.frames, reopened)
+        assert revealed == remembered
+        assert rt.rt.workspaces.floating_workspace_of(reopened) == .Some(ws(9))
+    }
+}
+
+test "routed float whose first park fails rolls back residency" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rules = "\n[[rules]]\nbundle_id = \"com.example.Fixture52\"\naction = \"route\"\nworkspace = 9\n"
+        let rt = residency_fixture(rules, [(61, LEFT), (91, RIGHT)])
+        residency_act(mut rt, .SwitchWorkspace(ws(10)))
+        let routed = id(52)
+        let opened = inset(CENTER)
+        rt.backend.frames.insert(routed, opened)
+        rt.backend.observe_also(spaceman.AppObservation.Complete {
+            app: spaceman.ObservedApplication { id: routed.app, bundle_id: "com.example.Fixture52" },
+            focused: .Some(routed),
+            windows: [
+                spaceman.ObservedWindow { id: routed, frame: opened, resizable: false, title: .None, document: .None }
+            ]
+        })
+        rt.backend.refuses_position = .Some(.XOtherThan(CENTER.x + 100))
+        let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+        assert status.failed > 0
+        assert rt.rt.workspaces.floating_workspace_of(routed) == .None
+        assert rt.rt.workspaces.workspace_of_any(routed) == .None
+        assert !rt.rt.parked.contains_key(routed)
+        rt.backend.refuses_position = .None
+        let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+        assert status.failed == 0
+        assert rt.rt.workspaces.floating_workspace_of(routed) == .Some(ws(9))
+        assert rt.rt.parked.contains_key(routed)
+    }
+}
+
+test "pending launch float retries on launch workspace when first park fails" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rules = "\n[[rules]]\nbundle_id = \"com.example.LaunchFloat\"\naction = \"float\"\n"
+        let rt = residency_fixture(rules, [(61, LEFT), (91, RIGHT)])
+        residency_act(mut rt, .SwitchWorkspace(ws(10)))
+        rt.rt.pending_launches.insert("com.example.launchfloat", PendingLaunch.unreserved(
+            "com.example.LaunchFloat",
+            ws(9),
+            rt.backend.now()
+        ))
+        let launched = id(53)
+        let opened = inset(CENTER)
+        rt.backend.frames.insert(launched, opened)
+        rt.backend.observe_also(spaceman.AppObservation.Complete {
+            app: spaceman.ObservedApplication { id: launched.app, bundle_id: "com.example.LaunchFloat" },
+            focused: .Some(launched),
+            windows: [
+                spaceman.ObservedWindow {
+                    id: launched,
+                    frame: opened,
+                    resizable: true,
+                    title: .None,
+                    document: .None
+                }
+            ]
+        })
+        rt.backend.refuses_position = .Some(.XOtherThan(CENTER.x + 100))
+        let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+        assert status.failed > 0
+        assert rt.rt.workspaces.floating_workspace_of(launched) == .None
+        assert rt.pending_launch_workspace("com.example.LaunchFloat") == .Some(ws(9))
+        rt.backend.refuses_position = .None
+        let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+        assert status.failed == 0
+        assert rt.rt.workspaces.floating_workspace_of(launched) == .Some(ws(9))
+        assert rt.rt.parked.contains_key(launched)
+        assert rt.pending_launch_workspace("com.example.LaunchFloat") == .None
+    }
+}
+
+test "pending launch two floats keeps pending when claimant park fails" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let items: Vec<(str, str, bool)> = [
+            ("float-rule", "\n[[rules]]\nbundle_id = \"com.example.LaunchFloat\"\naction = \"float\"\n", false),
+            ("float-new-windows", "", true)
+        ]
+        for item in items {
+            let items: Vec<bool> = [false, true]
+            for reverse_cycle2 in items {
+                let rt = residency_fixture(item.1, [(61, LEFT), (91, RIGHT)])
+                if item.2 {
+                    rt.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                        "version = 1\n[settings]\nlayout = 'columns'\nmouse_follows_focus = 'display'\nfloat_new_windows = true\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n[[workspaces]]\nworkspace = 10\nmonitor = 'right'\n"
+                    ))
+                }
+                residency_act(mut rt, .SwitchWorkspace(ws(10)))
+                rt.rt.pending_launches.insert("com.example.launchfloat", PendingLaunch.unreserved(
+                    "com.example.LaunchFloat",
+                    ws(9),
+                    rt.backend.now()
+                ))
+                let claimant = id(53)
+                let sibling = spaceman.PhysicalWindowId { app: claimant.app, window_id: 54 }
+                let opened = inset(CENTER)
+                let sibling_frame = spaceman.Rect { x: opened.x + 160, y: opened.y + 120, ..opened }
+                rt.backend.frames.insert(claimant, opened)
+                rt.backend.frames.insert(sibling, sibling_frame)
+                let obs_claimant = spaceman.ObservedWindow {
+                    id: claimant,
+                    frame: opened,
+                    resizable: true,
+                    title: .None,
+                    document: .None
+                }
+                let obs_sibling = spaceman.ObservedWindow {
+                    id: sibling,
+                    frame: sibling_frame,
+                    resizable: true,
+                    title: .None,
+                    document: .None
+                }
+                rt.backend.observe_also(spaceman.AppObservation.Complete {
+                    app: spaceman.ObservedApplication { id: claimant.app, bundle_id: "com.example.LaunchFloat" },
+                    focused: .Some(claimant),
+                    windows: [obs_claimant.clone(), obs_sibling.clone()]
+                })
+                rt.backend.refuses_position = .Some(.XOtherThan(CENTER.x + 100))
+                let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+                assert status.failed > 0
+                assert rt.rt.workspaces.floating_workspace_of(claimant) == .None
+                let sibling_ws = spaceman.unwrap(rt.rt.workspaces.floating_workspace_of(sibling))
+                assert sibling_ws != ws(9)
+                assert rt.pending_launch_workspace("com.example.LaunchFloat") == .Some(ws(9))
+                // Cycle 2: allow parking again; test both [claimant, sibling] and [sibling, claimant].
+                rt.backend.refuses_position = .None
+                if reverse_cycle2 {
+                    rt.backend.edit_windows(claimant.app, { mut windows => windows = [obs_sibling.clone(), obs_claimant.clone()] })
+                }
+                let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+                assert status.failed == 0
+                assert rt.rt.workspaces.floating_workspace_of(claimant) == .Some(ws(9))
+                assert rt.rt.parked.contains_key(claimant)
+                assert rt.rt.workspaces.floating_workspace_of(sibling) == .Some(sibling_ws)
+                assert !rt.rt.parked.contains_key(sibling)
+                assert rt.pending_launch_workspace("com.example.LaunchFloat") == .None
+            }
+        }
+    }
+}
+
+test "detached tab float keeps target workspace when first park fails" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = residency_fixture("", [(61, LEFT), (91, RIGHT)])
+        residency_act(mut rt, .SwitchWorkspace(ws(10)))
+        let source = id(61)
+        let detached = spaceman.PhysicalWindowId { app: source.app, window_id: 62 }
+        let opened = inset(CENTER)
+        rt.backend.focused = .Some(source)
+        rt.backend.frontmost = .Some(source.app)
+        rt.backend.tab_detach = .Some(.Silent)
+        residency_act(mut rt, WorkerAction.MoveTab { target: ws(9), follow: false })
+        assert rt.rt.tab_detach.is_some()
+        // Add the detached tab as a non-resizable float and make its initial park fail.
+        rt.backend.frames.insert(detached, opened)
+        rt.backend.edit_windows(source.app, { mut windows =>
+            windows.push(spaceman.ObservedWindow {
+                id: detached,
+                frame: opened,
+                resizable: false,
+                title: .None,
+                document: .None
+            })
+        })
+        rt.backend.refuses_position = .Some(.XOtherThan(CENTER.x + 100))
+        let status = spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false)))
+        assert status.failed > 0
+        assert rt.rt.workspaces.floating_workspace_of(detached) == .Some(ws(9))
+    }
+}
+
+test "residency mutators do not double register already tiled window" {
+    let workspaces = spaceman.Workspaces.default()
+    let tiled = id(77)
+    let other_float = id(78)
+    workspaces.adopt_tile(tiled, spaceman.WorkspaceId.ONE, .Columns, CENTER, .None)
+    workspaces.float(other_float, spaceman.WorkspaceId.TWO, .Manual)
+    workspaces.own_floating(tiled, spaceman.WorkspaceId.TWO)
+    workspaces.float(tiled, spaceman.WorkspaceId.TWO, .Manual)
+    workspaces.float_former_tile(tiled, spaceman.WorkspaceId.TWO, .Manual)
+    assert !workspaces.hand_float_to(other_float, tiled)
+    assert !workspaces.stash(tiled, .None)
+    assert workspaces.workspace_of(tiled) == .Some(spaceman.WorkspaceId.ONE)
+    assert workspaces.floating_workspace_of(tiled) == .None
+    assert !workspaces.is_former_tile(tiled)
+    assert workspaces.floating_workspace_of(other_float) == .Some(spaceman.WorkspaceId.TWO)
+    assert workspaces.residency(tiled) == .Some(spaceman.workspace.Residency.Tiled {
+        workspace: spaceman.WorkspaceId.ONE
+    })
+}
+
+test "persist workspace state if changed returns err and leaves disk untouched" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rt = residency_fixture("", [(61, LEFT)])
+        let before = rt.rt.persisted_workspace_state.clone()
+        let disk_before = rt.backend.workspace_state.clone()
+        let dup = id(88)
+        rt.rt.workspaces.engines[spaceman.WorkspaceId.ONE.index()].insert_slot(
+            spaceman.Slot { id: spaceman.SlotId { raw: 99 }, binding: .Bound(dup) }
+        )
+        rt.rt.workspaces.engines[spaceman.WorkspaceId.TWO.index()].insert_slot(
+            spaceman.Slot { id: spaceman.SlotId { raw: 100 }, binding: .Bound(dup) }
+        )
+        let err = spaceman.unwrap_err(rt.persist_workspace_state_if_changed())
+        assert err.contains("owned by multiple workspaces")
+        assert rt.rt.persisted_workspace_state == before
+        assert rt.backend.workspace_state == disk_before
+        // Repeating with the same invalid state still returns Err without touching disk.
+        let err2 = spaceman.unwrap_err(rt.persist_workspace_state_if_changed())
+        assert err2 == err
+        assert rt.rt.persisted_workspace_state == before
+        assert rt.backend.workspace_state == disk_before
+        // Automatic cycle() logs best-effort without aborting status building, and keeps disk untouched.
+        let dup = id(88)
+        rt.backend.frames.insert(dup, inset(CENTER))
+        rt.backend.observe_also(spaceman.AppObservation.Unavailable {
+            app: dup.app,
+            error: "busy"
+        })
+        assert rt.cycle(monitors(), std.sync.Atomic.new(false)).is_ok()
+        assert rt.rt.workspaces.state().validate().is_err()
+        assert rt.rt.persisted_workspace_state == before
+        assert rt.backend.workspace_state == disk_before
+    }
+}
+
+test "pending launch satisfied by claimant closed sibling and title route" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Part A: when a rolled-back float claimant closes on cycle 2, its visible sibling
+        // satisfies the pending launch immediately (for both action = "float" and float_new_windows).
+        let items: Vec<(str, str, bool)> = [
+            ("float-rule", "[[rules]]\nbundle_id = \"com.example.LaunchFloat\"\naction = \"float\"\n", false),
+            ("float-new-windows", "", true)
+        ]
+        for item in items {
+            let rt = residency_fixture(item.1, [(61, LEFT), (91, RIGHT)])
+            if item.2 {
+                rt.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+                    "version = 1\n[settings]\nlayout = 'columns'\nmouse_follows_focus = 'display'\nfloat_new_windows = true\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n[[workspaces]]\nworkspace = 10\nmonitor = 'right'\n"
+                ))
+            }
+            residency_act(mut rt, .SwitchWorkspace(ws(10)))
+            rt.rt.pending_launches.insert("com.example.launchfloat", PendingLaunch.unreserved(
+                "com.example.LaunchFloat",
+                ws(9),
+                rt.backend.now()
+            ))
+            let claimant = id(53)
+            let sibling = spaceman.PhysicalWindowId { app: claimant.app, window_id: 54 }
+            let opened = inset(CENTER)
+            let sibling_frame = spaceman.Rect { x: opened.x + 160, ..opened }
+            rt.backend.frames.insert(claimant, opened)
+            rt.backend.frames.insert(sibling, sibling_frame)
+            let obs_sibling = spaceman.ObservedWindow {
+                id: sibling,
+                frame: sibling_frame,
+                resizable: true,
+                title: .None,
+                document: .None
+            }
+            rt.backend.observe_also(spaceman.AppObservation.Complete {
+                app: spaceman.ObservedApplication { id: claimant.app, bundle_id: "com.example.LaunchFloat" },
+                focused: .Some(claimant),
+                windows: [
+                    spaceman.ObservedWindow {
+                        id: claimant,
+                        frame: opened,
+                        resizable: true,
+                        title: .None,
+                        document: .None
+                    },
+                    obs_sibling.clone()
+                ]
+            })
+            rt.backend.refuses_position = .Some(.XOtherThan(CENTER.x + 100))
+            assert spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false))).failed > 0
+            assert rt.pending_launch_workspace("com.example.LaunchFloat") == .Some(ws(9))
+            // Claimant closes before cycle 2; only its already-adopted visible sibling remains.
+            rt.backend.refuses_position = .None
+            let _ = rt.backend.frames.remove(claimant)
+            let reported = spaceman.unwrap(rt.backend.observation.take())
+            for application in mut reported.applications {
+                if application.app_id() == claimant.app {
+                    application = .Complete {
+                        app: spaceman.ObservedApplication { id: claimant.app, bundle_id: "com.example.LaunchFloat" },
+                        focused: .Some(sibling),
+                        windows: [obs_sibling.clone()]
+                    }
+                }
+            }
+            rt.backend.observation = .Some(reported)
+            assert spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false))).failed == 0
+            assert rt.pending_launch_workspace("com.example.LaunchFloat") == .None
+        }
+        // Part B: a title-routed default-float window landing on ws(5) != raw_target (ws(9))
+        // satisfies the pending launch without getting stuck with claimant_failed = true.
+        let rt = residency_fixture("", [(61, LEFT), (91, RIGHT)])
+        rt.rt.config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[settings]\nlayout = 'columns'\nmouse_follows_focus = 'display'\nfloat_new_windows = true\n[labs]\nscratchpad = true\n[[workspaces]]\nworkspace = 9\nmonitor = 'right'\n[[workspaces]]\nworkspace = 10\nmonitor = 'right'\n[[rules]]\nbundle_id = 'com.example.TitleFloat'\ntitle_contains = 'Inspector'\naction = 'route'\nworkspace = 5\n"
+        ))
+        residency_act(mut rt, .SwitchWorkspace(ws(10)))
+        rt.rt.pending_launches.insert("com.example.titlefloat", PendingLaunch.unreserved(
+            "com.example.TitleFloat",
+            ws(9),
+            rt.backend.now()
+        ))
+        let win = id(55)
+        let opened = inset(CENTER)
+        rt.backend.frames.insert(win, opened)
+        rt.backend.observe_also(spaceman.AppObservation.Complete {
+            app: spaceman.ObservedApplication { id: win.app, bundle_id: "com.example.TitleFloat" },
+            focused: .Some(win),
+            windows: [
+                spaceman.ObservedWindow {
+                    id: win,
+                    frame: opened,
+                    resizable: true,
+                    title: .Some("Inspector"),
+                    document: .None
+                }
+            ]
+        })
+        assert spaceman.unwrap_ok(rt.cycle(monitors(), std.sync.Atomic.new(false))).failed == 0
+        assert rt.rt.workspaces.floating_workspace_of(win) == .Some(ws(5))
+        assert rt.pending_launch_workspace("com.example.TitleFloat") == .None
+    }
+}

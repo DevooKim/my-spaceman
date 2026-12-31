@@ -1,0 +1,653 @@
+namespace spaceman.app
+
+test "inactive windows are positioned offscreen without a minimize operation" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend.default()
+        backend.frames.insert(window, normal)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), window)
+        let failed: u64 = 0
+        let outputs = outputs()
+        let visible = runtime.visible_workspaces(outputs)
+        let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+        let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut failed)
+        let displays = [item for item in outputs.frames()]
+        let expected = spaceman.geometry.parked_frame(outputs.main().frame, displays, normal)
+        assert failed == 0
+        assert spaceman.at(runtime.backend.frames, window) == expected
+        assert spaceman.at(runtime.backend.persisted, window) == normal
+        assert runtime.backend.calls[0] is .Persist
+        assert runtime.backend.calls[1] is .SetPosition(_, target) && target == expected
+        assert runtime.backend.parked_writes == [window]
+    }
+}
+
+test "parked window observed back on screen re homes and drops recovery frame" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let overlay = window(11)
+        let observation = observation_for_windows(
+            "com.example.Test",
+            tiled,
+            [(tiled, frame(50)), (overlay, frame(60))]
+        )
+        edit_windows(mut observation, 0, { mut windows => windows[1].resizable = false })
+        let backend = FakeBackend { observation: .Some(observation), frontmost: .Some(overlay.app) }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(overlay, frame(60))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        runtime.rt.workspaces.own_floating(overlay, hidden)
+        let _ = runtime.rt.parked.insert(overlay, frame(70), .None)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert !runtime.rt.parked.contains_key(overlay)
+        assert !runtime.backend.persisted.contains(overlay)
+        assert runtime.rt.workspaces.floating_workspace_of(overlay) == .Some(spaceman.WorkspaceId.ONE)
+        assert outputs().union().contains_center(spaceman.at(runtime.backend.frames, overlay))
+    }
+}
+
+test "parked tiled window observed back on screen re homes to the visible workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let existing = window(10)
+        let returned = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                existing,
+                [(existing, frame(50)), (returned, frame(400))]
+            )),
+            frontmost: .Some(window(11).app)
+        }
+        backend.frames.insert(existing, frame(50))
+        backend.frames.insert(returned, frame(400))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, existing)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, returned)
+        let _ = runtime.rt.parked.insert(returned, frame(70), .None)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert !runtime.rt.parked.contains_key(returned)
+        assert runtime.rt.workspaces.workspace_of(returned) == .Some(spaceman.WorkspaceId.ONE)
+        assert outputs().union().contains_center(spaceman.at(runtime.backend.frames, returned))
+    }
+}
+
+test "stale accessibility observation does not heal a genuinely parked window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let parked = window(11)
+        let offscreen = spaceman.Rect { x: -500, y: 1400, width: 471, height: 1002 }
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                tiled,
+                [(tiled, frame(50)), (parked, frame(400))]
+            ))
+        }
+        backend.frames.insert(tiled, frame(50))
+        // Accessibility still reports the pre-park frame (stale)...
+        backend.frames.insert(parked, frame(400))
+        // ...but the window server knows it is parked off-screen.
+        backend.server_frames.insert(parked, offscreen)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, parked)
+        let _ = runtime.rt.parked.insert(parked, frame(400), .None)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.parked.get(parked) == .Some(frame(400))
+        assert runtime.rt.workspaces.workspace_of(parked) == .Some(hidden)
+    }
+}
+
+test "stale accessibility frame does not skip parking an on screen window" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let stale_offscreen = spaceman.Rect { x: -2559, y: 1408, width: 2560, height: 1409 }
+        let backend = FakeBackend.default()
+        // Accessibility reports a stale parked position...
+        backend.frames.insert(window, stale_offscreen)
+        // ...but the window server says the window is really on-screen.
+        backend.server_frames.insert(window, frame(50))
+        let runtime = runtime(backend)
+        assert runtime.park_window(window, outputs().main().frame, outputs()) == .Applied
+        // The recovery frame is the window server's truth, not the stale read.
+        assert runtime.rt.parked.get(window) == .Some(frame(50))
+        assert runtime.backend.calls.any({ item => item is .SetPosition(_, _) })
+    }
+}
+
+test "second confirmed self un park keeps tiling but stops parking the window" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let fighter = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                tiled,
+                [(tiled, frame(50)), (fighter, frame(400))]
+            )),
+            frontmost: .Some(window(11).app)
+        }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(fighter, frame(400))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, fighter)
+        // First confirmed self-un-park: healed and re-homed to workspace 1.
+        let _ = runtime.rt.parked.insert(fighter, frame(400), .None)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.ONE)
+        // The user switches away (window back on a hidden workspace, parked),
+        // and the window un-parks itself again shortly after: parking-exempt.
+        let _ = runtime.rt.workspaces.move_window(fighter, hidden)
+        let _ = runtime.rt.parked.insert(fighter, frame(400), .None)
+        runtime.backend.frames.insert(fighter, frame(400))
+        runtime.backend.server_frames.insert(fighter, frame(400))
+        runtime.backend.calls.clear()
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.parked.is_exempt(fighter)
+        assert runtime.rt.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.ONE)
+        assert !runtime.rt.parked.contains_key(fighter)
+        assert runtime.backend.calls.any({ item => item is .Apply(window, _) && window == fighter })
+        // Switching away leaves the exempt window exactly where it is without
+        // releasing its logical workspace ownership.
+        let before = spaceman.at(runtime.backend.frames, fighter)
+        let _ = spaceman.unwrap_ok(runtime.switch(hidden, outputs(), std.sync.Atomic.new(false)))
+        assert !runtime.rt.parked.contains_key(fighter)
+        assert spaceman.at(runtime.backend.frames, fighter) == before
+        assert runtime.rt.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "frontmost window relaunched at a spaceman parking edge is recovered" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let outputs = outputs()
+        let display = outputs.main().frame
+        let normal = frame(50)
+        let displays = [item for item in outputs.frames()]
+        let parked = spaceman.geometry.parked_frame(display, displays, normal)
+        // macOS holds a titled window above the requested corner to keep its title bar on screen.
+        let held_up = spaceman.Rect { y: parked.y - 31, ..parked }
+        let items: Vec<spaceman.Rect> = [parked, held_up]
+        for at in items {
+            let stranded = window(10)
+            let backend = FakeBackend {
+                observation: .Some(observation(stranded, at)),
+                focused: .Some(stranded),
+                frontmost: .Some(stranded.app)
+            }
+            backend.frames.insert(stranded, at)
+            backend.server_frames.insert(stranded, at)
+            let runtime = runtime(backend)
+            let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), std.sync.Atomic.new(false)))
+            assert runtime.rt.workspaces.workspace_of(stranded) == .Some(spaceman.WorkspaceId.ONE)
+            assert outputs.union().contains_center(spaceman.at(runtime.backend.frames, stranded))
+            assert runtime.backend.calls.any({ item =>
+                (item is .SetPosition(
+                    window,
+                    target
+                ) && (window == stranded && target.x == display.x && target.y == display.y))
+            })
+        }
+    }
+}
+
+test "background reappearance is re parked instead of re homed" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let drifter = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                tiled,
+                [(tiled, frame(50)), (drifter, frame(400))]
+            )),
+            // A different application is frontmost: the reappearance is a
+            // background bounds re-assertion, not the user summoning it.
+            frontmost: .Some(spaceman.AppInstanceId { pid: 999, launched_at: 999 })
+        }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(drifter, frame(400))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, drifter)
+        let _ = runtime.rt.parked.insert(drifter, frame(400), .None)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        // Ownership and recovery metadata are untouched; the window was simply
+        // pushed back off-screen.
+        assert runtime.rt.parked.get(drifter) == .Some(frame(400))
+        assert runtime.rt.workspaces.workspace_of(drifter) == .Some(hidden)
+        assert !outputs().union().contains_center(spaceman.at(runtime.backend.frames, drifter))
+    }
+}
+
+test "undone re parks escalate to honoring the reappearance" {
+    provide { spaceman.Log.Null } {
+        let tiled = window(10)
+        let fighter = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation(tiled, frame(50))),
+            frontmost: .Some(spaceman.AppInstanceId { pid: 999, launched_at: 999 }),
+            // The app undoes every position write.
+            frozen_server_frames: true
+        }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(fighter, frame(400))
+        backend.server_frames.insert(fighter, frame(400))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, fighter)
+        let _ = runtime.rt.parked.insert(fighter, frame(400), .None)
+        for item in 0..=REPARK_ATTEMPT_LIMIT {
+            let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+            let visible = runtime.visible_workspaces(outputs())
+            let _ = runtime.park_inactive(outputs(), visible, server_frames, std.sync.Atomic.new(false), mut 0)
+            // The settle grace would otherwise defer the next attempt.
+            runtime.backend.advance(spaceman.seconds(3))
+        }
+        // The fight ended by honoring the window: recovery frame dropped and
+        // the window re-homed to the visible workspace it appears on.
+        assert !runtime.rt.parked.contains_key(fighter)
+        assert runtime.rt.workspaces.workspace_of(fighter) == .Some(spaceman.WorkspaceId.ONE)
+    }
+}
+
+test "heal waits for a fresh park to settle before trusting reappearance" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let tiled = window(10)
+        let parked = window(11)
+        let backend = FakeBackend {
+            observation: .Some(observation_for_windows(
+                "com.example.Test",
+                tiled,
+                [(tiled, frame(50)), (parked, frame(400))]
+            ))
+        }
+        backend.frames.insert(tiled, frame(50))
+        backend.frames.insert(parked, frame(400))
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, parked)
+        // The park write just happened; the app is still applying it, so both
+        // Accessibility and the window server still report the old frame.
+        let _ = runtime.rt.parked.insert(parked, frame(400), .None)
+        runtime.rt.parked.park_applied(parked, runtime.backend.now())
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.parked.get(parked) == .Some(frame(400))
+        assert runtime.rt.workspaces.workspace_of(parked) == .Some(hidden)
+    }
+}
+
+test "restore keeps recovery frame until the window server confirms arrival" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let parked_position = spaceman.Rect { x: -2559, y: 1408, width: 2560, height: 1409 }
+        let backend = FakeBackend { frozen_server_frames: true }
+        backend.frames.insert(window, parked_position)
+        backend.server_frames.insert(window, parked_position)
+        let runtime = runtime(backend)
+        let _ = runtime.rt.parked.insert(window, frame(50), .None)
+        // Accessibility read-back reports success, but the window server still
+        // shows the window parked: the recovery frame must survive.
+        assert runtime.restore_window(window) == .Applied
+        assert runtime.rt.parked.get(window) == .Some(frame(50))
+        // Once the real move lands, the next restore confirms and commits.
+        runtime.backend.frozen_server_frames = false
+        assert runtime.restore_window(window) == .Applied
+        assert !runtime.rt.parked.contains_key(window)
+        assert !runtime.backend.persisted.contains(window)
+    }
+}
+
+test "non resizable window parks and restores with its workspace" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = window(10)
+        let normal = frame(50)
+        let observed = observation(window, normal)
+        edit_windows(mut observed, 0, { mut windows => windows[0].resizable = false })
+        let backend = FakeBackend { observation: .Some(observed) }
+        backend.frames.insert(window, normal)
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.floating_workspace_of(window) == .Some(spaceman.WorkspaceId.ONE)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).model().workspace.slots.is_empty()
+        let other = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let _ = spaceman.unwrap_ok(runtime.switch(other, outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.parked.contains_key(window)
+        assert !outputs().union().contains_center(spaceman.at(runtime.backend.frames, window))
+        let _ = spaceman.unwrap_ok(runtime.switch(spaceman.WorkspaceId.ONE, outputs(), std.sync.Atomic.new(false)))
+        assert spaceman.at(runtime.backend.frames, window) == normal
+        assert !runtime.rt.parked.contains_key(window)
+    }
+}
+
+/// A route is applied before reconciliation: a park that fails leaves the window owned by no
+/// workspace (never tiled on the one on screen), and the next cycle routes it again.
+test "failed route parking leaves the window unowned until a later cycle routes it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { observation: .Some(observation(window, normal)), fail_persist: true }
+        backend.frames.insert(window, normal)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 2"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of_any(window) == .None
+        assert !runtime.rt.parked.contains_key(window)
+        assert spaceman.at(runtime.backend.frames, window) == normal
+        runtime.backend.fail_persist = false
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), std.sync.Atomic.new(false)))
+        assert runtime.rt.workspaces.workspace_of(window) == .Some(spaceman.WorkspaceId.TWO)
+        assert runtime.rt.parked.contains_key(window)
+        assert runtime.rt.workspaces.engine(spaceman.WorkspaceId.ONE).bound_windows().is_empty()
+    }
+}
+
+test "restore all repositions windows at their original frames" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend.default()
+        backend.frames.insert(window, normal)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), window)
+        let outputs = outputs()
+        let visible = runtime.visible_workspaces(outputs)
+        let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+        let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+        assert runtime.restore_all() == 0
+        assert spaceman.at(runtime.backend.frames, window) == normal
+        assert runtime.backend.persisted.is_empty()
+    }
+}
+
+test "restore all restores the size an app changed while parked" {
+    provide { spaceman.Log.Null } {
+        // #554: an app resized its window while parked; Pause must bring back
+        // the recorded size too, not just the position.
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend.default()
+        backend.frames.insert(window, normal)
+        let runtime = runtime(backend)
+        bind(mut runtime, spaceman.unwrap_ok(spaceman.WorkspaceId.new(2)), window)
+        let outputs = outputs()
+        let visible = runtime.visible_workspaces(outputs)
+        let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+        let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+        assert runtime.rt.parked.index(window) == normal
+        runtime.backend.frames.insert(window, spaceman.Rect { width: 490, height: 380, ..spaceman.at(runtime.backend.frames, window) })
+        assert runtime.restore_all() == 0
+        assert spaceman.at(runtime.backend.frames, window) == normal
+        assert runtime.backend.persisted.is_empty()
+    }
+}
+
+test "restore persistence failure keeps retry state" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { fail_persist: true }
+        backend.frames.insert(window, frame(5000))
+        let parked = Map.new()
+        parked.insert(window, normal)
+        let runtime = TestRuntime.with_backend_and_config(.Both, backend, parked, spaceman.config.Config.default())
+        assert runtime.restore_window(window) == .Applied
+        assert spaceman.at(runtime.backend.frames, window) == normal
+        assert runtime.rt.parked.index(window) == normal
+        assert runtime.restore_all() == 1
+    }
+}
+
+test "persistence failure prevents offscreen positioning" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend { fail_persist: true }
+        backend.frames.insert(window, normal)
+        let runtime = runtime(backend)
+        assert runtime.park_window(window, outputs().main().frame, outputs()) == .Unavailable
+        assert spaceman.at(runtime.backend.frames, window) == normal
+        assert !runtime.backend.calls.any({ item => item is .SetPosition(_, _) })
+    }
+}
+
+test "already offscreen window is not recorded as a recovery frame" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let offscreen = spaceman.Rect { x: -500, y: 100, width: 400, height: 300 }
+        let backend = FakeBackend.default()
+        backend.frames.insert(window, offscreen)
+        let runtime = runtime(backend)
+        assert runtime.park_window(window, outputs().main().frame, outputs()) == .Applied
+        assert !runtime.rt.parked.contains_key(window)
+        assert runtime.backend.persisted.is_empty()
+        assert !runtime.backend.calls.any({ item => item is .SetPosition(_, _) })
+    }
+}
+
+test "persisted frames recover after a simulated crash" {
+    provide { spaceman.Log.Null } {
+        let window = window(10)
+        let normal = frame(50)
+        let backend = FakeBackend.default()
+        backend.frames.insert(window, normal)
+        let first = runtime(backend)
+        assert first.park_window(window, outputs().main().frame, outputs()) == .Applied
+        let parked_frame = spaceman.at(first.backend.frames, window)
+        let persisted = first.backend.persisted.clone()
+        let second_backend = FakeBackend.default()
+        second_backend.frames.insert(window, parked_frame)
+        let second = TestRuntime.with_backend(.Both, second_backend, persisted)
+        assert second.restore_all() == 0
+        assert spaceman.at(second.backend.frames, window) == normal
+        assert second.backend.persisted.is_empty()
+    }
+}
+
+test "hidden window accessibility cannot find keeps its slot while the window server lists it" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Right after launch, Accessibility may fail to find windows that exist.
+        // That must not silently drop every hidden workspace's windows.
+        let hidden = window(10)
+        let backend = FakeBackend { observation: .Some(observation(hidden, frame(50))), frame_outcome: .Some(.Gone) }
+        backend.server_frames.insert(hidden, frame(50))
+        let runtime = runtime(backend)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, workspace, hidden)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(hidden) == .Some(workspace)
+        // Accessibility recovers: the slot is intact and parking proceeds.
+        runtime.backend.frame_outcome = .None
+        runtime.backend.frames.insert(hidden, frame(50))
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(hidden) == .Some(workspace)
+        assert runtime.rt.parked.contains_key(hidden)
+        assert runtime.rt.inaccessible_since.is_empty()
+    }
+}
+
+test "persistently inaccessible or closed hidden windows are forgotten" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let stuck = window(10)
+        let closed = window(11)
+        let backend = FakeBackend { observation: .Some(observation(stuck, frame(50))), frame_outcome: .Some(.Gone) }
+        backend.server_frames.insert(stuck, frame(50))
+        let runtime = runtime(backend)
+        let workspace = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, workspace, stuck)
+        bind(mut runtime, workspace, closed)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        // The window server does not list the closed window: forgotten at once.
+        assert runtime.rt.workspaces.workspace_of(closed) == .None
+        assert runtime.rt.workspaces.workspace_of(stuck) == .Some(workspace)
+        runtime.rt.inaccessible_since.insert(stuck, spaceman.at(runtime.rt.inaccessible_since, stuck) - INACCESSIBLE_GRACE)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs(), cancelled))
+        assert runtime.rt.workspaces.workspace_of(stuck) == .None
+    }
+}
+
+test "mission control thumbnail frames do not trigger repark or escalation" {
+    provide { spaceman.Log.Null } {
+        let tiled = window(10)
+        let parked_window = window(11)
+        let outputs = outputs()
+        let original = outputs.main().frame
+        let parked_frame = main_parked_frame(original)
+        let expose_thumbnail = spaceman.Rect { x: 200, y: 200, width: 300, height: 200 }
+        let backend = FakeBackend { observation: .Some(observation(tiled, frame(50))), frontmost: .Some(tiled.app) }
+        backend.frames.insert(tiled, frame(50))
+        // Accessibility still reports the parked off-screen frame...
+        backend.frames.insert(parked_window, parked_frame)
+        // ...while the window server reports a scaled-down Mission Control thumbnail on screen.
+        backend.server_frames.insert(parked_window, expose_thumbnail)
+        let runtime = runtime_with_parked(backend, [(parked_window, original)])
+        bind(mut runtime, spaceman.WorkspaceId.ONE, tiled)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, parked_window)
+        for item in 0..=REPARK_ATTEMPT_LIMIT {
+            let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+            let visible = runtime.visible_workspaces(outputs)
+            let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut 0)
+        }
+        assert runtime.rt.parked.reparks(parked_window) == 0
+        assert runtime.rt.parked.get(parked_window) == .Some(original)
+        assert runtime.rt.workspaces.workspace_of(parked_window) == .Some(hidden)
+        assert !runtime.backend.calls.any({ item => item is .SetPosition(window, _) && window == parked_window })
+    }
+}
+
+/// #553 regression: a transient CGWindowList omission while Accessibility still
+/// reaches a parked window (or while displays are settling) must never drop its
+/// durable recovery frame or workspace slot.
+test "transient cg absence keeps parked recovery and slot while ax still reaches window" {
+    provide { spaceman.Log.Null } {
+        let other = window(10)
+        let parked_win = window(11)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        let original = frame(50)
+        let parked_pos = main_parked_frame(original)
+        let backend = FakeBackend.default()
+        backend.frames.insert(other, frame(20))
+        backend.frames.insert(parked_win, parked_pos)
+        let runtime = runtime_with_parked(backend, [(parked_win, original)])
+        runtime.backend.persisted.insert(parked_win, original)
+        bind(mut runtime, spaceman.WorkspaceId.ONE, other)
+        bind(mut runtime, hidden, parked_win)
+        // Non-empty server_frames snapshot transiently omits parked_win while AX
+        // still resolves it.
+        let transient_server_frames = spaceman.map_of([(other.window_id, frame(20))])
+        let outputs = outputs()
+        let visible = runtime.visible_workspaces(outputs)
+        let _ = runtime.park_inactive(outputs, visible, transient_server_frames, std.sync.Atomic.new(false), mut 0)
+        assert runtime.rt.parked.get(parked_win) == .Some(original)
+        assert runtime.backend.persisted.get_cloned(parked_win) == .Some(original)
+        assert runtime.rt.workspaces.workspace_of(parked_win) == .Some(hidden)
+        // While awaiting a display re-park, even an AX Gone + CG absence keeps the
+        // recovery entry until displays settle.
+        let _ = runtime.rt.parked.displays_changed()
+        let _ = runtime.backend.frames.remove(parked_win)
+        let _ = runtime.park_inactive(outputs, visible, transient_server_frames, std.sync.Atomic.new(false), mut 0)
+        assert runtime.rt.parked.get(parked_win) == .Some(original)
+        assert runtime.rt.workspaces.workspace_of(parked_win) == .Some(hidden)
+    }
+}
+
+/// #582: an edge window the window server leaves unowned (such as a layer-3
+/// overlay filtered out of `window_owners`) is cached in `unmovable_stale`
+/// so subsequent cycles do not scan workspaces and query `window_owners` on
+/// every cycle.
+test "unowned edge window is cached as ignored across cycles" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        let active = window(10)
+        let overlay = window(99)
+        let outputs = outputs()
+        let tile = outputs.main().frame
+        let edge = main_parked_frame(frame(50))
+        let backend = FakeBackend { observation: .Some(observation(active, tile)) }
+        backend.frames.insert(active, tile)
+        // Present in window-server frames at the parking spot, absent from AX
+        // `frames` so `FakeBackend::window_owners` omits it (like a layer-3 overlay).
+        backend.server_frames.insert(overlay, edge)
+        let runtime = runtime(backend)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs, std.sync.Atomic.new(false)))
+        assert runtime.rt.unmovable_stale.is_ignored(overlay.window_id)
+    }
+}
+
+test "offscreen surface at parking spot is skipped until it comes onscreen" {
+    provide { spaceman.Log.Null, std.sys.Clock.Live } {
+        // Embedded XPC extension views (e.g. System Settings's Privacy & Security pane)
+        // ride off-screen alongside their parked host window, and windows on other Spaces
+        // are also ordered out. Neither should trigger rescue writes while off-screen, yet
+        // a real window that later comes on-screen at the parking spot must still be rescued.
+        let active = window(10)
+        let surface = window(99)
+        let outputs = outputs()
+        let tile = outputs.main().frame
+        let edge = main_parked_frame(frame(50))
+        let backend = FakeBackend { observation: .Some(observation(active, tile)) }
+        backend.frames.insert(active, tile)
+        backend.frames.insert(surface, edge)
+        let _ = backend.ordered_out.insert(surface.window_id)
+        let runtime = runtime(backend)
+        let cancelled = std.sync.Atomic.new(false)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs.clone(), cancelled))
+        assert !runtime.backend.calls.any({ item => item is .SetPosition(w, _) && w.window_id == surface.window_id })
+        assert !runtime.rt.unmovable_stale.is_ignored(surface.window_id)
+        // Once the window actually comes on-screen (e.g. switching to its Space), it is rescued.
+        let _ = runtime.backend.ordered_out.remove(surface.window_id)
+        let _ = spaceman.unwrap_ok(runtime.cycle(outputs, cancelled))
+        assert runtime.backend.calls.any({ item => item is .SetPosition(w, _) && w.window_id == surface.window_id })
+    }
+}
+
+test "an on screen window an ignore rule now matches is released instead of parked" {
+    provide { spaceman.Log.Null } {
+        // Pause restored a hidden workspace's window and an `ignore` rule for it was loaded
+        // before Resume: it stays where it is and leaves its workspace, while its sibling on the
+        // same hidden workspace still parks (#663).
+        let kept = window(10)
+        let sibling = window(11)
+        let (kept_frame, sibling_frame) = (frame(50), frame(400))
+        let backend = FakeBackend {
+            rule_probes: spaceman.map_of([
+                (10, ("com.example.Test", Option.Some("Keep Visible"), true)),
+                (11, ("com.example.Test", Option.Some("Other"), true))
+            ])
+        }
+        backend.frames.insert(kept, kept_frame)
+        backend.frames.insert(sibling, sibling_frame)
+        let config = spaceman.unwrap_ok(spaceman.config.Config.parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.Test'\ntitle = 'Keep Visible'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.Test'\naction = 'float'"
+        ))
+        let runtime = runtime_with_config(backend, config)
+        let hidden = spaceman.unwrap_ok(spaceman.WorkspaceId.new(2))
+        bind(mut runtime, hidden, kept)
+        bind(mut runtime, hidden, sibling)
+        let failed: u64 = 0
+        let outputs = outputs()
+        let visible = runtime.visible_workspaces(outputs)
+        let server_frames = spaceman.unwrap(runtime.backend.window_server_frames())
+        let _ = runtime.park_inactive(outputs, visible, server_frames, std.sync.Atomic.new(false), mut failed)
+        assert failed == 0
+        assert spaceman.at(runtime.backend.frames, kept) == kept_frame
+        assert !runtime.rt.parked.contains_key(kept)
+        assert runtime.rt.workspaces.workspace_of_any(kept) == .None
+        assert runtime.rt.parked.contains_key(sibling)
+        assert runtime.backend.parked_writes == [sibling]
+    }
+}
