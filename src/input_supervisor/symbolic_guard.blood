@@ -35,52 +35,89 @@ pub struct Marker {
     pub watchdog_pid: u32
 }
 
-pub fn marker_path() -> Option<str> needs { std.sys.Env } { spaceman.input_supervisor.marker_path() }
+pub fn marker_path() -> Option<str> needs { std.sys.Env } { spaceman.config.application_support_path(MARKER_FILE) }
 
-pub fn read_marker(path: str) -> Option<Marker> needs { std.sys.Fs } { spaceman.input_supervisor.read_marker(path) }
+pub fn read_marker(path: str) -> Option<Marker> needs { std.sys.Fs } {
+    if spaceman.files.read_text(path) is .Ok(text) && spaceman.decode<Marker>(text) is .Ok(marker) { .Some(marker) } else { .None }
+}
 
-pub fn write_marker(
-    path: str,
-    marker: Marker
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } { spaceman.input_supervisor.write_marker(path, marker) }
+pub fn write_marker(path: str, marker: Marker) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if (try std.path.parent(path)) is .Ok(parent) && spaceman.files.make_dir_all(parent) is .Err(error) {
+        return .Err(spaceman.files.reason(error))
+    }
+    match spaceman.state_file.write_atomic_owner_only(path, std.bytes.of_str(spaceman.encode(marker))) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(spaceman.files.reason(error))
+    }
+}
 
-pub fn remove_marker(path: str) needs { std.sys.Fs } { spaceman.input_supervisor.remove_marker(path) }
+pub fn remove_marker(path: str) needs { std.sys.Fs } {
+    // Already gone is the outcome wanted.
+    let _ = spaceman.files.remove(path)
+}
 
 /// Removes the record only while it names this watchdog, never a newer agent's.
-pub fn remove_marker_of(
-    path: str,
-    watchdog_pid: u32
-) needs { std.sys.Fs } { spaceman.input_supervisor.remove_marker_of(path, watchdog_pid) }
+pub fn remove_marker_of(path: str, watchdog_pid: u32) needs { std.sys.Fs } {
+    if read_marker(path) is .Some(marker) && marker.watchdog_pid == watchdog_pid { remove_marker(path) }
+}
 
-/// Reads `pipe` until end of file, then runs `restore` once if [`ACTIVATE`] came down it, and
-/// says whether it did. A pipe that closes without it (the guard never turned `⌘Tab` off) leaves
-/// `⌘Tab` as it is, whoever set it.
-pub fn watch_until_eof(move pipe: spaceman.Foreign, restore: () -> ()) -> bool { spaceman.todo() }
+/// Reads a pipe until end of file, then runs `restore` once if [`ACTIVATE`] came down it, and says
+/// whether it did. A pipe that closes without it (the guard never turned `⌘Tab` off) leaves `⌘Tab`
+/// as it is, whoever set it. `read` appends what comes next and says how many bytes, 0 at the end.
+pub fn watch_until_eof(read: (mut std.bytes.Bytes) -> u64, restore: () -> ()) -> bool {
+    let heard = std.bytes.Bytes.new()
+    let activated = false
+    while read(mut heard) > 0 {
+        activated = activated || spaceman.contains(heard.view_of(), ACTIVATE)
+        heard.clear()
+    }
+    if activated { restore() }
+    activated
+}
 
 /// Turns `⌘Tab` back on when a record (readable or not) says Spaceman left it off. Returns the
 /// line to log, or `None` when there was no record and nothing was touched.
-pub fn recover(
-    switch: spaceman.Foreign,
-    marker: str
-) -> Option<str> needs { std.sys.Fs } { spaceman.input_supervisor.recover(switch, marker) }
+pub fn recover(marker: str) -> Option<str> needs { CommandTabSwitch, std.sys.Fs } {
+    if !spaceman.files.exists(marker) { return .None }
+    let from = if read_marker(marker) is .Some(record) { "agent pid ${record.agent_pid}" } else { "an unreadable record" }
+    .Some(match CommandTabSwitch.set_enabled(true) {
+        .Ok(()) => {
+            remove_marker(marker)
+            "command tab: turned native ⌘Tab back on, left off by $from"
+        }
+        .Err(error) => "command tab: could not turn native ⌘Tab back on: $error"
+    })
+}
 
 /// `spaceman doctor`'s `symbolic_cmd_tab_override`: what Spaceman's hold on `⌘Tab` is now.
-pub fn symbolic_guard_describe(
-    enabled: Option<bool>,
-    marker: Option<Marker>,
-    alive: (u32) -> bool
-) -> str { spaceman.todo() }
+pub fn symbolic_guard_describe(enabled: Option<bool>, marker: Option<Marker>, alive: (u32) -> bool) -> str {
+    match (enabled, marker) {
+        (.None, _) => "unknown (this macOS has no SkyLight symbolic hotkey functions)"
+        (.Some(true), .None) => "off"
+        (.Some(true), .Some(_)) => "off (a leftover record; the next agent start clears it)"
+        (.Some(false), .None) => "off (another app turned native ⌘Tab off; spaceman ctl restore-command-tab turns it back on)"
+        (.Some(false), .Some(marker)) => {
+            let pid = marker.watchdog_pid
+            if alive(pid) { "active (watchdog pid $pid)" } else {
+                "stuck (native ⌘Tab is off and watchdog pid $pid is gone; run spaceman ctl restore-command-tab)"
+            }
+        }
+    }
+}
 
-/// Spaceman's hold on the Dock's `⌘Tab`: off from [`take_over`](Self::take_over) until this
-/// drops, and back on through the watchdog if the process dies first.
+/// How long [[SymbolicHotKeyGuard.release]] waits for the watchdog, which exits within a
+/// millisecond of end of file, to reap it.
+const REAP_WITHIN: u64 = spaceman.millis(50)
+
+/// Spaceman's hold on the Dock's `⌘Tab`: off from [[SymbolicHotKeyGuard.take_over]] until
+/// [[SymbolicHotKeyGuard.release]], and back on through the watchdog if the process dies first.
 pub struct SymbolicHotKeyGuard {
     pub marker: str
-    /// The only write end of the watchdog's pipe. Dropping it, or dying, wakes the watchdog.
-    pub pipe: Option<spaceman.Foreign>
-    pub watchdog: Option<spaceman.Foreign>
+    /// The watchdog, with the only write end of its pipe. Closing it, or dying, wakes the watchdog.
+    pub watchdog: std.sys.IoChild
     /// The watchdog said it is blocked in `read` with SkyLight loaded.
-    pub ready: std.sync.Atomic<bool>
-    /// [`take_over`](Self::take_over) ran to its decision; later calls change nothing.
+    pub ready: bool
+    /// [[SymbolicHotKeyGuard.take_over]] ran to its decision; later calls change nothing.
     pub taken: bool
     /// Spaceman turned `⌘Tab` off (or attempted to, so release turns it back on). Never set
     /// when `⌘Tab` was already off.
@@ -88,32 +125,87 @@ pub struct SymbolicHotKeyGuard {
 }
 
 /// Starts `watchdog` on the pipe. `⌘Tab` stays on until the watchdog is ready and
-/// [`take_over`](Self::take_over) turns it off, so even a crash in the first moment finds a
+/// [[SymbolicHotKeyGuard.take_over]] turns it off, so even a crash in the first moment finds a
 /// watchdog already waiting.
 pub fn SymbolicHotKeyGuard.arm(
-    move watchdog: spaceman.Foreign,
+    watchdog: std.sys.Command,
     move marker: str
-) -> Result<SymbolicHotKeyGuard, str> needs { std.sys.Clock, std.sys.Fs } { spaceman.todo() }
+) -> Result<SymbolicHotKeyGuard, str> needs { std.sys.Process } {
+    // Its own process group: a Ctrl-C in the agent's terminal must not reach it.
+    let options = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    match try std.sys.spawn_io(watchdog, options) {
+        .Ok(child) => .Ok(SymbolicHotKeyGuard { marker, watchdog: move child, ready: false, taken: false, off: false })
+        .Err(error) => .Err("could not start the ⌘Tab watchdog: ${spaceman.files.reason(error)}")
+    }
+}
+
+/// Whether the watchdog has said it is ready. Never blocks: a slow start must not stall the main
+/// thread.
+pub fn SymbolicHotKeyGuard.is_ready(mut me: SymbolicHotKeyGuard) -> bool {
+    if !me.ready {
+        let said = std.bytes.Bytes.new()
+        me.ready = (me.watchdog.read_stdout_within(mut said, 0) ?? 0) > 0
+    }
+    me.ready
+}
 
 /// Takes `⌘Tab` once the watchdog is ready: `Ok(true)` when the Dock's is off, `Ok(false)`
 /// while the watchdog is still starting. Turns it off only when it reads as on, recording
 /// that and arming the watchdog first; when another app already has it off, it stays off
-/// and nothing will turn it back on. An error leaves the guard to be dropped, which turns
-/// back on only what this turned off.
+/// and nothing will turn it back on. After an error, release the guard, which turns back on only
+/// what this turned off.
 pub fn SymbolicHotKeyGuard.take_over(
     mut me: SymbolicHotKeyGuard
-) -> Result<bool, str> needs { CommandTabSwitch, std.sys.Clock, std.sys.Fs, std.sys.Process } { spaceman.todo() }
+) -> Result<bool, str> needs { spaceman.Log, CommandTabSwitch, std.sys.Fs, std.sys.Process } {
+    if me.taken { return .Ok(true) }
+    if !me.is_ready() { return .Ok(false) }
+    match CommandTabSwitch.is_enabled() {
+        .Some(true) => ()
+        .Some(false) => {
+            me.taken = true
+            spaceman.Log.line("command tab: native ⌘Tab was already off (another app's); Spaceman leaves it off")
+            return .Ok(true)
+        }
+        .None => return .Err("could not read whether native ⌘Tab is on")
+    }
+    let record = Marker { agent_pid: std.sys.Process.pid(), watchdog_pid: me.watchdog_pid() }
+    if write_marker(me.marker, record) is .Err(error) {
+        return .Err("could not record the ⌘Tab watchdog: $error")
+    }
+    // Arm the watchdog before the turn-off: a byte in the pipe outlives the agent.
+    if (try me.watchdog.write_all([ACTIVATE])) is .Err(error) {
+        remove_marker_of(me.marker, record.watchdog_pid)
+        return .Err("could not arm the ⌘Tab watchdog: ${spaceman.files.reason(error)}")
+    }
+    me.taken = true
+    // Set first: a half-done turn-off must be undone on release.
+    me.off = true
+    if CommandTabSwitch.set_enabled(false) is .Err(error) {
+        return .Err("could not turn native ⌘Tab off: $error")
+    }
+    .Ok(true)
+}
 
-pub fn SymbolicHotKeyGuard.watchdog_pid(me: SymbolicHotKeyGuard) -> u32 { spaceman.todo() }
+pub fn SymbolicHotKeyGuard.watchdog_pid(me: SymbolicHotKeyGuard) -> u32 { me.watchdog.pid() }
 
 /// Turns `⌘Tab` back on if this turned it off, forgets the record, and lets the watchdog go.
 pub fn SymbolicHotKeyGuard.release(
-    mut me: SymbolicHotKeyGuard
-) needs { CommandTabSwitch, std.sys.Clock, std.sys.Fs } { spaceman.unwritten() }
-
-/// A line in `agent.log`, stamped as the agent's own are.
-pub fn log(message: str) needs { std.sys.Clock, std.sys.Fs } { spaceman.input_supervisor.log(message) }
-
-pub fn SymbolicHotKeyGuard.drop(
-    mut me: SymbolicHotKeyGuard
-) needs { CommandTabSwitch, std.sys.Clock, std.sys.Fs } { spaceman.unwritten() }
+    move me: SymbolicHotKeyGuard
+) needs { spaceman.Log, CommandTabSwitch, std.sys.Fs, std.sys.Process } {
+    let SymbolicHotKeyGuard { marker, watchdog, off, .. } = move me
+    if off && CommandTabSwitch.set_enabled(true) is .Err(error) {
+        // The watchdog tries again as its pipe closes below.
+        spaceman.Log.line("command tab: could not turn native ⌘Tab back on: $error")
+    }
+    remove_marker_of(marker, watchdog.pid())
+    watchdog.close_stdin()
+    let _ = watchdog.wait_within(REAP_WITHIN) ?? .None
+    // Never `abort`: a watchdog still at work is what turns `⌘Tab` back on.
+    match std.sys.IoChild.detach(move watchdog) {
+        .Ok(_) => ()
+        .Err(kept) => {
+            let std.sys.IoDetachError { child, .. } = move kept
+            let _ = try std.sys.IoChild.wait(move child)
+        }
+    }
+}

@@ -37,6 +37,10 @@ pub struct Episode {
     pub blocked: bool
 }
 
+pub fn Episode.new(began: u64, move holder: Option<spaceman.macos.Holder>) -> Episode {
+    Episode { began, holder, long: false, blocked: false }
+}
+
 /// A change worth logging and journaling. Blips that end before [`INDICATOR_AFTER`] are none.
 @derive(Eq, Show)
 pub enum Change {
@@ -64,7 +68,23 @@ pub fn SecureInputWatch.poll(
     now: u64,
     enabled: bool,
     resolve: () -> Option<spaceman.macos.Holder>
-) -> Option<Change> { spaceman.todo() }
+) -> Option<Change> {
+    if !enabled {
+        let episode = std.mem.take(mut me.episode)?
+        if !episode.long { return .None }
+        return .Some(.Ended { holder: episode.holder, held: now.saturating_sub(episode.began) })
+    }
+    let episode = std.mem.take(mut me.episode) ?? Episode.new(now, resolve())
+    let held = now.saturating_sub(episode.began)
+    let long = !episode.long && held >= INDICATOR_AFTER
+    if long {
+        episode.long = true
+        if resolve() is .Some(holder) { episode.holder = .Some(holder) }
+    }
+    let change = if long { Option.Some(Change.Long { holder: episode.holder.clone(), held }) } else { Option<Change>.None }
+    me.episode = .Some(episode)
+    change
+}
 
 /// Option went down with `modifiers` held. Reports a press Secure Input swallowed when it
 /// is held, the chord has neither ⌘ nor ⌃, and `shortcuts_pause` (some registered shortcut
@@ -76,19 +96,35 @@ pub fn SecureInputWatch.option_pressed(
     modifiers: u32,
     shortcuts_pause: bool,
     resolve: () -> Option<spaceman.macos.Holder>
-) -> Option<Blocked> { spaceman.todo() }
+) -> Option<Blocked> {
+    if !enabled || !shortcuts_pause || !spaceman.hotkeys.pauses_under_secure_input(modifiers) { return .None }
+    // The press can land before the next tick notices the episode.
+    let episode = std.mem.take(mut me.episode) ?? Episode.new(now, resolve())
+    let journal = !std.mem.replace(mut episode.blocked, true)
+    let holder = episode.holder.clone()
+    me.episode = .Some(episode)
+    let toast = !(me.last_toast is .Some(last) && now.saturating_sub(last) < TOAST_COOLDOWN)
+    if toast { me.last_toast = .Some(now) }
+    .Some(Blocked { holder, toast, journal })
+}
 
 /// Whether Secure Input is held, as last read.
-pub fn SecureInputWatch.active(me: SecureInputWatch) -> bool { me.active() }
+pub fn SecureInputWatch.active(me: SecureInputWatch) -> bool { me.episode.is_some() }
 
 /// The holder of an episode that has lasted [`INDICATOR_AFTER`], while it lasts.
-pub fn SecureInputWatch.long_holder(
-    me: SecureInputWatch
-) -> Option<Option<view spaceman.macos.Holder>> { me.long_holder() }
+pub fn SecureInputWatch.long_holder(me: SecureInputWatch) -> Option<Option<view spaceman.macos.Holder>> {
+    if me.episode is .Some(episode) && episode.long {
+        if episode.holder is .Some(holder) { .Some(.Some(holder)) } else { .Some(.None) }
+    } else { .None }
+}
 
 /// Live Secure Input state once an episode has lasted [`INDICATOR_AFTER`] or swallowed an
 /// Option press; `None` while off or during a brief routine blip.
-pub fn SecureInputWatch.ui_state(me: SecureInputWatch) -> Option<spaceman.app.UiSecureInput> { me.ui_state() }
+pub fn SecureInputWatch.ui_state(me: SecureInputWatch) -> Option<spaceman.app.UiSecureInput> {
+    if me.episode is .Some(episode) && (episode.long || episode.blocked) {
+        .Some(ui_secure_input(spaceman.borrowed(episode.holder)))
+    } else { .None }
+}
 
 /// Key tap shutdowns since the last one reported.
 @derive(Copy, Show, Default)
@@ -98,47 +134,123 @@ pub struct TapReports {
 }
 
 /// Reads Secure Input and keeps the menu bar line in step with it.
-pub fn InputSupervisor.poll_secure_input(
-    mut me: InputSupervisor,
-    now: u64
-) needs { InputPort } { spaceman.unwritten() }
+pub fn InputSupervisor.poll_secure_input(mut me: InputSupervisor, now: u64) needs { InputPort } {
+    let enabled = InputPort.secure_input()
+    let change = me.secure.poll(now, enabled, { => InputPort.secure_input_holder() })
+    match change {
+        .Some(.Long { holder, held }) => {
+            InputPort.log(
+                "secure input: held by ${describe(spaceman.borrowed(holder))} for ${duration_ms(held)} ms; shortcuts without ⌃ or ⌘ are paused"
+            )
+            me.journal_secure_input(.Begin, spaceman.borrowed(holder), .Some(held))
+        }
+        .Some(.Ended { holder, held }) => {
+            InputPort.log(
+                "secure input: released by ${describe(spaceman.borrowed(holder))} after ${spaceman.journal.human_duration(duration_ms(held))}"
+            )
+            me.journal_secure_input(.End, spaceman.borrowed(holder), .Some(held))
+        }
+        .None => ()
+    }
+    let line = if me.pauses_under_secure_input() && me.secure.long_holder() is .Some(holder) {
+        Option.Some(status_line(holder))
+    } else { Option<str>.None }
+    if line != me.menu_line {
+        InputPort.menu_line(spaceman.borrowed(line))
+        me.menu_line = line
+    }
+}
 
 /// Option went down: when Secure Input swallows the shortcut it starts, say so at once.
-pub fn InputSupervisor.option_down(
-    mut me: InputSupervisor,
-    now: u64,
-    modifiers: u32
-) needs { InputPort } { spaceman.unwritten() }
+pub fn InputSupervisor.option_down(mut me: InputSupervisor, now: u64, modifiers: u32) needs { InputPort } {
+    let pause = me.pauses_under_secure_input()
+    let enabled = InputPort.secure_input()
+    let .Some(blocked) = me.secure.option_pressed(
+        now,
+        enabled,
+        modifiers,
+        pause,
+        { => InputPort.secure_input_holder() }
+    ) else { return }
+    if blocked.toast { InputPort.toast(toast_message(spaceman.borrowed(blocked.holder))) }
+    if blocked.journal {
+        InputPort.log(
+            "secure input: a ⌥ press reached the focused app instead of a shortcut; held by ${describe(spaceman.borrowed(blocked.holder))}"
+        )
+        me.journal_secure_input(.Blocked, spaceman.borrowed(blocked.holder), .None)
+    }
+}
 
 /// macOS turned the key tap off; it is already back on. Reported at most once a minute.
 pub fn InputSupervisor.tap_disabled(
     mut me: InputSupervisor,
     now: u64,
     reason: spaceman.macos.TapDisabled
-) needs { InputPort } { spaceman.unwritten() }
+) needs { InputPort } {
+    let reason = match reason {
+        .Timeout => spaceman.journal.TapDisabledReason.Timeout
+        .UserInput => spaceman.journal.TapDisabledReason.UserInput
+    }
+    // The tap missed presses while it was off, so a pending one proves nothing.
+    me.delivery.clear()
+    if me.taps.last is .Some(last) && now.saturating_sub(last) < TAP_REPORT_INTERVAL {
+        me.taps.unreported += 1
+        return
+    }
+    me.taps.last = .Some(now)
+    let earlier = std.mem.take(mut me.taps.unreported)
+    InputPort.log(
+        if earlier > 0 {
+            "key tap: macOS turned it off (${reason.label()}), $earlier more times since the last report; turned back on"
+        } else { "key tap: macOS turned it off (${reason.label()}); turned back on" }
+    )
+    InputPort.journal(spaceman.journal.JournalEvent.EventTapDisabled { reason })
+}
 
 pub fn InputSupervisor.journal_secure_input(
     mut me: InputSupervisor,
     state: spaceman.journal.SecureInputState,
     holder: Option<view spaceman.macos.Holder>,
     held: Option<u64>
-) needs { InputPort } { spaceman.unwritten() }
+) needs { InputPort } {
+    InputPort.journal(
+        spaceman.journal.JournalEvent.SecureInput {
+            state,
+            pid: if holder is .Some(found) { .Some(found.pid) } else { .None },
+            app: if holder is .Some(found) { found.name.clone() } else { .None },
+            duration_ms: if held is .Some(held) { .Some(duration_ms(held)) } else { .None }
+        }
+    )
+}
 
-pub fn duration_ms(duration: u64) -> u64 { spaceman.input_supervisor.duration_ms(duration) }
+pub fn duration_ms(duration: u64) -> u64 { duration / 1_000_000 }
 
 /// The toast for a swallowed press: `⌥ shortcuts paused — Secure Input active (1Password)`.
-pub fn toast_message(
-    holder: Option<view spaceman.macos.Holder>
-) -> str { spaceman.input_supervisor.toast_message(holder) }
+pub fn toast_message(holder: Option<view spaceman.macos.Holder>) -> str {
+    match ui_secure_input(holder) {
+        .App(app) => "⌥ shortcuts paused — Secure Input active ($app)"
+        .Reported(app) => "⌥ shortcuts paused — Secure Input active (reported: $app)"
+        .Unknown => "⌥ shortcuts paused — Secure Input active"
+    }
+}
 
 /// The menu bar status line: `Shortcuts paused by 1Password (Secure Input)`.
-pub fn status_line(
-    holder: Option<view spaceman.macos.Holder>
-) -> str { spaceman.input_supervisor.status_line(holder) }
+pub fn status_line(holder: Option<view spaceman.macos.Holder>) -> str {
+    match ui_secure_input(holder) {
+        .App(app) => "Shortcuts paused by $app (Secure Input)"
+        .Reported(app) => "Shortcuts paused by Secure Input (reported: $app)"
+        .Unknown => "Shortcuts paused by Secure Input"
+    }
+}
 
-pub fn ui_secure_input(
-    holder: Option<view spaceman.macos.Holder>
-) -> spaceman.app.UiSecureInput { spaceman.input_supervisor.ui_secure_input(holder) }
+pub fn ui_secure_input(holder: Option<view spaceman.macos.Holder>) -> spaceman.app.UiSecureInput {
+    if holder is .Some(holder) && holder.name is .Some(name) {
+        if spaceman.contains(UNRELIABLE_HOLDERS, name) { .Reported(name.clone()) } else { .App(name.clone()) }
+    } else { .Unknown }
+}
 
 /// The holder for logs and the journal: `1Password (pid 812)`.
-pub fn describe(holder: Option<view spaceman.macos.Holder>) -> str { spaceman.input_supervisor.describe(holder) }
+pub fn describe(holder: Option<view spaceman.macos.Holder>) -> str {
+    let .Some(holder) = holder else { return "an unreported process" }
+    if holder.name is .Some(name) { "$name (pid ${holder.pid})" } else { "pid ${holder.pid}" }
+}

@@ -1,0 +1,293 @@
+namespace spaceman.input_supervisor
+
+/// Records every `set_enabled`; `fail_off` refuses to turn ⌘Tab off, and `reads` is what
+/// `is_enabled` answers: off when AltTab turned it off first, None when it cannot be read.
+struct FakeSwitch {
+    calls: Vec<bool> = []
+    fail_off: bool = false
+    reads: Option<bool> = .Some(true)
+}
+
+layer CommandTabSwitch.Fake(cell: view std.sync.Shared<std.sync.Mutex<FakeSwitch>>): CommandTabSwitch {
+    fn set_enabled(enabled: bool) -> Result<(), str> {
+        std.sync.Shared.with_mutex(cell) { mut switch =>
+            switch.calls.push(enabled)
+            if switch.fail_off && !enabled { Result<(), str>.Err("refused") } else { Result<(), str>.Ok(()) }
+        }
+    }
+    fn is_enabled() -> Option<bool> { std.sync.Shared.with_mutex(cell) { mut switch => switch.reads } }
+}
+
+/// Every `set_enabled` so far.
+fn flips(cell: view std.sync.Shared<std.sync.Mutex<FakeSwitch>>) -> Vec<bool> {
+    std.sync.Shared.with_mutex(cell) { mut switch => switch.calls.clone() }
+}
+
+/// Where a test's record goes, in its own empty folder.
+fn scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let directory = std.path.join(std.sys.temp_dir(), "spaceman-symbolic-guard-$label-${std.sys.Process.pid()}")
+    let _ = spaceman.files.remove_tree(directory)
+    spaceman.unwrap_ok(spaceman.files.make_dir_all(directory))
+    std.path.join(directory, MARKER_FILE)
+}
+
+/// What a recording watchdog writes beside the record.
+fn log_beside(marker: str) -> str { "$marker.log" }
+
+fn shell(script: str) -> std.sys.Command {
+    std.sys.Command { args: ["-c", script.clone()], ..std.sys.command("/bin/sh") }
+}
+
+/// A stand-in watchdog that says it is ready, then waits for end of file as the real one does.
+fn ready_watchdog() -> std.sys.Command { shell("echo ready; exec cat >/dev/null") }
+
+/// A stand-in watchdog that copies what comes down its pipe to `log`, and touches
+/// `log.done` once its pipe closes.
+fn recording_watchdog(log: str) -> std.sys.Command { shell("echo ready; cat > '$log'; : > '$log.done'") }
+
+fn armed(watchdog: std.sys.Command, marker: str) -> SymbolicHotKeyGuard needs { std.sys.Process } {
+    match move SymbolicHotKeyGuard.arm(watchdog, marker.clone()) {
+        .Ok(guard) => guard
+        .Err(_) => spaceman.unreachable()
+    }
+}
+
+/// Takes over once the stand-in says it is ready.
+fn take_over(
+    mut guard: SymbolicHotKeyGuard
+) -> Result<bool, str> needs { spaceman.Log, CommandTabSwitch, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + spaceman.seconds(5)
+    while true {
+        let taken = guard.take_over()
+        if taken != .Ok(false) || std.sys.Clock.now() >= deadline { return taken }
+        spaceman.sleep(spaceman.millis(2))
+    }
+    .Ok(false)
+}
+
+/// What came down the stand-in's pipe, once it saw end of file.
+fn piped(log: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + spaceman.seconds(5)
+    while !spaceman.files.exists("$log.done") {
+        assert std.sys.Clock.now() < deadline
+        spaceman.sleep(spaceman.millis(2))
+    }
+    spaceman.unwrap_ok(spaceman.files.read(log))
+}
+
+/// Watches `chunks` as if each came down the pipe in one read; counts the restores.
+fn watched(chunks: [[u8]]) -> (bool, u64) {
+    let next: u64 = 0
+    let restores: u64 = 0
+    let activated = watch_until_eof({ mut into =>
+        next += 1
+        if next > chunks.len() { 0 } else {
+            into.push_bytes(chunks[next - 1])
+            chunks[next - 1].len()
+        }
+    }, { => restores += 1 })
+    (activated, restores)
+}
+
+test "end of file restores once and only after the activation byte" {
+    let activate: [u8; 1] = [ACTIVATE]
+    let ping = std.bytes.of_str("ping")
+    assert watched([activate]) == (true, 1)
+    assert watched([ping, activate, ping, activate]) == (true, 1)
+    assert watched([]) == (false, 0)
+    assert watched([ping, std.bytes.of_str("ready\n")]) == (false, 0)
+}
+
+test "command tab goes off only once the watchdog is ready and back on at release" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch {})
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("arm")
+        let guard = armed(ready_watchdog(), marker)
+        assert !spaceman.files.exists(marker)
+        assert take_over(mut guard) == .Ok(true)
+        let record = spaceman.unwrap(read_marker(marker))
+        assert record.agent_pid == std.sys.Process.pid()
+        assert record.watchdog_pid == guard.watchdog_pid() && record.watchdog_pid != 0
+        assert flips(switch) == [false]
+        assert guard.take_over() == .Ok(true)
+        assert flips(switch) == [false]
+        guard.release()
+        assert flips(switch) == [false, true]
+        assert !spaceman.files.exists(marker)
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a guard released before it takes over never arms the watchdog" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch {})
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("never-taken")
+        let log = log_beside(marker)
+        let guard = armed(recording_watchdog(log), marker)
+        guard.release()
+        assert piped(log).is_empty()
+        assert flips(switch).is_empty()
+        assert !spaceman.files.exists(marker)
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "command tab another app turned off stays off and is never restored" {
+    // AltTab turned the Dock's ⌘Tab off before Spaceman started.
+    let switch = std.sync.Shared.new_mutex(FakeSwitch { reads: .Some(false) })
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("already-off")
+        let log = log_beside(marker)
+        let guard = armed(recording_watchdog(log), marker)
+        assert take_over(mut guard) == .Ok(true)
+        assert guard.take_over() == .Ok(true)
+        // No record claims Spaceman turned it off.
+        assert !spaceman.files.exists(marker)
+        guard.release()
+        // The watchdog was never armed, and nothing turned ⌘Tab on or off.
+        assert piped(log).is_empty()
+        assert flips(switch).is_empty()
+        // A startup after a crash finds no record, so AltTab's choice stands there too.
+        assert recover(marker).is_none()
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a real takeover arms the watchdog to restore at end of file" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch {})
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("armed")
+        let log = log_beside(marker)
+        let guard = armed(recording_watchdog(log), marker)
+        assert take_over(mut guard) == .Ok(true)
+        assert flips(switch) == [false]
+        guard.release()
+        let written = piped(log)
+        assert written == [ACTIVATE]
+        // What the real watchdog does with those bytes at end of file.
+        assert watched([written]) == (true, 1)
+        assert flips(switch) == [false, true]
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a killed pipe holder wakes the watchdog at once" {
+    provide { std.sys.Host } {
+        // The only write end lives in another process, as the agent's does; it arms the watchdog,
+        // lives 100 ms more, then dies by SIGKILL.
+        let started = std.sys.Clock.now()
+        let holder = std.sys.spawn_io(shell("printf 1; sleep 0.1; kill -9 $$$$"), .piped())?
+        let restored: Vec<u64> = []
+        assert watch_until_eof(
+            { mut into => holder.read_stdout_some(mut into) ?? 0 },
+            { => restored.push(std.sys.Clock.now() - started) }
+        )
+        assert restored.len() == 1
+        assert restored[0] >= spaceman.millis(100) && restored[0] < spaceman.seconds(2)
+        assert std.sys.IoChild.wait(move holder)? is .Signal { number: 9 }
+    }
+}
+
+test "unreadable command tab is never taken" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch { reads: .None })
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("blind")
+        let guard = armed(ready_watchdog(), marker)
+        assert take_over(mut guard).is_err()
+        guard.release()
+        assert flips(switch).is_empty()
+        assert !spaceman.files.exists(marker)
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a watchdog that never gets ready never takes command tab" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch {})
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("never-ready")
+        // `cat` waits on the pipe but never says it is ready.
+        let guard = armed(std.sys.command("/bin/cat"), marker)
+        spaceman.sleep(spaceman.millis(50))
+        assert guard.take_over() == .Ok(false)
+        guard.release()
+        assert flips(switch).is_empty()
+        assert !spaceman.files.exists(marker)
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a watchdog that cannot start never turns command tab off" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch {})
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("spawn")
+        match move SymbolicHotKeyGuard.arm(std.sys.command("/nonexistent"), marker.clone()) {
+            .Ok(guard) => {
+                guard.release()
+                assert false
+            }
+            .Err(error) => {
+                assert error == "could not start the ⌘Tab watchdog: No such file or directory (os error 2)"
+            }
+        }
+        assert flips(switch).is_empty()
+        assert !spaceman.files.exists(marker)
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a refused turn off is undone when the guard is released" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch { fail_off: true })
+    provide { std.sys.Host, spaceman.Log.Null, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("refused")
+        let guard = armed(ready_watchdog(), marker)
+        let error = spaceman.unwrap_err(take_over(mut guard))
+        assert error.contains("refused")
+        guard.release()
+        assert flips(switch) == [false, true]
+        assert !spaceman.files.exists(marker)
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "startup recovery restores only what spaceman left off" {
+    let switch = std.sync.Shared.new_mutex(FakeSwitch {})
+    provide { std.sys.Host, CommandTabSwitch.Fake(switch) } {
+        let marker = scratch("recover")
+        // No record: another app's choice, untouched.
+        assert recover(marker).is_none()
+        assert flips(switch).is_empty()
+        assert write_marker(marker, Marker { agent_pid: 41, watchdog_pid: 42 }).is_ok()
+        assert spaceman.unwrap(recover(marker)).contains("agent pid 41")
+        assert flips(switch) == [true]
+        assert !spaceman.files.exists(marker)
+        // An unreadable record still restores.
+        assert spaceman.files.write(marker, "{").is_ok()
+        assert spaceman.unwrap(recover(marker)).contains("unreadable")
+        assert flips(switch) == [true, true]
+    }
+    std.sync.Shared.release_mutex(move switch)
+}
+
+test "a watchdog removes only its own record" {
+    provide { std.sys.Host } {
+        let marker = scratch("own")
+        let record = Marker { agent_pid: 1, watchdog_pid: 7 }
+        assert write_marker(marker, record).is_ok()
+        remove_marker_of(marker, 8)
+        assert read_marker(marker) == .Some(record)
+        remove_marker_of(marker, 7)
+        assert !spaceman.files.exists(marker)
+    }
+}
+
+fn is_watchdog(pid: u32) -> bool { pid == 9102 }
+
+test "doctor tells spaceman s hold from another app s" {
+    let record = Marker { agent_pid: 1, watchdog_pid: 9102 }
+    assert symbolic_guard_describe(.Some(true), .None, is_watchdog) == "off"
+    assert symbolic_guard_describe(.Some(false), .Some(record), is_watchdog) == "active (watchdog pid 9102)"
+    assert symbolic_guard_describe(.Some(false), .Some(record), { _ => false }).starts_with("stuck")
+    assert symbolic_guard_describe(.Some(false), .None, is_watchdog).contains("another app")
+    assert symbolic_guard_describe(.Some(true), .Some(record), is_watchdog).contains("leftover")
+    assert symbolic_guard_describe(.None, .None, is_watchdog).starts_with("unknown")
+}

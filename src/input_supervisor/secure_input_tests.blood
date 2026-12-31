@@ -1,0 +1,139 @@
+namespace spaceman.input_supervisor
+
+fn named(name: str) -> spaceman.macos.Holder { spaceman.macos.Holder { pid: 812, name: .Some(name.clone()) } }
+
+/// The holder when nothing may read it.
+fn unread() -> Option<spaceman.macos.Holder> { spaceman.unreachable() }
+
+fn held_by(name: str) -> Option<spaceman.macos.Holder> { .Some(named(name)) }
+
+test "a blip shorter than the threshold changes nothing" {
+    let start = START
+    let watch = SecureInputWatch {}
+    let resolved: u32 = 0
+    for step in 0u64..=5 {
+        let change = watch.poll(ms(start, step * 25), true, { =>
+            resolved += 1
+            held_by("OpenCode")
+        })
+        assert change.is_none()
+    }
+    // The holder is read once, when the episode starts.
+    assert resolved == 1
+    assert watch.long_holder().is_none()
+    assert watch.poll(ms(start, 150), false, unread).is_none()
+    assert watch.long_holder().is_none()
+}
+
+test "a long episode reports once then its end" {
+    let start = START
+    let watch = SecureInputWatch {}
+    // macOS first names the frontmost app, then the real holder once it settles.
+    assert watch.poll(start, true, { => held_by("Safari") }).is_none()
+    assert watch.poll(ms(start, 1_475), true, unread).is_none()
+    assert watch.poll(ms(start, 1_500), true, { => held_by("1Password") }) == .Some(Change.Long {
+        holder: held_by("1Password"),
+        held: INDICATOR_AFTER
+    })
+    assert watch.long_holder() is .Some(.Some(holder)) && holder.name == .Some("1Password")
+    assert watch.poll(ms(start, 9_000), true, unread).is_none()
+    assert watch.poll(ms(start, 100_000), false, unread) == .Some(Change.Ended {
+        holder: held_by("1Password"),
+        held: spaceman.seconds(100)
+    })
+    assert watch.long_holder().is_none()
+    // Staying off reports nothing more.
+    assert watch.poll(ms(start, 100_025), false, unread).is_none()
+}
+
+test "an option press under secure input toasts when shortcuts pause" {
+    let start = START
+    let watch = SecureInputWatch {}
+    assert watch.option_pressed(start, false, spaceman.hotkeys.OPTION_KEY, true, unread).is_none()
+    assert watch.option_pressed(start, true, spaceman.hotkeys.OPTION_KEY, false, unread).is_none()
+    let items: Vec<u32> = [
+        spaceman.hotkeys.CONTROL_KEY | spaceman.hotkeys.OPTION_KEY,
+        spaceman.hotkeys.COMMAND_KEY | spaceman.hotkeys.OPTION_KEY
+    ]
+    for trusted in items {
+        assert watch.option_pressed(start, true, trusted, true, unread).is_none()
+    }
+    // The press lands before the tick notices the episode: it starts the episode.
+    assert watch.option_pressed(
+        start,
+        true,
+        spaceman.hotkeys.OPTION_KEY | spaceman.hotkeys.SHIFT_KEY,
+        true,
+        { => held_by("1Password") }
+    ) == .Some(Blocked { holder: held_by("1Password"), toast: true, journal: true })
+    assert watch.poll(ms(start, 25), true, unread).is_none()
+}
+
+test "repeated presses toast once per cooldown and journal once per episode" {
+    let start = START
+    let watch = SecureInputWatch {}
+    let _ = watch.poll(start, true, { => held_by("Ghostty") })
+    assert press(mut watch, 100, start) == .Some((true, true))
+    assert press(mut watch, 400, start) == .Some((false, false))
+    assert press(mut watch, 5_099, start) == .Some((false, false))
+    assert press(mut watch, 5_100, start) == .Some((true, false))
+    // A new episode journals its first press again; the toast still waits out its cooldown.
+    let _ = watch.poll(ms(start, 6_000), false, unread)
+    let _ = watch.poll(ms(start, 6_025), true, { => held_by("Ghostty") })
+    assert press(mut watch, 6_050, start) == .Some((false, true))
+    assert press(mut watch, 10_100, start) == .Some((true, false))
+}
+
+priv fn press(mut watch: SecureInputWatch, millis: u64, start: u64) -> Option<(bool, bool)> {
+    if watch.option_pressed(ms(start, millis), true, spaceman.hotkeys.OPTION_KEY, true, unread) is .Some(blocked) {
+        .Some((blocked.toast, blocked.journal))
+    } else { .None }
+}
+
+test "a long episode keeps its first holder when the second reading names none" {
+    let start = START
+    let watch = SecureInputWatch {}
+    let _ = watch.poll(start, true, { => held_by("Ghostty") })
+    assert watch.poll(ms(start, 2_000), true, { => Option<spaceman.macos.Holder>.None }) == .Some(Change.Long {
+        holder: held_by("Ghostty"),
+        held: spaceman.seconds(2)
+    })
+}
+
+test "copy names the holder and hedges when macos cannot tell" {
+    assert toast_message(.Some(named("1Password"))) == "⌥ shortcuts paused — Secure Input active (1Password)"
+    assert status_line(.Some(named("1Password"))) == "Shortcuts paused by 1Password (Secure Input)"
+    assert toast_message(.Some(named("loginwindow"))) == "⌥ shortcuts paused — Secure Input active (reported: loginwindow)"
+    assert status_line(.Some(named("Finder"))) == "Shortcuts paused by Secure Input (reported: Finder)"
+    let unnamed = spaceman.macos.Holder { pid: 9, name: .None }
+    assert toast_message(.Some(unnamed)) == "⌥ shortcuts paused — Secure Input active"
+    assert status_line(.None) == "Shortcuts paused by Secure Input"
+    assert describe(.Some(named("1Password"))) == "1Password (pid 812)"
+    assert describe(.Some(unnamed)) == "pid 9"
+    assert describe(.None) == "an unreported process"
+}
+
+test "ui state ignores blips and reports sustained or blocked episodes" {
+    let start = START
+    let watch = SecureInputWatch {}
+    assert watch.ui_state().is_none()
+    // A short blip stays invisible to Settings.
+    let _ = watch.poll(ms(start, 0), true, { => held_by("1Password") })
+    assert watch.ui_state().is_none()
+    // Once sustained past INDICATOR_AFTER, Settings sees the holding app.
+    let _ = watch.poll(ms(start, 1_500), true, { => held_by("1Password") })
+    assert watch.ui_state() == .Some(.App("1Password"))
+    // Releasing Secure Input clears the live state immediately.
+    let _ = watch.poll(ms(start, 1_600), false, { => Option<spaceman.macos.Holder>.None })
+    assert watch.ui_state().is_none()
+    // A swallowed Option press surfaces immediately even before INDICATOR_AFTER,
+    // and unreliable holders are tagged as reported.
+    let _ = watch.option_pressed(
+        ms(start, 2_000),
+        true,
+        spaceman.hotkeys.OPTION_KEY,
+        true,
+        { => held_by("loginwindow") }
+    )
+    assert watch.ui_state() == .Some(.Reported("loginwindow"))
+}

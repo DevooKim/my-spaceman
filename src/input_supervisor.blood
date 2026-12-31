@@ -32,6 +32,7 @@ pub enum InputState {
 
 pub enum Keys {
     Off
+    /// Registered: every change out of this releases them ([[InputPort.release]]).
     Live(spaceman.hotkeys.HotkeyTable)
     /// Unregistered for a hold; `pending` is a table saved meanwhile.
     Held { reason: HoldReason, pending: Option<spaceman.shortcuts.Shortcuts> }
@@ -97,29 +98,78 @@ pub fn InputSupervisor.new(
     move workspaces: Vec<spaceman.WorkspaceId>,
     move shortcuts: spaceman.shortcuts.Shortcuts,
     overlay_lab: bool
-) -> InputSupervisor { spaceman.todo() }
+) -> InputSupervisor {
+    InputSupervisor {
+        workspaces,
+        shortcuts,
+        keys: .Off,
+        recording_since: .None,
+        delivery: DeliveryWatch {},
+        last_heal: .None,
+        last_layout_check: .None,
+        secure: SecureInputWatch {},
+        menu_line: .None,
+        taps: TapReports {},
+        overlay_lab,
+        overlay: spaceman.window_overlay.OverlayHold.new()
+    }
+}
 
-pub fn InputSupervisor.state(me: InputSupervisor) -> InputState { spaceman.todo() }
+pub fn InputSupervisor.state(me: InputSupervisor) -> InputState {
+    match me.keys {
+        .Off => .Off
+        .Held { reason, .. } => .Held(reason)
+        .Live(_) if me.secure.active() && me.pauses_under_secure_input() => .SecureInput
+        .Live(_) => .Normal
+    }
+}
 
-pub fn InputSupervisor.shortcuts(me: InputSupervisor) -> view spaceman.shortcuts.Shortcuts { me.shortcuts() }
+pub fn InputSupervisor.shortcuts(me: InputSupervisor) -> view spaceman.shortcuts.Shortcuts { me.shortcuts }
 
-pub fn InputSupervisor.workspaces(me: InputSupervisor) -> [spaceman.WorkspaceId] { spaceman.todo() }
+pub fn InputSupervisor.workspaces(me: InputSupervisor) -> [spaceman.WorkspaceId] { me.workspaces }
 
 /// Live Secure Input hold once an episode has lasted past a blip or swallowed an Option press.
-pub fn InputSupervisor.secure_input(me: InputSupervisor) -> Option<spaceman.app.UiSecureInput> { spaceman.todo() }
+pub fn InputSupervisor.secure_input(me: InputSupervisor) -> Option<spaceman.app.UiSecureInput> {
+    me.secure.ui_state()
+}
 
 /// Whether the shortcuts are registered, or only held off.
-pub fn InputSupervisor.has_shortcuts(me: InputSupervisor) -> bool { spaceman.todo() }
+pub fn InputSupervisor.has_shortcuts(me: InputSupervisor) -> bool { me.state() != .Off }
 
 /// Installs the passive key tap, which reports presses to check delivery against.
-pub fn InputSupervisor.listen(mut me: InputSupervisor) needs { InputPort } { spaceman.unwritten() }
+pub fn InputSupervisor.listen(mut me: InputSupervisor) needs { InputPort } { InputPort.listen() }
 
 /// Registers the shortcuts unless they are registered or held. Errs with the menu's status.
-pub fn InputSupervisor.start(mut me: InputSupervisor) -> Result<(), str> needs { InputPort } { spaceman.todo() }
+pub fn InputSupervisor.start(mut me: InputSupervisor) -> Result<(), str> needs { InputPort } {
+    if me.has_shortcuts() { return .Ok(()) }
+    match me.plan_and_register("registered") {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err("Hotkeys unavailable: $error")
+    }
+}
+
+/// Plans the active table on the current keyboard layout and registers it.
+pub fn InputSupervisor.plan_and_register(mut me: InputSupervisor, verb: str) -> Result<(), str> needs { InputPort } {
+    let plan = InputPort.plan(me.workspaces, me.shortcuts)?
+    me.register(move plan, verb)
+}
 
 /// Unregisters the shortcuts as tiling stops, ending any hold. A table saved during the hold
 /// becomes the one the next start registers; returns whether there was one.
-pub fn InputSupervisor.stop(mut me: InputSupervisor) -> bool needs { InputPort } { spaceman.todo() }
+pub fn InputSupervisor.stop(mut me: InputSupervisor) -> bool needs { InputPort } {
+    me.delivery.clear()
+    match std.mem.replace(mut me.keys, .Off) {
+        .Live(_) => {
+            InputPort.release()
+            false
+        }
+        .Held { pending: .Some(next), .. } => {
+            me.shortcuts = next
+            true
+        }
+        _ => false
+    }
+}
 
 /// Carbon delivered hotkey `id`. `automatic`: tiling runs, so the shortcut does too.
 pub fn InputSupervisor.hotkey(
@@ -127,21 +177,59 @@ pub fn InputSupervisor.hotkey(
     now: u64,
     id: u32,
     automatic: bool
-) -> Pressed needs { InputPort } { spaceman.todo() }
+) -> Pressed needs { InputPort } {
+    let overlay = me.interrupt_overlay(now)
+    let .Some((action, description)) = me.binding(id) else {
+        // Carbon delivered a press for a table it just replaced or released.
+        InputPort.log("hotkey: dropped id $id: no shortcut is registered for it now")
+        return Pressed { run: .None, overlay }
+    }
+    me.delivery.delivered(id, now)
+    let run = if automatic {
+        InputPort.log("hotkey: $description")
+        Option.Some(action)
+    } else {
+        InputPort.log("hotkey: $description ignored: tiling is paused")
+        Option<spaceman.app.WorkerAction>.None
+    }
+    Pressed { run, overlay }
+}
 
 /// Logs a delivered hotkey that does nothing, with why.
-pub fn InputSupervisor.refuse_hotkey(
-    mut me: InputSupervisor,
-    id: u32,
-    why: str
-) needs { InputPort } { spaceman.unwritten() }
+pub fn InputSupervisor.refuse_hotkey(mut me: InputSupervisor, id: u32, why: str) needs { InputPort } {
+    let line = match me.binding(id) {
+        .Some((_, description)) => "hotkey: $description ignored: $why"
+        .None => "hotkey: id $id ignored: $why"
+    }
+    InputPort.log(line)
+}
 
 /// What the passive key tap heard.
 pub fn InputSupervisor.key(
     mut me: InputSupervisor,
     now: u64,
     event: spaceman.macos.KeyEvent
-) -> Option<spaceman.window_overlay.HoldChange> needs { InputPort } { spaceman.todo() }
+) -> Option<spaceman.window_overlay.HoldChange> needs { InputPort } {
+    match event {
+        .OptionChord { key_code, modifiers } => {
+            let overlay = me.interrupt_overlay(now)
+            if me.table() is .Some(table) && table.id_for(key_code, modifiers) is .Some(id) {
+                me.delivery.pressed(id, now)
+            }
+            overlay
+        }
+        .OptionDown { modifiers } => {
+            me.option_down(now, modifiers)
+            .None
+        }
+        // The ⌘Tab switcher's, handled beside the supervisor.
+        .CommandUp => .None
+        .TapDisabled(reason) => {
+            me.tap_disabled(now, reason)
+            .None
+        }
+    }
+}
 
 /// One main-thread tick: reads Secure Input (about 3 ns) and the overlay's chord. Returns
 /// what the overlay should do.
@@ -149,25 +237,61 @@ pub fn InputSupervisor.tick(
     mut me: InputSupervisor,
     now: u64,
     automatic: bool
-) -> Option<spaceman.window_overlay.HoldChange> needs { InputPort } { spaceman.todo() }
+) -> Option<spaceman.window_overlay.HoldChange> needs { InputPort } {
+    let overlay = me.sample_overlay(now, automatic)
+    me.poll_secure_input(now)
+    overlay
+}
 
 /// A shortcut the key tap saw but Carbon never delivered means macOS dropped the
 /// registrations: register them again (once per [`HEAL_COOLDOWN`]) and run the missed press.
-pub fn InputSupervisor.heal(
-    mut me: InputSupervisor,
-    now: u64
-) -> Option<Healed> needs { InputPort } { spaceman.todo() }
+pub fn InputSupervisor.heal(mut me: InputSupervisor, now: u64) -> Option<Healed> needs { InputPort } {
+    let id = me.delivery.missed(now)?
+    let (run, description) = me.binding(id)?
+    let cooling = me.last_heal is .Some(healed) && now.saturating_sub(healed) < HEAL_COOLDOWN
+    if cooling {
+        InputPort.log("hotkey: $description pressed but macOS did not deliver it")
+        return .Some(Healed { upkeep: .Kept, run })
+    }
+    InputPort.log("hotkey: $description pressed but macOS did not deliver it; registering shortcuts again")
+    me.last_heal = .Some(now)
+    let upkeep = match InputPort.plan(me.workspaces, me.shortcuts) {
+        .Ok(plan) => me.reregister(move plan)
+        .Err(error) => {
+            InputPort.log("hotkeys: could not plan shortcuts: $error")
+            Upkeep.Kept
+        }
+    }
+    .Some(Healed { upkeep, run })
+}
 
 /// Registers the shortcuts again when the keyboard layout changed under them, at most once
 /// per [`LAYOUT_CHECK_INTERVAL`].
-pub fn InputSupervisor.check_layout(
-    mut me: InputSupervisor,
-    now: u64
-) -> Upkeep needs { InputPort } { spaceman.todo() }
+pub fn InputSupervisor.check_layout(mut me: InputSupervisor, now: u64) -> Upkeep needs { InputPort } {
+    if me.last_layout_check is .Some(at) && now.saturating_sub(at) < LAYOUT_CHECK_INTERVAL { return .Kept }
+    me.last_layout_check = .Some(now)
+    let .Some(table) = me.table() else { return .Kept }
+    let planned_for = table.layout_fingerprint.clone()
+    match InputPort.layout() {
+        .Ok(current) if current == planned_for => return .Kept
+        .Ok(_) => ()
+        .Err(error) => return .Trouble("Hotkeys unavailable: $error")
+    }
+    // Resolve and validate while the old registrations remain active. Carbon cannot
+    // register the replacement chords until those are released.
+    match InputPort.plan(me.workspaces, me.shortcuts) {
+        .Ok(plan) if plan.fingerprint() != planned_for => {
+            InputPort.log("hotkeys: keyboard layout changed")
+            me.reregister(move plan)
+        }
+        .Ok(_) => .Kept
+        .Err(error) => .Trouble("Hotkeys unavailable: $error")
+    }
+}
 
-pub fn InputSupervisor.set_overlay_lab(mut me: InputSupervisor, on: bool) { spaceman.unwritten() }
+pub fn InputSupervisor.set_overlay_lab(mut me: InputSupervisor, on: bool) { me.overlay_lab = on }
 
-pub fn InputSupervisor.overlay_hold(me: InputSupervisor) -> spaceman.window_overlay.OverlayHold { spaceman.todo() }
+pub fn InputSupervisor.overlay_hold(me: InputSupervisor) -> spaceman.window_overlay.OverlayHold { me.overlay }
 
 /// Samples the overlay's chord, the shortcuts' base modifier with Shift: shown once held
 /// alone long enough, hidden when let go or when tiling or the Lab turns off.
@@ -175,29 +299,52 @@ pub fn InputSupervisor.sample_overlay(
     mut me: InputSupervisor,
     now: u64,
     automatic: bool
-) -> Option<spaceman.window_overlay.HoldChange> needs { InputPort } { spaceman.todo() }
+) -> Option<spaceman.window_overlay.HoldChange> needs { InputPort } {
+    let enabled = automatic && me.overlay_lab
+    if !enabled && me.overlay.is_idle() { return .None }
+    let (held, mouse_down) = InputPort.modifiers()
+    // The built-in Move shortcuts' chord: the base modifier with Shift.
+    let chord = me.shortcuts.modifier.with_shift()
+    me.overlay.sample(now, enabled, chord, held, mouse_down)
+}
 
 /// A key press or hotkey: the overlay's chord was part of a shortcut.
 pub fn InputSupervisor.interrupt_overlay(
     mut me: InputSupervisor,
     now: u64
-) -> Option<spaceman.window_overlay.HoldChange> { spaceman.todo() }
+) -> Option<spaceman.window_overlay.HoldChange> { if me.overlay_lab { me.overlay.interrupt(now) } else { .None } }
 
-pub fn InputSupervisor.table(me: InputSupervisor) -> Option<view spaceman.hotkeys.HotkeyTable> { me.table() }
+pub fn InputSupervisor.table(me: InputSupervisor) -> Option<view spaceman.hotkeys.HotkeyTable> {
+    if me.keys is .Live(table) { .Some(table) } else { .None }
+}
 
-pub fn InputSupervisor.binding(
-    me: InputSupervisor,
-    id: u32
-) -> Option<(spaceman.app.WorkerAction, str)> { spaceman.todo() }
+pub fn InputSupervisor.binding(me: InputSupervisor, id: u32) -> Option<(spaceman.app.WorkerAction, str)> {
+    let (action, description) = me.table()?.binding(id)?
+    .Some((action.to_owned(), description.to_owned()))
+}
 
 /// Whether any registered shortcut stops working while Secure Input is held.
-pub fn InputSupervisor.pauses_under_secure_input(me: InputSupervisor) -> bool { spaceman.todo() }
+pub fn InputSupervisor.pauses_under_secure_input(me: InputSupervisor) -> bool {
+    me.table() is .Some(table) && table.pause_under_secure_input()
+}
 
 /// Replaces the registration with `plan`'s, or loses it.
 pub fn InputSupervisor.reregister(
     mut me: InputSupervisor,
     move plan: spaceman.hotkeys.HotkeyPlan
-) -> Upkeep needs { InputPort } { spaceman.todo() }
+) -> Upkeep needs { InputPort } {
+    match me.register(move plan, "registered") {
+        .Ok(()) => .Registered
+        .Err(error) => lost(error)
+    }
+}
+
+/// No shortcut is left, because of `error`.
+priv fn lost(error: str) -> Upkeep needs { InputPort } {
+    let error = "Hotkeys unavailable: $error"
+    InputPort.log(error)
+    .Lost(error)
+}
 
 /// Releases the registered hotkeys, then registers `plan`'s: Carbon cannot register a
 /// replacement chord until the old one is released. `verb` says so in the log.
@@ -205,4 +352,13 @@ pub fn InputSupervisor.register(
     mut me: InputSupervisor,
     move plan: spaceman.hotkeys.HotkeyPlan,
     verb: str
-) -> Result<(), str> needs { InputPort } { spaceman.todo() }
+) -> Result<(), str> needs { InputPort } {
+    if me.keys is .Live(_) { InputPort.release() }
+    me.keys = .Off
+    me.delivery.clear()
+    let table = InputPort.register(move plan)?
+    InputPort.log("hotkeys: $verb ${table.len()} shortcuts")
+    for skipped in table.skipped() { InputPort.log("hotkeys: $skipped") }
+    me.keys = .Live(table)
+    .Ok(())
+}
